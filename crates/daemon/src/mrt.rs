@@ -62,7 +62,7 @@ fn end(b: &mut [u8]) {
 
 // ---- 会话的报文与状态 ----
 
-/// 一件旁听到的事写成一条 BGP4MP 记录。
+/// 一件旁听到的事写成一条 BGP4MP 记录。会话的起落不归这里,给空的。
 pub fn record(t: &Tap) -> Vec<u8> {
     let mut b = Vec::new();
     let (subtype, as4) = match &t.what {
@@ -77,6 +77,7 @@ pub fn record(t: &Tap) -> Vec<u8> {
             };
             (s, *as4)
         }
+        Tapped::Up(_) | Tapped::Down { .. } => return b,
     };
     begin(&mut b, BGP4MP, subtype);
     for a in [t.peer_as, t.local_as] {
@@ -105,6 +106,7 @@ pub fn record(t: &Tap) -> Vec<u8> {
             u16_(&mut b, (*new).into());
         }
         Tapped::Received { message, .. } => b.extend_from_slice(message),
+        Tapped::Up(_) | Tapped::Down { .. } => {}
     }
     end(&mut b);
     b
@@ -185,6 +187,9 @@ fn write_loop(rx: &Receiver<Job>) {
 /// 会话线程调:从不等待。
 pub fn tapped(t: &Tap) {
     let (w, d) = (writer(), record(t));
+    if d.is_empty() {
+        return;
+    }
     if w.queued.load(Relaxed) + d.len() > MOST_QUEUED {
         w.lost.fetch_add(1, Relaxed);
         return;

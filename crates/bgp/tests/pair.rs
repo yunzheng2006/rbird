@@ -91,6 +91,47 @@ fn tapped_states_while_connecting() {
     assert_eq!(states[0], (2, 1));
 }
 
+/// 给 BMP 的起落:两边的 OPEN 原样,断开的原因分得清;后来问也答得出。
+#[test]
+fn peers_are_reported_up_and_down() {
+    use rbird_bgp::bmp::BmpDown;
+    let mut p = Pair::new(config(A, E), config(B, E));
+    p.n.iter_mut().for_each(|n| n.s.set_tap(tap::PEER));
+    p.run(5);
+    let take = |p: &mut Pair, h: usize| std::mem::take(&mut p.n[h].taps);
+    let (a, b) = (take(&mut p, A), take(&mut p, B));
+    let up = |v: &[Tapped]| match v {
+        [Tapped::Up(u)] => u.clone(),
+        v => panic!("{v:?}"),
+    };
+    let (a, b) = (up(&a), up(&b));
+    assert!(a.sent == b.received && a.received == b.sent && a.sent[18] == 1);
+    assert_eq!(
+        (a.peer.asn, a.peer.id, a.peer.external),
+        (65551, RouterId(0x0a00_0002), true)
+    );
+    assert_eq!((a.local, a.late), (Some(ip("192.0.2.1")), false));
+    assert_eq!(a.families.len(), 1);
+    p.n[A].s.tap_up(true);
+    p.drain(A);
+    let again = up(&take(&mut p, A));
+    assert!(again.late && again.sent == a.sent);
+    // 我们停用:本地发的,带说明;对端看到的是收到的
+    p.auto_restart = false;
+    let now = p.now;
+    let why = Shutdown::AdminDown(Some("bye".into()));
+    p.n[A].s.shutdown(now, why);
+    p.drain(A);
+    p.run(2);
+    let down = |v: Vec<Tapped>| match &v[..] {
+        [Tapped::Down { why, as4: true, .. }] => why.clone(),
+        v => panic!("{v:?}"),
+    };
+    let said = b"\x03bye".to_vec();
+    assert_eq!(down(take(&mut p, A)), BmpDown::Local(6, 2, said.clone()));
+    assert_eq!(down(take(&mut p, B)), BmpDown::Remote(6, 2, said));
+}
+
 #[test]
 fn keepalives_hold_the_session() {
     let mut p = pair(|c| c.hold_time = 9);

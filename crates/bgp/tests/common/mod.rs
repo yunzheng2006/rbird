@@ -102,6 +102,7 @@ pub struct Node {
     pub infos: Vec<ChannelInfo>,
     pub ups: usize,
     pub recovered: usize,
+    pub taps: Vec<Tapped>,
     /// 正在连:对方还没应答。
     dialing: Option<SockId>,
     inbox: VecDeque<u8>,
@@ -156,6 +157,7 @@ impl Pair {
             infos: vec![],
             ups: 0,
             recovered: 0,
+            taps: vec![],
             dialing: None,
             inbox: VecDeque::new(),
         };
@@ -246,6 +248,7 @@ impl Pair {
                 Output::Established(_, i) => self.n[h].infos = i,
                 Output::RequestFeed(c) => self.n[h].feeds.push(c),
                 Output::Recovered(_) => self.n[h].recovered += 1,
+                Output::Tap(t) => self.n[h].taps.push(t.what),
                 Output::Log(_, l) => self.n[h].log.push(l),
                 _ => {}
             }

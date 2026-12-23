@@ -154,6 +154,8 @@ pub mod tap {
     pub const STATES: u32 = 1;
     /// 收到的报文。
     pub const MESSAGES: u32 = 2;
+    /// 会话的建立与断开([`super::Tapped::Up`]、[`super::Tapped::Down`]),BMP 用。
+    pub const PEER: u32 = 1 << 16;
 }
 
 /// 旁听到的一件事:原样的报文或状态变化,连同当时的会话情况。MRT 用它写文件;BMP 要的也是这些。
@@ -180,6 +182,14 @@ pub enum Tapped {
         message: Vec<u8>,
         as4: bool,
         add_path: bool,
+    },
+    /// 会话建立了。在它的第一条路由之前给出。
+    Up(crate::bmp::BmpUp),
+    /// 会话断了。`as4`:对端支持四字节 AS 号。
+    Down {
+        peer: crate::bmp::BmpPeer,
+        as4: bool,
+        why: crate::bmp::BmpDown,
     },
 }
 

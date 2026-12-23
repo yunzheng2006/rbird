@@ -28,6 +28,20 @@ pub struct BmpPeer {
     pub external: bool,
 }
 
+/// 一个建立着的会话,够写 Peer Up。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BmpUp {
+    pub peer: BmpPeer,
+    pub local: Option<IpAddr>,
+    /// 两边的 OPEN,整条报文。
+    pub sent: Vec<u8>,
+    pub received: Vec<u8>,
+    /// 各通道怎么编码,次序与配置里的相同;没协商成的是 `None`。
+    pub families: Vec<Option<BmpFamily>>,
+    /// 早就建立了,是后来问到的。
+    pub late: bool,
+}
+
 /// 会话怎么断的。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum BmpDown {

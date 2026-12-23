@@ -5,6 +5,7 @@
 
 use crate::api::*;
 use crate::attrs::*;
+use crate::bmp::{BmpDown, BmpFamily, BmpPeer, BmpUp};
 use crate::config::*;
 use crate::export::{self, never, preexport, ExportChan, ExportCtx};
 use crate::msg::{self, Caps, GRF_FORWARDING, GRF_RESTART};
@@ -135,6 +136,10 @@ struct Conn {
     remote_caps: Caps,
     // 待发的报文
     want_open: bool,
+    /// 两边的 OPEN,整条报文。给 BMP 用;只有一两百字节,总是留着,后来才配 BMP 也有。
+    opens: [Vec<u8>; 2],
+    /// 发出或收到的 NOTIFICATION 的正文。
+    said: Vec<u8>,
     want_keepalive: bool,
     notify: Option<Vec<u8>>,
     want_close: bool,
@@ -175,6 +180,8 @@ impl Conn {
             local_caps: Caps::default(),
             remote_caps: Caps::default(),
             want_open: false,
+            opens: Default::default(),
+            said: vec![],
             want_keepalive: false,
             notify: None,
             want_close: false,
@@ -339,6 +346,8 @@ pub struct Session {
     remote_as: u32,
     public_as: u32,
     remote_id: u32,
+    /// 最近一次建立时,对端支持四字节 AS 号。
+    peer_as4: bool,
     rr_cluster_id: u32,
     link_addr: Option<Ipv6Addr>,
     neigh: Option<neigh::Neighbor>,
@@ -399,6 +408,7 @@ impl Session {
             remote_as: cf.remote_as,
             public_as: cf.local_as,
             remote_id: 0,
+            peer_as4: false,
             rr_cluster_id: 0,
             link_addr: None,
             neigh: None,
@@ -464,6 +474,63 @@ impl Session {
             local_ip: k.sock.and(k.local),
             what,
         })));
+    }
+    fn bmp_peer(&self) -> Option<BmpPeer> {
+        let addr = self.remote_ip?;
+        Some(BmpPeer {
+            addr,
+            asn: self.remote_as,
+            id: RouterId(self.remote_id),
+            external: self.cf.local_as != self.remote_as,
+        })
+    }
+    /// 报一次现在建立着的会话(没建立就不报)。`late`:不是刚建立,是后来问的。
+    pub fn tap_up(&mut self, late: bool) {
+        let (Some(c), Some(peer)) = (self.est, self.bmp_peer()) else {
+            return;
+        };
+        if self.p.tap & tap::PEER == 0 {
+            return;
+        }
+        let k = &self.conns[c];
+        let [sent, received] = k.opens.clone();
+        let family = |(cc, ch): (&BgpChannelConfig, &Chan)| {
+            ch.active.then(|| BmpFamily {
+                af: cc.af,
+                // 只看对端报没报(官方如此)
+                ext_next_hop: k.remote_caps.af(cc.af).ext_next_hop,
+                add_path: ch.add_path_rx,
+                llnh: cc.llnh_format,
+            })
+        };
+        let families = self.cf.channels.iter().zip(&self.chans).map(family);
+        let up = BmpUp {
+            peer,
+            local: k.local,
+            sent,
+            received,
+            families: families.collect(),
+            late,
+        };
+        self.tap(c, Tapped::Up(up));
+    }
+    fn tap_down(&mut self, said: Vec<u8>) {
+        let Some(peer) = self.bmp_peer().filter(|_| self.p.tap & tap::PEER != 0) else {
+            return;
+        };
+        let (code, sub, data) = match &said[..] {
+            [c, s, d @ ..] => (*c, *s, d.to_vec()),
+            _ => (0, 0, vec![]),
+        };
+        let why = match self.last_error {
+            LastError::Rx(..) => BmpDown::Remote(code, sub, data),
+            LastError::Tx(..) | LastError::Auto | LastError::ManDown => {
+                BmpDown::Local(code, sub, data)
+            }
+            _ => BmpDown::Lost,
+        };
+        let as4 = self.peer_as4;
+        self.tap(OUT, Tapped::Down { peer, as4, why });
     }
     fn enter(&mut self, c: usize, st: St) {
         let old = std::mem::replace(&mut self.conns[c].st, st);
@@ -1105,6 +1172,7 @@ impl Session {
         if !e.log_only {
             n.extend_from_slice(&e.data);
         }
+        self.conns[c].said = n.clone();
         self.enter_close(c);
         self.conns[c].notify = Some(n);
         self.kick(c);
@@ -1140,11 +1208,12 @@ impl Session {
     }
     fn enter_idle(&mut self, c: usize) {
         let was = self.conns[c].st;
+        let said = std::mem::take(&mut self.conns[c].said);
         self.drop_conn(c);
         self.tap_state(c, was);
         self.decide = true;
         if was == St::Established {
-            self.leave_established();
+            self.leave_established(said);
         }
     }
     fn enter_close(&mut self, c: usize) {
@@ -1156,15 +1225,18 @@ impl Session {
         k.rx = vec![];
         self.tap_state(c, was);
         if was == St::Established {
-            self.leave_established();
+            let said = self.conns[c].said.clone();
+            self.leave_established(said);
         }
     }
-    fn leave_established(&mut self) {
+    /// `said`:断开时发出或收到的 NOTIFICATION。
+    fn leave_established(&mut self, said: Vec<u8>) {
         self.trace(D_EVENTS, "BGP session closed");
         self.est = None;
         if self.state == ProtoState::Up {
             self.stop(Some((0, vec![])));
         }
+        self.tap_down(said);
     }
 
     /// 重新准备主动连接。状态留着原来的,旁听才知道是从哪个状态变过来的(`bgp_setup_conn`)。
@@ -1641,6 +1713,8 @@ impl Session {
             peer_llgr_aware: peer.llgr_aware,
         });
         self.enter(c, St::Established);
+        self.peer_as4 = self.conns[c].remote_caps.as4.is_some();
+        self.tap_up(false);
         self.out.push_back(Output::Established(info, infos));
         self.set_state(ProtoState::Up);
     }
@@ -1789,6 +1863,7 @@ impl Session {
                 let r = if st != St::OpenSent {
                     Err(msg::Error::new(5, st.fsm_sub(), &[]))
                 } else {
+                    self.conns[c].opens[1] = m.to_vec();
                     self.rx_open(c, b)
                 };
                 if let Err(e) = r {
@@ -1970,6 +2045,7 @@ impl Session {
         let (code, sub) = (b[0], b[1]);
         self.log_error(true, code, sub, &b[2..]);
         self.store_error(Some(c), LastError::Rx(code, sub));
+        self.conns[c].said = b.to_vec();
         self.enter_close(c);
         self.conns[c].want_close = true;
         self.kick(c);
@@ -2565,6 +2641,7 @@ impl Session {
                 format_args!("Sending OPEN(ver=4,as={asn},hold={hold},id={id:08x})"),
             );
             self.sent(o, at, msg::OPEN);
+            self.conns[c].opens[0] = o[at..].to_vec();
             return true;
         }
         if k.st == St::Close {
