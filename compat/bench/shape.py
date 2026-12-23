@@ -2,7 +2,11 @@
 """整机基准:拿一台在用路由器的配置副本,照它的样子搭出全部邻居,灌公开的全表,再按真实更新流稳定地跑。
 
   python3 compat/bench/shape.py <配置目录> <mrt_feed> <数据目录> <被测程序> [--rates 0,500,2000,5000] [--secs 600]
+<<<<<<< HEAD
      [--cpus 2] [--mem MiB] [--set 'shards=1,…'] [--perf 前缀]     只在专用实验机里跑
+=======
+     [--cpus 2] [--mem MiB] [--set 'shards=1,…'] [--perf 文件]     只在专用实验机里跑
+>>>>>>> 3ecd7a9 (整机对照:用一台的真实配置加全量表,逐条比官方与 rbird 的路由、内核、对端实收与命令输出)
 
 配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
   {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
@@ -51,6 +55,8 @@ guard.isolate()
 import full  # noqa: E402
 
 IP = ipaddress.ip_address
+UP = os.environ.get("UPLINK", "vmbr0")  # 被测那台的上联接口名
+LEN = {4: int(os.environ.get("UPLINK4", 24)), 6: int(os.environ.get("UPLINK6", 64))}  # 上联口的掩码长度
 
 
 def spawn(c, **kw):
@@ -144,6 +150,7 @@ class Conf:
         for _, b in blocks(text, r"^protocol bfd\s+\w+"):
             self.bfd.update({i[1]: o for i, o in blocks(b, r'interface "(\w+)"')})
         self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)\s*;", text)}
+        self.at = {IP(a): i for a, i in re.findall(r'route (\S+)/(?:32|128) via "(\w+)"', text)}
         self.src = [IP(a) for a in dict.fromkeys(re.findall(r"krt_prefsrc = ([0-9a-f.:]+);", text))]
         self.bgp = {}
         for m, b in blocks(text, r"^protocol bgp (\w+)"):
@@ -168,11 +175,19 @@ class Net:
         self.home = {}  # 地址 -> 命名空间
         self.near = {}  # OSPF 接口 -> (邻居命名空间, 它的控制口)
         d = self.d
-        veth(d, "vmbr0", self.up, "e0")
+        veth(d, UP, self.up, "e0")
+        # 次序与 MAC 都固定,否则接口号、链路本地地址每次不同
+        for k, i in enumerate(sorted(c.names - set(c.ospf) - {"lo", UP})):
+            d.sh(f"ip link add {i} address 02:00:00:01:00:{k:02x} type dummy; ip link set {i} up")
         for s in c.bgp.values():
             v = s["ip"].version
             if s["asn"] != c.asn:
-                d.addr(s["src"], "vmbr0", 24 if v == 4 else 64)
+                # 配置里写明在哪个接口上的主机地址照它放,其余在上联口
+                if s["src"] in c.at:
+                    d.addr(s["src"], c.at[s["src"]])
+                else:
+                    d.addr(s["src"], UP, LEN[v])
+                self.up.sh(f"ip -{v} route replace {s['src']} dev e0")
                 self.up.addr(s["ip"])
                 self.home[s["ip"]] = self.up
             elif s["ip"].is_loopback:
@@ -181,11 +196,11 @@ class Net:
                 d.addr(s["src"])
         for v, g in c.gw.items():
             if g:
-                self.up.addr(g, "e0", 24 if v == 4 else 64)
-                d.sh(f"ip -{v} route add default via {g}")
+                self.up.addr(g, "e0", LEN[v])
+                d.sh(f"ip -{v} route replace {g} dev {UP}; ip -{v} route add default via {g} dev {UP}")
         for a in [*c.stub, *c.src]:
-            if not any(a == str(s["src"]) for s in c.bgp.values()):
-                d.addr(a)
+            if not any(IP(a) == s["src"] for s in c.bgp.values()):
+                d.addr(a, c.at.get(IP(a), "lo"))
         # iBGP 对端的环回地址归谁宣告:配置里有静态解析路由的照它,其余轮流
         lo = {i: [] for i in c.ospf}
         for k, a in enumerate(x["ip"] for x in c.bgp.values() if x["ip"] not in self.home):
@@ -206,14 +221,16 @@ class Net:
                 n.addr(a)
                 self.home[a] = n
             self.near[i] = n, self.bird(i, n, k, lo[i], tmp)
-        for i in c.names - set(c.ospf) - {"lo", "vmbr0"}:
-            d.sh(f"ip link add {i} type dummy; ip link set {i} up")
         for a in {str(s["src"]) for s in c.bgp.values() if s["asn"] == c.asn and not s["src"].is_loopback}:
             d.sh(f"ip -{IP(a).version} rule add from {a} lookup 1000 pref 90")
 
     def bird(self, i, n, k, lo, tmp):
         """OSPF / BFD 邻居。"""
+<<<<<<< HEAD
         s = f"router id 10.255.0.{k + 1};\nlog stderr all;\ndebug protocols {{ states, events }};\nprotocol device {{ }}\nprotocol kernel {{ ipv4 {{ export all; }}; }}\nprotocol kernel {{ ipv6 {{ export all; }}; }}\n"
+=======
+        s = f"router id 10.255.0.{k + 1};\nlog stderr all;\ndebug protocols {{ events }};\nprotocol device {{ }}\nprotocol kernel {{ ipv4 {{ export all; }}; }}\nprotocol kernel {{ ipv6 {{ export all; }}; }}\n"
+>>>>>>> 3ecd7a9 (整机对照:用一台的真实配置加全量表,逐条比官方与 rbird 的路由、内核、对端实收与命令输出)
         s += f'protocol bfd b {{ interface "e0" {{ {self.c.bfd.get(i, "")} }}; }}\n'
         for v, o in self.c.ospf[i].items():
             f = 4 if v == "v2" else 6
@@ -564,13 +581,36 @@ def main():
                 f.write(str(v))
         # 线程数、内存档位在启动时定,所以一开始就要在组里
         pre = ["sh", "-c", f'echo $$ > {cg}/cgroup.procs; exec "$@"', "sh", *pre]
+<<<<<<< HEAD
     r = None
+=======
+    tmp = tempfile.mkdtemp(prefix="shape-")
+    feeds, dut = {}, None
+>>>>>>> 3ecd7a9 (整机对照:用一台的真实配置加全量表,逐条比官方与 rbird 的路由、内核、对端实收与命令输出)
     try:
         r = Rig(a, pre)
         net, c, feeds, pid, sock, log, src = r.net, r.c, r.feeds, r.pid, r.sock, r.log, r.src
         probe = spare(a.data)
         krt = Krt(net.d, probe)
         krt.start()
+<<<<<<< HEAD
+=======
+        dut = spawn([*pre, *net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        pid = dut.pid
+        until("控制口", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
+        if dut.poll() is not None:
+            sys.exit(open(log).read()[-3000:])
+        state = lambda: {k: re.search(rf"^{k} .*", ctl(sock, "show protocols"), re.M)[0].split(None, 6)[-1].strip() for k in c.bgp}
+        full_n = lambda: sum(len(re.findall(r"\bFull/", ctl(q, f"show ospf neighbors {o}"))) for _, q in net.near.values() for o in ("o4", "o6"))
+        want = sum(len(o) for o in c.ospf.values())
+        try:
+            until("OSPF 邻居全部 Full", lambda: full_n() == want, 90)
+            until("BGP 全部建立", lambda: all(v.startswith("Established") for v in state().values()), 150)
+        except SystemExit:
+            print(ctl(sock, "show protocols"), open(log).read()[-3000:])
+            raise
+        quiet(pid)
+>>>>>>> 3ecd7a9 (整机对照:用一台的真实配置加全量表,逐条比官方与 rbird 的路由、内核、对端实收与命令输出)
         sn = Sniff(net)
         sn.start()
         count = full.Count(pid)
@@ -646,8 +686,19 @@ def main():
             sys.exit(1)
         print(json.dumps({"drops_proved": r.prove_drops()}), flush=True)
     finally:
+<<<<<<< HEAD
         if r:
             r.close()
+=======
+        if dut:
+            dut.kill()
+            dut.wait()
+        for f in feeds.values():
+            f.p.kill()
+        if a.keep and os.path.exists(tmp + "/dut.log"):
+            shutil.copy(tmp + "/dut.log", a.keep)
+        shutil.rmtree(tmp, ignore_errors=True)
+>>>>>>> 3ecd7a9 (整机对照:用一台的真实配置加全量表,逐条比官方与 rbird 的路由、内核、对端实收与命令输出)
         for _ in range(50 if a.mem else 0):
             try:
                 os.rmdir(cg)
