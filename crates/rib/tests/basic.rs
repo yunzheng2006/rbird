@@ -1985,6 +1985,10 @@ fn a_channel_that_never_takes_bgp_is_not_woken_for_it() {
                 4 => a.source = RtsSource::Ospf,
                 _ => {}
             }
+            // 带着对端信息、来源却不是 BGP 的,现在没有代码会造出来;真出现了也不能漏
+            if k == 2 && r.below(2) == 0 {
+                a.bgp = Some(some_peer(3));
+            }
             a
         };
         let mut r = Rng(7);
@@ -2035,6 +2039,66 @@ fn a_channel_that_never_takes_bgp_is_not_woken_for_it() {
         idle > 500 && wasted == 0 && few < all / 2,
         "{idle} {wasted}"
     );
+}
+
+/// 判断来源只看 `source`:带对端信息的直连路由照样要叫、要送到;不带对端信息的 BGP 路由照样挡下。
+#[test]
+fn the_origin_gate_looks_at_source_not_at_the_peer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    struct NoBgp;
+    impl RouteFilter for NoBgp {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            match r.attrs.source == RtsSource::Bgp {
+                true => Verdict::Reject,
+                false => Verdict::Accept,
+            }
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "no_bgp"
+        }
+        fn rejects_source(&self, s: RtsSource) -> bool {
+            s == RtsSource::Bgp
+        }
+    }
+    let (rib, _) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let ch = chan(&rib, 9, T0, |c| {
+        c.out_filter = FilterSpec::Filter(Arc::new(NoBgp));
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let mut e = ch.exporter(Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    }));
+    e.start();
+    let mut peer = Peer::default();
+    peer.apply(collect(&rib, &mut e));
+    // 同一个来源、同一个对端,只有 `source` 不同:记着上一次结果的也不能弄混
+    let mut put = |n: &str, source, with_peer: bool| {
+        let mut a = attrs(100, "198.51.100.1");
+        a.source = source;
+        a.bgp = with_peer.then(|| some_peer(1));
+        let before = calls.load(SeqCst);
+        send(&mut i, n, Some(a));
+        rib.settle();
+        let woken = calls.load(SeqCst) - before;
+        peer.apply(collect(&rib, &mut e));
+        (woken, peer.have.len())
+    };
+    assert_eq!(put("10.0.1.0/24", RtsSource::Bgp, true), (0, 0));
+    assert_eq!(put("10.0.2.0/24", RtsSource::Device, true), (1, 1));
+    assert_eq!(put("10.0.3.0/24", RtsSource::Bgp, true), (0, 1));
+    assert_eq!(put("10.0.4.0/24", RtsSource::Bgp, false), (0, 1));
+    assert_eq!(put("10.0.5.0/24", RtsSource::Static, true), (1, 2));
+    // 换成 BGP 的要撤销
+    assert_eq!(put("10.0.2.0/24", RtsSource::Bgp, true), (1, 1));
 }
 
 fn some_peer(id: u32) -> PeerRef {

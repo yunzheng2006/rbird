@@ -320,28 +320,34 @@ struct Gate {
     policy: Arc<dyn ExportPolicy>,
     /// 协议只看来历,而且过滤器必拒 BGP 来的(OSPF 只引入本机地址时就是这样)。
     no_bgp: bool,
-    /// 上一次的结果:相邻的路由多半同一来历。
-    memo: RefCell<Option<(ProtoId, Option<PeerRef>, Pass)>>,
+    /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
+    memo: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
 }
 /// 最优路由的来历,各订阅共用,只取一次。
 #[derive(Clone, Copy)]
 struct Origin<'a> {
     src: ProtoId,
     peer: Option<&'a PeerRef>,
+    /// 属性编号:要看 `source` 时才去取,多数通道用不着。
+    attr: u32,
 }
 impl Gate {
-    fn blocks(&self, o: Origin<'_>) -> Pass {
+    fn blocks(&self, o: Origin<'_>, attrs: &AttrTab) -> Pass {
+        if self.never(o) {
+            Pass::Rejected
+        // 直接看路由自己的来源,不从有没有对端去推
+        } else if self.no_bgp && attrs.arc(o.attr).source == RtsSource::Bgp {
+            Pass::Filtered
+        } else {
+            Pass::Unknown
+        }
+    }
+    fn never(&self, o: Origin<'_>) -> bool {
         let mut memo = self.memo.borrow_mut();
         match &*memo {
             Some((p, q, v)) if *p == o.src && q.as_ref() == o.peer => *v,
             _ => {
-                let v = if self.policy.never(o.src, o.peer) {
-                    Pass::Rejected
-                } else if self.no_bgp && o.peer.is_some() {
-                    Pass::Filtered
-                } else {
-                    Pass::Unknown
-                };
+                let v = self.policy.never(o.src, o.peer);
                 *memo = Some((o.src, o.peer.cloned(), v));
                 v
             }
@@ -2106,13 +2112,16 @@ impl Shard {
         let me = self.id;
         let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);
         let from = |r: u32| {
-            let s = self.srcs.ents.get(self.rtes.get(r).src);
+            let e = self.rtes.get(r);
+            let s = self.srcs.ents.get(e.src);
             Origin {
                 src: s.src.proto,
                 peer: s.peer.as_ref(),
+                attr: e.attr,
             }
         };
         let origin = (nb != NONE && best_moved).then(|| from(nb));
+        let attrs = &self.attrs;
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every) {
             for &id in &tab.subs {
@@ -2121,7 +2130,7 @@ impl Shard {
                 };
                 let hit = match s.mode {
                     ExportMode::Optimal => {
-                        let blocked = |g: &Gate| origin.map(|o| g.blocks(o));
+                        let blocked = |g: &Gate| origin.map(|o| g.blocks(o, attrs));
                         best_moved && !s.skip(me, net, blocked, false)
                     }
                     ExportMode::Any => {
@@ -2518,13 +2527,11 @@ impl Shard {
             return None;
         }
         let s = self.src(r);
-        let a = self.attrs.arc(self.rtes.get(r).attr);
-        debug_assert_eq!(s.peer, a.bgp);
-        // 门闸靠这一条把"有对端"当作 `source = RTS_BGP`
-        debug_assert!(s.peer.is_none() || a.source == RtsSource::Bgp);
+        debug_assert_eq!(s.peer, self.attrs.arc(self.rtes.get(r).attr).bgp);
         Some(Origin {
             src: s.src.proto,
             peer: s.peer.as_ref(),
+            attr: self.rtes.get(r).attr,
         })
     }
 
@@ -2533,7 +2540,7 @@ impl Shard {
         let g = s.gate.as_ref()?;
         let r = self.tab(s.table).nets.head(net);
         let o = self.origin(if self.valid(r) { r } else { NONE })?;
-        Some(g.blocks(o))
+        Some(g.blocks(o, &self.attrs))
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
