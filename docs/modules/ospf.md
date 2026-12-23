@@ -103,6 +103,10 @@ v3 的接口行是 `Interface l1 (IID 0)`,点对点地址是 `Interface l1 (peer
 - 栈 256 KiB,先碰一遍再锁。堆:建议进程启用 `mlockall(MCL_CURRENT)`,并对这两类线程用到的预留区 `mlock`;缺省上限下 LSA 库约 1 MiB 起,随 LSA 增长。需要 `CAP_IPC_LOCK` 或足够的 `RLIMIT_MEMLOCK`。
 - 与 bird 不同的一点:邻居失联只看 `dead`,报文积压在套接字里时先收再判,所以循环里必须先读套接字再 `poll()`。
 
+### 等路由算到位
+
+`calc_mark()` 记下现在,`calc_passed(编号)` 为真表示标记之前收下的 LSA、已应用的配置与接口变化引发的计算都已完成,结果都能从 `next_route()` 取到。标记之后的变化不算,所以邻居一直在刷 LSA 时也会变成真。本机的接口或配置变化要先写进本机 LSA,可能被 5 秒最短间隔多拖几秒。
+
 ### 内存与上限(`Limits`)
 
 | 项 | 缺省 | 满了怎么办 |

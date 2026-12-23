@@ -107,6 +107,12 @@ pub struct Ospf {
     idle_job: Option<Box<SpfJob>>,
     generation: u64,
     running: bool,
+    /// 发起过多少轮计算;正在算的就是第 `started` 轮。
+    started: u64,
+    next_mark: u64,
+    marks: Vec<Mark>,
+    /// 最近一次调用给的时刻。
+    clock: BTime,
     pub(crate) out: VecDeque<Output>,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) scratch: Vec<u8>,
@@ -116,6 +122,14 @@ pub struct Ospf {
     pub(crate) loopback_addr: Option<IpAddr>,
     pub(crate) stats: Stats,
     down: bool,
+}
+
+/// 还没过的标记,见 [`Ospf::calc_mark`]。
+struct Mark {
+    id: u64,
+    at: BTime,
+    /// 这一轮算完就算过。`None`:本机的拓扑变化还没写进 LSA,不知道要等哪一轮。
+    round: Option<u64>,
 }
 
 /// 各种计时器,也是 [`Ospf::poll`] 里到点后要做的事。
@@ -171,6 +185,10 @@ impl Ospf {
             idle_job: Some(Box::default()),
             generation: 0,
             running: false,
+            started: 0,
+            next_mark: 0,
+            marks: Vec::new(),
+            clock: now,
             out: VecDeque::with_capacity(256),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
             scratch: Vec::with_capacity(1 << 16),
@@ -350,6 +368,7 @@ impl Ospf {
         if self.down {
             return;
         }
+        self.clock = now;
         match i {
             Input::Iface(ev) => self.iface_event(&ev, now),
             Input::SocketReady { iface, result } => self.socket_ready(iface, result, now),
@@ -431,6 +450,7 @@ impl Ospf {
         if self.down {
             return;
         }
+        self.clock = now;
         // 计时器可能让别的计时器立即到点,所以要重复;次数有限,防止意外的死循环占住线程
         for _ in 0..8 {
             self.arm_fast(now);
@@ -494,6 +514,79 @@ impl Ospf {
         self.update_topology(now);
         self.update_lsadb(now);
         self.spf_due |= self.calcrt || self.reload;
+        self.place_marks();
+    }
+
+    // ---- 等路由算到位 ----
+
+    /// 记下现在。之前收下的 LSA、已应用的配置与接口变化引发的计算全部完成后,
+    /// [`calc_passed`](Self::calc_passed) 对返回的编号为真。
+    ///
+    /// 本机 LSA 有 5 秒最短间隔,接口或配置变化可能因此多等几秒。
+    pub fn calc_mark(&mut self) -> u64 {
+        self.next_mark += 1;
+        let mut m = Mark {
+            id: self.next_mark,
+            at: self.clock,
+            round: None,
+        };
+        // 调度时才写 LSA 的改动,或者被最短间隔压着的
+        let topology = self.areas.iter().any(|a| a.update_rt_lsa)
+            || self
+                .ifaces
+                .values()
+                .any(|i| i.update_link_lsa || i.update_net_lsa)
+            || self.held_back(m.at);
+        if !topology {
+            m.round = match (self.calcrt || self.reload || self.spf_due, self.running) {
+                // 正在算的那轮用的是旧快照,要等下一轮
+                (true, _) => Some(self.started + 1),
+                (false, true) => Some(self.started),
+                (false, false) => return m.id,
+            };
+        }
+        self.marks.push(m);
+        self.next_mark
+    }
+
+    /// 标记之前的变化是否都算完、结果都能从 [`next_route`](Self::next_route) 取到。
+    /// 标记之后又来的变化不算,所以拓扑一直在变时也会变成真。
+    pub fn calc_passed(&self, mark: u64) -> bool {
+        self.down || !self.marks.iter().any(|m| m.id == mark)
+    }
+
+    /// 本机有没有因最短间隔还没发出、而且在 `at` 之后没有重新发过的拓扑 LSA。
+    /// 之后发过又被压住的,压的是更晚的变化。
+    fn held_back(&self, at: BTime) -> bool {
+        let stale = |e: &Entry| e.inst_time.is_none_or(|t| t <= at);
+        let me = self.router_id();
+        let area = |a: &Area| {
+            let i = a.rt.and_then(|k| self.db.find_any(&k));
+            a.update_rt_lsa && i.is_none_or(|i| stale(self.db.get(i)))
+        };
+        self.areas.iter().any(area)
+            || self.db.iter().any(|(_, e)| {
+                e.next.is_some()
+                    && e.key.rt == me
+                    && matches!(e.key.ty, T_RT | T_NET | T_LINK | T_PREFIX)
+                    && stale(e)
+            })
+    }
+
+    /// 每次调度之后:本机的变化已经写进 LSA 的,定下要等哪一轮。
+    fn place_marks(&mut self) {
+        let mut l = std::mem::take(&mut self.marks);
+        l.retain_mut(|m| {
+            if m.round.is_none() && !self.held_back(m.at) {
+                m.round = match (self.spf_due, self.running) {
+                    (true, _) => Some(self.started + 1),
+                    (false, true) => Some(self.started),
+                    (false, false) => return false,
+                };
+            }
+            true
+        });
+        self.marks = l;
     }
 
     fn update_lsadb(&mut self, now: BTime) {
@@ -607,6 +700,7 @@ impl Ospf {
         self.calcrt = false;
         self.job_reload = std::mem::take(&mut self.reload);
         self.running = true;
+        self.started += 1;
         self.out.push_back(Output::RunSpf(j));
     }
 
@@ -624,6 +718,10 @@ impl Ospf {
             self.idle_job = Some(j);
             self.reload |= self.job_reload;
             self.schedule_rtcalc();
+            let n = self.started;
+            for r in self.marks.iter_mut().filter_map(|m| m.round.as_mut()) {
+                *r = (*r).max(n + 1);
+            }
             return;
         }
         let reload = self.job_reload;
@@ -659,6 +757,8 @@ impl Ospf {
             self.originate_calc(o, now);
         }
         self.sync_routes(&mut j, reload);
+        let n = self.started;
+        self.marks.retain(|m| m.round.is_none_or(|r| r > n));
         self.walk(|p, i| {
             if p.db.get(i).mode == Mode::RtCalcStale {
                 p.flush_lsa(i, now);

@@ -307,7 +307,10 @@ impl Sim {
     }
 
     fn run(&mut self, secs: i64) {
-        let end = BTime(self.now.0 + secs * S);
+        self.run_ms(secs * 1000)
+    }
+    fn run_ms(&mut self, ms: i64) {
+        let end = BTime(self.now.0 + ms * 1000);
         for i in 0..self.n.len() {
             self.drain(i);
         }
@@ -950,6 +953,105 @@ fn slow_spf_does_not_delay_hello() {
     s.run(200);
     let _ = l;
     check_routes(&s, &m, "迟到的计算");
+}
+
+/// 标记过了,本机刚改的开销就必须已经反映在路由里;别处一直在变也不能永远不过。
+#[test]
+fn calc_marks() {
+    for v2 in [true, false] {
+        for seed in 0..12 / SLOW {
+            let (mut s, mut m) = random_net(v2, 5, seed);
+            s.run(60);
+            let k = s.n[0].p.calc_mark();
+            assert!(s.n[0].p.calc_passed(k), "没有变化时当场就过");
+            for n in &mut s.n {
+                n.spf_delay = [0, 300_000, 2 * S][seed as usize % 3];
+            }
+            let noisy = seed % 2 == 0;
+            let me = m.links[0][0].0;
+            let mut slowest = 0;
+            for k in 0..6u32 {
+                // 连改几次,后面的会被本机 LSA 的最短间隔压住
+                for c in m.links[0].iter_mut().filter(|c| c.0 == me) {
+                    c.1 = 1 + (c.1 + 3 * k) % 17;
+                    let c = c.1;
+                    s.reconfigure(me, |x| {
+                        for f in &mut x.areas[0].ifaces {
+                            if f.pattern == IfacePattern::name("l0") {
+                                f.cost = c;
+                            }
+                        }
+                    });
+                }
+                let mark = s.n[me].p.calc_mark();
+                assert!(!s.n[me].p.calc_passed(mark));
+                let mut t = 0;
+                while !s.n[me].p.calc_passed(mark) {
+                    let e = if v2 {
+                        "198.51.100.0/24"
+                    } else {
+                        "2001:db8:a::/48"
+                    };
+                    if noisy && t % 5 == 0 {
+                        // 邻居不停地增减外部路由,每次都引发计算
+                        let r = (t % 10 == 0).then(ExportRoute::default);
+                        s.export((me + 1) % 5, e, r);
+                    }
+                    for i in 0..5 {
+                        s.drain(i);
+                    }
+                    s.run_ms(100);
+                    t += 1;
+                    assert!(t < 150, "v2={v2} seed={seed}:标记一直不过");
+                }
+                slowest = slowest.max(t);
+                // 只有本机改了开销,别人的 LSA 没动,本机的路由应当已经对了
+                let up = s.up.clone();
+                let d = m.dist(&up, &[false; 5], me, 5);
+                for j in (0..5).filter(|j| *j != me) {
+                    let got = s.n[me].routes.get(&Sim::loopback(v2, j)).map(|r| r.metric1);
+                    assert_eq!(got, Some(d[j] + 1), "v2={v2} seed={seed} 第 {k} 次:到 {j}");
+                }
+            }
+            assert!(slowest >= 10, "没有等到过最短间隔,这个测试没测到东西");
+        }
+    }
+}
+
+/// 正在算时又有变化:旧快照那轮算完不算过,要等下一轮;换配置作废的那轮也不算。
+#[test]
+fn calc_mark_waits_for_the_next_round() {
+    let mut s = pair(true, IfaceKind::Ptp, |_| {});
+    s.run(30);
+    s.n[0].spf_delay = 10 * S;
+    s.export(1, "198.51.100.0/24", Some(ExportRoute::default()));
+    s.run(3);
+    let first = s.n[0].p.calc_mark();
+    assert!(!s.n[0].p.calc_passed(first));
+    s.export(1, "203.0.113.0/24", Some(ExportRoute::default()));
+    s.run(2);
+    let second = s.n[0].p.calc_mark();
+    let has = |s: &Sim, n: &str| s.n[0].routes.contains_key(&net(n));
+    while !s.n[0].p.calc_passed(first) {
+        s.run(1);
+    }
+    assert!(has(&s, "198.51.100.0/24") && !has(&s, "203.0.113.0/24"));
+    assert!(!s.n[0].p.calc_passed(second));
+    while !s.n[0].p.calc_passed(second) {
+        s.run(1);
+    }
+    assert!(has(&s, "203.0.113.0/24"));
+    // 算到一半换配置:结果作废,标记跟到重算的那轮
+    s.export(1, "192.0.2.128/25", Some(ExportRoute::default()));
+    s.run(3);
+    let third = s.n[0].p.calc_mark();
+    s.reconfigure(0, |c| c.merge_external = true);
+    let runs = s.n[0].p.stats().spf_runs;
+    while !s.n[0].p.calc_passed(third) {
+        s.run(1);
+    }
+    assert!(s.n[0].p.stats().spf_runs >= runs + 2);
+    assert!(has(&s, "192.0.2.128/25"));
 }
 
 #[test]
