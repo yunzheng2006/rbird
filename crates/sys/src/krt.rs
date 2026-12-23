@@ -4,13 +4,13 @@
 //! 扫描(`scan`)在另一个线程、另一个套接字上做,全表再大也不挡写入。
 //!
 //! BIRD 是单线程,扫描和写入天然不交错;这里会交错:扫描看到的可能是写入之前的样子。
-//! 所以每个条目记下最近一次改动发生在第几轮扫描,本轮扫描期间改过的不参加对账。
+//! 所以扫描期间改过的条目做上标记,不参加本轮对账。
 
 use crate::fd::Af;
+use crate::ledger::{Cursor, Ledger, DIRTY, SEEN, SYNCED};
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
-use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
-use std::collections::hash_map::Entry as Slot;
+use rbird_core::{BTime, Dest, Net, NextHops};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,21 +45,6 @@ impl SyncStatus {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<Net>> {
         self.failed.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
-
-/// 前缀是对端宣告来的,可以挑着凑碰撞,把写内核的线程拖慢:散列每次启动换一个随机种子。
-type Map<K> = HashMap<K, Entry, ahash::RandomState>;
-
-/// 一条应该在内核里的路由。全表时有上百万个,所以只有 8 字节。
-#[derive(Clone, Copy)]
-struct Entry {
-    attrs: u32,
-    /// 最近一次写内核发生在第几轮扫描(低 16 位;0 表示没写过)。
-    changed: u16,
-    /// 最近一次在扫描里见到是第几轮(低 8 位)。
-    seen: u8,
-    /// 内核里确实是这个样子。
-    synced: bool,
 }
 
 /// 属性去重:全表的路由通常只有几百种不同的内核属性。
@@ -114,8 +99,7 @@ impl Interner {
 
 struct Table {
     cfg: KrtConfig,
-    v4: Map<Prefix4>,
-    v6: Map<Prefix6>,
+    routes: Ledger,
     /// 完整下发已经收齐。
     ready: bool,
     /// 第一轮对账已完成,此后的变化才直接写内核(BIRD 的 `initialized`)。
@@ -126,23 +110,6 @@ struct Table {
     status: Arc<SyncStatus>,
     /// 这一轮扫到的、不该在内核里的(前缀、metric)。扫完再删:内核按地址次序吐,照着这个次序删最慢。
     stale: Vec<(Net, u32)>,
-}
-
-impl Table {
-    fn get(&mut self, n: &Net) -> Option<&mut Entry> {
-        match n {
-            Net::Ip4(p) => self.v4.get_mut(p),
-            Net::Ip6(p) => self.v6.get_mut(p),
-            _ => None,
-        }
-    }
-    fn mark(&self) -> u16 {
-        // 0 留给"没写过"
-        (self.epoch % 0xffff) as u16 + 1
-    }
-    fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
-    }
 }
 
 /// 一批请求交给内核,返回出错的 `(序号, errno)`。成功的不返回。
@@ -254,7 +221,10 @@ enum Work {
     /// 补上内核里缺的。
     Fill {
         id: KrtId,
-        rest: std::vec::IntoIter<Net>,
+        /// 缺的都在条目上标着 [`DIRTY`],这里只记走到哪了,不另存一份清单。
+        at: Cursor,
+        /// 大约还有多少条:排队期间撤掉、改过的也算在里面,走完就没了。
+        left: usize,
         redo: Vec<Net>,
         tries: u32,
     },
@@ -306,6 +276,8 @@ impl Pace {
     }
 }
 
+/// 补缺时一步最多看多少条:多数不缺时不能一口气走完整张表。
+const FILL_LOOK: usize = if cfg!(test) { 50 } else { 32 * 1024 };
 /// 一批的上限。太大时内核要一次分配整块内存。
 const BATCH_BYTES: usize = 48 * 1024;
 const BATCH_MSGS: usize = 512;
@@ -341,8 +313,7 @@ impl<K: KernelIo> Syncer<K> {
             id,
             Table {
                 cfg,
-                v4: Map::default(),
-                v6: Map::default(),
+                routes: Ledger::new(),
                 ready: false,
                 initialized: false,
                 scanning: false,
@@ -372,9 +343,7 @@ impl<K: KernelIo> Syncer<K> {
         let Some(t) = self.tables.remove(&id) else {
             return;
         };
-        let v4 = t.v4.iter().map(|(p, e)| (Net::Ip4(*p), e.attrs));
-        let v6 = t.v6.iter().map(|(p, e)| (Net::Ip6(*p), e.attrs));
-        let mut all: Vec<_> = v4.chain(v6).collect();
+        let mut all: Vec<_> = t.routes.iter().map(|(n, a, _)| (n, a)).collect();
         shuffle(&mut all);
         // 扫描途中就停:已经发现的残留也要删,不删的话没人记得它们
         let write = flush && t.initialized;
@@ -518,9 +487,8 @@ impl<K: KernelIo> Syncer<K> {
             return Step::More;
         }
         for (k, (n, m)) in chunk.iter().enumerate() {
-            let e = self.tables.get_mut(id).and_then(|t| t.get(n));
-            let e = e.map(|e| (e.synced, e.attrs));
-            let want = e.and_then(|(s, i)| Some((s, self.attrs.get(i)?)));
+            let e = self.tables.get(id).and_then(|t| t.routes.get(n));
+            let want = e.and_then(|(i, f)| Some((f & SYNCED != 0, self.attrs.get(i)?)));
             // 扫过之后又要了这条,键也一样:残留挡着,新的没写进去,就换掉它
             let want = want.filter(|w| kernel_metric(n, w.1.metric) == kernel_metric(n, *m));
             if want.as_ref().is_some_and(|w| w.0) {
@@ -556,7 +524,8 @@ impl<K: KernelIo> Syncer<K> {
     fn step_fill(&mut self, mut w: Work) -> Step {
         let Work::Fill {
             id,
-            rest,
+            at,
+            left,
             redo,
             tries,
         } = &mut w
@@ -564,26 +533,29 @@ impl<K: KernelIo> Syncer<K> {
             return Step::Idle;
         };
         let mut chunk = std::mem::take(redo);
-        while chunk.len() < self.batch_msgs {
-            let Some(x) = rest.next() else { break };
-            chunk.push(x);
-        }
+        let Some(t) = self.tables.get_mut(id) else {
+            return Step::More;
+        };
+        let table = t.cfg.table;
+        let had = chunk.len();
+        let max = self.batch_msgs.max(had);
+        let end = t.routes.take_dirty(at, FILL_LOOK, max, &mut chunk);
+        *left = left.saturating_sub(chunk.len() - had);
         if chunk.is_empty() {
-            if let Some(t) = self.tables.get(id) {
+            if end {
                 t.status.synced_once.store(true, Ordering::Release);
+            } else {
+                self.work.push_front(w);
             }
             return Step::More;
         }
         for n in &chunk {
-            let Some(t) = self.tables.get_mut(id) else {
-                break;
-            };
-            let table = t.cfg.table;
             // 排队期间撤销的没有了,改过的已经直接写了
-            let Some(e) = t.get(n).filter(|e| !e.synced) else {
+            let e = self.tables.get(id).and_then(|t| t.routes.get(n));
+            let Some((i, _)) = e.filter(|e| e.1 & SYNCED == 0) else {
                 continue;
             };
-            if let Some(a) = self.attrs.get(e.attrs) {
+            if let Some(a) = self.attrs.get(i) {
                 // 不用替换:同键的可能是别人写的。重试时遇到"已存在",由随后的扫描核对
                 self.push(Who::Route(*id, *n), Op::Add, n, table, &a);
             }
@@ -596,6 +568,10 @@ impl<K: KernelIo> Syncer<K> {
         *redo = chunk;
         *tries += 1;
         if *tries >= TRIES {
+            // 剩下的由随后的扫描重新认定
+            if let Some(t) = self.tables.get_mut(id) {
+                t.routes.remark(|f| f & !DIRTY);
+            }
             return Step::Rescan(*id);
         }
         self.work.push_front(w);
@@ -607,31 +583,22 @@ impl<K: KernelIo> Syncer<K> {
         let Some(t) = self.tables.get_mut(&id) else {
             return;
         };
-        let (live, table, mark) = (t.initialized, t.cfg.table, t.mark());
-        let old = match (new.as_ref(), &net) {
-            (None, Net::Ip4(p)) => t.v4.remove(p),
-            (None, Net::Ip6(p)) => t.v6.remove(p),
-            (Some(a), _) => {
-                let e = Entry {
-                    attrs: self.attrs.add(a),
-                    changed: if live { mark } else { 0 },
-                    seen: 0,
-                    synced: false,
-                };
-                match &net {
-                    Net::Ip4(p) => put(t.v4.entry(*p), e),
-                    Net::Ip6(p) => put(t.v6.entry(*p), e),
-                    _ => return,
-                }
+        let (live, table) = (t.initialized, t.cfg.table);
+        let old = match &new {
+            None => t.routes.take(&net),
+            Some(_) if !matches!(net, Net::Ip4(_) | Net::Ip6(_)) => return,
+            Some(a) => {
+                // 正扫着:这一轮看到的可能是写之前的样子
+                let f = if live && t.scanning { DIRTY } else { 0 };
+                t.routes.put(&net, self.attrs.add(a), f)
             }
-            _ => return,
         };
         if new.is_none() {
             t.status.lock().remove(&net);
         }
-        let old = old.map(|e| {
-            let a = self.attrs.get(e.attrs);
-            self.attrs.release(e.attrs);
+        let old = old.map(|i| {
+            let a = self.attrs.get(i);
+            self.attrs.release(i);
             a
         });
         if !live {
@@ -718,9 +685,12 @@ impl<K: KernelIo> Syncer<K> {
                     let Some(t) = self.tables.get_mut(id) else {
                         continue;
                     };
-                    let Some(e) = t.get(net) else { continue };
-                    e.synced = err.is_none() && lost.is_none();
-                    let ok = e.synced;
+                    let Some((_, f)) = t.routes.get(net) else {
+                        continue;
+                    };
+                    let ok = err.is_none() && lost.is_none();
+                    t.routes
+                        .mark(net, if ok { f | SYNCED } else { f & !SYNCED });
                     let mut f = t.status.lock();
                     if !ok {
                         f.insert(*net);
@@ -789,20 +759,19 @@ impl<K: KernelIo> Syncer<K> {
             return Some(r);
         }
         let t = self.tables.get_mut(&req.id)?;
-        if t.epoch != req.epoch || !t.ready || r.table != t.cfg.table {
+        if t.epoch != req.epoch || !t.scanning || !t.ready || r.table != t.cfg.table {
             return None;
         }
-        let (mark, seen, table) = (t.mark(), t.epoch as u8, t.cfg.table);
-        let Some(e) = t.get(&r.net) else {
+        let table = t.cfg.table;
+        let Some((idx, f)) = t.routes.get(&r.net) else {
             // 上一个进程留下的,或者本轮刚撤销的(再删一次无害)
             t.stale.push((r.net, r.attrs.metric));
             return None;
         };
-        if e.changed == mark {
-            e.seen = seen;
+        if f & DIRTY != 0 {
+            t.routes.mark(&r.net, f | SEEN);
             return None;
         }
-        let (idx, synced) = (e.attrs, e.synced);
         let want = self.attrs.get(idx)?;
         if kernel_metric(&r.net, want.metric) != kernel_metric(&r.net, r.attrs.metric) {
             // 同一前缀、别的 metric:在内核里是另一条路由
@@ -812,20 +781,14 @@ impl<K: KernelIo> Syncer<K> {
             return None;
         }
         // 自己写成功过的,与 BIRD 一样只比去向;否则(刚启动)全比,一致就不重写
-        let same = if synced {
+        let same = if f & SYNCED != 0 {
             same_dest(&want.dest, &r.attrs.dest)
         } else {
             same_route(&r.net, &want, &r.attrs)
         };
         let t = self.tables.get_mut(&req.id)?;
-        if let Some(e) = t.get(&r.net) {
-            e.seen = seen;
-            if same {
-                e.synced = true;
-            } else {
-                e.changed = mark;
-            }
-        }
+        let now = if same { SYNCED } else { DIRTY };
+        t.routes.mark(&r.net, f | SEEN | now);
         if same {
             t.status.lock().remove(&r.net);
         } else {
@@ -846,29 +809,30 @@ impl<K: KernelIo> Syncer<K> {
         // 没扫完整也照样清:扫到了就是真的在
         let (cfg, stale) = (t.cfg, std::mem::take(&mut t.stale));
         if !complete || !t.ready {
+            // 两个标记只在这一轮里有意义,留着会让下一轮认错
+            t.routes.remark(|f| f & SYNCED);
             self.purge(req.id, cfg, stale);
             self.flush();
             return;
         }
-        let (mark, seen) = (t.mark(), t.epoch as u8);
-        let mut missing = Vec::new();
-        let mut check = |n: Net, e: &mut Entry| {
-            if e.seen != seen && e.changed != mark {
-                e.changed = mark;
-                e.synced = false;
-                missing.push(n);
+        // 没见到、这一轮也没写过的就是缺的:标上,分步补。其余的标记都清掉
+        let mut missing = 0;
+        t.routes.remark(|f| {
+            if f & (SEEN | DIRTY) != 0 {
+                return f & SYNCED;
             }
-        };
-        t.v4.iter_mut().for_each(|(p, e)| check(Net::Ip4(*p), e));
-        t.v6.iter_mut().for_each(|(p, e)| check(Net::Ip6(*p), e));
+            missing += 1;
+            DIRTY
+        });
         // 从现在起的变化直接写内核;缺的分步补
         t.initialized = true;
-        if missing.is_empty() {
+        if missing == 0 {
             t.status.synced_once.store(true, Ordering::Release);
         } else {
             self.work.push_back(Work::Fill {
                 id: req.id,
-                rest: missing.into_iter(),
+                at: Cursor::default(),
+                left: missing,
                 redo: Vec::new(),
                 tries: 0,
             });
@@ -880,14 +844,14 @@ impl<K: KernelIo> Syncer<K> {
 
     /// 某个内核协议现在记着多少条。
     pub fn count(&self, id: KrtId) -> usize {
-        self.tables.get(&id).map_or(0, Table::len)
+        self.tables.get(&id).map_or(0, |t| t.routes.len())
     }
     /// 清空、补缺这些大活还剩多少条。
     pub fn left(&self) -> usize {
         let one = |w: &Work| match w {
             Work::Clear { rest, redo, .. } => rest.len() + redo.len(),
             Work::Purge { rest, redo, .. } => rest.len() + redo.len(),
-            Work::Fill { rest, redo, .. } => rest.len() + redo.len(),
+            Work::Fill { left, redo, .. } => left + redo.len(),
         };
         self.work.iter().map(one).sum()
     }
@@ -897,8 +861,7 @@ impl<K: KernelIo> Syncer<K> {
             return (0, 0);
         };
         let failed = t.status.failed_count();
-        let all = t.v4.values().chain(t.v6.values());
-        let left = all.filter(|e| !e.synced).count();
+        let left = t.routes.without(SYNCED);
         (left.saturating_sub(failed), failed)
     }
     /// 这份扫描结果属不属于正在进行的那一轮。协议停掉马上又起来时,旧的那一轮还会有迟到的。
@@ -912,7 +875,7 @@ impl<K: KernelIo> Syncer<K> {
 }
 
 /// 打乱次序。内核删 IPv4 路由时要在同一个大节点里往后找,按地址从小到大删是最坏情形,
-/// 实测慢几十倍;哈希表的遍历次序也可能跟着地址走,不能指望它。
+/// 实测慢几十倍;[`Ledger`] 给出的次序正好是这种。
 fn shuffle<T>(v: &mut [T]) {
     let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ v.len() as u64;
     for i in (1..v.len()).rev() {
@@ -920,16 +883,6 @@ fn shuffle<T>(v: &mut [T]) {
         x ^= x >> 7;
         x ^= x << 17;
         v.swap(i, (x % (i as u64 + 1)) as usize);
-    }
-}
-
-fn put<P>(s: Slot<'_, P, Entry>, e: Entry) -> Option<Entry> {
-    match s {
-        Slot::Occupied(mut o) => Some(o.insert(e)),
-        Slot::Vacant(v) => {
-            v.insert(e);
-            None
-        }
     }
 }
 
@@ -1056,19 +1009,10 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbird_core::{IfIndex, NextHop};
+    use rbird_core::{IfIndex, NextHop, Prefix4, Prefix6};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
-
-    /// 换个进程(这里是换张表)散列就不同,事先凑好的碰撞不管用。
-    #[test]
-    fn prefix_hashes_cannot_be_predicted() {
-        let (a, b) = (Map::<Prefix4>::default(), Map::<Prefix4>::default());
-        let p = |i: u32| Prefix4::new((0xc633_6400 + i).into(), 32).unwrap();
-        let same = |i: &u32| a.hasher().hash_one(p(*i)) == b.hasher().hash_one(p(*i));
-        assert_eq!((0..256).filter(same).count(), 0);
-    }
 
     /// 假内核:按 (前缀, metric) 存,语义照 Linux。
     #[derive(Default)]
@@ -1384,6 +1328,132 @@ mod tests {
         };
         assert_eq!(r.s.add(KrtId(2), c).err(), Some(ID));
         assert!(r.s.add(KrtId(2), KrtConfig { af: Af::V6, ..c }).is_ok());
+    }
+
+    /// 补缺途中不停地改、撤、加:改过的立刻写进内核,之后补到那里不能用旧样子盖回去,撤掉的不能又
+    /// 补回来;没动过的一条不漏。补完就对,不靠再扫一遍。中间夹着没扫完整的一轮、整批失败的一批。
+    #[test]
+    fn changes_during_the_first_fill_win() {
+        let net =
+            |k: usize| Net::Ip4(Prefix4::new((0xc633_0000 + k as u32 * 4).into(), 30).unwrap());
+        let mut left_behind = 0;
+        for seed in 1..=60u64 {
+            let mut rng = crate::nl::testutil::Rng(seed);
+            let mut r = Rig::new();
+            r.s.batch_msgs = BATCH_MIN;
+            let mut want: BTreeMap<Net, Dest> = BTreeMap::new();
+            for k in 0..600 {
+                let a = via(rng.below(200) as u8 + 1, 32);
+                want.insert(net(k), a.dest.clone());
+                r.s.set(ID, net(k), Some(a));
+            }
+            r.s.feed_end(ID);
+            if seed % 3 == 0 {
+                // 没扫完整的一轮:见到的几条不能影响下一轮
+                let q = r.s.begin_scan(ID).unwrap();
+                for k in 0..50 {
+                    let (n, a) = (net(k), want[&net(k)].clone());
+                    let attrs = KAttrs::new(a, 32);
+                    let x = KRoute {
+                        new: true,
+                        net: n,
+                        table: 100,
+                        protocol: RTPROT_BIRD,
+                        attrs,
+                    };
+                    r.s.scanned(&q, x);
+                }
+                r.s.end_scan(&q, false);
+            }
+            let q = r.s.begin_scan(ID).unwrap();
+            r.s.end_scan(&q, true);
+            assert_eq!(r.s.left(), 600);
+            if seed % 4 == 0 {
+                r.k.borrow_mut().broken.push_back((libc::ENOBUFS, 5));
+            }
+            let mut touched = std::collections::BTreeSet::new();
+            while r.s.busy() {
+                let was = r.s.left();
+                assert!(r.s.step() != Step::Idle);
+                assert!(r.s.left() <= was);
+                for _ in 0..rng.below(20) {
+                    let n = net(rng.below(700));
+                    let a = (rng.below(3) > 0).then(|| via(rng.below(200) as u8 + 1, 32));
+                    match &a {
+                        Some(a) => want.insert(n, a.dest.clone()),
+                        None => want.remove(&n),
+                    };
+                    r.s.set(ID, n, a);
+                    touched.insert(n);
+                }
+                r.s.flush();
+                // 动过的此刻就该是对的
+                if seed % 4 != 0 {
+                    let k = r.k.borrow();
+                    for n in &touched {
+                        assert_eq!(k.routes.get(&(*n, 32)).map(|x| &x.attrs.dest), want.get(n));
+                    }
+                }
+            }
+            left_behind += touched.len();
+            assert!(!r.st.is_unsynced(&net(0)) || seed % 4 == 0);
+            // 失败过的那批里也许有刚写的,由通知引起的扫描来补;别的情形不许靠它
+            if seed % 4 == 0 {
+                r.sync();
+            }
+            let got = r.dump().into_iter().map(|x| (x.net, x.attrs.dest));
+            assert_eq!(got.collect::<BTreeMap<_, _>>(), want, "种子 {seed}");
+        }
+        assert!(left_behind > 1000);
+    }
+
+    /// 补到一半放弃、扫描结束后又来了迟到的:留下的标记都不能让下一轮把缺的当成有。
+    #[test]
+    fn leftover_marks_do_not_hide_missing_routes() {
+        let net =
+            |k: usize| Net::Ip4(Prefix4::new((0xc633_0000 + k as u32 * 4).into(), 30).unwrap());
+        let mut r = Rig::new();
+        // 十条里缺一条:一步看不了多少条,每批都装不满,前面的一直失败到放弃时,后面的还标着
+        for k in 0..3000 {
+            r.s.set(ID, net(k), Some(via(1, 32)));
+            if k % 10 > 0 {
+                let attrs = (*via(1, 32)).clone();
+                let x = KRoute {
+                    new: true,
+                    net: net(k),
+                    table: 100,
+                    protocol: RTPROT_BIRD,
+                    attrs,
+                };
+                r.k.borrow_mut().routes.insert((net(k), 32), x);
+            }
+        }
+        r.s.feed_end(ID);
+        let q = r.s.begin_scan(ID).unwrap();
+        for x in r.dump() {
+            r.s.scanned(&q, x);
+        }
+        r.s.end_scan(&q, true);
+        assert_eq!(r.s.left(), 300);
+        for _ in 0..TRIES {
+            r.k.borrow_mut().broken.push_back((libc::ENOBUFS, 0));
+        }
+        let gave_up = (0..100).any(|_| r.s.step() == Step::Rescan(ID));
+        assert!(gave_up && !r.s.busy() && r.dump().len() == 2700);
+        r.sync();
+        assert_eq!(r.dump().len(), 3000);
+        // 上一轮的迟到了,而那条此后被别人删掉
+        let q = r.s.begin_scan(ID).unwrap();
+        let all = r.dump();
+        for x in all.clone() {
+            r.s.scanned(&q, x);
+        }
+        r.s.end_scan(&q, true);
+        r.finish();
+        r.s.scanned(&q, all[7].clone());
+        r.k.borrow_mut().routes.remove(&(all[7].net, 32));
+        r.sync();
+        assert_eq!(r.dump().len(), 3000);
     }
 
     /// 协议停掉马上又起来:旧扫描迟到的结果不能算进新的一轮,否则清掉的会被当成还在。
@@ -1730,10 +1800,5 @@ mod tests {
         }
         let share = busy * 1000 / (now - from);
         assert!((200..=280).contains(&share), "占了千分之 {share}");
-    }
-
-    #[test]
-    fn entries_stay_small() {
-        assert_eq!(std::mem::size_of::<(Prefix4, Entry)>(), 16);
     }
 }
