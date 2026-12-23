@@ -6,6 +6,10 @@
 
 配置目录与 shape.json 的写法见 shape.py;`UPLINK=` 指定上联接口名。结果目录里有真实配置的内容,不得进仓库。
 
+  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill] [--back]
+     全表下换程序:先跑现用的,灌完停稳,停掉它、起另一个;每 0.2 秒记内核路由条数、可用内存,列出各步用时、
+     空档多长、各对端何时断开与重新建立。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
+
 `run` 的选项:
   --flap 会话        断开再重连这个对端
   --edit 文件:正则:替换   重配置那一步改哪里(可多次)
@@ -157,6 +161,124 @@ def commands(c, text, probe):
     for p in ospf:
         out.append(f"show route protocol {p} all")
     return list(dict.fromkeys(out))
+
+
+def swap(a):
+    """换程序的空档。对端一连上就重新宣告,和真的邻居一样。"""
+    import threading
+
+    import shape
+
+    os.makedirs(a.out)
+    tmp = tempfile.mkdtemp(prefix="nd-")
+    feeds, dut, stop = {}, None, threading.Event()
+    try:
+        with open(a.conf + "/shape.json") as f:
+            want = json.load(f)
+        c = shape.Conf(a.conf, tmp + "/conf")
+        net = shape.Net(c, tmp)
+        roa = shape.Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp") if "protocol rpki" in c.text else None
+        for k, s in c.bgp.items():
+            o = {x: y for x, y in want.get(k, {}).items() if x != "share"}
+            if a.max:
+                o["max"] = min(a.max, o.get("max", a.max))
+            at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
+            nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
+            feeds[k] = shape.Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, "keep=1", *[f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items()])
+        t0, log = time.monotonic(), []
+        note = lambda what: log.append((round(time.monotonic() - t0, 2), what))
+
+        def attend(k, f):
+            done = 0
+            while not stop.is_set():
+                with f.cv:
+                    f.cv.wait(0.5)
+                    new, done = [x[0] for x in f.lines[done:] if x], len(f.lines)
+                for x in new:
+                    if x in ("connected", "closed"):
+                        note(f"{k} {'连上' if x == 'connected' else '断开'}")
+                    if x == "connected" and f.total:
+                        f.cmd("announce")
+
+        for k, f in feeds.items():
+            threading.Thread(target=attend, args=(k, f), daemon=True).start()
+        size, need = [], sum(len(o) for o in c.ospf.values())
+
+        def watch():
+            while not stop.wait(0.2):
+                n = shape.kernel(net.d.p.pid)
+                with open("/proc/meminfo") as f:
+                    mem = int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) // 1024
+                size.append((round(time.monotonic() - t0, 2), sum(n.values()), mem))
+
+        threading.Thread(target=watch, daemon=True).start()
+        sock = tmp + "/dut.ctl"
+
+        def up(exe, tag):
+            note(f"{tag} 起动")
+            with open(tmp + "/limits", "w") as f:
+                f.write(f"state-dir = {tmp}/state\n")
+            extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(exe) else []
+            d = shape.spawn([*net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
+            ask = lambda q: shape.ctl(sock, q)
+
+            def ready():
+                if d.poll() is not None:
+                    raise SystemExit(f"{tag} 退出 {d.returncode}\n" + open(f"{a.out}/{tag}.log").read()[-2000:])
+                try:
+                    ask("show status")
+                    return True
+                except OSError:
+                    return False
+
+            shape.until("控制口", ready, 60)
+            note(f"{tag} 控制口可用")
+            shape.until("OSPF", lambda: sum(len(re.findall(r"\bFull/", ask(f"show ospf neighbors {p}"))) for p in re.findall(r"^protocol ospf v\d (\w+)", c.text, re.M)) == need, 120)
+            note(f"{tag} OSPF 全部 Full")
+            shape.until("BGP", lambda: all(re.search(rf"^{k} .*Established", ask("show protocols"), re.M) for k in c.bgp), 300)
+            note(f"{tag} BGP 全部建立")
+            shape.quiet(d.pid, 8)
+            note(f"{tag} 停稳(含判定用的 8 秒)")
+            return d
+
+        def down(d, tag):
+            note(f"{tag} 开始停({a.how})")
+            if a.how == "kill":
+                d.kill()
+            else:
+                try:
+                    shape.ctl(sock, "down")
+                except OSError:
+                    pass
+            d.wait()
+            note(f"{tag} 进程已退出")
+
+        dut = up(a.dut, "1-旧")
+        for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
+            base, at = size[-1][1], time.monotonic() - t0
+            down(dut, tag.split("-")[0] + " 之前的")
+            dut = up(exe, tag)
+            w = [x for x in size if x[0] >= at]
+            low = [x for x in w if x[1] < base * 0.99]
+            say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB", shape.rss(dut.pid))
+        d = f"{a.out}/steady"
+        os.makedirs(d)
+        query_raw(sock, "show route table all all", d + "/routes")
+        with open(d + "/kernel", "wb") as f:
+            for v in "46":
+                subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
+        for x in log:
+            print(f"    {x[0]:8.2f} {x[1]}")
+        with open(a.out + "/size.tsv", "w") as f:
+            f.writelines(f"{x[0]}\t{x[1]}\t{x[2]}\n" for x in size)
+    finally:
+        stop.set()
+        if dut:
+            dut.kill()
+            dut.wait()
+        for f in feeds.values():
+            f.p.kill()
+        __import__("shutil").rmtree(tmp, ignore_errors=True)
 
 
 def run(a):
@@ -515,9 +637,15 @@ q.add_argument("--edit", action="append", default=[])
 q.add_argument("--max", type=int, default=0)
 q.add_argument("--filtered", action="store_true")
 q.add_argument("--tamper", action="store_true")
+q = s.add_parser("swap")
+for k in ("conf", "feed", "data", "dut", "new", "out"):
+    q.add_argument(k)
+q.add_argument("--max", type=int, default=0)
+q.add_argument("--how", choices=["down", "kill"], default="down")
+q.add_argument("--back", action="store_true")
 q = s.add_parser("diff")
 q.add_argument("one")
 q.add_argument("two")
 q.add_argument("--show", type=int, default=5)
 a = p.parse_args()
-run(a) if a.do == "run" else diff(a)
+{"run": run, "swap": swap, "diff": diff}[a.do](a)
