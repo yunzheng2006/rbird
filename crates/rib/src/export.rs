@@ -341,6 +341,11 @@ impl Exporter {
         self.feed_left > 0
     }
 
+    /// 有事件等着取(取出来过滤之后可能一条也不剩)。
+    pub fn has_pending(&self) -> bool {
+        self.begin.is_some() || !self.q.is_empty()
+    }
+
     /// 取事件追加到 `out`,凑到 `max` 条左右为止(按批取,可能略多)。返回真表示还有,应再调。
     pub fn poll(&mut self, max: usize, out: &mut Vec<ExportEvent>) -> bool {
         if !self.running {

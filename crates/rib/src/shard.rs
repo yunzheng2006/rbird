@@ -246,6 +246,8 @@ pub(crate) struct Shard {
     next_bulk: Option<Instant>,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
+    /// 表还没建好时收到的跟踪请求。
+    early_watch: Vec<(TableId, IpAddr)>,
     barriers: Vec<std::sync::mpsc::Sender<()>>,
     /// 重算过的路由条数,测试用来确认只碰了相关的。
     pub recomputed: u64,
@@ -283,6 +285,7 @@ impl Shard {
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
+            early_watch: Vec::new(),
             recomputed: 0,
             rib,
         }
@@ -396,6 +399,12 @@ impl Shard {
             Msg::Op { ch, op } => self.op(ch, op),
             Msg::Shed(ch) => self.jobs.push_back(Job::Shed { ch, at: 0 }),
             Msg::AddTable(id, cfg) => {
+                let mut watched: Vec<IpAddr> = self
+                    .early_watch
+                    .extract_if(.., |w| w.0 == id)
+                    .map(|w| w.1)
+                    .collect();
+                watched.sort_unstable();
                 let s = slot(&mut self.tables, id.index());
                 match s {
                     Some(t) => t.cfg = cfg,
@@ -406,7 +415,7 @@ impl Shard {
                             subs: Vec::new(),
                             pipes: Vec::new(),
                             busy: false,
-                            watched: Vec::new(),
+                            watched,
                             recursive: 0,
                             default: NONE,
                         })
@@ -414,7 +423,13 @@ impl Shard {
                 }
             }
             // 上层保证此时已没有通道,也就没有路由
-            Msg::DelTable(id) => *slot(&mut self.tables, id.index()) = None,
+            Msg::DelTable(id) => {
+                if let Some(t) = slot(&mut self.tables, id.index()).take() {
+                    // 同一编号的表可能再建
+                    self.early_watch
+                        .extend(t.watched.into_iter().map(|ip| (id, ip)));
+                }
+            }
             Msg::AddChannel(sh) => {
                 let cfg = sh.cfg();
                 let id = sh.id;
@@ -520,6 +535,10 @@ impl Shard {
             }
             Urgent::Watch { table, ip } => {
                 let mut covers = Vec::new();
+                // 加急道会赶在建表消息前面:先记着,建表时补上
+                if !matches!(self.tables.get(table.index()), Some(Some(_))) {
+                    self.early_watch.push((table, ip));
+                }
                 if let Some(Some(t)) = self.tables.get_mut(table.index()) {
                     if let Err(i) = t.watched.binary_search(&ip) {
                         t.watched.insert(i, ip);
@@ -542,6 +561,8 @@ impl Shard {
                 if let Some(Some(t)) = self.tables.get_mut(table.index()) {
                     t.watched.retain(|w| !ips.contains(w));
                 }
+                self.early_watch
+                    .retain(|(t, ip)| *t != table || !ips.contains(ip));
             }
             Urgent::Ready(id) => {
                 if let Some(Some(s)) = self.subs.get_mut(id as usize) {
@@ -799,7 +820,8 @@ impl Shard {
                 return;
             }
             ItemKind::Drop => {
-                if let Some(n) = found {
+                // 只剩待发的空前缀算不在表里
+                if let Some(n) = found.filter(|n| self.tab(t).nets.head(*n) != NONE) {
                     self.recalc(ch, t, n, NONE, it.src);
                     self.reap(t, n);
                 }
@@ -1310,8 +1332,8 @@ impl Shard {
     fn note_default(&self, t: TableId, net: u32) {
         let mut v: Vec<ChannelId> = Vec::new();
         let mut r = self.tab(t).nets.head(net);
-        while self.valid(r) {
-            if self.view(r).dest.is_reachable() {
+        while r != NONE {
+            if self.valid(r) && self.view(r).dest.is_reachable() {
                 v.push(self.src(r).sender);
             }
             r = self.rtes.get(r).next;
@@ -1712,8 +1734,10 @@ impl Shard {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
         let mut r = head;
-        while self.valid(r) {
+        // 不排序的表里,被过滤的可能夹在中间:跳过,不能停
+        while r != NONE {
             let take = match s.mode {
+                _ if !self.valid(r) => false,
                 ExportMode::Merged(_) => r == head || self.mergable(head, r),
                 _ => true,
             };
@@ -1721,7 +1745,7 @@ impl Shard {
                 routes.push(self.route_out(r));
             }
             if s.mode == ExportMode::Optimal {
-                break;
+                break; // 最优的无效,就没有有效的
             }
             r = self.rtes.get(r).next;
         }
@@ -1876,8 +1900,10 @@ impl Shard {
                 Job::PipeFeed { to, .. } => {
                     let mut ids: SmallVec<[u32; 8]> = SmallVec::new();
                     let mut r = self.tab(t).nets.head(n);
-                    while self.valid(r) {
-                        ids.push(r);
+                    while r != NONE {
+                        if self.valid(r) {
+                            ids.push(r);
+                        }
                         r = self.rtes.get(r).next;
                     }
                     for r in ids {
@@ -1987,8 +2013,8 @@ impl Shard {
         }
         let mut other = self.rib.default_elsewhere(t, ch) && self.tab(t).default != net;
         let mut r = self.tab(t).nets.head(net);
-        while self.valid(r) && !other {
-            other = self.src(r).sender != ch && self.view(r).dest.is_reachable();
+        while r != NONE && !other {
+            other = self.valid(r) && self.src(r).sender != ch && self.view(r).dest.is_reachable();
             r = self.rtes.get(r).next;
         }
         for r in v {
