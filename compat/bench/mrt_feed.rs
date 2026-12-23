@@ -384,6 +384,7 @@ fn wall() -> f64 {
 /// 命令(做完各回一行):
 /// - `announce` / `withdraw`:整表。
 /// - `rate N`:每秒改 N 条前缀,用这个对端的真实更新循环放,每圈属性都不同;0 停。不等做完。
+/// - `churn N`:每秒改 N 条,把整张表从头到尾循环地改属性,每圈都不同;五分之一的条目先撤、隔一阵再宣告。0 停,回 `churn 0 <共改了几条>`。
 /// - `probe <v4 网段>`:轮流宣告、撤销这个 /24,回 `probe <1 宣告|0 撤销> <发出的墙上时间>`。
 /// - `count`:回 `count <收到的 UPDATE> <其中的前缀> <已按 rate 发出的前缀>`。
 /// - `dump <文件>`:此刻被测向它宣告着的全部路由,一行一条:前缀、下一跳、按编号排好的属性(都是十六进制)。
@@ -529,6 +530,7 @@ fn peer(a: &[String]) {
     }
     println!("ready {total}");
     let mut probe = false;
+    let (churn, churned): (Arc<AtomicU64>, Arc<AtomicU64>) = Default::default();
     for l in std::io::stdin().lock().lines() {
         let l = l.unwrap();
         let w: Vec<&str> = l.split_whitespace().collect();
@@ -538,6 +540,58 @@ fn peer(a: &[String]) {
             ["rate", n] => {
                 rate.store(n.parse().unwrap(), Relaxed);
                 println!("rate {n}");
+            }
+            ["churn", n] => {
+                let n: u64 = n.parse().unwrap();
+                churn.store(n, Relaxed);
+                if n == 0 {
+                    println!("churn 0 {}", churned.swap(0, Relaxed));
+                    continue;
+                }
+                println!("churn {n}");
+                // 表这时才再读一遍:平时不多占内存
+                let mut table = vec![];
+                for (v6, f) in af.iter().filter_map(|v6| Some((*v6, o.get("file")?))) {
+                    let mut n = 0;
+                    for (a, l) in load(&format!("{f}.{}", if v6 { 6 } else { 4 })) {
+                        if n >= max {
+                            break;
+                        }
+                        n += nets(&l).len();
+                        table.push((v6, a, l));
+                    }
+                }
+                let (send, opt, churn, churned) = (send.clone(), opt.clone(), churn.clone(), churned.clone());
+                std::thread::spawn(move || {
+                    let (t0, len, mut i, mut n) = (Instant::now(), table.len(), 0, 0);
+                    // 先撤的那些提前这么多个报文撤
+                    let ahead = 2000.min(len / 2);
+                    while len > 0 && churn.load(Relaxed) > 0 {
+                        if n as f64 > t0.elapsed().as_secs_f64() * churn.load(Relaxed) as f64 {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        let (mut b, soon) = (vec![], (i + ahead) % len);
+                        if soon % 5 == 0 {
+                            b.extend(opt.update(table[soon].0, &[], &table[soon].2, 0));
+                        }
+                        let (v6, a, l) = &table[i % len];
+                        b.extend(opt.update(*v6, a, l, (i / len) as u32 + 1));
+                        if !send(&b) {
+                            return;
+                        }
+                        n += nets(l).len();
+                        churned.store(n as u64, Relaxed);
+                        i += 1;
+                    }
+                    // 收尾:提前撤掉、还没补宣告的补上
+                    for k in i..i + ahead {
+                        let (v6, a, l) = &table[k % len];
+                        if len > 0 && k % len % 5 == 0 {
+                            send(&opt.update(*v6, a, l, (k / len) as u32 + 1));
+                        }
+                    }
+                });
             }
             ["probe", ip] => {
                 probe = !probe;

@@ -11,6 +11,7 @@
      空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
      另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
      --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
+     --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值、换页、有没有被杀;--back 换回来之后同样来一遍。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -175,7 +176,7 @@ def swap(a):
     os.makedirs(a.out)
     tmp = tempfile.mkdtemp(prefix="nd-")
     feeds, dut, stop, seen = {}, None, threading.Event(), {}
-    had = {}
+    had, told, top = {}, {}, {}
     cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
     if a.cpus or a.avail:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
@@ -187,6 +188,12 @@ def swap(a):
     def mem(k):
         with open(f"{cg}/{k}") as f:
             return f.read().split()
+
+    use = lambda k: int(mem(k)[0]) / (1 << 20)
+
+    def paged(k):  # 控制组里要更新的内核才有这两项,读整机的
+        with open("/proc/vmstat") as f:
+            return int(re.search(rf"^{k} (\d+)", f.read(), re.M)[1])
 
     def stat(k):
         x = mem("memory.stat")
@@ -234,6 +241,8 @@ def swap(a):
                 for x in new:
                     if x[0] == "marked":  # 不能用 want:它会抽走行,这里的下标就错了
                         had[k] = int(x[1])
+                    if x[0] == "churn" and len(x) == 3:
+                        told[k] = int(x[2])
                     if x[0] in ("connected", "closed", "back", "eor"):
                         now = time.monotonic() - t0
                         what = x[0] if x[0] != "eor" else "eor" + x[1]
@@ -252,6 +261,14 @@ def swap(a):
                 with open("/proc/meminfo") as f:
                     mem = int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) // 1024
                 size.append((round(time.monotonic() - t0, 2), sum(n.values()), mem))
+                if top:
+                    try:
+                        cur = {"常驻": shape.rss(dut.pid)["VmRSS"], "换出": use("memory.swap.current"), "用量": use("memory.current") - stat("file") / (1 << 20)}
+                        cur["常驻加换出"] = cur["常驻"] + cur["换出"]
+                        for x, y in cur.items():
+                            top[x] = max(top.get(x, 0), y)
+                    except (OSError, TypeError):  # 进程没了
+                        pass
 
         threading.Thread(target=watch, daemon=True).start()
         sock = tmp + "/dut.ctl"
@@ -314,6 +331,32 @@ def swap(a):
             d.wait()
             note(f"{tag} 进程已退出")
 
+        def churn(tag):
+            """真机上灌完不等于停下:上游一直在改。新旧两份属性会同时在,峰值可能高过灌表。"""
+            who = [k for k in feeds if want.get(k, {}).get("file")]
+            ev = lambda: dict(zip(mem("memory.events")[::2], map(int, mem("memory.events")[1::2])))
+            e0, o0, i0, r0 = ev(), paged("pswpout"), paged("pswpin"), shape.rss(dut.pid)["VmRSS"]
+            told.clear()
+            top["常驻"] = r0
+            note(f"{tag} 开始改动")
+            for k in who:
+                feeds[k].cmd(f"churn {a.churn_rate // len(who)}")
+            end = time.monotonic() + a.churn
+            while time.monotonic() < end and dut.poll() is None:
+                time.sleep(0.5)
+            took = a.churn - max(0, end - time.monotonic())
+            for k in who:
+                feeds[k].cmd("churn 0")
+            shape.until("改动停下", lambda: len(told) == len(who), 60)
+            if dut.poll() is None:
+                time.sleep(2)
+                shape.quiet(dut.pid, 5)
+            e1, best = ev(), {x: round(y) for x, y in top.items()}
+            top.clear()
+            note(f"{tag} 改动结束")
+            say(f"{tag}:改动 {took:.0f} 秒,{len(who)} 个对端共改 {sum(told.values())} 条;" + ("进程还在" if dut.poll() is None else f"进程没了,退出码 {dut.returncode}") + f";改之前常驻 {r0} MB,期间最高(MB){best};换出 {paged('pswpout') - o0} 页、换入 {paged('pswpin') - i0} 页;限额事件 { {k: v - e0[k] for k, v in e1.items() if v != e0[k]} }")
+
+        p0 = paged("pswpout"), paged("pswpin")
         dut = up(a.dut, "1-旧")
         if a.avail:
             cap()
@@ -345,7 +388,7 @@ def swap(a):
                 say(f"  {k}:断开后 {g('connected')} 秒连上;换之前收着 {had[k]} 条,{g('back') if had[k] else '-'} 秒收齐;End-of-RIB v4 {g('eor4')} v6 {g('eor6')} 秒")
             say(f"{tag}:从断开到最后一个对端收齐 {worst:.1f} 秒" if worst < 1e8 else f"{tag}:有对端没收齐")
             if a.avail:
-                say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {stat('pswpout') if 'pswpout' in mem('memory.stat') else '?'} 页、换入 {stat('pswpin') if 'pswpin' in mem('memory.stat') else '?'} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
+                say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {paged('pswpout') - p0[0]} 页、换入 {paged('pswpin') - p0[1]} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
             no = [x for x in short if x >= at]
             say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
             gone = set()
@@ -359,6 +402,8 @@ def swap(a):
             w = [x for x in size if x[0] >= at]
             low = [x for x in w if x[1] < base * 0.99]
             say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次、涉及 {len(gone)} 条", shape.rss(dut.pid))
+            if a.churn:
+                churn(tag)
         d = f"{a.out}/steady"
         os.makedirs(d)
         query_raw(sock, "show route table all all", d + "/routes")
@@ -753,6 +798,8 @@ q.add_argument("--want", action="append", default=[])
 q.add_argument("--cpus")
 q.add_argument("--avail", type=int, default=0)
 q.add_argument("--swap", type=int, default=0)
+q.add_argument("--churn", type=int, default=0)
+q.add_argument("--churn-rate", type=int, default=20000)
 q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
 q.add_argument("one")
