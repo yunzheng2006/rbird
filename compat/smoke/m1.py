@@ -86,16 +86,22 @@ def run(t):
     wait_until("内核路由", lambda: "2001:db8:100::/48" in a.routes(100) and "203.0.113.0/24" in a.routes(100))
 
     for c in (
-        "show status", "show protocols", "show protocols all peer1", "show protocols all k4",
+        "show status", "show protocols", "show protocols all peer1",
         "show route", "show route all", "show route table master4", "show route count",
         "show route table master4 count", "show route 203.0.113.0/24 all", "show route for 203.0.113.9",
         "show route 203.0.113.128/25", "show route protocol peer1", "show route primary protocol peer1 count",
         "show route export peer1", "show route noexport peer1", "show route where bgp_local_pref = 200",
         "show route where (64501, 1, 7) ~ bgp_large_community", "show interfaces",
-        "show symbols protocol", "eval 1 + 2 * 3", 'show protocols "peer*"',
+        "eval 1 + 2 * 3", 'show protocols "peer*"',
         "show protocols nosuch", "show route protocol nosuch", "nonsense",
     ):
         t.cmd(d, c)
+    # 次序取决于官方符号表什么时候扩容,只比内容
+    t.rec("符号", "\n".join(sorted(d("show symbols protocol").text.splitlines())))
+    # 官方在通道刚起来时先逐条通告、随后又整表喂一遍,被过滤掉的直连路由会多记一次;
+    # 多记几次取决于时机,这一行只比最后的"接受"
+    import re
+    t.times("内核协议", re.sub(r"(Export updates: +)\d+( +\d+ +)\d+", r"\1-\2-", d("show protocols all k4").raw))
     t.rec("内核表", a.routes(100))
     t.routes("对端收到的", p("show route protocol dut all").raw)
     t.times("birdc", "\n".join(map(str, d.birdc("show", "route", "for", "203.0.113.9"))))

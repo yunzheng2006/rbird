@@ -208,6 +208,8 @@ impl Command {
 }
 
 /// 解除自动回退的缺省时限(`UNIX_DEFAULT_CONFIGURE_TIMEOUT`)。
+/// `proto_patt` 能接受的词,按官方出错信息里的次序。
+const PATT: &[&str] = &["CF_SYM_KNOWN", "TEXT", "ALL"];
 const DEFAULT_TIMEOUT: u32 = 300;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -437,7 +439,7 @@ impl<'a> P<'a> {
     }
 
     /// `proto_patt`
-    fn which(&mut self) -> R<Which> {
+    fn which(&mut self, want: &[&str]) -> R<Which> {
         if self.eat("all")? {
             return Ok(Which::All);
         }
@@ -446,7 +448,7 @@ impl<'a> P<'a> {
         }
         match self.opt_proto()? {
             Some(p) => Ok(Which::Name(p)),
-            None => self.unexpected(&[]),
+            None => self.unexpected(want),
         }
     }
 
@@ -517,9 +519,9 @@ impl<'a> P<'a> {
                 }
                 Command::GracefulRestart
             }
-            "enable" => Command::Enable(self.which()?, self.opt_text()?),
-            "disable" => Command::Disable(self.which()?, self.opt_text()?),
-            "restart" => Command::Restart(self.which()?, self.opt_text()?),
+            "enable" => Command::Enable(self.which(PATT)?, self.opt_text()?),
+            "disable" => Command::Disable(self.which(PATT)?, self.opt_text()?),
+            "restart" => Command::Restart(self.which(PATT)?, self.opt_text()?),
             "reload" => {
                 let dir = if self.eat("in")? {
                     Reload::In
@@ -528,10 +530,12 @@ impl<'a> P<'a> {
                 } else {
                     Reload::Both
                 };
-                Command::Reload(dir, self.which()?)
+                // 不带方向时可能的词超过四个,bison 就一个都不列
+                let want = if dir == Reload::Both { &[][..] } else { PATT };
+                Command::Reload(dir, self.which(want)?)
             }
             "debug" => {
-                let who = self.which()?;
+                let who = self.which(PATT)?;
                 if let Which::Name(p) = &who {
                     if self.eat_char('.')? {
                         let c = self.channel_name()?;
@@ -540,7 +544,7 @@ impl<'a> P<'a> {
                 }
                 Command::Debug(who, self.mask(&DEBUG)?)
             }
-            "mrtdump" => Command::Mrtdump(self.which()?, self.mask(&MRTDUMP)?),
+            "mrtdump" => Command::Mrtdump(self.which(PATT)?, self.mask(&MRTDUMP)?),
             "echo" => {
                 let mask = self.mask(&LOG)?;
                 let mut size = 4096;
@@ -1219,6 +1223,7 @@ mod tests {
         // 左边是命令,右边是官方 2.17.5 的原文
         for (c, e) in [
             ("show", "syntax error, unexpected END"),
+            ("disable nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT or ALL"),
             ("show foo", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("show protocols s1 extra", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
             ("show protocols t1", "Protocol name required"),
