@@ -1,0 +1,388 @@
+use super::*;
+use crate::auth::Password;
+use rbird_core::{Iface, IfaceAddr, IfaceFlags};
+
+const MS: i64 = 1000;
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn iface_event(ix: u32, name: &str, a: &str) -> IfaceEvent {
+    IfaceEvent::Update(Arc::new(Iface {
+        index: IfIndex(ix),
+        name: name.into(),
+        mtu: 1500,
+        flags: IfaceFlags {
+            admin_up: true,
+            link_up: true,
+            broadcast: true,
+            multicast: true,
+            multiaccess: true,
+            loopback: false,
+        },
+        master: IfIndex(0),
+        addrs: vec![IfaceAddr {
+            ip: ip(a),
+            plen: 24,
+            peer: None,
+            secondary: false,
+        }],
+    }))
+}
+
+fn opts() -> IfaceOptions {
+    IfaceOptions {
+        min_rx: 50_000,
+        min_tx: 50_000,
+        multiplier: 3,
+        ..IfaceOptions::default()
+    }
+}
+
+fn node(o: IfaceOptions, seed: u64, addr: &str) -> Bfd {
+    let mut c = BfdConfig::new("bfd1");
+    c.ifaces.push((IfacePattern::name("*"), o));
+    let mut b = Bfd::new(
+        Arc::new(c),
+        Limits {
+            sessions: 8,
+            requests: 16,
+        },
+        seed,
+        BTime(0),
+    );
+    b.command(BTime(0), Command::Iface(iface_event(1, "eth0", addr)));
+    b
+}
+
+/// 两台机器一条链路,虚拟时钟;`cut` 为真时报文全丢。
+struct Pair {
+    n: [Bfd; 2],
+    now: BTime,
+    cut: bool,
+    events: Vec<(usize, BTime, Event)>,
+    sent: [Vec<BTime>; 2],
+}
+
+const A: [&str; 2] = ["192.0.2.1", "192.0.2.2"];
+
+impl Pair {
+    fn new(o: IfaceOptions) -> Self {
+        let n = [node(o.clone(), 1, A[0]), node(o, 2, A[1])];
+        let mut p = Pair {
+            n,
+            now: BTime(0),
+            cut: false,
+            events: vec![],
+            sent: [vec![], vec![]],
+        };
+        for i in 0..2 {
+            p.request(i, 1, RequestOptions::default());
+        }
+        p
+    }
+    fn request(&mut self, i: usize, id: u64, opts: RequestOptions) {
+        self.n[i].command(
+            self.now,
+            Command::Request {
+                id: ReqId(id),
+                addr: ip(A[1 - i]),
+                local: ip(A[i]),
+                iface: Some(IfIndex(1)),
+                opts,
+            },
+        );
+    }
+    fn drain(&mut self) {
+        loop {
+            let mut idle = true;
+            for i in 0..2 {
+                while let Some(o) = self.n[i].pop_output() {
+                    idle = false;
+                    match o {
+                        Output::Send { pkt, dst, .. } => {
+                            assert_eq!(dst, ip(A[1 - i]));
+                            self.sent[i].push(self.now);
+                            if !self.cut {
+                                self.n[1 - i].rx(
+                                    self.now,
+                                    Rx {
+                                        multihop: false,
+                                        iface: IfIndex(1),
+                                        src: ip(A[i]),
+                                        ttl: Some(255),
+                                        data: pkt.bytes(),
+                                    },
+                                );
+                            }
+                        }
+                        Output::Notify(e) => self.events.push((i, self.now, e)),
+                        _ => {}
+                    }
+                }
+            }
+            if idle {
+                return;
+            }
+        }
+    }
+    fn run(&mut self, us: i64) {
+        let end = self.now.0 + us;
+        loop {
+            self.drain();
+            let next = self.n.iter().filter_map(|b| b.next_deadline()).min();
+            match next {
+                Some(t) if t.0 <= end => self.now = self.now.max(t),
+                _ => break,
+            }
+            for b in &mut self.n {
+                b.poll(self.now);
+            }
+        }
+        self.now = BTime(end);
+    }
+    fn info(&self, i: usize) -> SessionInfo {
+        self.n[i]
+            .sessions(&SessionQuery::default(), self.now)
+            .remove(0)
+    }
+}
+
+#[test]
+fn comes_up_and_detects_loss_in_time() {
+    let mut p = Pair::new(opts());
+    p.run(5_000 * MS);
+    for i in 0..2 {
+        let s = p.info(i);
+        assert_eq!((s.state, s.remote_state), (State::Up, State::Up));
+        assert_eq!((s.interval, s.timeout), (50 * MS, 150 * MS));
+        assert_eq!(s.iface.as_deref(), Some("eth0"));
+    }
+    p.events.clear();
+    p.sent = [vec![], vec![]];
+    p.run(1_000 * MS);
+    // 间隔应落在 75%–90%
+    for w in p.sent[0].windows(2) {
+        let d = w[1].0 - w[0].0;
+        assert!((37_500..=45_000).contains(&d), "{d}");
+    }
+    let last = [0, 1].map(|i| p.sent[1 - i].last().unwrap().0);
+    p.cut = true;
+    p.run(500 * MS);
+    for i in 0..2 {
+        let (_, t, e) = *p.events.iter().find(|e| e.0 == i).unwrap();
+        assert!(e.down && e.state == State::Down && e.diag == Diag::TIMEOUT);
+        assert_eq!(t.0 - last[i], 150 * MS);
+    }
+    p.cut = false;
+    p.run(5_000 * MS);
+    assert_eq!(p.info(0).state, State::Up);
+}
+
+#[test]
+fn requests_share_a_session() {
+    let mut p = Pair::new(opts());
+    p.run(5_000 * MS);
+    p.events.clear();
+    let o = RequestOptions {
+        min_rx: Some(500_000),
+        ..Default::default()
+    };
+    p.request(0, 2, o);
+    p.drain();
+    // 后来的请求立即得到当前状态,但不改参数
+    assert_eq!(p.events.len(), 1);
+    assert_eq!(p.events[0].2.state, State::Up);
+    assert_eq!(p.n[0].sessions(&SessionQuery::default(), p.now).len(), 1);
+    assert_eq!(p.info(0).min_rx, 50_000);
+    p.n[0].command(p.now, Command::Cancel(ReqId(1)));
+    assert_eq!(p.n[0].sessions(&SessionQuery::default(), p.now).len(), 1);
+    p.n[0].command(p.now, Command::Cancel(ReqId(2)));
+    assert!(p.n[0].sessions(&SessionQuery::default(), p.now).is_empty());
+    assert!(p.n[0].next_deadline().is_none());
+}
+
+#[test]
+fn reconfigure_uses_poll_sequence() {
+    let mut p = Pair::new(opts());
+    p.run(5_000 * MS);
+    p.events.clear();
+    let mut c = (**p.n[0].config()).clone();
+    c.ifaces[0].1.min_tx = 200_000;
+    c.ifaces[0].1.min_rx = 20_000;
+    assert!(p.n[0].reconfigure(p.now, Arc::new(c)));
+    // 对方确认前仍按旧值
+    assert_eq!((p.info(0).min_tx, p.info(0).min_rx), (50_000, 50_000));
+    p.run(2_000 * MS);
+    assert_eq!((p.info(0).min_tx, p.info(0).min_rx), (200_000, 20_000));
+    assert_eq!(p.info(1).timeout, 600 * MS);
+    assert!(p.events.is_empty(), "改参数不应掉会话");
+}
+
+#[test]
+fn authentication() {
+    for a in [
+        AuthType::Simple,
+        AuthType::KeyedMd5,
+        AuthType::MeticulousKeyedMd5,
+        AuthType::KeyedSha1,
+        AuthType::MeticulousKeyedSha1,
+    ] {
+        let mut o = opts();
+        o.auth = a;
+        o.passwords = Arc::new([Password::new(7, "secret-key", None)]);
+        let mut p = Pair::new(o.clone());
+        p.run(5_000 * MS);
+        assert_eq!(p.info(0).state, State::Up, "{a:?}");
+        // 换成不同口令后应超时断开
+        let mut c = (**p.n[0].config()).clone();
+        c.ifaces[0].1.passwords = Arc::new([Password::new(7, "other", None)]);
+        assert!(p.n[0].reconfigure(p.now, Arc::new(c)));
+        p.run(5_000 * MS);
+        assert_eq!(p.info(0).state, State::Down, "{a:?}");
+    }
+}
+
+#[test]
+fn passive_side_waits() {
+    let mut o = opts();
+    o.passive = true;
+    let mut p = Pair::new(o);
+    p.run(5_000 * MS);
+    assert!(p.sent[0].is_empty() && p.sent[1].is_empty());
+}
+
+#[test]
+fn wrong_ttl_rejected() {
+    let mut p = Pair::new(opts());
+    let pkt = packet::encode(&Ctl {
+        state: 1,
+        mult: 3,
+        snd_id: 9,
+        ..Default::default()
+    });
+    for ttl in [Some(254), None] {
+        let r = Rx {
+            multihop: false,
+            iface: IfIndex(1),
+            src: ip(A[1]),
+            ttl,
+            data: pkt.bytes(),
+        };
+        p.n[0].rx(BTime(0), r);
+    }
+    assert_eq!(p.n[0].stats().rx_bad, 2);
+    assert_eq!(p.info(0).state, State::Down);
+}
+
+#[test]
+fn configured_neighbours() {
+    let mut c = BfdConfig::new("bfd1");
+    c.neighbors.push(NeighborConfig {
+        addr: ip("192.0.2.9"),
+        local: None,
+        iface: None,
+        multihop: false,
+    });
+    c.neighbors.push(NeighborConfig {
+        addr: ip("203.0.113.1"),
+        local: Some(ip("198.51.100.1")),
+        iface: None,
+        multihop: true,
+    });
+    let mut b = Bfd::new(Arc::new(c), Limits::default(), 1, BTime(0));
+    let count = |b: &Bfd| b.sessions(&SessionQuery::default(), BTime(0)).len();
+    assert_eq!(count(&b), 1);
+    b.command(BTime(0), Command::Iface(iface_event(1, "eth0", A[0])));
+    assert_eq!(count(&b), 2);
+    b.command(BTime(0), Command::Iface(IfaceEvent::Gone(IfIndex(1))));
+    assert_eq!(count(&b), 1);
+}
+
+#[test]
+fn limits_refuse_new_and_keep_old() {
+    let mut b = node(opts(), 1, A[0]);
+    for i in 0..10u64 {
+        b.command(
+            BTime(0),
+            Command::Request {
+                id: ReqId(i),
+                addr: ip(&format!("192.0.2.{}", 10 + i)),
+                local: ip(A[0]),
+                iface: Some(IfIndex(1)),
+                opts: RequestOptions::default(),
+            },
+        );
+    }
+    assert_eq!(b.sessions(&SessionQuery::default(), BTime(0)).len(), 8);
+    assert_eq!(b.stats().refused, 2);
+    b.command(BTime(0), Command::Cancel(ReqId(0)));
+    assert_eq!(b.sessions(&SessionQuery::default(), BTime(0)).len(), 7);
+}
+
+/// 任意字节都不能 panic;一半样本由合法报文改出来,让解析走得更深。
+#[test]
+fn random_input() {
+    let mut r = Rng(3);
+    let mut o = opts();
+    o.auth = AuthType::KeyedSha1;
+    o.passwords = Arc::new([Password::new(1, "k", None)]);
+    for o in [opts(), o] {
+        let mut p = Pair::new(o);
+        p.run(3_000 * MS);
+        let id = p.info(0).loc_id;
+        let mut good = packet::encode(&Ctl {
+            state: 3,
+            mult: 3,
+            snd_id: 5,
+            rcv_id: id,
+            ..Default::default()
+        });
+        let mut csn = Csn::default();
+        let cf = p.n[0].sessions[7]
+            .as_ref()
+            .or(p.n[0].sessions[0].as_ref())
+            .unwrap()
+            .cf
+            .clone();
+        packet::sign(&mut good, &cf, &mut csn, 0, 1);
+        for k in 0..200_000 {
+            let mut d: Vec<u8> = if k % 2 == 0 {
+                good.bytes().to_vec()
+            } else {
+                (0..r.below(80)).map(|_| r.next_u32() as u8).collect()
+            };
+            for _ in 0..r.below(4) {
+                if !d.is_empty() {
+                    let i = r.below(d.len() as u32) as usize;
+                    d[i] = r.next_u32() as u8;
+                }
+            }
+            d.truncate(d.len().saturating_sub(r.below(3) as usize));
+            let x = Rx {
+                multihop: k % 5 == 0,
+                iface: IfIndex(1),
+                src: ip(A[1]),
+                ttl: Some(255),
+                data: &d,
+            };
+            p.n[0].rx(p.now, x);
+            p.now.0 += 1;
+            p.n[0].poll(p.now);
+            while p.n[0].pop_output().is_some() {}
+        }
+    }
+}
+
+#[test]
+fn show_layout() {
+    let mut p = Pair::new(opts());
+    p.run(5_000 * MS);
+    let s = p.info(0);
+    assert_eq!(
+        s.line("12:00:00.000"),
+        "192.0.2.2                 eth0       Up         12:00:00.000    0.050    0.150"
+    );
+    assert_eq!(s.detail("x").last().map(String::as_str), Some(""));
+}

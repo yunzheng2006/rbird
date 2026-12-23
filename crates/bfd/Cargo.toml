@@ -10,3 +10,9 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+# 只用纯算法库(MIT/Apache-2.0):OSPF、BFD 的报文认证
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+blake2 = "0.10"

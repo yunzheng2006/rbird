@@ -1,0 +1,79 @@
+# rbird-bfd
+
+BFD 异步模式(RFC 5880/5881/5883),单跳与多跳。行为对照 bird 2.17.5 的 `proto/bfd/`。
+另外提供 OSPF 也要用的三个小模块:`auth`(口令、认证码)、`ifs`(接口表、`interface` 匹配、判断直连邻居)、`util`(日志级别与限速、计时堆、误差统计)。
+
+## 用法
+
+一个 `protocol bfd` 对应一个 `Bfd`,独占一个线程。库本身不碰套接字、不读时钟、不加锁。
+
+```text
+循环:
+  1. epoll_wait,超时取 next_deadline()
+  2. 取出命令队列里的全部 Command(try_recv,绝不阻塞) → command()
+  3. 把所有接收套接字读空(recvmmsg 读到 EAGAIN)      → rx()
+  4. poll(now)                                          ← 必须在读空之后
+  5. pop_output() 直到没有:发包、开关套接字、把通知放进对方队列
+```
+
+第 3 步在第 4 步之前是硬要求:本线程被耽误后,报文其实已经在套接字里,先判超时就会误断。
+
+`now` 用 `BTime::now()`。口令有效期用墙上时间,启动和校时后调 `set_wall_base(当前 UNIX 微秒 - BTime::now().0)`。
+
+### 套接字
+
+- 接收:3784(`accept_direct`)、4784(`accept_multihop`),按 `accept_ipv4/6` 各开一个,绑定通配地址;要取得入接口,3784 还要取得 TTL。缓冲 64 字节(`MAX_LEN`)。`zero_udp6_checksum_rx` 对应 `UDP_NO_CHECK6_RX`。
+- 发送:按 `Output::Open(TxSocket)` 开,绑定本端地址与接口,源端口 49152–65535,单跳 TTL 255。`bound_rx`(`strict bind`)时再在 (本端地址, 目的端口) 开一个接收套接字。
+- 两种都设 TOS 0xc0、`SO_PRIORITY` 7。发送用非阻塞,`EAGAIN` 就丢掉这一个。
+
+### 会话请求(OSPF、BGP、static 用)
+
+```rust
+Command::Request { id, addr, local, iface, opts }   // iface 为 None 是多跳
+Command::Update { id, opts }
+Command::Cancel(id)
+Output::Notify(Event { id, state, diag, down })
+```
+
+- `id` 由守护进程分配,全局不重复,最高位留给本模块。
+- 相同 (对端地址, 接口) 的请求合成一个会话,**本端地址不算在内**;参数取最早那个请求的,它撤回后不立即改,等下次重配置才换成新的队首。这些都与 bird 相同。
+- 请求方没写的选项取 `protocol bfd` 里对应接口(或 `multihop`)的。
+- 请求后立即收到一次当前状态(通常是 Down、`down = false`)。**只在 `down = true` 时按邻居失联处理**;对方主动停用(AdminDown)不算。
+- 多个 BFD 实例:按配置次序交给第一个 `config().accepts(...)` 的。没有实例接受的请求由守护进程留着,实例启动或重启后重交;`shutdown()` 会给每个请求方发 AdminDown。
+
+### 查看
+
+`sessions(&SessionQuery, now)` 返回 `SessionInfo`。`TABLE_HEADER`、`SessionInfo::line()`、`SessionInfo::detail()` 直接给出 bird 的排版(应答编号 1020)。例:
+
+```text
+1020-bfd1:
+ IP address                Interface  State      Since         Interval  Timeout
+ 192.0.2.2                 eth0       Up         12:00:00.000    0.050    0.150
+```
+
+实例没起来时是 `1020-<实例名>: is not up`。
+
+## 线程、调度与内存(给系统负责人)
+
+- 单独一个线程,**`SCHED_FIFO` 优先级 50**(要 `CAP_SYS_NICE` 或 `RLIMIT_RTPRIO` ≥ 50);拿不到时用 nice -20,再不行照常运行并记警告。它每次醒来只做几微秒,不会占住 CPU。
+- 栈 256 KiB 足够。建好线程后先碰一遍整个栈,再 `mlock2`/`mlockall(MCL_CURRENT)` 锁住。所需锁定量:栈 + 约 `会话上限 × 0.5 KiB + 请求上限 × 0.2 KiB`,缺省上限下约 2 MiB。要 `CAP_IPC_LOCK` 或 `RLIMIT_MEMLOCK`(systemd:`LimitMEMLOCK=infinity`)。程序的代码页也要锁住,否则换出后第一次执行要等磁盘。
+- 与别的线程之间只用有界的无锁队列加 eventfd。放不进对方队列时不等:通知留在本地待发表里,下一轮再试(同一请求只留最新状态,`down` 要保留)。
+- 日志不得在本线程里写文件,交给日志线程;放不下就丢并计数。
+- 会话稳定后,收包、发包、计时都不分配堆内存(`tests/no_alloc.rs` 用计数分配器守着)。表在启动时按 `Limits` 一次分配;会话满了拒绝新请求(AdminDown 通知 + 错误日志),已有会话不受影响。
+- 坏报文的日志限速为每秒 1 条、突发 5 条(bird 不限)。
+
+## 检测抖动怎么量
+
+1. 内部:`stats()` 的 `tx_late`、`hold_late` 是计时器"该到"与"实际处理"之差的分布(2 的幂分格)与最大值,常开。断线检测时间 = 间隔 × 倍数 + `hold_late`。
+2. 外部:在对端一侧切断(`ip link set down` 或丢包规则)并记下最后一个报文的抓包时刻,与本端状态变化时刻相减,应落在 `间隔 × 倍数` 之后很短的时间内。
+
+## 与 bird 不同
+
+- 状态通知逐次送出;bird 用管道唤醒主线程,连着变几次时只看到最后一次。
+- 单跳报文取不到 TTL 时拒绝。
+- 日志限速、会话数上限(见上)。
+
+## 没做
+
+- 查询模式(demand)、回声功能:bird 也没有。
+- 多跳的最小 TTL 检查:bird 也没有。
