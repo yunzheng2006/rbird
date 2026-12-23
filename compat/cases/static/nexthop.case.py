@@ -14,7 +14,7 @@ protocol direct d1 { ipv4; ipv6; }
 protocol static anchor { ipv4 { table igp4; }; route 203.0.113.0/25 via 192.0.2.7; }
 protocol static anchor2 { ipv4 { table igp4; }; route 203.0.113.0/24 via 192.0.2.8; }
 protocol static s1 {
-  ipv4 { preference 250; };
+  ipv4 { preference 245; };
   route 198.51.100.0/27 via 192.0.2.9;
   route 198.51.100.32/27 via "eth1";
   route 198.51.100.64/27 via 192.0.2.200%eth1 onlink;
@@ -28,8 +28,8 @@ protocol static s1 {
 }
 protocol static rec { igp table igp4; ipv4; route 198.51.100.192/27 recursive 203.0.113.9; }
 protocol static s6 { ipv6; route 2001:db8:1::/48 via fe80::9%eth0; route 2001:db8:2::/48 via 2001:db8::9; }
-protocol kernel k4 { kernel table 1000; scan time 600; metric 2000; ipv4 { export all; }; }
-protocol kernel k6 { kernel table 1000; scan time 600; metric 2000; ipv6 { export all; }; }
+protocol kernel k4 { kernel table 3100; scan time 600; metric 640; ipv4 { export all; }; }
+protocol kernel k6 { kernel table 3100; scan time 600; metric 640; ipv6 { export all; }; }
 """
 
 
@@ -45,7 +45,7 @@ def run(t):
     def snap(what):
         time.sleep(1.5)
         t.routes(what, d("show route all").raw)
-        t.rec(what + ":内核", a.routes(1000))
+        t.rec(what + ":内核", a.routes(3100))
 
     snap("开始")
     for c in ("disable anchor", "disable anchor2", "enable anchor", "enable anchor2"):

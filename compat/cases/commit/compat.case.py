@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from commitlib import BASE, V2, V3  # noqa: E402
 from common import exits  # noqa: E402
 
-COVERS = ["CMT-010", "CMT-011", "CMT-028", "CMT-052"]
+COVERS = ["CMT-010", "CMT-011", "CMT-028", "CMT-052", "CMT-054"]
 MUTATE = ("198.51.100.0/24", "198.51.99.0/24")
 BAD = BASE.replace("route 198", "rout 198")
 
@@ -29,12 +29,26 @@ def run(t):
     exits(t, d, ("configure", "timeout", "60"), status, ("configure",), status, ("configure", "undo"), route)
     exits(t, d, ("configure", "timeout", "60"), ("configure", "timeout", "90"), status, ("configure", "confirm"),
           ("configure", "confirm"), status, ("configure", "undo"), ("configure", "undo"), route)
-    # 倒计时中:检查、配置写错都不影响倒计时
+    # 倒计时中:configure check 不论对错都不影响倒计时
     exits(t, d, ("configure", "timeout", "4"), ("configure", "check"))
     d.write(BAD)
-    exits(t, d, ("configure",), ("configure", "check"), status)
+    exits(t, d, ("configure", "check"), status)
     lab.wait_until("到时退回", lambda: "Config timeout expired" in d.log(), 8)
     exits(t, d, route, status, ("configure", "confirm"), ("configure", "undo"))
+    # 倒计时中 configure 一份写错的配置(或 SIGHUP):应用失败,但倒计时也没了、旧配置也没了,不会再自动退回
+    for how in ("命令", "SIGHUP"):
+        d.write(V2)
+        exits(t, d, ("configure",))
+        d.write(V3)
+        exits(t, d, ("configure", "timeout", "60"), status)
+        d.write(BAD)
+        if how == "命令":
+            exits(t, d, ("configure",))
+        else:
+            n = d.log().count("syntax error")
+            d.signal(signal.SIGHUP)
+            lab.wait_until("SIGHUP 报错", lambda: d.log().count("syntax error") > n)
+        exits(t, d, status, ("configure", "confirm"), ("configure", "undo"), route)
 
     # 发起的连接已经断开,倒计时照样到点(birdc 执行完就退出)
     d.write(V2)

@@ -25,9 +25,9 @@ EXPR = [f"{n} ~ SET4" for n in NETS] + [f"{n} ~ SET6" for n in NETS6] + [
     "prepend(prepend(+empty+, 2), 1).len", "prepend(prepend(+empty+, 2), 1).first", "prepend(prepend(+empty+, 2), 1).last", "+empty+ ~ [= * =]", "+empty+ ~ [= * 1 * =]",
     "add(-empty-, (1, 2))", "add(add(-empty-, (1, 2)), (1, 2))", "delete(add(add(-empty-, (1, 2)), (3, 4)), [(1, *)])", "delete(add(-empty-, (0, 5)), [(0, *), (7, *)])",
     "(1, 2) ~ add(-empty-, (1, 2))", "add(-empty-, (1, 2)) ~ [(1, *)]", "delete(add(-empty-, (1, 2)), [(*, *)])",
-    "add(add(---empty---, (N, 6, 201)), (N, 6, 205))", "delete(add(add(---empty---, (N, 6, 201)), (N, 6, 205)), [(N, 6, 201..204), (N, 12, *)])",
-    "delete(add(---empty---, (N, 6, 201)), [(0..64499, *, *)])", "delete(add(---empty---, (1, 6, 201)), [(0..64499, *, *)])", "add(---empty---, (N, 1, 7)) ~ [(N, 1, *)]",
-    '"island4_1" ~ "island*"', '"xisland" ~ "island*"', "RTS_OSPF ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP = RTD_UNICAST", "NET_IP4", "ROA_INVALID"]
+    "add(add(---empty---, (N, 33, 501)), (N, 33, 505))", "delete(add(add(---empty---, (N, 33, 501)), (N, 33, 505)), [(N, 33, 501..504), (N, 44, *)])",
+    "delete(add(---empty---, (N, 33, 501)), [(0..64499, *, *)])", "delete(add(---empty---, (1, 33, 501)), [(0..64499, *, *)])", "add(---empty---, (N, 1, 7)) ~ [(N, 1, *)]",
+    '"cond4_1" ~ "cond*"', '"xcond" ~ "cond*"', "RTS_OSPF ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP = RTD_UNICAST", "NET_IP4", "ROA_INVALID"]
 
 
 def run(t):

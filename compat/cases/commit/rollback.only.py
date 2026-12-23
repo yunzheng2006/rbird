@@ -170,17 +170,24 @@ protocol bgp other {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; str
 
 
 def unwritable(t):
-    """存档写不进:需要确认的提交拒绝,配置不变;不需要确认的照旧。"""
+    """存档写不进:两段式命令与 strict 拒绝,配置不变;compat 下 bird 原有的命令照常执行并写错误日志。"""
+    # 只读:测试以 root 跑,改权限位挡不住,要用只读挂载
     n = t.lab.node("f")
-    c = C(t, n, BASE)
-    i, _ = c.plan(V2)
-    for r, ds, _ in os.walk(c.state, topdown=False):
-        os.chmod(r, 0o500)
-    c.ask(f"configure commit {i}", ok=False)
-    c.running()
-    for r, ds, _ in os.walk(c.state):
-        os.chmod(r, 0o700)
-    t.rec("只读", "拒绝")
+    n.sh(["mkdir", "-p", "/run/st"])
+    n.sh(["mount", "-t", "tmpfs", "-o", "size=1m,mode=700", "t", "/run/st"])
+    d = t.dut(n, BASE, files={"rbird.limits": "config-mode = compat\nstate-dir = /run/st\n"})
+    d.write(V2)
+    m = re.search(r"^Plan (\S+)", d("configure plan").text, re.M)
+    n.sh(["mount", "-o", "remount,ro", "/run/st"])
+    need(d(f"configure commit {m[1]}").code >= 8000, "存档目录只读还接受了两段式提交")
+    need(d(f"show route {MARK2}").code == 8001, "拒绝之后配置变了")
+    size = len(d.log())
+    need(d("configure timeout 30").code == 3, "compat 下 `configure timeout` 应照 bird 执行")
+    need(d(f"show route {MARK2}").code != 8001, "`configure timeout` 没有生效")
+    need("<ERR>" in d.log()[size:], "存档写不进,没有写错误日志")
+    need(d("configure undo").code == 3, "旧配置还在内存里,`configure undo` 应能退")
+    need(d(f"show route {MARK2}").code == 8001, "`configure undo` 没有退回")
+    t.rec("只读", "通过")
     # 写满:存档目录放在很小的内存盘上
     n2 = t.lab.node("g")
     n2.sh(["mkdir", "-p", "/run/st"])

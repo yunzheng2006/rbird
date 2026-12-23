@@ -1,17 +1,33 @@
 {
  "bird": {
+  "cases/bfd/ospf": "pass",
   "cases/bgp/ebgp": "pass",
+  "cases/bgp/faults": "pass",
   "cases/bgp/ibgp": "pass",
   "cases/bgp/limit": "pass",
+  "cases/bgp/refresh": "pass",
   "cases/cli/order": "pass",
   "cases/cli/show": "pass",
   "cases/cli/write": "pass",
+  "cases/commit/compat": "pass",
+  "cases/cond/announce4": "pass",
+  "cases/cond/announce6": "pass",
   "cases/conf/errors": "pass",
+  "cases/daemon/args": "pass",
+  "cases/daemon/closing": "pass",
   "cases/daemon/unit": "pass",
   "cases/filter/eval": "pass",
+  "cases/ix/rs": "pass",
+  "cases/kernel/follow": "pass",
   "cases/kernel/foreign": "pass",
-  "cases/pipe/island": "pass",
+  "cases/ospf/basic": "pass",
+  "cases/ospf/broadcast": "pass",
+  "cases/ospf/change": "pass",
+  "cases/ospf/leave": "pass",
+  "cases/pipe/cond": "pass",
   "cases/reconf/undo": "pass",
-  "cases/static/nexthop": "pass"
+  "cases/rpki/rtr": "pass",
+  "cases/static/nexthop": "pass",
+  "cases/static/pin": "pass"
  }
 }

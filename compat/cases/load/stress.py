@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""响应时限与过载。没有"标准答案",按需求清单里的阈值判定;官方 bird 的数字只作参照。
+
+  python3 -B compat/cases/load/stress.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--secs 60] [--json 文件]
+
+被测进程 a:一个 OSPFv2 邻居带 BFD(对端官方 bird)、一条灌全表并不停变动的 eBGP、一条普通 eBGP(看我方宣告变没变)。
+不写内核。内存上限由外面的 cgroup 给(构建机上 MEM=…);--hog 另起抢 CPU 与内存的程序。
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
+import lab  # noqa: E402
+from common import head, link  # noqa: E402
+
+DUT = head(1) + """
+protocol bfd { interface "*" { min rx interval 200 ms; min tx interval 200 ms; multiplier 5; }; }
+protocol ospf v2 core4 { ipv4 { import all; export none; }; area 0 { stubnet 198.18.255.1/32 { cost 1; }; interface "o0" { type ptp; cost 10; bfd yes; }; }; }
+protocol static own { ipv4; route 198.51.100.0/24 unreachable { bgp_large_community.add((64500, 27, 7)); }; route 203.0.113.0/24 unreachable; }
+filter imp {
+  if net.len > 24 || bgp_path ~ [= * 64500 * =] then reject;
+  bgp_large_community.delete([(64500, *, *)]);
+  bgp_local_pref = 100;
+  bgp_large_community.add((64500, 27, 5));
+  accept;
+}
+protocol bgp full { local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64501; hold time 90; ipv4 { import filter imp; export where proto = "own"; }; }
+protocol bgp small { local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64502; hold time 90; ipv4 { import all; export where proto = "own"; }; }
+"""
+# (命令, 上限秒数, 间隔秒数, 需求编号)
+PROBES = [
+    (("show", "ospf", "neighbors"), 1, 0.5, "CMD-080"),
+    (("-r", "show", "route", "198.18.255.2/32", "protocol", "core4", "primary"), 2, 1, "CMD-081"),
+    (("-r", "show", "ospf", "topology", "core4"), 2, 1, "CMD-081"),
+    (("show", "protocols"), 20, 1, "CMD-082"),
+    (("show", "route", "count"), 20, 5, "CMD-082"),
+    (("-r", "show", "route", "protocol", "small"), 8, 10, "CMD-083"),
+    (("-r", "show", "route", "where", "(64500, 27, 7) ~ bgp_large_community"), 30, 20, "CMD-083"),
+]
+HOG = "import os,time\nif os.fork():\n b=bytearray(200<<20)\n while 1:\n  for i in range(0,len(b),4096): b[i]=1\nwhile 1: pass\n"
+
+
+def main():
+    import threading
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--impl", required=True)
+    ap.add_argument("--routes", type=int, default=1000000)
+    ap.add_argument("--cpus", type=int, default=2)
+    ap.add_argument("--hog", action="store_true")
+    ap.add_argument("--secs", type=int, default=60)
+    ap.add_argument("--json")
+    o = ap.parse_args()
+    with lab.Lab() as l:
+        a, p, f, s = (l.node(x) for x in ("a", "p", "f", "s"))
+        link(a, p, "o0", "o0", ["192.0.2.1/30"], ["192.0.2.2/30"], 1)
+        link(a, f, "f0", "f0", ["192.0.2.5/30"], ["192.0.2.6/30"], 2)
+        link(a, s, "s0", "s0", ["192.0.2.9/30"], ["192.0.2.10/30"], 3)
+        dp = p.daemon("bird", head(2) + """debug protocols { events };
+protocol bfd { interface "*" { min rx interval 200 ms; min tx interval 200 ms; multiplier 5; }; }
+protocol ospf v2 o { ipv4 { import all; export none; }; area 0 { stubnet 198.18.255.2/32 { cost 1; }; interface "o0" { type ptp; cost 10; bfd yes; }; }; }
+""")
+        ds = s.daemon("bird", head(3) + """debug protocols { states, routes };
+protocol static x { ipv4; route 198.18.77.0/24 unreachable; }
+protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold time 90; connect delay time 1; ipv4 { import all; export where proto = "x"; }; }
+""")
+        d = a.daemon(o.impl, DUT)
+        cpus = sorted(os.sched_getaffinity(0))[: o.cpus]
+        pid = d.pid()
+        for th in os.listdir(f"/proc/{pid}/task"):
+            os.sched_setaffinity(int(th), cpus)
+        d.wait_proto("small")
+        lab.wait_until("OSPF", lambda: "Full/" in d("show ospf neighbors").text, 60)
+        time.sleep(3)
+        marks = {"p": len(dp.log()), "s": len(ds.log())}
+        if o.hog:
+            for _ in range(o.cpus):
+                a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
+        state = f"{f.dir}/inj"
+        f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), "192.0.2.6", "64501", "192.0.2.5", str(o.routes), state], cwd="/", output=f"{f.dir}/err")
+        lat, stop, dead = {i: [] for i in range(len(PROBES))}, threading.Event(), []
+
+        def probe(i):
+            cmd, _, every, _ = PROBES[i]
+            while not stop.is_set():
+                t0 = time.monotonic()
+                try:
+                    r = a.run([lab.BIRDC, "-s", d.sock, *cmd], timeout=60)
+                    ok = r["rc"] == 0
+                except Exception as e:  # noqa: BLE001 超时与进程没了都算没答
+                    ok = False
+                    dead.append(f"{' '.join(cmd)}: {type(e).__name__}")
+                lat[i].append((time.monotonic() - t0, ok))
+                stop.wait(every)
+
+        ths = [threading.Thread(target=probe, args=(i,), daemon=True) for i in range(len(PROBES))]
+        t0 = time.monotonic()
+        for x in ths:
+            x.start()
+
+        def inj():
+            try:
+                with open(state) as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                return {}
+
+        peak, loaded = 0, None
+        while True:
+            time.sleep(1)
+            if d.pid() is None:
+                break
+            peak = max(peak, d.rss_kb())
+            if loaded is None and inj().get("phase") == "churn":
+                loaded = time.monotonic() - t0
+            if (loaded and time.monotonic() - t0 > loaded + o.secs) or time.monotonic() - t0 > 600:
+                break
+        alive = d.pid() is not None
+        with open(state + ".cmd", "w") as fh:
+            fh.write("quiet")
+        stop.set()
+        time.sleep(1)
+        i = inj()
+        n = None
+        if alive:
+            try:
+                lab.wait_until("补全", lambda: f"{o.routes} routes" in d("show route protocol full count").text.replace(" of ", " routes ", 1), 120, 1)
+            except lab.Timeout:
+                pass
+            n = d("show route protocol full count").text.split("\n")[0]
+        time.sleep(2)
+        lp, ls = dp.log()[marks["p"]:], ds.log()[marks["s"]:]
+        res = {
+            "进程没死": (alive, "OVL-020"),
+            "OSPF/BFD 没断": (alive and "changed state from Full" not in lp, "OVL-021"),
+            "灌表会话没断": (i.get("drops") == 0 and i.get("notify") is None, "OVL-022"),
+            "普通会话没断": (alive and "State changed to stop" not in ls and "session closed" not in ls, "OVL-022"),
+            "对外宣告没变": (alive and "a.ipv4 > removed" not in ls and i.get("withdraws_in") == 0, "OVL-023"),
+            "压力过后补全": (bool(n) and n.startswith(f"{o.routes} of "), "OVL-024"),
+        }
+        info = {"实现": o.impl, "核": o.cpus, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5]}
+        for k, (cmd, lim, _, rid) in enumerate(PROBES):
+            v = lat[k]
+            worst = max((x for x, _ in v), default=None)
+            info["birdc " + " ".join(cmd)[:60]] = f"{len(v)} 次,最慢 {worst:.2f} 秒,没答 {sum(not ok for _, ok in v)}" if v else "没跑"
+            res[f"{' '.join(cmd)[:40]} ≤ {lim} 秒"] = (bool(v) and all(ok and x <= lim for x, ok in v), rid)
+        for k, v in info.items():
+            print(f"{k}:{v}")
+        for k, (ok, rid) in res.items():
+            print(f"{'达标' if ok else '不达标'} [{rid}] {k}")
+        if o.json:
+            with open(o.json, "w") as fh:
+                json.dump({"info": info, "res": {k: [ok, rid] for k, (ok, rid) in res.items()}}, fh, ensure_ascii=False, indent=1)
+        os._exit(0 if all(ok for ok, _ in res.values()) else 1)
+
+
+main()

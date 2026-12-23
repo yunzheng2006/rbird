@@ -1,0 +1,115 @@
+"""假的 RTR 缓存服务器(RFC 6810 / 8210),只为用例。
+
+python3 rtr_server.py 端口 库文件 最高版本 记录文件
+库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error"}
+库文件变了就发 Serial Notify;每次查询重新读库。
+"""
+import ipaddress
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+
+PORT, DB, VMAX, LOG = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+SESSION, history = 77, {}
+
+
+def load():
+    while True:
+        try:
+            with open(DB) as f:
+                d = json.load(f)
+            history[d["serial"]] = {tuple(r) for r in d["roas"]}
+            return d
+        except ValueError:
+            time.sleep(0.02)
+
+
+def note(s):
+    with open(LOG, "a") as f:
+        f.write(s + "\n")
+
+
+def pdu(v, t, sess, body=b""):
+    return struct.pack("!BBHI", v, t, sess, 8 + len(body)) + body
+
+
+def prefix(v, flag, roa):
+    n = ipaddress.ip_network(roa[0])
+    return pdu(v, 4 if n.version == 4 else 6, 0, struct.pack("!BBBB", flag, n.prefixlen, roa[1], 0) + n.network_address.packed + struct.pack("!I", roa[2]))
+
+
+def answer(v, d, old):
+    out = pdu(v, 3, SESSION)
+    new = history[d["serial"]]
+    for r in sorted(old - new):
+        out += prefix(v, 0, r)
+    for r in sorted(new - old):
+        out += prefix(v, 1, r)
+    end = struct.pack("!I", d["serial"]) + (struct.pack("!III", 3600, 2, 7200) if v else b"")
+    if d.get("mode") == "short":  # 数据没发完就停
+        return out
+    return out + pdu(v, 7, SESSION, end)
+
+
+def need(c, n):
+    b = b""
+    while len(b) < n:
+        x = c.recv(n - len(b))
+        if not x:
+            raise EOFError
+        b += x
+    return b
+
+
+def client(c):
+    st = {"v": None}
+    seen = os.stat(DB).st_mtime_ns
+
+    def watch():
+        nonlocal seen
+        while True:
+            time.sleep(0.05)
+            m = os.stat(DB).st_mtime_ns
+            if m != seen and st["v"] is not None:
+                seen = m
+                try:
+                    c.sendall(pdu(st["v"], 0, SESSION, struct.pack("!I", load()["serial"])))
+                except OSError:
+                    return
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        while True:
+            v, t, sess, ln = struct.unpack("!BBHI", need(c, 8))
+            body = need(c, ln - 8)
+            note(f"版本 {v} 类型 {t}" + (f" 序号 {struct.unpack('!I', body)[0]}" if t == 1 else ""))
+            if t == 10:
+                continue
+            if v > VMAX:
+                txt = b"unsupported version"
+                c.sendall(pdu(VMAX, 10, 4, struct.pack("!I", 0) + struct.pack("!I", len(txt)) + txt))
+                c.close()
+                return
+            st["v"] = v
+            d = load()
+            if d.get("mode") == "garbage":
+                c.sendall(b"\xff" * 64)
+            elif d.get("mode") == "error":
+                c.sendall(pdu(v, 10, 2, struct.pack("!II", 0, 0)))  # 没有数据
+            elif t == 2:
+                c.sendall(answer(v, d, set()))
+            elif t == 1:
+                s = struct.unpack("!I", body)[0]
+                c.sendall(answer(v, d, history[s]) if s in history and sess == SESSION else pdu(v, 8, 0))
+    except (EOFError, OSError):
+        pass
+
+
+load()
+s = socket.create_server(("", PORT), reuse_port=False)
+while True:
+    threading.Thread(target=client, args=(s.accept()[0],), daemon=True).start()

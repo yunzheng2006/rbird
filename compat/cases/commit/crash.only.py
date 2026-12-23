@@ -1,17 +1,58 @@
-"""倒计时中强杀进程:用上一个确认过的版本启动,哪怕磁盘上又成了第三份内容;没有未确认的提交时一律读磁盘。只跑 rbird。
+"""重启时用哪一份配置(DESIGN 6.4)。只跑 rbird。
 
-待定(DESIGN 没写,主线定了再补):已经自动退回之后再重启,磁盘上仍是被退掉的那份时用哪一份。
+倒计时中强杀:用上一个确认过的版本,哪怕磁盘上又成了第三份内容。自动退回之后:磁盘仍是被退掉的那份就继续用存档,一变就读磁盘。
+确认过的、以及 compat 下直接 configure 的版本,反复强杀也不退。其余一律读磁盘。
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from commitlib import BASE, V2, V3, C, need  # noqa: E402
+from commitlib import BASE, MARK2, V2, V3, C, need  # noqa: E402
 
-COVERS = ["CMT-037"]
+COVERS = ["CMT-037", "CMT-038", "CMT-053"]
+
+
+def after_undo(t):
+    """自动退回之后重启:磁盘没变用存档(连着两次),磁盘变了读磁盘。"""
+    c = C(t, t.lab.node("u"), BASE)
+    c.commit(V2, confirm=True)
+    c.commit(V3, timeout=2)
+    c.running(v3=True)
+    c.wait("自动退回", lambda: c.has(MARK2), 10)
+    for _ in range(2):
+        c.crash()
+        c.d.start()
+        c.running(v2=True)
+        for cmd in ("show status", "configure status"):
+            need("differs from" in c.ask(cmd), f"`{cmd}` 没有说明用的是存档")
+    c.crash()
+    c.d.write(BASE)
+    c.d.start()
+    c.running()
+    need("differs from" not in c.ask("show status"), "已经读了磁盘,不该再说不一致")
+    t.rec("自动退回之后", "通过")
+
+
+def repeated(t):
+    """很快崩溃不等于没确认:反复强杀后仍用新版本。"""
+    for name, direct in (("w", False), ("x", True)):
+        c = C(t, t.lab.node(name), BASE)
+        if direct:
+            c.d.write(V2)
+            c.ask("configure")
+        else:
+            c.commit(V2, confirm=True)
+        for _ in range(4):
+            c.crash()
+            c.d.start()
+            c.running(v2=True)
+            need("differs from" not in c.ask("show status"), "磁盘与运行的一致,不该说不一致")
+    t.rec("反复强杀", "通过")
 
 
 def run(t):
+    after_undo(t)
+    repeated(t)
     for name, disk, unit in (("前台", None, False), ("转后台", None, True), ("磁盘上又成了第三份", "third", False), ("配置全删", "wipe", False)):
         n = t.lab.node("n" + str(len(t.lab.nodes)))
         c = C(t, n, BASE, unit=unit)
