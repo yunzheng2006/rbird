@@ -1,8 +1,8 @@
 //! 一张表在一个分片里的前缀集合:开放寻址哈希(存 4 字节编号)+ 分块数组(存前缀和路由链头)。
 
 use crate::hash::Seeds;
+use crate::index::Index;
 use crate::slab::{Slab, Slot, NONE};
-use hashbrown::HashTable;
 use rbird_core::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -318,7 +318,7 @@ impl<K: Key> Slot for Ent<K> {
 }
 
 pub(crate) struct Nets<K: Key> {
-    idx: HashTable<u32>,
+    idx: Index,
     ents: Slab<Ent<K>>,
     seeds: Seeds,
 }
@@ -326,7 +326,7 @@ pub(crate) struct Nets<K: Key> {
 impl<K: Key> Nets<K> {
     fn new(seeds: Seeds) -> Self {
         Self {
-            idx: HashTable::new(),
+            idx: Index::default(),
             ents: Slab::default(),
             seeds,
         }
@@ -334,34 +334,26 @@ impl<K: Key> Nets<K> {
     /// `h` 是 [`hash_net`] 的值,提交的线程选分片时已经算过。
     fn find(&self, n: &Net, h: u64) -> Option<u32> {
         let k = K::of(n)?;
-        self.idx.find(h, |&i| self.ents.get(i).key == k).copied()
+        self.idx.find(h, |&i| self.ents.get(i).key == k)
     }
     fn is(&self, i: u32, n: &Net) -> bool {
         self.ents.present(i) && !self.ents.get(i).dead() && K::of(n) == Some(self.ents.get(i).key)
     }
     fn get_or_insert(&mut self, n: &Net, h: u64) -> Option<u32> {
         let k = K::of(n)?;
-        if let Some(&i) = self.idx.find(h, |&i| self.ents.get(i).key == k) {
+        if let Some(i) = self.idx.find(h, |&i| self.ents.get(i).key == k) {
             return Some(i);
         }
         let i = self.ents.insert(Ent { key: k, head: NONE });
         let (ents, seeds) = (&self.ents, &self.seeds);
-        self.idx
-            .insert_unique(h, i, |&j| ents.get(j).key.hash(seeds));
+        self.idx.insert(h, i, |j| ents.get(j).key.hash(seeds));
         Some(i)
     }
     fn remove(&mut self, i: u32) {
         let h = self.ents.get(i).key.hash(&self.seeds);
-        if let Ok(e) = self.idx.find_entry(h, |&j| j == i) {
-            e.remove();
-        }
+        let (ents, seeds) = (&self.ents, &self.seeds);
+        self.idx.remove(h, i, |j| ents.get(j).key.hash(seeds));
         self.ents.remove(i);
-        // 大量撤销之后把哈希表也缩回去
-        if self.idx.capacity() > 1024 && self.idx.len() < self.idx.capacity() / 8 {
-            let (ents, seeds) = (&self.ents, &self.seeds);
-            self.idx
-                .shrink_to(self.idx.len() * 2, |&j| ents.get(j).key.hash(seeds));
-        }
     }
 }
 
@@ -466,7 +458,7 @@ impl NetTab {
         each!(self, t => t.ents.len())
     }
     pub fn bytes(&self) -> usize {
-        each!(self, t => t.ents.bytes() + t.idx.allocation_size())
+        each!(self, t => t.ents.bytes() + t.idx.bytes())
     }
 }
 

@@ -10,6 +10,7 @@ mod export;
 mod hash;
 mod host;
 mod import;
+mod index;
 mod mailbox;
 mod missing;
 mod nets;
