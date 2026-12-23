@@ -14,6 +14,9 @@ b = bytearray(int(sys.argv[1]) << 20)
 while True:
     for i in range(0, len(b), 4096):
         b[i] = (b[i] + 1) & 255
+        # 换页走宿主机的磁盘,限在每秒 25 MiB 以内
+        if i & 0xff000 == 0:
+            time.sleep(0.04)
 """
 
 CONF = """router id 10.255.0.%d;
