@@ -25,6 +25,8 @@ pub enum KrtMsg {
     Stop {
         proto: ProtoId,
         flush: bool,
+        /// 关机:不限占比,只保留小批之间的让出,免得超过服务管理器的停止时限。
+        hurry: bool,
     },
     Debug(ProtoId, u32),
     /// 出方向过滤器换了,重新下发。
@@ -313,7 +315,14 @@ impl Worker {
                     return self.export(s.proto);
                 }
             }
-            KrtMsg::Stop { proto, flush } => {
+            KrtMsg::Stop {
+                proto,
+                flush,
+                hurry,
+            } => {
+                if hurry {
+                    self.pace = Pace::new(1000, 20_000);
+                }
                 if let Some(mut p) = self.protos.remove(&proto) {
                     p.exporter.stop();
                     self.slots.remove(&p.slot);

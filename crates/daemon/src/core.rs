@@ -190,13 +190,6 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
                 if b.remote_range.is_some() {
                     return bad("Dynamic BGP neighbors are not supported yet");
                 }
-                if p.channels.iter().any(|c| {
-                    c.bgp
-                        .as_ref()
-                        .is_some_and(|x| x.import_table || x.export_table)
-                }) {
-                    return bad("Import and export tables are not supported yet");
-                }
                 if let Err(e) = crate::bgpconf::convert(c, p, b) {
                     return bad(&e);
                 }
@@ -244,6 +237,10 @@ fn rib_channel(p: &Conf, c: &rbird_conf::ChannelConfig, rid: RouterId) -> rbird_
         export: rib_limit(&c.out_limit),
     };
     o.keep_filtered = c.in_keep_filtered;
+    if let Some(b) = &c.bgp {
+        o.import_table = b.import_table;
+        o.export_table = b.export_table;
+    }
     // 协议级和通道级的调试标志取并集
     let debug = c.debug | p.debug;
     o.trace_routes = debug & rbird_conf::debug::ROUTES != 0;
@@ -1493,9 +1490,14 @@ impl Daemon {
                 if slot.is_some() {
                     let persist = matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.persist);
                     let flush = !persist && why != Down::Graceful;
-                    let _ = self
-                        .krt
-                        .send_wait(Lane::Control, KrtMsg::Stop { proto: id, flush });
+                    let _ = self.krt.send_wait(
+                        Lane::Control,
+                        KrtMsg::Stop {
+                            proto: id,
+                            flush,
+                            hurry: matches!(why, Down::CmdShutdown),
+                        },
+                    );
                 }
             }
             Driver::Pipe => {
@@ -2078,8 +2080,13 @@ impl Daemon {
                 .iter()
                 .map(|c| {
                     // BGP 没有 import / export table 时,BIRD 不自动重载
-                    let on = c.rpki_reload && !is_bgp;
-                    (on && uses(c.in_filter), on && uses(c.out_filter))
+                    let on = |t: fn(&rbird_conf::BgpChannelConfig) -> bool| {
+                        c.rpki_reload && (!is_bgp || c.bgp.as_deref().is_some_and(t))
+                    };
+                    (
+                        on(|b| b.import_table) && uses(c.in_filter),
+                        on(|b| b.export_table) && uses(c.out_filter),
+                    )
                 })
                 .collect();
             self.reload(id, &what);

@@ -94,6 +94,8 @@ struct Chan {
     /// 平滑重启恢复期间先不导出。
     gr_wait: bool,
     pending: bool,
+    /// 正在从 import table 重放。
+    replay: bool,
 }
 
 struct Sess {
@@ -653,6 +655,7 @@ impl Worker {
                 slot,
                 gr_wait: inf.gr_wait,
                 pending: false,
+                replay: false,
             };
             if let Some(x) = self.sess.get_mut(&p) {
                 if x.chans.len() <= i {
@@ -832,6 +835,14 @@ impl Worker {
         let Some(Some((p, i))) = self.slots.get(slot as usize).copied() else {
             return;
         };
+        if let Some(c) = self.chan(p, i).filter(|c| c.replay) {
+            c.replay = c.importer.step_reload();
+            if c.replay && !c.importer.is_blocked() {
+                // 一次一小批,先照顾别的会话;分片忙时等它来叫
+                let slot = c.slot;
+                self.r.mailbox().set_flag(slot);
+            }
+        }
         self.export(p, i);
         // 分片腾出了地方:把攒着的送出去,能读就接着读
         self.settle(p);
@@ -978,7 +989,15 @@ impl Worker {
             BgpMsg::Reload(p, what) => {
                 for (i, (import, export)) in what.into_iter().enumerate() {
                     if import {
-                        if let Some(c) = self.chan(p, i) {
+                        let Some(c) = self.chan(p, i) else {
+                            continue;
+                        };
+                        // 有 import table 就从里面重放,不用请对端重发
+                        if c.importer.start_reload() {
+                            c.replay = true;
+                            let slot = c.slot;
+                            self.r.mailbox().set_flag(slot);
+                        } else {
                             c.importer.reset_limits();
                             self.with(p, |s, now| {
                                 s.request_refresh(now, i);

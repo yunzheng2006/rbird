@@ -15,9 +15,9 @@ use rbird_cli::session::Input;
 use rbird_cli::VERSION;
 use rbird_conf::{Config, Symbol, TimeFormat};
 use rbird_core::*;
-use rbird_rib::{ChannelStats, Query, Totals};
+use rbird_rib::{ChannelStats, Query, Store, Totals};
 use rbird_sys::{log, Token};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1268,6 +1268,8 @@ impl Daemon {
 
         // (表,导出通道,是不是指名的)
         let mut tables: Vec<(TableId, Option<ChannelId>)> = Vec::new();
+        // 通道自己的 import / export table
+        let mut stores: Vec<(TableId, Store, &str)> = Vec::new();
         // 指名某张表时,对不上要报错而不是跳过(RSD_TDB_NMN)
         let (mut named, mut explicit) = (false, false);
         for t in &a.tables {
@@ -1287,12 +1289,24 @@ impl Daemon {
                     if !x.conf.channels.iter().any(|x| x.name == c) {
                         return Err(format!("Channel {p}.{c} not found"));
                     }
-                    let d = if matches!(t, TableArg::Import(..)) {
-                        "import"
-                    } else {
-                        "export"
+                    let import = matches!(t, TableArg::Import(..));
+                    let hit = x.conf.channels.iter().find(|x| x.name == c);
+                    // 会话没起来就没有这张表
+                    let cfg = hit.and_then(|c| self.rib.channel_config(c.id));
+                    let on = |c: &Arc<rbird_rib::ChannelConfig>| match import {
+                        true => c.import_table,
+                        false => c.export_table,
                     };
-                    return Err(format!("No {d} table in channel {p}.{c}"));
+                    let Some(cfg) = cfg.filter(on) else {
+                        let d = if import { "import" } else { "export" };
+                        return Err(format!("No {d} table in channel {p}.{c}"));
+                    };
+                    let (store, name) = match import {
+                        true => (Store::Import(cfg.id), "import"),
+                        false => (Store::Export(cfg.id), "export"),
+                    };
+                    stores.push((cfg.table, store, name));
+                    explicit = true;
                 }
             }
         }
@@ -1301,7 +1315,7 @@ impl Daemon {
                 .iter()
                 .any(|c| c.id == id && c.state == ChannelState::Up)
         };
-        if tables.is_empty() {
+        if tables.is_empty() && stores.is_empty() {
             if let Some((_, p, c)) = &export {
                 for x in &p.conf.channels {
                     let hit = match c {
@@ -1368,13 +1382,13 @@ impl Daemon {
             }
             tables = keep;
         }
-        if tables.is_empty() {
+        if tables.is_empty() && stores.is_empty() {
             return Err("No valid tables".into());
         }
 
         let single = a.addr.is_some() && a.addr_mode != rbird_cli::command::AddrMode::In;
         let mode: Option<Ex> = export.as_ref().map(|e| e.0);
-        let jobs = tables
+        let mut jobs: VecDeque<TableJob> = tables
             .into_iter()
             .filter_map(|(t, ch)| {
                 let tc = cfg.table(t)?;
@@ -1398,6 +1412,22 @@ impl Daemon {
                 })
             })
             .collect();
+        for (t, store, name) in stores {
+            let mut q = Query::all(t);
+            q.store = store;
+            q.pick = pick(a.addr, a.addr_mode);
+            q.proto = show.map(|p| p.id);
+            q.primary = a.primary;
+            q.filtered = a.filtered;
+            q.filter = filter.clone();
+            q.router_id = self.router_id;
+            q.bird_order = true;
+            jobs.push_back(TableJob {
+                name: name.into(),
+                q,
+                sync: None,
+            });
+        }
         Ok(RouteShow {
             rib: self.rib.clone(),
             cfg: cfg.clone(),
