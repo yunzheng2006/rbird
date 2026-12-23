@@ -321,3 +321,58 @@ fn skipping_early_changes_nothing() {
         }
     }
 }
+
+/// 过滤器会收的一条已经装进批、收方还没来取,这时换成一条线索全不沾的:不能就地挡掉,否则收方随后
+/// 取到前一条、宣告出去,就再没有人撤了。
+#[test]
+fn a_change_after_the_batch_left_is_still_withdrawn() {
+    for (shards, gone) in [(1, false), (1, true), (3, false), (3, true)] {
+        let (rib, _) = rib(shards, Tuning::default());
+        rib.create_table(T0, TableConfig::new("main", NetType::Ip4))
+            .unwrap();
+        let tag = Clue::Community(AttrCode::BGP_COMMUNITY, 1);
+        let ran = Arc::new(AtomicU32::new(0));
+        let only = FilterSpec::Filter(Arc::new(Few {
+            clues: vec![tag],
+            salt: 1,
+            mood: Arc::new(AtomicBool::new(true)),
+            tell: true,
+            ran: ran.clone(),
+        }));
+        let open = |id: u32, f: FilterSpec| {
+            rib.add_proto(ProtoId(id), &format!("p{id}"), ProtoClass::Bgp);
+            let mut c = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv4", T0);
+            (c.out_filter, c.policy) = (f, Arc::new(Proto(ProtoId(id))));
+            rib.open_channel(c).unwrap()
+        };
+        let mut i = open(1, FilterSpec::Accept).importer();
+        let mut e = open(2, only).exporter(Arc::new(|| {}));
+        let mut p = Peer::default();
+        let mut drain = |e: &mut Exporter| {
+            let mut v = Vec::new();
+            while e.poll(100, &mut v) {}
+            p.apply(v);
+            p.have.len()
+        };
+        e.start();
+        rib.settle();
+        drain(&mut e);
+        let mut a = attrs(100, "198.51.100.1");
+        a.put(
+            AttrCode::BGP_COMMUNITY,
+            AttrFlags(0xc0),
+            AttrRef::Clist(&[1]),
+        );
+        put(&mut i, nth(0), Some(a));
+        // 到这里批已经装好,还没人取
+        rib.settle();
+        put(&mut i, nth(0), (!gone).then(|| attrs(100, "198.51.100.2")));
+        rib.settle();
+        assert_eq!(drain(&mut e), 0, "{shards} 个分片:宣告出去的没有撤");
+        // 之后再来不沾的,才真的就地挡下
+        let before = ran.load(Relaxed);
+        put(&mut i, nth(0), Some(attrs(100, "198.51.100.3")));
+        rib.settle();
+        assert_eq!((drain(&mut e), ran.load(Relaxed)), (0, before));
+    }
+}
