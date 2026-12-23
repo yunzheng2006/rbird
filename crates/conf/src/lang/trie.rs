@@ -56,7 +56,8 @@ struct BNode {
     accept: u128,
     local: u32,
     plen: u32,
-    child: [u32; 16],
+    /// 孩子表在 `Builder::kids` 里的下标,0 为没有。绝大多数是叶子,不各带一张空表。
+    kids: u32,
 }
 
 /// 建树时用;`finish` 之后变成 [`Trie`]。
@@ -64,6 +65,8 @@ pub struct Builder {
     v4: Option<bool>,
     zero: bool,
     nodes: Vec<BNode>,
+    /// 第 0 张永远是空的。
+    kids: Vec<[u32; 16]>,
 }
 
 impl Default for Builder {
@@ -72,6 +75,7 @@ impl Default for Builder {
             v4: None,
             zero: false,
             nodes: vec![BNode::default()],
+            kids: vec![[0; 16]],
         }
     }
 }
@@ -121,7 +125,12 @@ impl Builder {
 
     fn attach(&mut self, parent: usize, child: usize) {
         let i = bits(self.nodes[child].addr, self.nodes[parent].plen, STEP);
-        self.nodes[parent].child[i as usize] = child as u32;
+        let k = &mut self.nodes[parent].kids;
+        if *k == 0 {
+            *k = self.kids.len() as u32;
+            self.kids.push([0; 16]);
+        }
+        self.kids[*k as usize][i as usize] = child as u32;
     }
 
     fn push(&mut self, plen: u32, local: u32, addr: u128, accept: u128) -> usize {
@@ -130,7 +139,7 @@ impl Builder {
             accept,
             local,
             plen,
-            child: [0; 16],
+            kids: 0,
         });
         self.nodes.len() - 1
     }
@@ -184,7 +193,7 @@ impl Builder {
             }
             nd.accept |= amask & mask(nlen);
             o = n;
-            n = nd.child[bits(paddr, nlen, STEP) as usize] as usize;
+            n = self.kids[nd.kids as usize][bits(paddr, nlen, STEP) as usize] as usize;
             if n == 0 {
                 let a = self.push(plen, local, paddr, amask);
                 self.attach(o, a);
@@ -201,11 +210,11 @@ impl Builder {
         while i < order.len() {
             base.push(order.len() as u32);
             let n = &self.nodes[order[i] as usize];
-            order.extend(n.child.iter().filter(|c| **c != 0));
+            order.extend(self.kids[n.kids as usize].iter().filter(|c| **c != 0));
             i += 1;
         }
         let map = |n: &BNode| {
-            let it = n.child.iter().enumerate();
+            let it = self.kids[n.kids as usize].iter().enumerate();
             it.fold(0u16, |m, (i, c)| m | ((*c != 0) as u16) << i)
         };
         let nodes = order.iter().zip(base).map(|(o, base)| {
@@ -239,7 +248,17 @@ impl Builder {
                     .collect(),
             )
         };
+        let sum = match &nodes {
+            Nodes::V4(n) => n.iter().fold(0, |h, n| {
+                n.mix(h, u64::from(n.addr) << 32 | u64::from(n.accept))
+            }),
+            Nodes::V6(n) => n.iter().fold(0, |h, n| {
+                let x = n.addr ^ n.accept.rotate_left(64);
+                n.mix(n.mix(h, x as u64), (x >> 64) as u64)
+            }),
+        };
         Trie {
+            sum,
             v4: self.v4,
             zero: self.zero,
             nodes,
@@ -261,6 +280,19 @@ struct Node<A> {
     plen: u8,
 }
 
+impl<A> Node<A> {
+    /// 不求防碰撞:撞上了只是退回逐节点比较。
+    fn mix(&self, h: u64, addr: u64) -> u64 {
+        let rest = u64::from(self.base) << 32 | u64::from(self.map) << 16 | u64::from(self.local);
+        let h = (h ^ addr)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+        (h ^ rest ^ u64::from(self.plen) << 56)
+            .wrapping_mul(0xd6e8_feb8_6659_fd93)
+            .rotate_left(31)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Nodes {
     V4(Box<[Node<u32>]>),
@@ -270,6 +302,9 @@ enum Nodes {
 /// 前缀集合。
 #[derive(Clone, PartialEq, Eq)]
 pub struct Trie {
+    /// 内容的校验值,放在最前,比较时先看它(相同时仍会比全部内容):重配置换了大集合里的一条,用到它的几百个过滤器
+    /// 各要比一次,逐节点比要读几百遍整个集合。
+    sum: u64,
     /// 空集合为 `None`。
     v4: Option<bool>,
     zero: bool,
@@ -451,5 +486,27 @@ impl Trie {
         for c in 0..n.map.count_ones() {
             Self::fmt_node(nodes, (n.base + c) as usize, wide, show, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbird_core::Prefix4;
+
+    /// 校验值只能用来判"不同":撞上了还要看内容,否则改过的集合会被当成没改,新过滤器悄悄不生效。
+    #[test]
+    fn a_checksum_collision_does_not_make_sets_equal() {
+        let build = |hi| {
+            let mut b = Builder::default();
+            let p = Prefix4::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+            assert!(b.add(Px::V4(p), 24, hi));
+            b.finish()
+        };
+        let (a, mut b) = (build(28), build(27));
+        assert_ne!(a.sum, b.sum);
+        b.sum = a.sum;
+        assert!(a != b);
+        assert!(a == build(28));
     }
 }
