@@ -12,10 +12,9 @@ use rbird_sys::krt::{
 };
 use rbird_sys::log::RateLimit;
 use rbird_sys::nl::route::{
-    parse_route, KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX, RTPROT_BIRD,
+    parse_route, Family, KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX, RTPROT_BIRD,
 };
 use rbird_sys::nl::{Msgs, Socket, RX_BUF};
-use rbird_sys::sock::AddrFamily;
 use rbird_sys::{
     log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Token,
 };
@@ -711,15 +710,14 @@ impl Worker {
                     .protos
                     .iter()
                     .filter(|(_, p)| p.learn.is_some())
-                    .map(|(id, p)| ((p.cfg.af, p.cfg.table), *id))
+                    .map(|(id, p)| ((p.cfg.family, p.cfg.table), *id))
                     .collect();
                 let mut out: HashMap<ProtoId, Vec<Change>> = HashMap::new();
                 for r in v {
-                    let af = match r.net {
-                        Net::Ip4(_) => AddrFamily::V4,
-                        _ => AddrFamily::V6,
+                    let Some(family) = Family::of(r.net.net_type()) else {
+                        continue;
                     };
-                    let Some(id) = tables.get(&(af, r.table)) else {
+                    let Some(id) = tables.get(&(family, r.table)) else {
                         continue;
                     };
                     let Some(p) = self.protos.get_mut(id) else {

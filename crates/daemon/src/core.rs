@@ -27,8 +27,8 @@ use rbird_core::*;
 use rbird_rib::{FilterSpec, Limit, LimitAction, LimitDir, Limits as RibLimits, Rib};
 use rbird_sys::iface::{IfaceNotice, Preferred, Snapshot};
 use rbird_sys::krt::{KrtConfig, SyncStatus};
+use rbird_sys::nl::route::Family;
 use rbird_sys::signal::{Signal, Signals};
-use rbird_sys::sock::AddrFamily;
 use rbird_sys::{log, Event, Lane, Mailbox, Reactor, TimerId, Token};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -1593,16 +1593,12 @@ impl Daemon {
             }
         };
         let (tx, rx) = channel();
-        let af = if c.net_type == NetType::Ip4 {
-            AddrFamily::V4
-        } else {
-            AddrFamily::V6
-        };
+        let family = Family::of(c.net_type).unwrap_or(Family::V4);
         let m = KrtMsg::Start(Box::new(Start {
             proto: id,
             name: name.clone(),
             cfg: KrtConfig {
-                af,
+                family,
                 table: k.table_id,
             },
             metric: k.metric,

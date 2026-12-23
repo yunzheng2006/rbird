@@ -6,9 +6,10 @@
 //! BIRD 是单线程,扫描和写入天然不交错;这里会交错:扫描看到的可能是写入之前的样子。
 //! 所以每个条目记下最近一次改动发生在第几轮扫描,本轮扫描期间改过的不参加对账。
 
-use crate::fd::Af;
 use crate::hash::FastHasher;
-use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
+use crate::nl::route::{
+    dump_routes, parse_route, put_route, Family, KAttrs, KRoute, Op, RTPROT_BIRD,
+};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
@@ -25,7 +26,7 @@ pub struct KrtId(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KrtConfig {
-    pub af: Af,
+    pub family: Family,
     pub table: u32,
 }
 
@@ -117,6 +118,7 @@ struct Table {
     cfg: KrtConfig,
     v4: Map<Prefix4>,
     v6: Map<Prefix6>,
+    mpls: Map<u32>,
     /// 完整下发已经收齐。
     ready: bool,
     /// 第一轮对账已完成,此后的变化才直接写内核(BIRD 的 `initialized`)。
@@ -134,6 +136,7 @@ impl Table {
         match n {
             Net::Ip4(p) => self.v4.get_mut(p),
             Net::Ip6(p) => self.v6.get_mut(p),
+            Net::Mpls(l) => self.mpls.get_mut(l),
             _ => None,
         }
     }
@@ -142,7 +145,7 @@ impl Table {
         (self.epoch % 0xffff) as u16 + 1
     }
     fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
+        self.v4.len() + self.v6.len() + self.mpls.len()
     }
 }
 
@@ -341,6 +344,7 @@ impl<K: KernelIo> Syncer<K> {
                 cfg,
                 v4: Map::default(),
                 v6: Map::default(),
+                mpls: Map::default(),
                 ready: false,
                 initialized: false,
                 scanning: false,
@@ -372,7 +376,8 @@ impl<K: KernelIo> Syncer<K> {
         };
         let v4 = t.v4.iter().map(|(p, e)| (Net::Ip4(*p), e.attrs));
         let v6 = t.v6.iter().map(|(p, e)| (Net::Ip6(*p), e.attrs));
-        let mut all: Vec<_> = v4.chain(v6).collect();
+        let mpls = t.mpls.iter().map(|(l, e)| (Net::Mpls(*l), e.attrs));
+        let mut all: Vec<_> = v4.chain(v6).chain(mpls).collect();
         shuffle(&mut all);
         // 扫描途中就停:已经发现的残留也要删,不删的话没人记得它们
         let write = flush && t.initialized;
@@ -609,6 +614,7 @@ impl<K: KernelIo> Syncer<K> {
         let old = match (new.as_ref(), &net) {
             (None, Net::Ip4(p)) => t.v4.remove(p),
             (None, Net::Ip6(p)) => t.v6.remove(p),
+            (None, Net::Mpls(l)) => t.mpls.remove(l),
             (Some(a), _) => {
                 let e = Entry {
                     attrs: self.attrs.add(a),
@@ -619,6 +625,7 @@ impl<K: KernelIo> Syncer<K> {
                 match &net {
                     Net::Ip4(p) => put(t.v4.entry(*p), e),
                     Net::Ip6(p) => put(t.v6.entry(*p), e),
+                    Net::Mpls(l) => put(t.mpls.entry(*l), e),
                     _ => return,
                 }
             }
@@ -858,6 +865,7 @@ impl<K: KernelIo> Syncer<K> {
         };
         t.v4.iter_mut().for_each(|(p, e)| check(Net::Ip4(*p), e));
         t.v6.iter_mut().for_each(|(p, e)| check(Net::Ip6(*p), e));
+        t.mpls.iter_mut().for_each(|(l, e)| check(Net::Mpls(*l), e));
         // 从现在起的变化直接写内核;缺的分步补
         t.initialized = true;
         if missing.is_empty() {
@@ -895,6 +903,7 @@ impl<K: KernelIo> Syncer<K> {
         };
         let failed = t.status.failed_count();
         let all = t.v4.values().chain(t.v6.values());
+        let all = all.chain(t.mpls.values());
         let left = all.filter(|e| !e.synced).count();
         (left.saturating_sub(failed), failed)
     }
@@ -961,12 +970,12 @@ fn same_dest(a: &Dest, b: &Dest) -> bool {
 }
 
 fn same_route(net: &Net, a: &KAttrs, b: &KAttrs) -> bool {
-    // IPv6 没有 scope 和 realm
-    let v6 = matches!(net, Net::Ip6(_));
+    // 只有 IPv4 有 scope 和 realm
+    let v4 = matches!(net, Net::Ip4(_));
     same_dest(&a.dest, &b.dest)
         && a.prefsrc == b.prefsrc
         && a.metrics == b.metrics
-        && (v6 || (a.realm == b.realm && a.effective_scope() == b.effective_scope()))
+        && (!v4 || (a.realm == b.realm && a.effective_scope() == b.effective_scope()))
 }
 
 /// 写内核用的套接字。
@@ -1023,13 +1032,17 @@ pub fn scan(
     mut f: impl FnMut(Vec<KRoute>),
 ) -> io::Result<bool> {
     let mut b = Builder::default();
-    dump_routes(&mut b, seq, req.cfg.af, req.cfg.table);
+    dump_routes(&mut b, seq, req.cfg.family, req.cfg.table);
     let mut v = Vec::with_capacity(batch);
     let mut complete = true;
     let r = sock.dump(&b, seq, buf, |m| {
         complete &= m.flags & libc::NLM_F_DUMP_INTR as u16 == 0;
-        // 内核不支持按表过滤时会给出全部
-        if let Some(r) = parse_route(&m).filter(|r| r.table == req.cfg.table) {
+        // 内核不支持按表过滤时会给出全部。没加载 mpls 模块时,问标签路由它答的是所有地址族的路由:
+        // 不看地址族就会把别的表里自己写的当成残留删掉
+        let ours = |r: &KRoute| {
+            r.table == req.cfg.table && Family::of(r.net.net_type()) == Some(req.cfg.family)
+        };
+        if let Some(r) = parse_route(&m).filter(ours) {
             v.push(r);
             if v.len() >= batch {
                 f(std::mem::replace(&mut v, Vec::with_capacity(batch)));
@@ -1153,7 +1166,7 @@ mod tests {
                 .add(
                     ID,
                     KrtConfig {
-                        af: Af::V4,
+                        family: Family::V4,
                         table: 100,
                     },
                 )
@@ -1362,11 +1375,20 @@ mod tests {
     fn second_owner_of_a_kernel_table_is_refused() {
         let mut r = Rig::new();
         let c = KrtConfig {
-            af: Af::V4,
+            family: Family::V4,
             table: 100,
         };
         assert_eq!(r.s.add(KrtId(2), c).err(), Some(ID));
-        assert!(r.s.add(KrtId(2), KrtConfig { af: Af::V6, ..c }).is_ok());
+        assert!(r
+            .s
+            .add(
+                KrtId(2),
+                KrtConfig {
+                    family: Family::V6,
+                    ..c
+                }
+            )
+            .is_ok());
     }
 
     /// 随机操作序列:不论何时扫描、扫描看到的是新是旧,最后内核必须与期望一致。

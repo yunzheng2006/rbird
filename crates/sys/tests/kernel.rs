@@ -3,9 +3,8 @@
 
 use rbird_core::{Dest, IfIndex, Net, NextHop, Prefix4, Prefix6};
 use rbird_sys::krt::{scan, KrtConfig, KrtId, NetlinkIo, Syncer};
-use rbird_sys::nl::route::{KAttrs, KRoute, Metric};
+use rbird_sys::nl::route::{Family, KAttrs, KRoute, Metric};
 use rbird_sys::nl::{Socket, RX_BUF};
-use rbird_sys::sock::AddrFamily as Af;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -146,8 +145,23 @@ fn real_kernel_round_trip() {
     ip("route add 198.51.112.0/24 via 192.0.2.9 proto bird");
 
     let mut r = Rig::new();
-    let s4 = r.s.add(a, KrtConfig { af: Af::V4, table }).unwrap();
-    r.s.add(b, KrtConfig { af: Af::V6, table }).unwrap();
+    let s4 =
+        r.s.add(
+            a,
+            KrtConfig {
+                family: Family::V4,
+                table,
+            },
+        )
+        .unwrap();
+    r.s.add(
+        b,
+        KrtConfig {
+            family: Family::V6,
+            table,
+        },
+    )
+    .unwrap();
     // 表还不存在时也能扫
     assert!(r.sync(b).is_empty());
     for (n, k) in &v4 {
@@ -178,8 +192,22 @@ fn real_kernel_round_trip() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     let mut r = Rig::new();
-    r.s.add(a, KrtConfig { af: Af::V4, table }).unwrap();
-    r.s.add(b, KrtConfig { af: Af::V6, table }).unwrap();
+    r.s.add(
+        a,
+        KrtConfig {
+            family: Family::V4,
+            table,
+        },
+    )
+    .unwrap();
+    r.s.add(
+        b,
+        KrtConfig {
+            family: Family::V6,
+            table,
+        },
+    )
+    .unwrap();
     for (id, v) in [(a, &v4), (b, &v6)] {
         for (n, k) in v {
             r.s.set(id, *n, Some(Arc::new(k.clone())));
@@ -239,7 +267,15 @@ fn real_kernel_write_failures() {
     let lines = || ip("route show table 1002").lines().count();
     let id = KrtId(7);
     let mut r = Rig::new();
-    let st = r.s.add(id, KrtConfig { af: Af::V4, table }).unwrap();
+    let st =
+        r.s.add(
+            id,
+            KrtConfig {
+                family: Family::V4,
+                table,
+            },
+        )
+        .unwrap();
     r.s.feed_end(id);
     r.sync(id);
 
