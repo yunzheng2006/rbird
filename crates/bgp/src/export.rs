@@ -5,7 +5,7 @@ use crate::aspath;
 use crate::attrs::*;
 use crate::community as com;
 use crate::config::*;
-use crate::labeled::{Shape, IMPLICIT_NULL};
+use crate::labeled::{Labels, Shape, IMPLICIT_NULL};
 use rbird_bgp_types::attr::{self, *};
 use rbird_core::*;
 use smallvec::SmallVec;
@@ -163,6 +163,13 @@ impl<'a> Old<'a> {
     }
 }
 
+/// 改好的属性。标签单放:它写在每条前缀里,标签不同的前缀仍共用一份属性。
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Out {
+    pub ext: ExtAttrs,
+    pub labels: Labels,
+}
+
 /// 算出要发的属性。`Err` 是写日志的原因,此时这条路由改为撤销。
 /// `out` 只是可以反复用的缓冲。
 #[allow(clippy::too_many_arguments)]
@@ -174,7 +181,8 @@ pub fn update_attrs(
     r: &RouteAttrs,
     src: Option<&BgpPeer>,
     out: &mut ExtBuilder,
-) -> Result<ExtAttrs, String> {
+) -> Result<Out, String> {
+    // 标签不在这里面,见 `RouteAttrs::stack`
     let a0 = &Old(r.ext.iter().collect());
     let internal = cf.is_internal();
     let interior = cf.is_interior();
@@ -217,26 +225,24 @@ pub fn update_attrs(
     let nh = next_hop(x, cc, ch, r, a0, src)?;
     let local_nh = matches!(nh, NextHopChoice::Local(_));
     let mpls = Shape::of(ch.af).is_some_and(|s| s.mpls);
+    let mut labels = Labels::new();
     if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
         ed.set(NEXT_HOP, Edit::NextHop(n));
         // 标签跟着下一跳走:指向网关就用那条路上的,指向自己就用本机分配的
         if mpls {
-            let l = match &r.dest {
-                Dest::Unicast(n) if !local_nh => n[0].labels.iter().map(|l| l.0).collect(),
-                _ => vec![],
-            };
-            let own = || r.get_u32(AttrCode::MPLS_LABEL).unwrap_or(IMPLICIT_NULL.0);
-            let l = match l.is_empty() {
-                true if local_nh => vec![own()],
-                true => vec![IMPLICIT_NULL.0],
-                false => l,
-            };
-            ed.set(MPLS_LABEL_STACK, Edit::Clist(l));
-        } else if a0.has(MPLS_LABEL_STACK) {
-            ed.set(MPLS_LABEL_STACK, Edit::Drop);
+            match &r.dest {
+                Dest::Unicast(n) if !local_nh => labels.extend(n[0].labels.iter().map(|l| l.0)),
+                _ => labels.extend(r.label().filter(|_| local_nh)),
+            }
+            if labels.is_empty() {
+                labels.push(IMPLICIT_NULL.0);
+            }
         }
-    } else if mpls && !a0.has(MPLS_LABEL_STACK) {
-        return Err("Missing MPLS stack".into());
+    } else {
+        labels.extend_from_slice(r.stack());
+        if mpls && labels.is_empty() {
+            return Err("Missing MPLS stack".into());
+        }
     }
 
     if interior && !a0.has(LOCAL_PREF) {
@@ -319,7 +325,6 @@ pub fn update_attrs(
     let _ = out.finish();
     let mut w = Normalize {
         cf,
-        mpls,
         aigp: cc.aigp == Some(true),
         from_bgp: src.is_some(),
         out,
@@ -362,7 +367,14 @@ pub fn update_attrs(
             value,
         })?;
     }
-    Ok(w.out.finish())
+    let ext = w.out.finish();
+    if !mpls && !labels.is_empty() {
+        return Err("Unexpected MPLS stack".into());
+    }
+    if let Some(l) = labels.iter().find(|l| **l > 0xf_ffff) {
+        return Err(format!("Malformed MPLS stack - invalid label ({l})"));
+    }
+    Ok(Out { ext, labels })
 }
 
 /// 参数组:[`update_attrs`] 用到的会话参数全都相同的一组会话。编号不重复使用。
@@ -386,7 +398,7 @@ const SHARED: usize = 1024;
 struct Done {
     group: Group,
     input: Arc<RouteAttrs>,
-    out: ExtAttrs,
+    out: Out,
     next_hop: Option<Nh>,
 }
 
@@ -466,7 +478,7 @@ pub fn shared(
     ch: &ExportChan,
     r: &Arc<RouteAttrs>,
     build: &mut ExtBuilder,
-) -> Result<ExtAttrs, String> {
+) -> Result<Out, String> {
     let h = (Arc::as_ptr(r) as usize as u64 >> 4 ^ (g.0 as u64) << 44)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let at = (h >> 32) as usize % SHARED;
@@ -487,7 +499,7 @@ pub fn shared(
     let d = Done {
         group: g,
         input: r.clone(),
-        next_hop: out.next_hop(),
+        next_hop: out.ext.next_hop(),
         out: out.clone(),
     };
     SHARED_ATTRS.with_borrow_mut(|s| {
@@ -507,7 +519,6 @@ fn is_peer(x: &ExportCtx, nh: Nh) -> bool {
 /// 逐个属性的检查、排序和取舍(`bgp_export_attrs`)。
 struct Normalize<'c> {
     cf: &'c BgpConfig,
-    mpls: bool,
     aigp: bool,
     from_bgp: bool,
     out: &'c mut ExtBuilder,
@@ -541,18 +552,6 @@ impl Normalize<'_> {
             (_, LOCAL_PREF) if !interior && !self.cf.allow_local_pref => {}
             (_, ORIGINATOR_ID | CLUSTER_LIST) if !internal => {}
             (_, AIGP) if !self.aigp => {}
-            (AttrRef::Clist(l), MPLS_LABEL_STACK) => {
-                if !self.mpls {
-                    return Err("Unexpected MPLS stack".into());
-                }
-                if l.is_empty() {
-                    return Err("Malformed MPLS stack - empty".into());
-                }
-                if let Some(l) = l.iter().find(|l| **l > 0xf_ffff) {
-                    return Err(format!("Malformed MPLS stack - invalid label ({l})"));
-                }
-                put(AttrRef::Clist(l));
-            }
             (AttrRef::Clist([]) | AttrRef::Lclist([]), _) => {}
             (AttrRef::Clist(l), COMMUNITY) if !l.is_sorted() => {
                 let mut v = l.to_vec();
@@ -698,7 +697,7 @@ mod tests {
             &mut ExtBuilder::new(),
         )
         .unwrap();
-        aspath::format(a.path().unwrap())
+        aspath::format(a.ext.path().unwrap())
     }
 
     /// 众所周知的团体对各种会话的作用,对照 `bgp_preexport()`。
@@ -923,7 +922,9 @@ mod tests {
         );
         let (r, mut w) = (Arc::new(r), ExtBuilder::new());
         let mut get = |s: &(Group, ExportCtx, BgpConfig, ExportChan)| {
-            shared(s.0, &s.1, &s.2, &s.2.channels[0], &s.3, &r, &mut w).unwrap()
+            shared(s.0, &s.1, &s.2, &s.2.channels[0], &s.3, &r, &mut w)
+                .unwrap()
+                .ext
         };
         assert!(get(&a).ptr_eq(&get(&b)));
     }

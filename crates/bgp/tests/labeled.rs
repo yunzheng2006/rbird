@@ -39,7 +39,7 @@ fn got(p: &Pair, n: &Net) -> Arc<RouteAttrs> {
     p.n[B].rib[&(n.to_string(), 0)].clone()
 }
 fn stack(a: &RouteAttrs) -> Vec<u32> {
-    a.ext.clist(attr::MPLS_LABEL_STACK).unwrap().to_vec()
+    a.stack().to_vec()
 }
 fn hop_labels(a: &RouteAttrs) -> Vec<u32> {
     let Dest::Unicast(n) = &a.dest else {
@@ -129,7 +129,7 @@ fn kept_next_hop_keeps_the_stack() {
         let nh = AttrRef::NextHop(ip("192.0.2.9"), None);
         a.ext.put_bgp(attr::NEXT_HOP, nh);
         if let Some(l) = l {
-            a.ext.put_bgp(attr::MPLS_LABEL_STACK, AttrRef::Clist(l));
+            a.set_stack(l);
         }
         a.put(AttrCode::MPLS_LABEL, AttrFlags::NONE, AttrRef::U32(55));
         a
@@ -138,9 +138,8 @@ fn kept_next_hop_keeps_the_stack() {
     p.run(1);
     assert_eq!(stack(&got(&p, &n)), [20, 30]);
     assert_eq!(got(&p, &n).ext.next_hop().unwrap().addr, ip("192.0.2.9"));
-    let bad: [(Option<&[u32]>, &str); 4] = [
+    let bad: [(Option<&[u32]>, &str); 3] = [
         (None, "Missing MPLS stack"),
-        (Some(&[]), "Malformed MPLS stack - empty"),
         (
             Some(&[1 << 20]),
             "Malformed MPLS stack - invalid label (1048576)",
@@ -164,11 +163,11 @@ fn kept_next_hop_keeps_the_stack() {
 fn plain_unicast_does_not_leak_labels() {
     let mut p = pair([64496, 64496], |c| c.channels = vec![channel(Af::IPV4)]);
     let mut a = static_route();
-    a.ext.put_bgp(attr::MPLS_LABEL_STACK, AttrRef::Clist(&[20]));
+    a.set_stack(&[20]);
     p.announce(A, 0, "198.51.100.0/24", Some(a.clone()), 0);
     p.run(1);
     let r = got(&p, &nets()[0]);
-    assert!(r.ext.find(attr::MPLS_LABEL_STACK).is_none());
+    assert!(r.stack().is_empty());
     let nh = AttrRef::NextHop(ip("192.0.2.9"), None);
     a.ext.put_bgp(attr::NEXT_HOP, nh);
     p.announce(A, 0, "198.51.100.0/24", Some(a), 0);

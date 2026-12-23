@@ -15,7 +15,9 @@ pub mod secret;
 pub mod select;
 pub mod time;
 
-pub use attrs::{AttrCode, BgpPeer, PeerRef, Recursive, RouteAttrs, RtsSource, IGP_METRIC_UNKNOWN};
+pub use attrs::{
+    AttrCode, BgpPeer, Mpls, PeerRef, Recursive, RouteAttrs, RtsSource, IGP_METRIC_UNKNOWN,
+};
 pub use ext::{AttrFlags, AttrRef, AttrValue, Bare, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
 pub use filter::{FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
 pub use ids::*;

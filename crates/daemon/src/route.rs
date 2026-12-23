@@ -388,7 +388,7 @@ impl RouteShow {
             1008,
             format!("\tType: {} {}", a.source.as_str(), a.scope.as_str()),
         ));
-        for e in a.ext.iter() {
+        for e in a.attrs() {
             let bgp = rbird_bgp::show::show_attr(&e, &mut |c, t| out.push(Line(c, t.to_string())));
             if !bgp {
                 out.push(Line(

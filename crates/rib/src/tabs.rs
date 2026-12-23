@@ -38,7 +38,16 @@ impl Slot for AttrEnt {
 
 /// 一份属性大约占多少内存:本体、`Arc` 头、扩展属性块、分配器开销、表项。
 pub(crate) fn attr_cost(a: &RouteAttrs) -> usize {
-    std::mem::size_of::<RouteAttrs>() + 16 + a.ext.heap_bytes() + 16 + 39
+    let own = a.mpls().map_or(0, |m| {
+        std::mem::size_of::<Mpls>()
+            + 32
+            + if m.stack.spilled() {
+                m.stack.len() * 4 + 16
+            } else {
+                0
+            }
+    });
+    std::mem::size_of::<RouteAttrs>() + 16 + a.ext.heap_bytes() + 16 + 39 + own
 }
 
 /// 32 位哈希展开成哈希表要的 64 位。

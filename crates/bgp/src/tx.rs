@@ -15,12 +15,12 @@
 use crate::af::Af;
 use crate::attrs::Nh;
 use crate::config::LlnhFormat;
-use crate::labeled::{labels_of, put_vpn_next_hop, Shape};
+use crate::labeled::{put_vpn_next_hop, Labels, Shape};
 use crate::update::*;
 use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
 use rbird_bgp_types::util::hash;
-use rbird_core::{ExtAttrs, Label, Net};
+use rbird_core::{ExtAttrs, Net};
 use std::cell::RefCell;
 
 const NIL: u32 = u32::MAX;
@@ -48,6 +48,9 @@ struct Bucket {
 
 pub struct Queue {
     px: Vec<Px>,
+    /// 带标签的地址族才有,与 `px` 对应。标签跟着前缀,不进桶:每个前缀一个标签时,仍共用一份属性、
+    /// 装进同一条报文。
+    labels: Vec<Labels>,
     px_free: Vec<u32>,
     px_index: HashTable<u32>,
     bk: Vec<Bucket>,
@@ -139,6 +142,7 @@ impl Queue {
     pub fn new(cap: usize) -> Self {
         Queue {
             px: vec![],
+            labels: vec![],
             px_free: vec![],
             px_index: HashTable::new(),
             bk: vec![empty_bucket(ExtAttrs::default(), 0)],
@@ -274,6 +278,20 @@ impl Queue {
         self.bk_free.push(i);
     }
 
+    /// 同 [`push`](Self::push),发布一条带标签的。
+    pub fn push_labeled(&mut self, net: Net, id: u32, attrs: ExtAttrs, l: Labels) -> bool {
+        let ok = self.push(net, id, Some(attrs));
+        if ok {
+            // 刚放进去的总在它那个桶的末尾
+            let i = self.bk[self.recent as usize].tail as usize;
+            if self.labels.len() <= i {
+                self.labels.resize(i + 1, Labels::new());
+            }
+            self.labels[i] = l;
+        }
+        ok
+    }
+
     /// 排一条变化。`attrs` 为 `None` 是撤销。返回假表示因为队列满而丢下了。
     pub fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) -> bool {
         let h = px_hash(&net, id);
@@ -352,14 +370,23 @@ impl Queue {
         }
     }
 
-    fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize, labels: &[Label]) {
+    fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize) {
         if let Some(s) = w.shape {
-            while o.len() + s.max_len(labels.len()) <= end {
-                let Some((net, id)) = self.pop(bucket) else {
+            loop {
+                let i = self.bk[bucket as usize].head;
+                if i == NIL {
                     break;
-                };
+                }
+                let n = self.labels.get(i as usize).map_or(0, |l| l.len());
+                if o.len() + s.max_len(n) > end {
+                    break;
+                }
+                let l = self.labels.get_mut(i as usize).map(std::mem::take);
+                // 撤销时标签栏的内容没有意义
+                let l = l.filter(|_| bucket != WITHDRAW).unwrap_or_default();
+                let (net, id) = self.forget(i);
                 // 放不下的在入队之前就挡掉了
-                let ok = s.put(o, w.add_path.then_some(id), labels, &net);
+                let ok = s.put(o, w.add_path.then_some(id), &l, &net);
                 debug_assert!(ok, "{net}");
             }
             return;
@@ -387,13 +414,13 @@ impl Queue {
                 if mp {
                     o.extend_from_slice(&[0, 0, 0, 0, OPTIONAL | EXT_LEN, MP_UNREACH, 0, 0]);
                     w.af.put3(o);
-                    self.put_nlris(o, WITHDRAW, w, end, &[]);
+                    self.put_nlris(o, WITHDRAW, w, end);
                     let n = o.len() - start;
                     set16(o, start + 2, n - 4);
                     set16(o, start + 6, n - 8);
                 } else {
                     o.extend_from_slice(&[0, 0]);
-                    self.put_nlris(o, WITHDRAW, w, end - 2, &[]);
+                    self.put_nlris(o, WITHDRAW, w, end - 2);
                     let n = o.len() - start - 2;
                     set16(o, start, n);
                     o.extend_from_slice(&[0, 0]);
@@ -424,8 +451,7 @@ impl Queue {
                     }
                     o[lp] = (o.len() - lp - 1) as u8;
                     o.push(0);
-                    let labels = w.shape.map(|_| labels_of(&attrs)).unwrap_or_default();
-                    self.put_nlris(o, b, w, end - ab.len(), &labels);
+                    self.put_nlris(o, b, w, end - ab.len());
                     let n = o.len() - start - 8;
                     set16(o, start + 6, n);
                     o.extend_from_slice(&ab);
@@ -449,7 +475,7 @@ impl Queue {
             let n = o.len() - start - 4;
             set16(o, start + 2, n);
             if !mp {
-                self.put_nlris(o, b, w, end, &[]);
+                self.put_nlris(o, b, w, end);
             }
             if self.bk[b as usize].head == NIL {
                 self.free_bucket(b);
@@ -465,6 +491,7 @@ impl Queue {
     pub fn heap_bytes(&self) -> usize {
         let b: usize = self.bk.iter().map(|b| b.attrs.heap_bytes()).sum();
         b + self.px.capacity() * std::mem::size_of::<Px>()
+            + self.labels.capacity() * std::mem::size_of::<Labels>()
             + self.bk.capacity() * std::mem::size_of::<Bucket>()
             + (self.px_index.capacity() + self.bk_index.capacity()) * 5
     }
