@@ -38,7 +38,7 @@ fn withdrawn_and_sent_again_while_critical() {
     for refuse in [false, true] {
         let pressure = Arc::new(Pressure::default());
         pressure.set(PressureLevel::Critical, PressureLevel::Normal);
-        pressure.set_now(PressureLevel::Critical);
+        pressure.set_now(PressureLevel::Critical, PressureLevel::Normal);
         let rib = Rib::new(RibConfig {
             shards: 3,
             pressure,
