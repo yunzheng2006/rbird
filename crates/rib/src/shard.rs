@@ -246,8 +246,33 @@ struct Sub {
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
     sent: PagedBits,
+    /// 能就地挡下的才有。每次变化、每个订阅都要查,所以要用的都摆在手边。
+    gate: Option<Gate>,
+}
+struct Gate {
+    ch: Arc<ChannelShared>,
+    policy: Arc<dyn ExportPolicy>,
     /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
-    never: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
+    memo: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
+}
+/// 最优路由的来历,各订阅共用,只取一次。
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    src: ProtoId,
+    peer: Option<&'a PeerRef>,
+}
+impl Gate {
+    fn blocks(&self, o: Origin<'_>) -> bool {
+        let mut memo = self.memo.borrow_mut();
+        match &*memo {
+            Some((p, q, v)) if *p == o.src && q.as_ref() == o.peer => *v,
+            _ => {
+                let v = self.policy.never(o.src, o.peer);
+                *memo = Some((o.src, o.peer.cloned(), v));
+                v
+            }
+        }
+    }
 }
 
 /// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
@@ -379,6 +404,9 @@ pub(crate) struct Shard {
     mats: Vec<Option<Mat>>,
     /// 正在处理的这一批更新的属性:还没查过属性表的,和查过之后的编号。
     given: Vec<(Option<Given>, u32)>,
+    /// 上次记账之后处理了多少条更新;上次记账的时刻。
+    unaccounted: usize,
+    accounted: BTime,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     next_bulk: Option<Instant>,
@@ -409,6 +437,9 @@ fn slot<T>(v: &mut Vec<Option<T>>, i: usize) -> &mut Option<T> {
     &mut v[i]
 }
 
+/// 攒够这么多条更新才重新算一遍内存账。
+const ACCOUNT: usize = 256;
+
 impl Shard {
     pub fn new(id: usize, rib: Arc<Inner>) -> Self {
         let seeds = rib.seeds.clone();
@@ -435,6 +466,8 @@ impl Shard {
             in_nhu: false,
             mats: Vec::new(),
             given: Vec::new(),
+            unaccounted: 0,
+            accounted: BTime(0),
             last_out: NONE,
             next_bulk: None,
             mem,
@@ -471,12 +504,17 @@ impl Shard {
 
     pub fn step(&mut self, buf: &mut Taken<Tagged<Urgent>, Tagged<Msg>>) -> Next {
         self.now = BTime::now();
+        let mut work = 0;
         for u in buf.urgent.drain(..) {
             self.cause = u.waves;
             self.urgent(u.m);
         }
         for m in buf.main.drain(..) {
             self.cause = m.waves;
+            work += match &m.m {
+                Msg::Updates { items, .. } => items.len(),
+                _ => ACCOUNT,
+            };
             self.message(m.m);
         }
         // 不清掉就一直拿着那一代的引用,栅栏等不到头
@@ -508,7 +546,13 @@ impl Shard {
             }
         }
         self.cause.clear();
-        self.account();
+        // 要把所有的表和通道看一遍;零散更新时每一步只有几条,不值得步步都算
+        self.unaccounted += work;
+        if left > 0 || self.unaccounted >= ACCOUNT || self.now.0 - self.accounted.0 > 100_000 {
+            self.unaccounted = 0;
+            self.accounted = self.now;
+            self.account();
+        }
         if left > 0 || self.nhu.is_some() {
             Next::Busy
         } else if lazy {
@@ -693,6 +737,7 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
                     s.ch = ch;
                 }
+                self.set_gate(sub);
             }
             Msg::SubStop(id, gen) => {
                 let cur = self.subs.get(id as usize).and_then(Option::as_ref);
@@ -713,7 +758,8 @@ impl Shard {
                 }
                 // 前缀不在表里也要答复:内核里可能多出一条
                 if let Some(n) = self.tab_mut(t).nets.get_or_insert(&net) {
-                    self.mark(sub, t, n);
+                    let first = !self.valid(self.tab(t).nets.head(n));
+                    self.mark(sub, t, n, first);
                     self.reap(t, n);
                 }
             }
@@ -921,10 +967,7 @@ impl Shard {
             cfg: (*c.l.sh.cfg()).clone(),
             sh: c.l.sh.clone(),
         });
-        // 换了配置,答案可能不同
-        if let Some(Some(s)) = self.subs.get_mut(c.l.sh.sub as usize) {
-            *s.never.get_mut() = None;
-        }
+        let sub = c.l.sh.sub;
         let (l, st) = (&c.l.cfg.limits, &c.l.sh.stats[id]);
         let imp = st.imp_routes.load(Relaxed);
         let all = match &c.raw {
@@ -942,6 +985,7 @@ impl Shard {
             }
             *was = on;
         }
+        self.set_gate(sub);
     }
 
     // ---- 取用 ----
@@ -976,6 +1020,7 @@ impl Shard {
     fn valid(&self, r: u32) -> bool {
         r != NONE && self.rtes.get(r).flags & FILTERED == 0
     }
+    #[inline(always)]
     fn src(&self, r: u32) -> &SrcEnt {
         self.srcs.ents.get(self.rtes.get(r).src)
     }
@@ -1814,13 +1859,17 @@ impl Shard {
         if best_moved && !self.tab(t).watched.is_empty() {
             self.report_cover(t, net);
         }
-        for i in 0..self.tab(t).subs.len() {
-            let id = self.tab(t).subs[i];
+        // 先挑出要告诉谁,再记:来历借着路由表里的数据
+        let mut tell: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut each: SmallVec<[u32; 4]> = SmallVec::new();
+        let gone = new == NONE && old != NONE;
+        let origin = self.origin(nb);
+        for &id in &self.tab(t).subs {
             let Some(Some(s)) = self.subs.get(id as usize) else {
                 continue;
             };
             let hit = match s.mode {
-                ExportMode::Optimal => best_moved,
+                ExportMode::Optimal => best_moved && !self.skip(s, net, origin, false),
                 ExportMode::Any | ExportMode::Accepted => one_moved || best_moved,
                 ExportMode::Merged(_) => {
                     best_moved
@@ -1829,13 +1878,20 @@ impl Shard {
                         || self.mergable(ob, old)
                 }
             };
-            if hit && !self.skip(s, net, false) {
-                self.mark(id, t, net);
+            if hit {
+                tell.push(id);
             }
-            if new == NONE && old != NONE {
-                if let Some(Some(s)) = self.subs.get_mut(id as usize) {
-                    s.gone += (s.mode == ExportMode::Any) as u32;
-                }
+            if gone && s.mode == ExportMode::Any {
+                each.push(id);
+            }
+        }
+        let first = self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net));
+        for id in tell {
+            self.mark(id, t, net, first);
+        }
+        for id in each {
+            if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+                s.gone += 1;
             }
         }
         if one_moved {
@@ -2155,7 +2211,7 @@ impl Shard {
             queued: true,
             ch: None,
             sent: PagedBits::default(),
-            never: RefCell::default(),
+            gate: None,
         }));
         self.ready.push_back(id);
         self.tab_mut(t).subs.push(id);
@@ -2185,8 +2241,8 @@ impl Shard {
     }
 
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
-    fn mark(&mut self, id: u32, t: TableId, net: u32) {
-        let first = self.in_nhu || !self.valid(self.tab(t).nets.head(net));
+    /// `first`:前缀没了或下一跳变了,要优先发。
+    fn mark(&mut self, id: u32, t: TableId, net: u32, first: bool) {
         let Some(Some(s)) = self.subs.get_mut(id as usize) else {
             return;
         };
@@ -2205,52 +2261,62 @@ impl Shard {
         }
     }
 
-    /// 最优路由只凭来历就必定被对方的协议检查挡下。
-    fn blocked(&self, s: &Sub, head: u32) -> bool {
-        let Some(Some(c)) = s.ch.and_then(|c| self.chans.get(c.index())) else {
-            return false;
+    /// 通道的配置换了、或刚开始导出:重新看能不能就地挡下。
+    fn set_gate(&mut self, sub: u32) {
+        let Some(Some(s)) = self.subs.get_mut(sub as usize) else {
+            return;
         };
-        // 要写跟踪的照常送过去,那边才有完整的路由可写
-        if s.mode != ExportMode::Optimal || c.l.cfg.trace_filters || !self.valid(head) {
-            return false;
+        s.gate =
+            s.ch.and_then(|c| self.chans.get(c.index())?.as_ref())
+                // 要写跟踪的照常送过去,那边才有完整的路由可写
+                .filter(|c| s.mode == ExportMode::Optimal && !c.l.cfg.trace_filters)
+                .map(|c| Gate {
+                    ch: c.l.sh.clone(),
+                    policy: c.l.cfg.policy.clone(),
+                    memo: RefCell::default(),
+                });
+    }
+
+    /// `r` 是有效的路由或 `NONE`。
+    fn origin(&self, r: u32) -> Option<Origin<'_>> {
+        if r == NONE {
+            return None;
         }
-        let src = self.src(head).src.proto;
-        let a = self.attrs.ents.get(self.rtes.get(head).attr);
-        let peer = a.arc.as_ref().and_then(|a| a.bgp.as_ref());
-        let mut memo = s.never.borrow_mut();
-        match &*memo {
-            Some((p, q, v)) if *p == src && q.as_ref() == peer => *v,
-            _ => {
-                let v = c.l.cfg.policy.never(src, peer);
-                *memo = Some((src, peer.cloned(), v));
-                v
-            }
-        }
+        let a = self.attrs.ents.get(self.rtes.get(r).attr);
+        Some(Origin {
+            src: self.src(r).src.proto,
+            peer: a.arc.as_ref().and_then(|a| a.bgp.as_ref()),
+        })
     }
 
     /// 不用告诉它:没送过,现在也送不出去,只计数;或者首次下发还没走到这里,轮到时自然会送,
     /// 现在再送就重复了(BIRD 是先下发完才收下一条更新)。`feeding`:正是下发走到了这里。
-    fn skip(&self, s: &Sub, net: u32, feeding: bool) -> bool {
-        let Some(Some(c)) = s.ch.and_then(|c| self.chans.get(c.index())) else {
+    /// `origin` 是最优路由(没有或无效为 `None`)的来历。
+    fn skip(&self, s: &Sub, net: u32, origin: Option<Origin<'_>>, feeding: bool) -> bool {
+        let Some(g) = &s.gate else {
             return false;
         };
-        if s.mode != ExportMode::Optimal || s.sent.test(net) || s.pending.test(net) {
+        if s.sent.test(net) || s.pending.test(net) {
             return false;
         }
         if !feeding && s.feed.is_some_and(|f| net >= f.1) {
             return true;
         }
-        let head = self.tab(s.table).nets.head(net);
-        let st = &c.l.sh.stats[self.id];
-        if !self.valid(head) {
-            inc(&st.exp_withdraws_received);
-        } else if self.blocked(s, head) {
-            inc(&st.exp_updates_received);
-            inc(&st.exp_updates_rejected);
-        } else {
-            return false;
+        let st = &g.ch.stats[self.id];
+        match origin {
+            None => inc(&st.exp_withdraws_received),
+            Some(o) if g.blocks(o) => {
+                inc(&st.exp_updates_received);
+                inc(&st.exp_updates_rejected);
+            }
+            _ => return false,
         }
         true
+    }
+    /// 现在的最优路由的来历。
+    fn best_origin(&self, t: TableId, net: u32) -> Option<Origin<'_>> {
+        let r = self.tab(t).nets.head(net);
+        self.origin(if self.valid(r) { r } else { NONE })
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
@@ -2319,7 +2385,7 @@ impl Shard {
             s.popped[other as usize] += 1;
             s.pending_first.clear(n);
             if s.pending.clear(n) {
-                if !self.skip(s, n, false) {
+                if !self.skip(s, n, self.best_origin(s.table, n), false) {
                     let it = self.snapshot(s, n, false, &mut b.attrs);
                     b.items.push(it);
                 }
@@ -2362,7 +2428,7 @@ impl Shard {
                     if s.pending.clear(n) {
                         self.tab_mut(s.table).nets.drop_ref(n);
                     }
-                    if !self.skip(s, n, true) {
+                    if !self.skip(s, n, self.best_origin(s.table, n), true) {
                         let it = self.snapshot(s, n, true, &mut b.attrs);
                         b.items.push(it);
                     }
@@ -2403,7 +2469,10 @@ impl Shard {
     ) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
-        let blocked = self.blocked(s, head);
+        let blocked = match (&s.gate, self.best_origin(s.table, net)) {
+            (Some(g), Some(o)) => g.blocks(o),
+            _ => false,
+        };
         let mut r = if blocked { NONE } else { head };
         // 不排序的表里,被过滤的可能夹在中间:跳过,不能停
         while r != NONE {

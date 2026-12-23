@@ -81,11 +81,11 @@ impl<T: Slot> Slab<T> {
         self.chunks[c as usize] = v;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: u32) -> &T {
         &self.chunks[(i >> SHIFT) as usize][i as usize & (CHUNK - 1)]
     }
-    #[inline]
+    #[inline(always)]
     pub fn get_mut(&mut self, i: u32) -> &mut T {
         &mut self.chunks[(i >> SHIFT) as usize][i as usize & (CHUNK - 1)]
     }

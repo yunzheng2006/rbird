@@ -326,7 +326,7 @@ impl NetTab {
     pub fn net(&self, i: u32) -> Net {
         each!(self, t => t.ents.get(i).key.net())
     }
-    #[inline]
+    #[inline(always)]
     pub fn head(&self, i: u32) -> u32 {
         each!(self, t => t.ents.get(i).head)
     }
