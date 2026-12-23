@@ -36,24 +36,29 @@ pub struct ExportChan {
 
 const ORIGIN_INCOMPLETE: u32 = 2;
 
+/// 只看来历就能断定不发的([`preexport`] 必定返回假):本会话自己送来的、iBGP 不转给 iBGP 的。
+/// 路由表据此提前挡掉,所以只能放恒定成立的:有关的选项改了都会重启会话、重新下发。
+pub fn never(x: &ExportCtx, cf: &BgpConfig, from: ProtoId, src: Option<&BgpPeer>) -> bool {
+    from == x.proto || src.is_some_and(|s| both_internal(cf, s) && !cf.rr_client && !s.rr_client)
+}
+fn both_internal(cf: &BgpConfig, src: &BgpPeer) -> bool {
+    cf.is_internal() && src.is_internal && cf.local_as == src.local_as
+}
+
 /// 过滤器之前的检查:返回假就不发(BIRD 的 preexport)。
 pub fn preexport(x: &ExportCtx, cf: &BgpConfig, af: Af, r: &Route, src: Option<&BgpPeer>) -> bool {
-    if r.src.proto == x.proto {
+    if never(x, cf, r.src.proto, src) {
         return false;
     }
     let Some(src) = src else { return true };
     let a = &r.attrs.ext;
     let internal = cf.is_internal();
-    if internal && src.is_internal && cf.local_as == src.local_as {
-        if !cf.rr_client && !src.rr_client {
-            return false;
-        }
-        if x.rr_cluster_id != 0
-            && a.clist(CLUSTER_LIST)
-                .is_some_and(|l| l.contains(&x.rr_cluster_id))
-        {
-            return false;
-        }
+    if both_internal(cf, src)
+        && x.rr_cluster_id != 0
+        && a.clist(CLUSTER_LIST)
+            .is_some_and(|l| l.contains(&x.rr_cluster_id))
+    {
+        return false;
     }
     if let (true, Some(l)) = (cf.interpret_communities, a.clist(COMMUNITY)) {
         let stop = |c: u32| match c {
@@ -581,5 +586,93 @@ mod tests {
         let mut rs = base(64496, 64497);
         rs.rs_client = true;
         assert_eq!(export(&mut rs, &p), "(64505) 64510");
+    }
+
+    /// `never` 答真时 `preexport` 一定答假;会话种类随机,路由的来历和属性也随机。
+    #[test]
+    fn never_implies_rejected() {
+        let mut r = crate::util::Rng::new(11);
+        let (mut said, mut other) = (0, 0);
+        for _ in 0..40_000 {
+            let local = 64496 + r.below(2) as u32;
+            let mut cf = base(local, 64496 + r.below(3) as u32);
+            cf.rr_client = cf.remote_as == cf.local_as && r.below(2) == 0;
+            if r.below(4) == 0 {
+                cf.confederation = 64510;
+                cf.confederation_member = r.below(2) == 0;
+            }
+            cf.interpret_communities = r.below(2) == 0;
+            if cf.finalize(&T).is_err() {
+                continue;
+            }
+            let x = ExportCtx {
+                proto: ProtoId(r.below(3) as u32),
+                is_interior: cf.is_interior(),
+                public_as: local,
+                rr_cluster_id: r.below(3) as u32,
+                remote_ip: "192.0.2.2".parse().unwrap(),
+                iface: None,
+                as4: true,
+                peer_llgr_aware: r.below(2) == 0,
+            };
+            let from = ProtoId(r.below(3) as u32);
+            let internal = r.below(2) == 0;
+            let peer = PeerRef(Arc::new(BgpPeer {
+                proto: from,
+                remote_ip: "192.0.2.3".parse().unwrap(),
+                iface: IfIndex(1),
+                local_as: 64496 + r.below(2) as u32,
+                remote_as: 64499,
+                confederation: 0,
+                remote_id: RouterId(3),
+                rr_cluster_id: 0,
+                is_internal: internal,
+                is_interior: internal || r.below(2) == 0,
+                rr_client: r.below(2) == 0,
+                rs_client: false,
+                default_local_pref: 100,
+                default_med: 0,
+                compare_path_lengths: true,
+                med_metric: false,
+                igp_metric: true,
+                prefer_older: false,
+                deterministic_med: false,
+            }));
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+            if r.below(2) == 0 {
+                let l = [[7], [com::NO_EXPORT], [com::LLGR_STALE]][r.below(3) as usize];
+                a.put(AttrCode::BGP_COMMUNITY, AttrFlags(0xc0), AttrRef::Clist(&l));
+            }
+            a.bgp = (r.below(5) > 0).then(|| peer.clone());
+            let r = Route {
+                net: Net::Ip4(Prefix4::masked("198.51.100.0".parse().unwrap(), 24).unwrap()),
+                src: RouteSrc {
+                    proto: from,
+                    private: 0,
+                    global: 1,
+                },
+                sender: ChannelId(0),
+                attrs: a.into(),
+                lastmod: BTime(0),
+                filtered: false,
+            };
+            let src = r.attrs.bgp.as_deref();
+            if never(&x, &cf, from, src) {
+                said += 1;
+                assert!(!preexport(&x, &cf, Af::IPV4, &r, src));
+            } else {
+                other += 1;
+            }
+            // 直白写法:两条规则,不多不少
+            let want = from == x.proto
+                || src.is_some_and(|s| {
+                    cf.remote_as == cf.local_as
+                        && s.is_internal
+                        && s.local_as == cf.local_as
+                        && !(cf.rr_client || s.rr_client)
+                });
+            assert_eq!(never(&x, &cf, from, src), want);
+        }
+        assert!(said > 5_000 && other > 5_000, "{said} {other}");
     }
 }

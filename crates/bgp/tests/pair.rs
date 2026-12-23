@@ -343,6 +343,14 @@ fn reconfigure_kinds() {
         Reconfigure::Applied(vec![export])
     );
     assert_eq!(go(&|c| c.channels[0].add_path = 3), Reconfigure::Restart);
+    // 路由表按这几项提前挡掉导出(`never`):改了必须重来,否则会少宣告
+    assert_eq!(go(&|c| c.rr_client = !c.rr_client), Reconfigure::Restart);
+    assert_eq!(go(&|c| c.local_as = 64511), Reconfigure::Restart);
+    assert_eq!(go(&|c| c.remote_as = 64511), Reconfigure::Restart);
+    assert_eq!(
+        go(&|c| c.local_role = Some(Role::Peer)),
+        Reconfigure::Restart
+    );
 }
 
 /// 相邻路由属性相同时沿用上一条改好的结果;配置变了就不能再沿用。

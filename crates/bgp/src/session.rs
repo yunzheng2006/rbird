@@ -6,7 +6,7 @@
 use crate::api::*;
 use crate::attrs::*;
 use crate::config::*;
-use crate::export::{preexport, update_attrs, ExportChan, ExportCtx};
+use crate::export::{never, preexport, update_attrs, ExportChan, ExportCtx};
 use crate::msg::{self, Caps, GRF_FORWARDING, GRF_RESTART};
 use crate::neigh::{self, Ifaces};
 use crate::tx::{Queue, Write};
@@ -285,6 +285,10 @@ impl ExportRules {
     /// 假:协议拒绝(`PreExport::Reject`),不必过过滤器。
     pub fn allows(&self, r: &Route) -> bool {
         preexport(&self.x, &self.cf, self.af, r, r.attrs.bgp.as_deref())
+    }
+    /// 只凭来历就能断定 [`allows`](Self::allows) 必定答假。
+    pub fn never(&self, src: ProtoId, peer: Option<&PeerRef>) -> bool {
+        never(&self.x, &self.cf, src, peer.map(|p| &**p))
     }
 }
 
