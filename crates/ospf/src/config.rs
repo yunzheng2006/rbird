@@ -253,6 +253,15 @@ pub struct OspfConfig {
 }
 
 impl OspfConfig {
+    /// 能不能引入路由;主区(只有一个区时是它,否则是 0 区)是 stub 时不能。
+    pub fn accepts_export(&self) -> bool {
+        let main = match &self.areas[..] {
+            [a] => Some(a),
+            l => l.iter().find(|a| a.id.0 == 0),
+        };
+        main.is_some_and(|a| a.kind != AreaKind::Stub)
+    }
+
     pub fn new(name: impl Into<String>, version: Version) -> Self {
         OspfConfig {
             name: name.into(),

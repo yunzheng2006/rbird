@@ -115,18 +115,26 @@ pub fn show(
         .unwrap_or_else(|| vec![(code, format!("{name}: is not up"))])
 }
 
-/// 自己产生的路由不引入。
-struct NotOwn(ProtoId);
-impl ExportPolicy for NotOwn {
+/// `ospf_preexport()`:自己产生的路由不引入;主区是 stub 时什么都不引入。
+struct Preexport {
+    me: ProtoId,
+    stub: bool,
+}
+impl Preexport {
+    fn new(me: ProtoId, cf: &OspfConfig) -> Arc<Self> {
+        let stub = !cf.accepts_export();
+        Arc::new(Self { me, stub })
+    }
+}
+impl ExportPolicy for Preexport {
     fn preexport(&self, r: &Route) -> PreExport {
-        if r.src.proto == self.0 {
-            PreExport::Reject
-        } else {
-            PreExport::Process
+        match self.never(r.src.proto, None) {
+            true => PreExport::Reject,
+            false => PreExport::Process,
         }
     }
     fn never(&self, src: ProtoId, _: Option<&PeerRef>) -> bool {
-        src == self.0
+        self.stub || src == self.me
     }
     fn origin_only(&self) -> bool {
         true
@@ -614,7 +622,7 @@ impl Worker {
             None => return down(self, format!("{}: Too many OSPF instances", cfg.name)),
         };
         ch.mode = ExportMode::Optimal;
-        ch.policy = Arc::new(NotOwn(proto));
+        ch.policy = Preexport::new(proto, &cfg);
         let ch = match rib.open_channel(ch) {
             Ok(c) => c,
             Err(e) => return down(self, format!("{}: Cannot open channel: {e}", cfg.name)),
@@ -698,7 +706,7 @@ impl Worker {
             return false;
         }
         ch.mode = ExportMode::Optimal;
-        ch.policy = Arc::new(NotOwn(x.proto));
+        ch.policy = Preexport::new(x.proto, x.p.config());
         if let Err(e) = x.rib.reconfigure_channel(ch) {
             // 换表一类主线程比较配置时就已经判为重启,走不到这里
             let m = format!("{}: Cannot reconfigure channel: {e}", x.name);
