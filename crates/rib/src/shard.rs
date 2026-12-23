@@ -658,8 +658,9 @@ fn scatter(at: u32, span: u32) -> u32 {
     ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
 }
 
-/// 走一份"下一跳 → 前缀"的列表,只走到开始时的长度。
+/// 走一份"下一跳 → 前缀"的列表,只走到开始时的长度;`whole` 时走的是整张表的编号。
 struct Walk {
+    whole: bool,
     host: u32,
     table: TableId,
     at: usize,
@@ -2312,7 +2313,8 @@ impl Shard {
         };
         let (nh, oh) = (host(self, new), host(self, old));
         if nh != NONE {
-            self.hosts[nh as usize].link(t, net, nh == oh);
+            let size = self.tab(t).nets.len();
+            self.hosts[nh as usize].link(t, net, nh == oh, size);
         }
         let tidy = oh != NONE && self.hosts[oh as usize].unlink(t);
 
@@ -3128,12 +3130,19 @@ impl Shard {
                 h.dirty = false;
                 h.active = true;
                 for u in &mut h.users {
+                    // 编号比这大的是之后才有的,那时已经按新结果算
+                    let top = match self.tables.get(u.table.index()) {
+                        Some(Some(t)) if u.whole => t.nets.top() as usize,
+                        _ => 0,
+                    };
+                    u.gather = u.whole;
                     u.pinned = u.nets.len();
                     n.todo.push(Walk {
+                        whole: u.whole,
                         host: id as u32,
                         table: u.table,
                         at: 0,
-                        end: u.pinned,
+                        end: if u.whole { top } else { u.pinned },
                     });
                 }
             }
@@ -3154,6 +3163,26 @@ impl Shard {
                 self.nhu_finish();
                 return;
             };
+            if w.whole {
+                if w.at >= w.end {
+                    n.todo.pop();
+                    continue;
+                }
+                let (net, h, t) = (w.at as u32, w.host, w.table);
+                w.at += 1;
+                look -= 1;
+                if self.uses(t, net, h) {
+                    let size = self.tab(t).nets.len();
+                    let mut users = self.hosts[h as usize].users.iter_mut();
+                    if let Some(u) = users.find(|u| u.table == t) {
+                        u.collect(net, size);
+                    }
+                    if n.seen[t.index()].set(net) {
+                        self.nhu_net(t, net);
+                    }
+                }
+                continue;
+            }
             // 途中没人用它了,列表就没了;又建起来的都是按新结果算的,走不走都行
             let net = self.hosts[w.host as usize]
                 .users
@@ -3186,6 +3215,11 @@ impl Shard {
             }
             for u in &mut h.users {
                 u.pinned = 0;
+                let size = match self.tables.get(u.table.index()) {
+                    Some(Some(t)) => t.nets.len(),
+                    _ => 0,
+                };
+                u.settle(size, true);
                 if u.crowded() {
                     tidy.push((id as u32, u.table));
                 }
@@ -3195,6 +3229,25 @@ impl Shard {
             self.tidy_users(h, t);
         }
         self.nhu_start();
+    }
+
+    /// 这个前缀有没有路由用着下一跳 `h`。
+    fn uses(&self, t: TableId, net: u32, h: u32) -> bool {
+        let Some(Some(x)) = self.tables.get(t.index()) else {
+            return false;
+        };
+        if !x.nets.live(net) {
+            return false;
+        }
+        let mut r = x.nets.head(net);
+        while r != NONE {
+            let e = self.rtes.get(r);
+            if self.attrs.ents.get(e.attr).host == h {
+                return true;
+            }
+            r = e.next;
+        }
+        false
     }
 
     /// 去掉索引里作废和重复的;正在走的那一段不动。
@@ -3966,6 +4019,96 @@ mod tests {
         }
     }
 
+    /// 用的人占一半以上就不记清单,剩不到八分之一才换回来;中间怎么变都不来回换,重算一个不漏。
+    #[test]
+    fn widely_used_next_hop_keeps_no_list() {
+        const N: u32 = 4000;
+        let mut s = single(16);
+        let hosts: Vec<_> = (0..2).map(|k| track(&s, k, 1)).collect();
+        let bump = |s: &mut Shard, h: usize, v: u32| {
+            let before = s.recomputed;
+            let st = hosts[h].set_metric(v, v);
+            s.urgent(Urgent::Hosts([(hosts[h].id, st)].into()));
+            idle(s);
+            check_index(s);
+            s.recomputed - before
+        };
+        let state = |s: &Shard, h: usize| {
+            let u = &s.hosts[hosts[h].id as usize].users[0];
+            (u.whole, u.nets.len())
+        };
+        for k in 0..N {
+            via(&mut s, k, Some(&hosts[0]));
+        }
+        assert_eq!(state(&s, 0), (true, 0));
+        assert_eq!(bump(&mut s, 0, 2), N as u64);
+        assert_eq!(state(&s, 0), (true, 0));
+        // 逐个搬到另一个下一跳。每搬一些就重算一次两边
+        let mut flips = 0;
+        for k in 0..N - 100 {
+            let was = (state(&s, 0).0, state(&s, 1.min(k as usize)).0);
+            via(&mut s, k, Some(&hosts[1]));
+            if k % 100 == 99 {
+                let v = 10 + k;
+                assert_eq!(bump(&mut s, 0, v), (N - 1 - k) as u64);
+                assert_eq!(bump(&mut s, 1, v), (k + 1) as u64);
+                flips += ((state(&s, 0).0, state(&s, 1).0) != was) as u32;
+            }
+        }
+        // 一个换出、一个换入,各一次
+        assert!(flips <= 2, "{flips}");
+        // 作废的可以留一些,见 `Users::crowded`
+        let (whole, len) = state(&s, 0);
+        assert!(
+            !whole && (100..=2 * 100 + 64).contains(&len),
+            "{whole} {len}"
+        );
+        assert_eq!(state(&s, 1), (true, 0));
+        // 全撤掉,记的东西也没了
+        for k in 0..N {
+            via(&mut s, k, None);
+        }
+        for u in s.hosts.iter().flat_map(|h| &h.users) {
+            assert!(u.live == 0 && u.nets.len() <= 64 && !u.whole);
+        }
+    }
+
+    /// 走着整张表、准备换回清单时,已经走过去的地方又有前缀改用它:清单里不能漏。
+    #[test]
+    fn routes_arriving_during_the_whole_walk_are_listed() {
+        const N: u32 = 4000;
+        let mut s = single(16);
+        let hosts: Vec<_> = (0..2).map(|k| track(&s, k, 1)).collect();
+        for k in 0..N {
+            via(&mut s, k, Some(&hosts[0]));
+        }
+        for k in 0..N - 50 {
+            via(&mut s, k, Some(&hosts[1]));
+        }
+        let users = |s: &Shard| {
+            let u = &s.hosts[hosts[0].id as usize].users[0];
+            (u.whole, u.gather, u.live)
+        };
+        assert_eq!(users(&s), (true, false, 50));
+        let st = hosts[0].set_metric(2, 2);
+        s.urgent(Urgent::Hosts([(hosts[0].id, st)].into()));
+        for _ in 0..20 {
+            s.step(&mut Taken::default());
+        }
+        assert!(s.nhu.is_some() && users(&s).1);
+        for k in 0..30 {
+            via(&mut s, k, Some(&hosts[0]));
+        }
+        idle(&mut s);
+        assert_eq!(users(&s), (false, false, 80));
+        check_index(&s);
+        let before = s.recomputed;
+        let st = hosts[0].set_metric(3, 3);
+        s.urgent(Urgent::Hosts([(hosts[0].id, st)].into()));
+        idle(&mut s);
+        assert_eq!(s.recomputed - before, 80);
+    }
+
     /// 索引不漏:每条递归路由的前缀都在它的下一跳名下,条数也对。
     fn check_index(s: &Shard) {
         let mut live = std::collections::HashMap::new();
@@ -3977,7 +4120,7 @@ mod tests {
                 let h = s.attrs.ents.get(e.attr).host;
                 *live.entry(h).or_insert(0u32) += 1;
                 let u = &s.hosts[h as usize].users[0];
-                assert!(u.nets.contains(&n));
+                assert!(u.whole || u.nets.contains(&n));
                 r = e.next;
             }
         }
