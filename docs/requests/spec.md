@@ -45,20 +45,9 @@ DESIGN 没有写死下面这些,用例需要一个确定的写法。集中写在
 3. 确认过的、`compat` 下直接 `configure` 的版本,很快崩溃不算没确认(CMT-038)。
 4. 没建立的会话写"会话未建立",入过滤器改动写"未计入"。
 
-## 对 rbird 的首轮结果(基于主干 9f0a639)
-
-主干的选路错误修好之前,一致的**不记为通过**,修好后全套重跑。没有 OSPF、BFD、RPKI 的 24 个用例里 17 个一致,7 个不一致:
-
-| 用例 | 差异 | 负责 |
-|---|---|---|
-| reconf/rules、bgp/refresh | 日志少 `Cannot reconfigure channel X`、`Cannot add channel X`;pipe 的通道名是空的(应为 `pp.pri`);`import table` 还不支持 | 系统 |
-| bgp/bind、reconf/rules | 监听失败时应写 `名: Socket error: bind: 原因`,rbird 写成 `BGP: Cannot open listening socket: …` | 系统 |
-| bgp/options | 配置告警的列号后少一个冒号 | 系统 |
-| daemon/args | `--help` 里默认配置路径与缩进不同;选项写错时开头应是完整的 argv[0] | 系统 |
-| daemon/closing | 清表期间 rbird 直接断开控制口;可能只是退得快,**待查** | 系统 |
-| cli/clients | 一行超过上限时 bird 断开连接,rbird 答 `9000 Command too long`;建议接受,**待主线定** | 控制口 |
+对 rbird 的结果见 `docs/STATUS.md`。
 
 ## 要主线定的
 
 1. 两段式 `configure commit … timeout` 的倒计时中,普通 `configure` 读到写错的配置怎么办。bird 自己的倒计时会因此取消(CMT-054);建议两段式的不取消。定之前不写用例。
-2. 上表 cli/clients 那条能不能接受。
+2. 一行超过上限时,bird 断开连接,rbird 答 `9000 Command too long`(cli/clients)。能不能接受;建议接受。

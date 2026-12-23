@@ -6,6 +6,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
+# 不要靠写大量内核路由来拖慢关闭:内核改路由的锁是全机共用的,会拖住同机的其他路由程序
 COVERS = ["LIFE-017"]
 MUTATE = ("198.51.100.0/24 unreachable", "198.51.100.0/25 unreachable")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"

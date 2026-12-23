@@ -85,7 +85,7 @@ def main():
             s["ok"] += st == "通过"
             s["bad"] += st == "不一致"
         out.append(l)
-    tbl = ["| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有,未经验证) | rbird 通过 | 不一致 |", "|---|---|---|---|---|---|"]
+    tbl = ["| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |", "|---|---|---|---|---|---|"]
     tot = dict(n=0, cased=0, own=0, ok=0, bad=0)
     must = dict(tot)
     for k in sorted(stat):

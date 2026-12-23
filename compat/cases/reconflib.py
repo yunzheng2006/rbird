@@ -128,7 +128,8 @@ def check(t, igp):
             lab.wait_until(f"{name}:会话", lambda: all(fields(n)[-1] == "Established" for n in sess), 40)
         else:
             time.sleep(4)
-            t.rec(f"{name}:会话", [fields("up")[0], *fields("up")[3:]])
+            # 反复重连时状态名是瞬时的,不比
+            t.rec(f"{name}:会话", [fields("up")[0], *(x for x in fields("up")[3:] if x not in ("Idle", "Active", "Connect", "OpenSent", "OpenConfirm", "Close"))])
         time.sleep(15 if name == "OSPF 类型" else 0.5)  # 广播网要等选出 DR
         t.rec(name + ":内核", "\n".join(f"[{tb}] {a.routes(tb)}" for tb in (3100, 3101)))
         d.write(conf0)

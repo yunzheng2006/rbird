@@ -1,5 +1,6 @@
 """`compat`(默认)模式:官方 birdc 的 configure 各条命令单独与交叉使用,应答与 bird 相同;脚本下发流程不改就能用。"""
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -77,4 +78,5 @@ def run(t):
     exits(t, d, ("configure",), route)
     d.write(BASE)
     exits(t, d, ("configure",), route, ("configure", "soft"), status)
-    t.times("日志", d.log().replace(d.dir, "<目录>"))
+    # rbird 退回后多记一行"与磁盘不一致",是设计要求的(CMT-035),只去掉这一行
+    t.times("日志", re.sub(r"^.*<WARN> Running configuration differs from .*\n", "", d.log(), flags=re.M).replace(d.dir, "<目录>"))

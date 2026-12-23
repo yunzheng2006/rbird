@@ -134,7 +134,10 @@ protocol bgp up2 {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; hold 
     c.wait("宣告更新", lambda: count() != before, 10)
     time.sleep(2)
     lg = p.log()[n0:]
-    got = len(set(re.findall(r"p1\.ipv4 > added.*? (\S+/\d+) ", lg))), len(set(re.findall(r"p1\.ipv4 > removed.*? (\S+/\d+) ", lg)))
+    # 试算只用新过滤器过现有路由(DESIGN 6.1):增删协议带来的不计入,但应答里必须写明
+    need("do not count" in txt, f"没有说明增删协议的路由未计入:{txt}")
+    seen = lambda what: len(set(re.findall(rf"p1\.ipv4 > {what}.*? (\S+/\d+) ", lg)) - {"198.18.7.0/24", "198.18.9.0/24"})
+    got = seen("added"), seen("removed")
     need((int(m[1]), int(m[2])) == got, f"试算 +{m[1]} -{m[2]},实际 +{got[0]} -{got[1]}")
     # 入过滤器改动不试算,要写明;会话没建立时也要写明,都不能写成没有变化
     _, txt = c.plan(new.replace("ipv4 { import none; export filter out; }", "ipv4 { import where net.len < 24; export filter out; }"))
