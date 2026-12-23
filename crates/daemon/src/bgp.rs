@@ -305,7 +305,7 @@ impl Worker {
             // 路由表那边会用"等到有空位"的方式通知主线程(超限、清空),而主线程可能正等着
             // 本线程答复。队列空着大半才当场做,否则交给分片线程
             if self.main.gauge().len() < MAIN_ROOM {
-                self.owed.settle();
+                crate::krt::settle(|| self.owed.settle());
             } else {
                 self.owed.hand_over();
             }

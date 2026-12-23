@@ -8,7 +8,7 @@ use crate::clients::Clients;
 use crate::direct::{Change, Direct};
 use crate::hits::Hits;
 use crate::ifmon::IfMsg;
-use crate::krt::{KrtMsg, KrtPolicy, Start};
+use crate::krt::{Krt, KrtMsg, KrtPolicy, Start};
 use crate::learn::Learn;
 use crate::limits::Limits;
 use crate::listen::Listeners;
@@ -94,7 +94,7 @@ pub struct Daemon {
     pub signals: Signals,
     pub rib: Arc<Rib>,
     pub ifmon: Mailbox<IfMsg>,
-    pub krt: Mailbox<KrtMsg>,
+    pub krt: Krt,
     pub bgp: Pool,
     pub hub: Arc<BfdHub>,
     pub ospf: Mailbox<OspfMsg>,
@@ -173,7 +173,7 @@ pub struct Parts {
     pub signals: Signals,
     pub rib: Arc<Rib>,
     pub ifmon: Mailbox<IfMsg>,
-    pub krt: Mailbox<KrtMsg>,
+    pub krt: Krt,
     pub backlog: Arc<crate::settled::Backlog>,
     pub bgp: Pool,
     pub hub: Arc<BfdHub>,
@@ -1583,8 +1583,7 @@ impl Daemon {
                 return;
             }
         };
-        let mb = self.krt.clone();
-        let exporter = ch.exporter(Arc::new(move || mb.set_flag(slot as u32)));
+        let exporter = ch.exporter(self.krt.waker(slot as u32));
         let learn = match k.learn {
             KrtLearn::None => None,
             l => {

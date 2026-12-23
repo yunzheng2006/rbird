@@ -15,6 +15,7 @@ pub mod sock;
 pub mod thread;
 
 pub use event::{
-    Event, Interest, Lane, Mailbox, QueueGauge, Reactor, ReactorSize, SendError, TimerId, Token,
+    Event, Interest, Lane, Mailbox, QueueGauge, Reactor, ReactorSize, SendError, TimerId, Timers,
+    Token,
 };
 pub use iface::IfaceTable;

@@ -4,8 +4,9 @@
 use crate::learn::{Change, Learn, ScanMsg};
 use crate::msg::Msg;
 use crate::settled::{Backlog, Progress};
+use crate::turns::Turns;
 use rbird_core::*;
-use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
+use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport, Waker};
 use rbird_sys::krt::{
     scan, watch_socket, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step, SyncStatus,
     Syncer,
@@ -17,12 +18,15 @@ use rbird_sys::nl::route::{
 use rbird_sys::nl::{Msgs, Socket, RX_BUF};
 use rbird_sys::sock::AddrFamily;
 use rbird_sys::{
-    log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Token,
+    log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Timers,
+    Token,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+use std::ops::Deref;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// 最多同时有多少个内核协议:每个占一个唤醒标志。
 pub const MAX_KRT: usize = 1024;
@@ -140,8 +144,15 @@ struct Syncing {
     reply: Sender<Vec<(ProtoId, Progress)>>,
 }
 
+/// 写内核要用的一切,放在一把锁里:平时归写入线程,零散更新由会话线程当场写时借用。
+///
+/// 次序靠这把锁:从导出队列取、写进内核、收结果在同一次持锁内做完,放锁时手里没有取了没写的。
+/// 所以换谁来写,都不会越过先取走的。
 struct Worker {
-    r: Reactor<KrtMsg>,
+    mb: Mailbox<KrtMsg>,
+    /// 只在写入线程处理一轮时才是真的,见 `run`;会话线程用不到计时器。
+    timers: Timers,
+    turns: Turns,
     main: Mailbox<Msg>,
     s: Syncer<NetlinkIo>,
     scanner: Mailbox<ScanMsg>,
@@ -165,15 +176,104 @@ struct Worker {
 const T_PACE: TimerId = TimerId(u64::MAX);
 const CACHE_MAX: usize = 4096;
 
+struct Shared {
+    w: Mutex<Worker>,
+    mb: Mailbox<KrtMsg>,
+}
+
+/// 写入线程的邮箱,加上让会话线程当场写的入口。
+#[derive(Clone)]
+pub struct Krt(Arc<Shared>);
+impl Deref for Krt {
+    type Target = Mailbox<KrtMsg>;
+    fn deref(&self) -> &Mailbox<KrtMsg> {
+        &self.0.mb
+    }
+}
+
+/// 一次当场写最多取多少条;更多的交给写入线程。
+const FEW: usize = 64;
+
+type Noted = Vec<(Krt, u32)>;
+thread_local! {
+    /// 正在 [`settle`] 里:有东西要写的先记下,不叫醒写入线程。
+    static NOTED: RefCell<Option<Noted>> = const { RefCell::new(None) };
+}
+
+/// 记下的没人处理(中途出错)也要交出去。
+struct Settling;
+impl Drop for Settling {
+    fn drop(&mut self) {
+        let v = NOTED.with(|n| n.borrow_mut().take());
+        for (k, slot) in v.into_iter().flatten() {
+            k.set_flag(slot);
+        }
+    }
+}
+
+/// 会话线程跑 `f`(处理零散更新);期间冒出来要写内核的,跑完当场写,不行的交给写入线程。
+pub fn settle(f: impl FnOnce()) {
+    NOTED.with(|n| *n.borrow_mut() = Some(Vec::new()));
+    let end = Settling;
+    f();
+    let v = NOTED.with(|n| n.borrow_mut().replace(Vec::new()));
+    for (k, slot) in v.into_iter().flatten() {
+        k.direct(slot);
+    }
+    drop(end);
+}
+
+impl Krt {
+    /// 导出队列有东西时怎么叫。
+    ///
+    /// 不会漏:队列由空变不空必叫一次,每次叫要么置标志,要么由叫的线程随后自己来取;
+    /// 它拿不到锁、没取空时也置标志。
+    pub fn waker(&self, slot: u32) -> Waker {
+        let k = self.clone();
+        Arc::new(move || {
+            let noted = NOTED.try_with(|n| match n.borrow_mut().as_mut() {
+                Some(v) => {
+                    if !v.iter().any(|x| x.1 == slot && Arc::ptr_eq(&x.0 .0, &k.0)) {
+                        v.push((k.clone(), slot));
+                    }
+                    true
+                }
+                None => false,
+            });
+            if !noted.unwrap_or(false) {
+                k.set_flag(slot);
+            }
+        })
+    }
+
+    /// 在会话线程上写。从不等锁。
+    fn direct(&self, slot: u32) {
+        let g = match self.0.w.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if g.is_none_or(|mut w| w.direct(slot)) {
+            self.set_flag(slot);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Worker> {
+        self.0.w.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// 起两个线程,返回写入线程的邮箱。
-/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒)。
+/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒),
+/// `direct` 是会话线程当场写一次最多占多久(微秒,0 是从不当场写)。
 pub fn spawn(
     main: Mailbox<Msg>,
     share: u32,
     batch: i64,
+    direct: i64,
     policy: rbird_sys::thread::SchedPolicy,
     backlog: Arc<Backlog>,
-) -> io::Result<Mailbox<KrtMsg>> {
+) -> io::Result<Krt> {
     use rbird_sys::thread::{spawn, Class};
     let warn = |w: &str| log!(Warn, "{w}");
     let (r, mb) = Reactor::new(ReactorSize {
@@ -197,7 +297,9 @@ pub fn spawn(
         scan_loop(sr, sock, back)
     })?;
     let mut w = Worker {
-        r,
+        mb: mb.clone(),
+        timers: Timers::default(),
+        turns: Turns::new(direct),
         main,
         s: Syncer::new(NetlinkIo::new()?),
         scanner,
@@ -213,8 +315,13 @@ pub fn spawn(
         busy_since: None,
     };
     w.s.set_batch_time(batch);
-    spawn("krt", Class::Worker, policy, warn, move || w.run())?;
-    Ok(mb)
+    let k = Krt(Arc::new(Shared {
+        w: Mutex::new(w),
+        mb,
+    }));
+    let me = k.clone();
+    spawn("krt", Class::Worker, policy, warn, move || me.run(r))?;
+    Ok(k)
 }
 
 /// 收内核通知的套接字。
@@ -347,46 +454,88 @@ fn transient(e: i32) -> bool {
     matches!(e, 11 | 12 | 16 | ENOBUFS)
 }
 
-impl Worker {
-    fn run(mut self) {
+impl Krt {
+    /// 写入线程。睡着时不拿锁。
+    fn run(self, mut r: Reactor<KrtMsg>) {
         let mut ev = Vec::new();
         loop {
-            if let Err(e) = self.r.poll(&mut ev) {
+            if let Err(e) = r.poll(&mut ev) {
                 log!(Err, "KRT: {e}");
                 return;
             }
-            self.backlog.begin(BTime::now());
-            for e in ev.drain(..) {
-                match e {
-                    Event::Msg(m) => self.msg(m),
-                    Event::Flag(s) => {
-                        if let Some(p) = self.slots.get(&s) {
-                            self.export(*p);
-                        }
+            let mut w = self.lock();
+            std::mem::swap(&mut w.timers, &mut r.timers);
+            w.turn(&mut ev);
+            std::mem::swap(&mut w.timers, &mut r.timers);
+        }
+    }
+}
+
+impl Worker {
+    fn turn(&mut self, ev: &mut Vec<Event<KrtMsg>>) {
+        self.backlog.begin(BTime::now());
+        for e in ev.drain(..) {
+            match e {
+                Event::Msg(m) => self.msg(m),
+                Event::Flag(s) => {
+                    if let Some(p) = self.slots.get(&s) {
+                        self.export(*p);
                     }
-                    Event::Timer(T_PACE) => {
-                        // 逐个来:谁写失败都不影响别的,失败的由重新对账补
-                        for p in std::mem::take(&mut self.waiting) {
-                            self.export(p);
-                        }
-                    }
-                    Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
-                    Event::Io { .. } => {}
                 }
-                // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
-                if let Some(t) = self.rest() {
-                    let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
-                    if self.pace_debt(t) {
-                        std::thread::sleep(std::time::Duration::from_micros(us));
+                Event::Timer(T_PACE) => {
+                    // 逐个来:谁写失败都不影响别的,失败的由重新对账补
+                    for p in std::mem::take(&mut self.waiting) {
+                        self.export(p);
                     }
+                }
+                Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
+                Event::Io { .. } => {}
+            }
+            // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
+            if let Some(t) = self.rest() {
+                let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
+                if self.pace_debt(t) {
+                    std::thread::sleep(std::time::Duration::from_micros(us));
                 }
             }
-            self.s.flush();
-            self.work();
-            self.report();
-            self.answer();
-            self.track();
         }
+        self.s.flush();
+        self.work();
+        self.report();
+        self.answer();
+        self.track();
+    }
+
+    /// 会话线程借用:只取零散的变化、写进内核。扫描、清空、补缺、灌整张表、学路由、
+    /// 出了错的善后和答复都不做。返回真:还有事,要叫写入线程。
+    fn direct(&mut self, slot: u32) -> bool {
+        let now = BTime::now();
+        let Some(&id) = self.slots.get(&slot) else {
+            return false;
+        };
+        let p = self.protos.get(&id);
+        let few = p
+            .is_some_and(|p| !p.gr_wait && !p.exporter.is_feeding() && p.exporter.pending() <= FEW);
+        // `is_initialized`:第一轮对账做完了,不再是启动时的灌表
+        if !few
+            || !self.turns.may(now)
+            || !self.s.is_initialized(kid(id))
+            || self.s.busy()
+            || self.failures > 0
+            || !self.waiting.is_empty()
+            || !self.syncing.is_empty()
+            || self.rest().is_some()
+        {
+            return true;
+        }
+        self.backlog.begin(now);
+        let more = self.take(id, FEW).0;
+        self.s.flush();
+        self.rest();
+        self.track();
+        let end = BTime::now();
+        self.turns.took(end, end.0 - now.0);
+        more || self.s.busy() || !self.s.notices.is_empty()
     }
 
     /// 记下落后多少、多久。平常每轮都取空,不用放标记。
@@ -522,7 +671,7 @@ impl Worker {
             let at = BTime(BTime::now().0 + (1_000_000 << self.failures.min(6)));
             self.failures += 1;
             for p in self.protos.keys() {
-                self.r.timers.set(TimerId(p.0.into()), at);
+                self.timers.set(TimerId(p.0.into()), at);
             }
         }
     }
@@ -532,6 +681,7 @@ impl Worker {
         let now = BTime::now();
         let us = self.s.take_spent();
         self.pace.spend(now, us);
+        self.turns.load(now, us);
         self.pace.wait(now)
     }
 
@@ -555,14 +705,14 @@ impl Worker {
                 }
                 Step::Rescan(k) => {
                     let at = BTime(BTime::now().0 + 1_000_000);
-                    self.r.timers.set(TimerId(k.0.into()), at);
+                    self.timers.set(TimerId(k.0.into()), at);
                 }
             }
             until = self.rest();
         }
         if !self.waiting.is_empty() || self.s.busy() {
             let at = until.max(retry).unwrap_or(BTime::now());
-            self.r.timers.set(T_PACE, at);
+            self.timers.set(T_PACE, at);
         }
     }
 
@@ -583,7 +733,7 @@ impl Worker {
                         exporter: s.exporter,
                         cfg: s.cfg,
                         learn: s.learn.map(|(known, mut importer)| {
-                            let mb = self.r.mailbox();
+                            let mb = self.mb.clone();
                             let slot = s.slot;
                             importer.set_waker(Arc::new(move || mb.set_flag(slot)));
                             let src = importer.source(0);
@@ -625,7 +775,7 @@ impl Worker {
                         l.importer.flush_wait();
                     }
                     self.watch();
-                    self.r.timers.cancel(TimerId(proto.0.into()));
+                    self.timers.cancel(TimerId(proto.0.into()));
                     self.cache.clear();
                     self.waiting.retain(|p| *p != proto);
                     // 清完了由 `work` 报告
@@ -695,14 +845,14 @@ impl Worker {
                         l.submit(out);
                     }
                     if std::mem::take(&mut x.again) {
-                        self.r.timers.set(TimerId(p.0.into()), BTime::now());
+                        self.timers.set(TimerId(p.0.into()), BTime::now());
                         return;
                     }
                     // 没扫完整的一秒后重来,不等下个周期
                     let next = if complete { x.scan_time.into() } else { 1 };
                     if next > 0 {
                         let at = BTime(BTime::now().0 + next * 1_000_000);
-                        self.r.timers.set(TimerId(p.0.into()), at);
+                        self.timers.set(TimerId(p.0.into()), at);
                     }
                 }
             }
@@ -784,7 +934,7 @@ impl Worker {
     fn rescan_learning(&mut self, after: i64) {
         let at = BTime(BTime::now().0 + after);
         for (id, _) in self.protos.iter().filter(|(_, p)| p.learn.is_some()) {
-            self.r.timers.set(TimerId(id.0.into()), at);
+            self.timers.set(TimerId(id.0.into()), at);
         }
     }
 
@@ -801,7 +951,7 @@ impl Worker {
                 }
                 None if self.s.busy() => {
                     let at = BTime(BTime::now().0 + 200_000);
-                    self.r.timers.set(TimerId(p.0.into()), at);
+                    self.timers.set(TimerId(p.0.into()), at);
                 }
                 None => {
                     if let Some(p) = self.protos.get_mut(&p) {
@@ -829,8 +979,33 @@ impl Worker {
         if let Some(l) = &mut p.learn {
             l.importer.flush();
         }
+        let (more, ready) = self.take(id, 512);
+        let Some(p) = self.protos.get(&id) else {
+            return;
+        };
+        if more {
+            // 让计时、停止等控制消息有机会先处理
+            self.mb.set_flag(p.slot);
+        }
+        if ready {
+            let name = p.name.clone();
+            self.s.feed_end(kid(id));
+            if !self.s.is_initialized(kid(id)) {
+                if p.debug & rbird_conf::debug::EVENTS != 0 {
+                    log!(Trace, "{name}: Scanning routing table");
+                }
+                self.start_scan(id);
+            }
+        }
+    }
+
+    /// 从导出队列取一段,交给 `Syncer`。返回:还有没有;完整下发到头了没有。
+    fn take(&mut self, id: ProtoId, max: usize) -> (bool, bool) {
+        let Some(p) = self.protos.get_mut(&id) else {
+            return (false, false);
+        };
         let mut ev = Vec::new();
-        let more = p.exporter.poll(512, &mut ev);
+        let more = p.exporter.poll(max, &mut ev);
         let mut ready = false;
         for e in ev {
             match e {
@@ -856,20 +1031,7 @@ impl Worker {
                 ExportEvent::FeedEnd { .. } => ready = true,
             }
         }
-        if more {
-            // 让计时、停止等控制消息有机会先处理
-            self.r.mailbox().set_flag(p.slot);
-        }
-        if ready {
-            let name = p.name.clone();
-            self.s.feed_end(kid(id));
-            if !self.s.is_initialized(kid(id)) {
-                if p.debug & rbird_conf::debug::EVENTS != 0 {
-                    log!(Trace, "{name}: Scanning routing table");
-                }
-                self.start_scan(id);
-            }
-        }
+        (more, ready)
     }
 }
 

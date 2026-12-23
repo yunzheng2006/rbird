@@ -30,6 +30,7 @@ mod route;
 mod rpkid;
 mod settled;
 mod statics;
+mod turns;
 mod txn;
 mod versions;
 
@@ -319,6 +320,7 @@ fn assemble(
         mb.clone(),
         limits.kernel_share,
         limits.kernel_batch,
+        limits.kernel_direct,
         policy,
         backlog.clone(),
     )?;

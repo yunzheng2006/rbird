@@ -894,7 +894,7 @@ impl Daemon {
                     bgp: self.bgp.workers.clone(),
                     ospf: self.ospf.clone(),
                     rpki: self.rpki.clone(),
-                    krt: self.krt.clone(),
+                    krt: (*self.krt).clone(),
                     rib: self.rib.clone(),
                 };
                 if settled::spawn(p, w).is_err() {
