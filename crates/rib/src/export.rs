@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 pub(crate) struct RouteOut {
-    pub attrs: Arc<RouteAttrs>,
+    /// 属性在这一批的 [`Batch::attrs`] 里排第几。
+    pub at: u32,
     pub src: RouteSrc,
     pub sender: ChannelId,
     pub lastmod: BTime,
-    pub nh: Option<NhGroup>,
     /// 上次发完之后改过,或来自完整下发。只供计数和跟踪:没改过的不再数一遍。
     pub fresh: bool,
 }
@@ -41,6 +41,9 @@ pub(crate) struct NetState {
 pub(crate) struct Batch {
     pub gen: u32,
     pub items: Vec<NetState>,
+    /// 用到的属性和各自的下一跳组。相邻路由的属性多半相同,一批里只带一份:引用计数由分片和
+    /// 发送线程共用,逐条加减就要来回争同一个缓存行。
+    pub attrs: Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
     pub feed_end: Option<u32>,
     /// 放这个编号的标记时已经在排队的,到这一批为止都发完了。
     pub mark: Option<u64>,
@@ -160,7 +163,13 @@ pub(crate) struct Exported {
     running: Option<u32>,
 }
 
-type OutNet = (Net, SmallVec<[RouteOut; 1]>);
+type OutNet = (Net, SmallVec<[Told; 1]>);
+struct Told {
+    attrs: Arc<RouteAttrs>,
+    src: RouteSrc,
+    sender: ChannelId,
+    lastmod: BTime,
+}
 
 /// `export table`:每个前缀宣告出去的样子。没开就一直是空的。
 #[derive(Default)]
@@ -201,16 +210,14 @@ impl OutTable {
                 if !ext.ptr_eq(&attrs.ext) {
                     Arc::make_mut(&mut attrs).ext = ext;
                 }
-                let r = RouteOut {
+                let r = Told {
                     attrs,
                     src: r.src,
                     sender: r.sender,
                     lastmod: BTime::now(),
-                    nh: None,
-                    fresh: true,
                 };
                 match i.map(|i| &mut e.1[i]) {
-                    Some(o) if unchanged(&(o.src, o.attrs.clone()), &r) => fresh = feed,
+                    Some(o) if o.src == r.src && o.attrs == r.attrs => fresh = feed,
                     Some(o) => *o = r,
                     None => e.1.push(r),
                 }
@@ -572,7 +579,7 @@ impl Exporter {
             {
                 let mut g = lock(&sent);
                 for n in b.items {
-                    self.net(&mut g, shard, n, out);
+                    self.net(&mut g, shard, n, &b.attrs, out);
                 }
             }
             if b.feed_end == Some(self.feed) && self.feed_left > 0 {
@@ -585,13 +592,21 @@ impl Exporter {
         !self.q.is_empty()
     }
 
-    fn net(&self, g: &mut Exported, shard: usize, n: NetState, out: &mut Vec<ExportEvent>) {
+    fn net(
+        &self,
+        g: &mut Exported,
+        shard: usize,
+        n: NetState,
+        attrs: &[(Arc<RouteAttrs>, Option<NhGroup>)],
+        out: &mut Vec<ExportEvent>,
+    ) {
+        let of = |r: &RouteOut| &attrs[r.at as usize];
         let st = self.ch.exp();
         let route = |r: &RouteOut| Route {
             net: n.net,
             src: r.src,
             sender: r.sender,
-            attrs: r.attrs.clone(),
+            attrs: of(r).0.clone(),
             lastmod: r.lastmod,
             filtered: false,
         };
@@ -618,7 +633,7 @@ impl Exporter {
                                 self.rules()
                                     .merge(x, n.routes[1..].iter().map(route), limit);
                             }
-                            nh = same_hops(r, x);
+                            nh = same_hops(of(r), x);
                         }
                         p
                     }
@@ -642,11 +657,11 @@ impl Exporter {
                 let old = g.many.get(&key).and_then(|v| v.first()).cloned();
                 let mut new = None;
                 for r in &n.routes {
-                    if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r)) {
+                    if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r.src, &of(r).0)) {
                         return; // 仍是原来那条
                     }
                     if let Some(p) = self.filter(route(r), true) {
-                        new = Some((same_hops(r, &p), (r.src, r.attrs.clone()), p));
+                        new = Some((same_hops(of(r), &p), (r.src, of(r).0.clone()), p));
                         break;
                     }
                 }
@@ -672,7 +687,7 @@ impl Exporter {
                     let i = olds.iter().position(|o| o.0 == r.src);
                     let old = i.map(|i| olds.swap_remove(i));
                     if let Some(o) = &old {
-                        if !n.feed && unchanged(o, r) {
+                        if !n.feed && unchanged(o, r.src, &of(r).0) {
                             now.extend(old);
                             continue;
                         }
@@ -681,13 +696,13 @@ impl Exporter {
                         inc(&st.exp_updates_received);
                     }
                     let new = self.filter(route(r), r.fresh);
-                    let nh = new.as_ref().and_then(|p| same_hops(r, p));
+                    let nh = new.as_ref().and_then(|p| same_hops(of(r), p));
                     let had = old.is_some();
                     let (at, src) = ((key, n.feed), Some(r.src));
                     let up = self.notify(&mut g.table, at, n.net, src, new, had, nh, out);
                     // 没有变化而原来宣告着的,仍然宣告着
                     if up.unwrap_or(had) {
-                        now.push((r.src, r.attrs.clone()));
+                        now.push((r.src, of(r).0.clone()));
                     }
                 }
                 for o in olds {
@@ -814,13 +829,14 @@ impl Drop for Exporter {
     }
 }
 
-fn unchanged(o: &(RouteSrc, Arc<RouteAttrs>), r: &RouteOut) -> bool {
-    o.0 == r.src && (Arc::ptr_eq(&o.1, &r.attrs) || *o.1 == *r.attrs)
+fn unchanged(o: &(RouteSrc, Arc<RouteAttrs>), src: RouteSrc, a: &Arc<RouteAttrs>) -> bool {
+    o.0 == src && (Arc::ptr_eq(&o.1, a) || *o.1 == **a)
 }
 
 /// 过滤器没动下一跳时,保留下一跳组编号。
-fn same_hops(r: &RouteOut, p: &Route) -> Option<NhGroup> {
-    r.nh.filter(|_| Arc::ptr_eq(&r.attrs, &p.attrs) || r.attrs.dest == p.attrs.dest)
+fn same_hops(r: &(Arc<RouteAttrs>, Option<NhGroup>), p: &Route) -> Option<NhGroup> {
+    let same = || Arc::ptr_eq(&r.0, &p.attrs) || r.0.dest == p.attrs.dest;
+    r.1.filter(|_| same())
 }
 
 #[cfg(all(test, loom))]

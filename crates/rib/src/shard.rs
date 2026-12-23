@@ -373,6 +373,8 @@ pub(crate) struct Shard {
     in_nhu: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<Mat>>,
+    /// 正在组的这一批里最后一份属性的编号。
+    last_out: u32,
     next_bulk: Option<Instant>,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
@@ -426,6 +428,7 @@ impl Shard {
             cause: Waves::default(),
             in_nhu: false,
             mats: Vec::new(),
+            last_out: NONE,
             next_bulk: None,
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
@@ -2271,10 +2274,12 @@ impl Shard {
         let mut b = Batch {
             gen: s.gen,
             items: Vec::new(),
+            attrs: Vec::new(),
             feed_end: None,
             mark: None,
             gone: std::mem::take(&mut s.gone),
         };
+        self.last_out = NONE;
         let mut turn = 0u32;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
@@ -2293,7 +2298,7 @@ impl Shard {
             s.pending_first.clear(n);
             if s.pending.clear(n) {
                 if !self.skip(s, n, false) {
-                    let it = self.snapshot(s, n, false);
+                    let it = self.snapshot(s, n, false, &mut b.attrs);
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -2336,7 +2341,7 @@ impl Shard {
                         self.tab_mut(s.table).nets.drop_ref(n);
                     }
                     if !self.skip(s, n, true) {
-                        let it = self.snapshot(s, n, true);
+                        let it = self.snapshot(s, n, true, &mut b.attrs);
                         b.items.push(it);
                     }
                 }
@@ -2367,7 +2372,13 @@ impl Shard {
         !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
     }
 
-    fn snapshot(&mut self, s: &mut Sub, net: u32, feed: bool) -> NetState {
+    fn snapshot(
+        &mut self,
+        s: &mut Sub,
+        net: u32,
+        feed: bool,
+        attrs: &mut Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
+    ) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
         let blocked = self.blocked(s, head);
@@ -2380,8 +2391,8 @@ impl Shard {
                 _ => true,
             };
             if take {
-                let mut o = self.route_out(r);
-                let host = o.nh.map_or(NONE, |h| h.id) as usize;
+                let mut o = self.route_out(r, attrs);
+                let host = attrs[o.at as usize].1.map_or(NONE, |h| h.id) as usize;
                 // 下一跳的解析结果变了也算这条路由变了,虽然它的修改时间不动
                 let moved = self.hosts.get(host).is_some_and(|h| h.moved > s.clean);
                 o.fresh = feed || o.lastmod > s.clean || moved;
@@ -2408,16 +2419,24 @@ impl Shard {
         }
     }
 
-    fn route_out(&mut self, r: u32) -> RouteOut {
-        let (attrs, nh) = self.materialize(self.rtes.get(r).attr);
+    fn route_out(
+        &mut self,
+        r: u32,
+        attrs: &mut Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
+    ) -> RouteOut {
+        let attr = self.rtes.get(r).attr;
+        // 组一批的途中路由和下一跳都不会变,编号相同就是同一份
+        if self.last_out != attr || attrs.is_empty() {
+            attrs.push(self.materialize(attr));
+            self.last_out = attr;
+        }
         let e = self.rtes.get(r);
         let s = self.srcs.ents.get(e.src);
         RouteOut {
-            attrs,
+            at: attrs.len() as u32 - 1,
             src: s.src,
             sender: s.sender,
             lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
-            nh,
             fresh: true,
         }
     }
