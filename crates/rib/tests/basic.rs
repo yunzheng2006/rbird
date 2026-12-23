@@ -2329,3 +2329,83 @@ fn pipe_reports_when_fed() {
         assert_eq!(dump(&rib, T1).len(), 0);
     }
 }
+
+/// 几个对端整批撤掉、下一跳换了编号,再原样宣告回来:每条路由的下一跳都得是自己的。
+///
+/// 属性表全进程共用,各分片手边各记着最近用过的。清空之后同一个编号马上又会发给别人,连内容、哈希
+/// 都一样、只有下一跳的编号变了;还照旧记录的用,就会把流量送到另一个对端去。
+#[test]
+fn next_hops_survive_a_full_withdraw_and_reannounce() {
+    const NETS: usize = 300;
+    const PEERS: u32 = 3;
+    let (rib, _) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp4", NetType::Ip4);
+    let mut igp = chan(&rib, 90, T1, |_| {}).importer();
+    for p in 0..PEERS {
+        let via = attrs(100, &format!("198.51.100.{}", p + 1));
+        send(&mut igp, &format!("203.0.113.{p}/32"), Some(via));
+    }
+    send(&mut igp, "10.128.0.0/9", Some(attrs(100, "198.51.100.99")));
+    let ch: Vec<_> = (0..PEERS).map(|p| chan(&rib, p + 1, T0, |_| {})).collect();
+    let extra = chan(&rib, 80, T0, |_| {});
+    let to = |via: String, med: u32| {
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+        a.recursive = Some(Arc::new(Recursive {
+            table: T1,
+            via: via.parse().unwrap(),
+            ll: None,
+            labels: Default::default(),
+        }));
+        a.put(AttrCode::BGP_MED, AttrFlags(0x80), AttrRef::U32(med));
+        a
+    };
+    let nets: Vec<String> = (0..NETS)
+        .map(|k| format!("192.{}.{}.0/24", k / 256, k % 256))
+        .collect();
+    for round in 0..8 {
+        // 会话断过,导入句柄是新的:旧的拿着下一跳,编号就收不回来
+        let mut im: Vec<_> = ch.iter().map(|c| c.importer()).collect();
+        let mut extra = extra.importer();
+        // 次序每轮一样:同样的内容又落在同一个编号上,换掉的只是下一跳的编号
+        let order: Vec<u32> = (0..PEERS).collect();
+        for &p in &order {
+            for (k, n) in nets.iter().enumerate() {
+                // 每个对端自己的一段前缀;内容各对端相同,只有下一跳不同
+                if k as u32 % PEERS == p {
+                    let a = to(format!("203.0.113.{p}"), k as u32 % 32);
+                    send(&mut im[p as usize], n, Some(a));
+                }
+            }
+        }
+        rib.settle();
+        let t = dump(&rib, T0);
+        assert_eq!(t.len(), NETS);
+        for (k, n) in nets.iter().enumerate() {
+            let want = format!("198.51.100.{}", k as u32 % PEERS + 1);
+            let got = t[&net(n)][0].attrs.dest.next_hops()[0].gw;
+            assert_eq!(got, Some(want.parse().unwrap()), "第 {round} 轮 {n}");
+        }
+        for &p in &order {
+            for (k, n) in nets.iter().enumerate() {
+                if k as u32 % PEERS == p {
+                    send(&mut im[p as usize], n, None);
+                }
+            }
+        }
+        rib.settle();
+        drop(im);
+        // 登记的下一跳猛增会引起一次清理,没人用的编号都收回来
+        for k in 0..300u32 {
+            let n = format!("172.16.{}.{}/32", k >> 8, k & 255);
+            let via = format!("10.{}.{}.{}", 128 + round, k >> 8, k & 255);
+            send(&mut extra, &n, Some(to(via, 0)));
+        }
+        rib.settle();
+        for k in 0..300u32 {
+            let n = format!("172.16.{}.{}/32", k >> 8, k & 255);
+            send(&mut extra, &n, None);
+        }
+        rib.settle();
+    }
+}
