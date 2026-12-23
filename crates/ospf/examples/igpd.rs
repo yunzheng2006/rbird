@@ -402,7 +402,7 @@ impl BfdThread {
                 bfd::Output::Send { sock, dst, pkt } => {
                     if let Some((k, s)) = self.tx.get(&sock) {
                         let ix = s.iface.unwrap_or_default();
-                        let _ = k.send_to(pkt.bytes(), dst, s.dport, None, ix);
+                        let _ = k.send_to(pkt.bytes(), dst, s.dport, Some(s.local), ix);
                     }
                 }
                 bfd::Output::Notify(e) => {

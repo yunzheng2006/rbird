@@ -3,7 +3,7 @@
 
 用法:soak.py <秒数>。要跨过 30 分钟的刷新,秒数取 2400 以上。
 """
-import re, sys, time
+import ctypes, re, sys, time
 from lab import *
 
 argv, sys.argv = sys.argv, ["run.py", ""]
@@ -23,13 +23,17 @@ def lsas(n, inst):
 
 
 def rss(n):
+    """匿名内存。总 RSS 含程序文件的映射,会随页缓存成块地跳,看不出泄漏。"""
     if n.kind == "bird":
         return 0
-    return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{n.pid}/status").read())[1])
+    return int(re.search(r"RssAnon:\s+(\d+)", open(f"/proc/{n.pid}/status").read())[1])
 
 
 def main():
     secs = int(argv[1])
+    # 关掉透明大页(子进程继承):否则内核随时可能把小块并成 2 MiB,看着像泄漏
+    PR_SET_THP_DISABLE = 41
+    assert ctypes.CDLL(None).prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0
     c = R.Mesh()
     kinds = ["rbird" if i % 2 == 0 else "bird" for i in range(c.n)]
     lab = Lab(kinds, c.insts)
@@ -38,11 +42,12 @@ def main():
         c.build(lab)
         for i, n in lab.n.items():
             # 开事件日志,好数中途掉过几次邻居
-            n.start(re.sub(r"(protocol ospf \S+ \S+ \{)", r"\1 debug { events };", c.conf(i)))
+            n.start("log stderr all;\n" + re.sub(r"(protocol ospf \S+ \S+ \{)", r"\1 debug { events };", c.conf(i)))
             n.pid = n.p.pid
         time.sleep(60)
         snap = lambda: {(i, x): lsas(n, x) for i, n in lab.n.items() for x in c.insts}
-        stat = lambda n: [int(x) for x in re.findall(r"计算 (\d+) 次", n.cmd("stats"))]
+        runs = lambda t: [int(x) for x in re.findall(r"计算 (\d+) 次", t)]
+        stat = lambda n: runs(n.cmd("stats"))
         a, ra = snap(), {i: n.routes() for i, n in lab.n.items()}
         m = {i: rss(n) for i, n in lab.n.items()}
         s = {i: stat(n) for i, n in lab.n.items() if n.kind == "rbird"}
@@ -75,9 +80,11 @@ def main():
         bad += any(drops.values())
         for i, x in s.items():
             n = lab.n[i]
-            y = stat(n)
+            # 取一次就清零迟到统计,只能取一次
+            text = n.cmd("stats")
+            y = runs(text)
             print(f"n{i} 期间路由计算 {[q - p for p, q in zip(x, y)]} 次,内存 {m[i]} → {rss(n)} KiB")
-            print("  " + n.cmd("stats").replace("\n", "\n  ").rstrip())
+            print("  " + text.replace("\n", "\n  ").rstrip())
             if x != y:
                 bad += 1
             if rss(n) - m[i] > 256:

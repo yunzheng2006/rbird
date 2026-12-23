@@ -223,11 +223,16 @@ def source(kinds, mh=False):
             a.ip("addr add 10.0.1.11/24 dev l1")
             na, nb = 'neighbor 10.0.1.2 dev "l1" local 10.0.1.11;', 'neighbor 10.0.1.1 dev "l1";'
         a.start(conf(1, o, na))
-        b.start(conf(2, o, nb))
+        b.start(conf(2, o, nb).replace("debug { events }", "debug { events, packets }"))
         t = wait(lambda: up(a) == 1 and up(b) == 1, 8)
         # b 是收到"换了源地址"的报文的一方
         want = not (mh and b.kind == "rbird")
         ok = (t is not None) == want
+        else:
+            # 建立了还不够:源地址必须是会话绑定的那个,不能是接口的主地址
+            got = set(re.findall(r"CTL received from (\S+)", open(f"{b.d}/log").read()))
+            ok &= got == {"192.0.2.11" if mh else "10.0.1.11"}
+            print("  对端看到的源地址", got)
         if not want:
             ok &= "192.0.2.11 - wrong source address, session expects 192.0.2.1" in open(f"{b.d}/log").read()
         print(f"  {'多跳' if mh else '单跳'} {a.kind} → {b.kind}:{'建立' if t is not None else '不建立'}"

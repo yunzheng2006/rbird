@@ -38,7 +38,8 @@ def cg(f):
 
 def vmstat():
     d = dict(l.split() for l in cg("memory.stat").splitlines())
-    return {k: int(d.get(k, 0)) for k in ("pgmajfault", "pswpin", "pswpout")}
+    # 老内核没有换入换出两项,那就不列,免得把"不知道"写成 0
+    return {k: int(d[k]) for k in ("pgmajfault", "pswpin", "pswpout") if k in d}
 
 
 def main():
