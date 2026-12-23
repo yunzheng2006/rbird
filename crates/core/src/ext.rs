@@ -469,6 +469,33 @@ impl ExtAttrs {
         self.0.as_ref().map_or(0, |a| a.len() * 4 + 16)
     }
 
+    /// 逐项给出原样的内容(两个字的头加数据),连次序、标志位都不变;第一个值表示是不是团体一类
+    /// 的列表,这类在不同属性之间重复最多。给紧凑存放用,拼回去见 [`from_items`](Self::from_items)。
+    pub fn items(&self) -> impl Iterator<Item = (bool, &[u32])> + '_ {
+        let w = self.words();
+        self.raw().filter_map(move |r| {
+            let list = matches!(r.kind, K_CLIST | K_ECLIST | K_LCLIST);
+            Some((list, w.get(r.start..r.end)?))
+        })
+    }
+
+    /// [`items`](Self::items) 依次接起来的内容。分项不对、次序不对返回 `None`;各项的值不另外查,
+    /// 使用者要自己核对整份的哈希。读的时候遇到格式不对的值会当作没有,不会出错。
+    pub fn from_items(words: &[u32]) -> Option<Self> {
+        let mut it = RawIter { words, pos: 0 };
+        let mut last = None;
+        for r in it.by_ref() {
+            if last.is_some_and(|c| c >= r.code) {
+                return None;
+            }
+            last = Some(r.code);
+        }
+        if it.pos != words.len() {
+            return None;
+        }
+        Some(Self((!words.is_empty()).then(|| words.into())))
+    }
+
     fn replace(&mut self, code: AttrCode, write: impl FnOnce(&mut Vec<u32>, Option<AttrFlags>)) {
         let w = self.words();
         let (mut from, mut to, mut prev) = (w.len(), w.len(), None);

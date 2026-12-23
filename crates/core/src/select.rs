@@ -68,7 +68,8 @@ pub trait RouteOps: Send + Sync {
         IGP_METRIC_UNKNOWN
     }
 
-    /// 这条路由变化时要不要调 [`recalculate`](Self::recalculate)。
+    /// 这条路由变化时要不要调 [`recalculate`](Self::recalculate)。只能看扩展属性以外的部分:
+    /// 给的那份里扩展属性不全。
     fn needs_recalculate(&self, _attrs: &RouteAttrs) -> bool {
         false
     }

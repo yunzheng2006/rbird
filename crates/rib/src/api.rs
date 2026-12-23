@@ -237,6 +237,13 @@ pub struct PipeConfig {
 pub trait RibHooks: Send + Sync {
     /// 要写进日志的警告(BIRD 的 `L_WARN` / `L_ERR` 文本)。
     fn warn(&self, msg: &str);
+    /// 有 `n` 条路由的属性还原不出来(程序有错),已经当作撤销处理。使用者应记错误日志,
+    /// 并请对端重发(路由刷新)来补回。
+    fn routes_lost(&self, n: u64) {
+        self.warn(&format!(
+            "BUG: {n} routes dropped, their attributes could not be restored"
+        ));
+    }
     /// 路由条数到了上限。`Restart` / `Disable` 由外面去停协议;之前的新路由已经挡住。
     /// 日志文本是 `Protocol %s hits route %s limit (%d), action: %s`。
     fn limit_hit(&self, channel: ChannelId, dir: LimitDir, limit: Limit);

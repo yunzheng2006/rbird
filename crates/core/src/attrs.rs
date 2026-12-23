@@ -229,6 +229,35 @@ impl RouteAttrs {
     pub fn own_labels(&self) -> &[Label] {
         self.recursive.as_ref().map_or(&[], |r| &r.labels)
     }
+    /// 除扩展属性以外的部分的哈希,与 [`same_but_ext`](Self::same_but_ext) 对应。
+    pub fn hash_but_ext(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.dest, self.from, self.igp_metric, self.preference).hash(h);
+        (self.source, self.scope, &self.recursive, &self.bgp).hash(h);
+    }
+    /// 除扩展属性以外都相同。
+    pub fn same_but_ext(&self, o: &Self) -> bool {
+        // 拆开写:以后加了字段,这里编译不过,不会漏比
+        let Self {
+            dest,
+            from,
+            igp_metric,
+            preference,
+            source,
+            scope,
+            recursive,
+            bgp,
+            ext: _,
+        } = self;
+        *dest == o.dest
+            && *from == o.from
+            && *igp_metric == o.igp_metric
+            && *preference == o.preference
+            && *source == o.source
+            && *scope == o.scope
+            && *recursive == o.recursive
+            && *bgp == o.bgp
+    }
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
         self.ext.get(code)
     }
