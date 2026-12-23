@@ -224,6 +224,25 @@ CH = ["next hop self; next hop keep; next hop address 192.0.2.9; next hop prefer
 for i, t in enumerate(CH):
     p(f"bgp ebgp4 {i} {t}", f"ipv4 table t sorted;\nprotocol bgp {{ local as 64500; neighbor 192.0.2.1 as 64501;\nipv4 {{ import all; export all; {t} }}; }}")
     p(f"bgp ibgp6 {i} {t}", f"ipv6 table t sorted;\nprotocol bgp {{ local as 64500; neighbor 192.0.2.1 as 64500;\nipv6 {{ {t} }}; }}")
+L3 = "mpls domain md { label range vr { start 5000; length 100; }; }; mpls table mt; ipv4 table i4; ipv6 table i6; vpn4 table v4; vpn6 table v6;\ndefine N = 7;\n"
+OK4 = "ipv4 { table i4; }; vpn4 { table v4; }; mpls;"
+for i, t in enumerate([
+    f"{OK4} rd 64500:1; route target (rt, 64500, 1);", f"{OK4} ipv6 {{ table i6; }}; vpn6 {{ table v6; }}; route distinguisher 192.0.2.1:1; import target [(rt, 64500, 1), (rt, 64500, 5..9)]; export target (rt, 192.0.2.1, 1);",
+    "ipv4 { table i4; }; mpls; rd 64500:1; route target (rt, 64500, 1);", "vpn6 { table v6; }; mpls; rd 64500:1; route target (rt, 64500, 1);", "ipv4 { table i4; }; vpn4 { table v4; }; rd 64500:1; route target (rt, 64500, 1);",
+    f"{OK4} route target (rt, 64500, 1);", f"{OK4} rd 0:0; route target (rt, 64500, 1);", f"{OK4} rd 64500:1;", f"{OK4} rd 64500:1; export target (rt, 64500, 1);", f"{OK4} rd 64500:1; import target (rt, 64500, 1);",
+    f"{OK4} rd 64500:1; route target (ro, 64500, 1);", f"{OK4} rd 64500:1; route target [(rt, 64500, 1), (generic, 0x43000000, 1)];", f"{OK4} rd 64500:1; route target (generic, 0x20000, 1);", f"{OK4} rd 64500:1; route target (unknown 0x2, 64500, 1);",
+    f"{OK4} rd 64500:1; route target (rt, 64500, *);", f"{OK4} rd 64500:1; route target [(rt, 4200000000, *)];", f"{OK4} rd 64500:1; route target (rt, 4200000000, 70000);", f"{OK4} rd 64500:1; route target (rt, 64500, N);", f"{OK4} rd 64500:1; route target (rt, N, (3 + 4));",
+    f"{OK4} rd 64500:1; route target [];", f"{OK4} rd 64500:1; route target (64500, 1);", f"{OK4} rd 64500:1; route target [(64500, 1, 1)];", f"{OK4} rd 64500; route target (rt, 64500, 1);", f"{OK4} rd 1:64500:7; route target (rt, 64500, 1);", f"{OK4} rd 64500:1; route target (rt, 64500, 9..5);",
+    f"{OK4} rd 64500:1; rd 64500:2; route target (rt, 64500, 1); import target (rt, 64500, 2);", f"{OK4} ipv4; rd 64500:1; route target (rt, 64500, 1);", f"{OK4} roa4; rd 64500:1; route target (rt, 64500, 1);",
+    "ipv4 { table i4; import all; export where net.len < 25; preference 90; import limit 10; }; vpn4 { table v4; import none; }; mpls { label policy vrf; }; rd 64500:1; route target (rt, 64500, 1);", "ipv4 { table v4; }; vpn4 { table v4; }; mpls; rd 64500:1; route target (rt, 64500, 1);",
+    "ipv4 { table i4; }; vpn4 { table v4; }; mpls { domain md; label range vr; label policy aggregate; }; rd 64500:1; route target (rt, 64500, 1);", "ipv4 { table i4; }; vpn4 { table v4; }; mpls { domain nope; }; rd 64500:1; route target (rt, 64500, 1);", "", f"{OK4} vrf \"red\"; disabled; description \"x\"; rd 64500:1; route target (rt, 64500, 1);",
+    f"{OK4} rd 64500:1; target (rt, 64500, 1);", f"{OK4} rd 64500:1; import (rt, 64500, 1);", f"{OK4} rd 64500:1; route (rt, 64500, 1);",
+]):
+    p(f"l3vpn {i} {t}", f"{L3}protocol l3vpn {{ {t} }}")
+p("l3vpn template bare", L3 + "template l3vpn t { mpls; rd 64500:1; route target (rt, 64500, 1); }\nprotocol l3vpn a from t { ipv4 { table i4; }; vpn4 { table v4; }; }")
+p("l3vpn template short", L3 + "template l3vpn t { mpls; rd 64500:1; }\nprotocol l3vpn a from t { ipv4 { table i4; }; vpn4 { table v4; }; route target (rt, 64500, 1); }")
+p("l3vpn nodomain", "mpls table mt; ipv4 table i4; vpn4 table v4;\nprotocol l3vpn { ipv4 { table i4; }; vpn4 { table v4; }; mpls; rd 64500:1; route target (rt, 64500, 1); }")
+p("l3vpn nompls table", "mpls domain md; ipv4 table i4; vpn4 table v4;\nprotocol l3vpn { ipv4 { table i4; }; vpn4 { table v4; }; mpls; rd 64500:1; route target (rt, 64500, 1); }")
 for i, t in enumerate(["ipv4; ipv4;", "ipv4 multicast; ipv6 multicast;", "ipv4 mpls;", "ipv4 mpls; mpls { label policy aggregate; };", "vpn4 mpls;", "vpn4;", "vpn6 multicast;", "roa4;", "ipv4 { table master6; };", "ipv6 { igp table master6; }; ipv4 { extended next hop; };"]):
     p(f"bgp chan {i} {t}", f"mpls domain md; mpls table mt; vpn4 table v4; vpn6 table v6;\nprotocol bgp {{ local as 64500; neighbor 192.0.2.1 as 64500;\n{t} }}")
 p("bgp template", "template bgp t { local as 64500; ipv4 { import all; export none; }; hold time 9; }\nprotocol bgp a from t { neighbor 192.0.2.1 as 64501; ipv4 { export all; }; }\nprotocol bgp from t { neighbor 192.0.2.2 as 64501; }\nprotocol bgp b from a { ipv6 { import none; export none; }; }")

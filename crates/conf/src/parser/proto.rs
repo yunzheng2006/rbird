@@ -45,6 +45,15 @@ pub(crate) enum Kind {
     Bfd(BfdConfig),
     Ospf(OspfConfig),
     Rpki(Box<RpkiRaw>),
+    L3vpn(L3vpnRaw),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct L3vpnRaw {
+    /// 全零等于没写,与 BIRD 相同。
+    pub rd: u64,
+    pub import: Option<Vec<TargetRange>>,
+    pub export: Option<Vec<TargetRange>>,
 }
 
 #[derive(Clone)]
@@ -134,6 +143,11 @@ impl Raw {
             Kind::Bfd(c) => ProtoKind::Bfd(c),
             Kind::Ospf(c) => ProtoKind::Ospf(c),
             Kind::Rpki(c) => ProtoKind::Rpki(c.c),
+            Kind::L3vpn(c) => ProtoKind::L3vpn(L3vpnConfig {
+                rd: rbird_core::Rd(c.rd),
+                import_target: c.import.ok_or_else(|| internal("import target"))?,
+                export_target: c.export.ok_or_else(|| internal("export target"))?,
+            }),
         };
         Ok(ProtoConfig {
             id: self.id,
@@ -170,6 +184,8 @@ fn traits(k: &Kind) -> (&'static [NetKind], u16) {
         Kind::Bgp(_) => (&[Ip4, Ip6, Vpn4, Vpn6, Flow4, Flow6, Mpls], 100),
         Kind::Ospf(_) => (IP, 150),
         Kind::Rpki(_) => (&[Roa4, Roa6, Aspa], 100),
+        // 普通通道的优先级按方向另给,见 `l3vpn_item`
+        Kind::L3vpn(_) => (&[Ip4, Ip6, Vpn4, Vpn6, Mpls], 0),
     }
 }
 
@@ -184,6 +200,7 @@ fn type_name(k: &Kind) -> &'static str {
         Kind::Bfd(_) => "BFD",
         Kind::Ospf(_) => "OSPF",
         Kind::Rpki(_) => "RPKI",
+        Kind::L3vpn(_) => "L3VPN",
     }
 }
 
@@ -245,7 +262,8 @@ impl Parser<'_> {
                 (Kind::Ospf(super::ospf::defaults(v3)), "ospf")
             }
             "rpki" => (Kind::Rpki(Box::new(rpki_defaults())), "rpki"),
-            "rip" | "babel" | "radv" | "mrt" | "perf" | "bmp" | "l3vpn" | "aggregator" => {
+            "l3vpn" => (Kind::L3vpn(L3vpnRaw::default()), "l3vpn"),
+            "rip" | "babel" | "radv" | "mrt" | "perf" | "bmp" | "aggregator" => {
                 return self.err(format!("Protocol {w} is not supported"));
             }
             _ => {
@@ -413,6 +431,7 @@ impl Parser<'_> {
             Kind::Pipe(_) => self.pipe_item(p),
             Kind::Bfd(_) => self.bfd_item(p),
             Kind::Rpki(_) => self.rpki_item(p),
+            Kind::L3vpn(_) => self.l3vpn_item(p),
         }
     }
 
@@ -475,6 +494,10 @@ impl Parser<'_> {
     }
     pub(super) fn channel_body(&mut self, p: &mut Raw, k: NetKind) -> PResult<()> {
         let (i, _) = self.chan_get(p, k.label(), k)?;
+        self.channel_opts(p, i)
+    }
+    /// `[{ 选项 }]`,然后是收尾检查。
+    fn channel_opts(&mut self, p: &mut Raw, i: usize) -> PResult<()> {
         if self.accept_ch(b'{')? {
             while !self.accept_ch(b'}')? {
                 if !self.channel_item(&mut p.chans[i], true)? {
@@ -1367,7 +1390,91 @@ impl Parser<'_> {
         Ok(())
     }
 
+    // ---- l3vpn ----
+
+    fn l3vpn_item(&mut self, p: &mut Raw) -> PResult<()> {
+        if self.kw("mpls")? {
+            return self.mpls_channel(p);
+        }
+        if let Some(k) = self.net_kind()? {
+            let (i, new) = self.chan_get(p, k.label(), k)?;
+            if new {
+                let c = &mut p.chans[i];
+                c.out_filter = Some(FILTER_ACCEPT);
+                // 进 IP 表的低于 BGP,进 VPN 表的高于 BGP:两边都有时先用本地的
+                c.preference = match k {
+                    NetKind::Ip4 | NetKind::Ip6 => 80,
+                    _ => 120,
+                };
+            }
+            return self.channel_opts(p, i);
+        }
+        let Kind::L3vpn(c) = &mut p.kind else {
+            return self.syntax();
+        };
+        if self.kw("rd")? {
+            c.rd = self.rd()?;
+        } else if self.kw("route")? {
+            if self.kw("distinguisher")? {
+                c.rd = self.rd()?;
+            } else {
+                self.expect_kw("target")?;
+                let t = self.targets()?;
+                c.import = Some(t.clone());
+                c.export = Some(t);
+            }
+        } else if self.kw("import")? {
+            self.expect_kw("target")?;
+            c.import = Some(self.targets()?);
+        } else {
+            self.expect_kw("export")?;
+            self.expect_kw("target")?;
+            c.export = Some(self.targets()?);
+        }
+        Ok(())
+    }
+
+    fn rd(&mut self) -> PResult<u64> {
+        let Tok::Rd(v) = *self.peek()? else {
+            return self.syntax();
+        };
+        self.tok = None;
+        Ok(v)
+    }
+
     // ---- 收尾检查(各协议的 *_postconfig) ----
+
+    /// 模板同样要查,与 BIRD 相同。
+    fn l3vpn_postconfig(&mut self, p: &mut Raw) -> PResult<()> {
+        let Kind::L3vpn(c) = &p.kind else {
+            return Ok(());
+        };
+        let has = |k| p.chans.iter().any(|c| c.kind == k);
+        for (ip, vpn, v) in [
+            (NetKind::Ip4, NetKind::Vpn4, 4),
+            (NetKind::Ip6, NetKind::Vpn6, 6),
+        ] {
+            if has(ip) != has(vpn) {
+                return self.err(format!(
+                    "For IPv{v} L3VPN, both IPv{v} and VPNv{v} channels must be specified"
+                ));
+            }
+        }
+        let missing = if !has(NetKind::Mpls) {
+            "MPLS channel"
+        } else if c.rd == 0 {
+            "Route distinguisher"
+        } else if c.import.is_none() && c.export.is_none() {
+            "Route target"
+        } else if c.import.is_none() {
+            "Import target"
+        } else if c.export.is_none() {
+            "Export target"
+        } else {
+            return Ok(());
+        };
+        self.err(format!("{missing} not specified"))
+    }
 
     fn postconfig(&mut self, p: &mut Raw) -> PResult<()> {
         match &p.kind {
@@ -1377,6 +1484,7 @@ impl Parser<'_> {
             Kind::Kernel(_) if !p.is_template => self.kernel_postconfig(p)?,
             Kind::Pipe(_) => self.pipe_postconfig(p)?,
             Kind::Rpki(_) => self.rpki_postconfig(p)?,
+            Kind::L3vpn(_) => self.l3vpn_postconfig(p)?,
             Kind::Direct(_)
                 if [NetKind::Ip6, NetKind::Ip6Sadr]
                     .iter()

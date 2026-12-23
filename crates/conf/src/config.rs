@@ -180,6 +180,7 @@ pub enum ProtoKind {
     Bfd(BfdConfig),
     Ospf(OspfConfig),
     Rpki(RpkiConfig),
+    L3vpn(L3vpnConfig),
 }
 
 impl ProtoKind {
@@ -194,6 +195,7 @@ impl ProtoKind {
             ProtoKind::Bfd(_) => "BFD",
             ProtoKind::Ospf(_) => "OSPF",
             ProtoKind::Rpki(_) => "RPKI",
+            ProtoKind::L3vpn(_) => "L3VPN",
         }
     }
 }
@@ -821,6 +823,24 @@ pub enum MplsPolicy {
     Prefix = 2,
     Aggregate = 3,
     Vrf = 4,
+}
+
+/// `protocol l3vpn`:在一对 IP 表与一对 VPN 表之间搬路由。通道齐不齐、RD 和路由目标有没有写,
+/// 解析时都查过了。
+#[derive(Clone, PartialEq, Debug)]
+pub struct L3vpnConfig {
+    pub rd: rbird_core::Rd,
+    /// 从 VPN 表收进来的路由至少要带其中一个。
+    pub import_target: Vec<TargetRange>,
+    /// 送进 VPN 表时打上的。写成范围的,官方只取每段的下界。
+    pub export_target: Vec<TargetRange>,
+}
+
+/// 路由目标(扩展团体)的一段,两端都含;单个值两端相同。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TargetRange {
+    pub from: u64,
+    pub to: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]

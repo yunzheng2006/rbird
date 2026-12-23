@@ -170,6 +170,8 @@ fn kind_restart(old: &Config, o: &ProtoConfig, new: &Config, n: &ProtoConfig) ->
             };
             key(a) != key(b)
         }
+        // 路由目标变了只重新下发,不重启
+        (ProtoKind::L3vpn(a), ProtoKind::L3vpn(b)) => a.rd != b.rd,
         _ => true,
     }
 }

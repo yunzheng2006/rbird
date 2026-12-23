@@ -96,14 +96,26 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
   (它看的是指针;路由进表再出来后也变成真)。
 - `show symbols` 的次序:符号很多、BIRD 的哈希表扩容过之后,同一个桶里的先后不保证相同。
 
-不支持,遇到会报错并给出行号:rip、babel、radv、mrt、perf、bmp、l3vpn、aggregator 协议,
+不支持,遇到会报错并给出行号:rip、babel、radv、mrt、perf、bmp、aggregator 协议,
 flowspec / SADR / ASPA 的表和通道(这些类型的字面量和运算在过滤器里可用),RPKI 的 SSH 传输。
+
+## MPLS 与 L3VPN
+
+配置侧齐全,写法、默认值、报错都与官方逐例对比过;能不能真的用取决于守护进程,接上之前它会拒绝并说明。
+
+- `Config::mpls_domains`:按出现的次序。每个域的 `ranges[0]` 是 static(16 起 984 个),`[1]` 是 dynamic(1000 起 9000 个),
+  其余是自定的;在域里改写 `label range static { … }` 改的仍是那一段。没定义域就用了 `mpls` 通道时建一个默认的并警告。
+- `ChannelConfig::mpls`:`domain` 是上面的下标,`range` 是域内的下标,`policy` 是标签策略。不是 `mpls` 通道就是 `None`。
+- 静态路由:`StaticRoute::mpls_label` 是写死的入标签(要有 `mpls` 通道),每个下一跳的 `labels` 是压上去的标签栈。
+- `ProtoKind::L3vpn`:RD、收进和送出的路由目标(排好序的段)。路由目标写成范围时,官方送出时只取下界。
+  通道默认两个方向都放行,IP 表的优先级 80、VPN 表的 120。RD 变了要重启,路由目标变了原地换、重新下发。
 
 ## 测试
 
 | 位置 | 内容 |
 |---|---|
-| `crates/conf/tests/cases.rs` | 829 份小配置,逐份与官方对比接受与否、行号、说明 |
+| `crates/conf/tests/cases.rs` | 870 份小配置,逐份与官方对比接受与否、行号、说明 |
+| `crates/conf/tests/l3vpn.rs` | L3VPN 解析出的值、改了什么要重启 |
 | `crates/conf/tests/secret.rs` | 口令不外泄 |
 | `crates/conf/tests/sources.rs` | 存档重新解析、发现磁盘上的改动 |
 | `crates/conf/tests/diff.rs` | 重配置的判断、编号沿用 |

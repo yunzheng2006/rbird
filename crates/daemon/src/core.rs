@@ -230,6 +230,7 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
                     return bad(&e);
                 }
             }
+            ProtoKind::L3vpn(_) => return bad("L3VPN protocol is not supported yet"),
             ProtoKind::Rpki(k) => {
                 if let Err(e) = crate::rpkid::config(p, k).check() {
                     return bad(&e);
@@ -1445,6 +1446,8 @@ impl Daemon {
                 };
                 let _ = self.rpki.send_wait(Lane::Control, m);
             }
+            // `check_supported` 已经拒绝,到不了这里
+            ProtoKind::L3vpn(_) => {}
         }
     }
 
