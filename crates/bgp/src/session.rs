@@ -1190,7 +1190,7 @@ impl Session {
     }
     /// 会话还要不要这条连接。不要了的随后会有 [`Output::Close`],提前关掉也行。
     pub fn holds(&self, s: SockId) -> bool {
-        self.postponed == Some(s) || self.conn_of(s).is_some()
+        self.postponed.is_some_and(|p| p.0 == s) || self.conn_of(s).is_some()
     }
     fn conn_of(&self, s: SockId) -> Option<usize> {
         [OUT, IN]
