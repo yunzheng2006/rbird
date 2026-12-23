@@ -142,8 +142,23 @@ impl<'a> Edits<'a> {
         self.list.retain(|x| x.0 != id);
         self.list.push((id, f, e));
     }
+}
+
+/// 解开一次的原属性。这里要按编号问十来次,每次从头在块里找太贵。
+struct Old<'a>(SmallVec<[ExtAttr<'a>; 12]>);
+impl<'a> Old<'a> {
+    fn find(&self, id: u8) -> Option<&ExtAttr<'a>> {
+        let c = code(id);
+        self.0.iter().find(|e| e.code == c)
+    }
     fn has(&self, id: u8) -> bool {
-        self.list.iter().any(|x| x.0 == id)
+        self.find(id).is_some()
+    }
+    fn path(&self) -> Option<&'a [u8]> {
+        match self.find(AS_PATH)?.value {
+            AttrRef::AsPath(p) => Some(p),
+            _ => None,
+        }
     }
 }
 
@@ -159,7 +174,7 @@ pub fn update_attrs(
     src: Option<&BgpPeer>,
     out: &mut ExtBuilder,
 ) -> Result<ExtAttrs, String> {
-    let a0 = &r.ext;
+    let a0 = &Old(r.ext.iter().collect());
     let internal = cf.is_internal();
     let interior = cf.is_interior();
 
@@ -192,13 +207,13 @@ pub fn update_attrs(
     } else {
         ed.set(AS_PATH, Edit::Path(path.into()));
         // 别人给的 MED 不往外传,出方向过滤器刚设的除外
-        let fresh = |e: ExtAttr<'_>| e.flags.contains(AttrFlags::FRESH);
+        let fresh = |e: &ExtAttr<'_>| e.flags.contains(AttrFlags::FRESH);
         if !interior && !cf.allow_med && !a0.find(MED).is_some_and(fresh) {
             ed.set(MED, Edit::Drop);
         }
     }
 
-    let nh = next_hop(x, cc, ch, r, src)?;
+    let nh = next_hop(x, cc, ch, r, a0, src)?;
     let local_nh = matches!(nh, NextHopChoice::Local(_));
     if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
         ed.set(NEXT_HOP, Edit::NextHop(n));
@@ -209,7 +224,10 @@ pub fn update_attrs(
     }
 
     if local_nh {
-        let old = a0.opaque(AIGP);
+        let old = a0.find(AIGP).and_then(|e| match e.value {
+            AttrRef::Opaque(b) => Some(b),
+            _ => None,
+        });
         let base = old.and_then(aigp_metric);
         let step = match r.igp_metric {
             _ if r.dest == Dest::Unreachable => u64::MAX,
@@ -233,7 +251,10 @@ pub fn update_attrs(
         if !a0.has(ORIGINATOR_ID) {
             ed.set(ORIGINATOR_ID, Edit::RouterId(s.remote_id));
         }
-        let mut l = a0.clist(CLUSTER_LIST).unwrap_or(&[]).to_vec();
+        let mut l = match a0.find(CLUSTER_LIST).map(|e| e.value) {
+            Some(AttrRef::Clist(l)) => l.to_vec(),
+            _ => vec![],
+        };
         let mut front = |id: u32| {
             if id != 0 && !l.contains(&id) {
                 l.insert(0, id);
@@ -282,12 +303,29 @@ pub fn update_attrs(
         from_bgp: src.is_some(),
         out,
     };
-    for e in a0.iter() {
-        if attr::id(e.code).is_some_and(|id| !ed.has(id)) {
+    // 按编号归并:原属性本来就有序,排好改动再合,最后不用重排
+    ed.list.sort_unstable_by_key(|x| x.0);
+    let mut edits = ed.list.iter().peekable();
+    let mut old = a0.0.iter().copied().peekable();
+    loop {
+        let e = match (old.peek(), edits.peek()) {
+            (Some(o), Some(n)) if o.code < code(n.0) => old.next(),
+            (Some(_), None) => old.next(),
+            (o, Some(n)) => {
+                if o.is_some_and(|o| o.code == code(n.0)) {
+                    old.next();
+                }
+                None
+            }
+            (None, None) => break,
+        };
+        if let Some(e) = e {
             w.put(e)?;
+            continue;
         }
-    }
-    for (id, flags, e) in &ed.list {
+        let Some((id, flags, e)) = edits.next() else {
+            break;
+        };
         let value = match e {
             Edit::Drop => continue,
             Edit::U32(v) => AttrRef::U32(*v),
@@ -522,13 +560,14 @@ fn next_hop(
     cc: &BgpChannelConfig,
     ch: &ExportChan,
     r: &RouteAttrs,
+    a0: &Old<'_>,
     src: Option<&BgpPeer>,
 ) -> Result<NextHopChoice, String> {
     let v4 = ch.af.is_ipv4();
     let force_self = mode_matches(cc.next_hop_self, src);
     let af_ok = |ip: IpAddr| ip.is_ipv4() == v4 || ch.ext_next_hop;
     let same_iface = |i: IfIndex| x.iface == Some(i) && i != IfIndex(0);
-    let cur = r.ext.find(NEXT_HOP);
+    let cur = a0.find(NEXT_HOP);
     let use_attr = cur.is_some_and(|e| {
         let Some(nh) = nh_get(e.value) else {
             return false;
@@ -548,7 +587,7 @@ fn next_hop(
         (x.is_interior && nh.addr != ZERO6) || src.is_some_and(|s| same_iface(s.iface))
     });
     let (choice, nh) = if use_attr {
-        let nh = r.ext.next_hop();
+        let nh = cur.and_then(|e| nh_get(e.value));
         let nh = nh.ok_or_else(|| "Missing NEXT_HOP attribute".to_string())?;
         (NextHopChoice::Keep, nh)
     } else {

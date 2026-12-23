@@ -13,12 +13,14 @@
 //! 它的个数不会超过对端已经收到的前缀数。
 
 use crate::af::Af;
+use crate::attrs::Nh;
 use crate::config::LlnhFormat;
 use crate::update::*;
 use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
 use rbird_bgp_types::util::hash;
 use rbird_core::{ExtAttrs, Net};
+use std::cell::RefCell;
 
 const NIL: u32 = u32::MAX;
 /// 撤销桶的编号。
@@ -77,6 +79,39 @@ pub struct Write {
 const HEADER: usize = 19;
 /// 待发属性总字节的上限。全表约有几十万种属性、每种一两百字节,但同时在队列里的只有一部分。
 const ATTR_CAP: usize = 32 << 20;
+
+/// 上一份属性写成的字节。
+#[derive(Default)]
+struct Wire {
+    attrs: ExtAttrs,
+    how: (bool, bool),
+    bytes: Vec<u8>,
+    next_hop: Option<Nh>,
+}
+
+thread_local! {
+    static LAST: RefCell<Wire> = RefCell::default();
+}
+
+/// 同 [`put_attrs`]。参数相同的几个会话拿到的是同一份属性(见 [`crate::export::shared`]),
+/// 零散更新时又是一个接一个地发,所以记住上一份就够:后面的会话直接抄。
+#[allow(clippy::option_option)]
+fn encoded(o: &mut Vec<u8>, a: &ExtAttrs, as4: bool, mp: bool, max: usize) -> Option<Option<Nh>> {
+    LAST.with_borrow_mut(|l| {
+        let same = l.how == (as4, mp) && a.heap_bytes() != 0 && l.attrs.ptr_eq(a);
+        if same && l.bytes.len() <= max {
+            o.extend_from_slice(&l.bytes);
+            return Some(l.next_hop);
+        }
+        let start = o.len();
+        let nh = put_attrs(o, a, as4, mp, max)?;
+        l.bytes.clear();
+        l.bytes.extend_from_slice(&o[start..]);
+        // 手里留着那份属性,地址就不会被别的占用
+        (l.attrs, l.how, l.next_hop) = (a.clone(), (as4, mp), nh);
+        Some(nh)
+    })
+}
 
 fn empty_bucket(attrs: ExtAttrs, hash: u64) -> Bucket {
     Bucket {
@@ -361,7 +396,7 @@ impl Queue {
             let attrs = std::mem::take(&mut self.bk[b as usize].attrs);
             let ok = if mp {
                 let mut ab = Vec::new();
-                let nh = put_attrs(&mut ab, &attrs, w.as4, true, max_attrs);
+                let nh = encoded(&mut ab, &attrs, w.as4, true, max_attrs);
                 if let Some(nh) = nh {
                     o.extend_from_slice(&[OPTIONAL | EXT_LEN, MP_REACH, 0, 0]);
                     w.af.put3(o);
@@ -379,7 +414,7 @@ impl Queue {
                 }
                 nh.is_some()
             } else {
-                put_attrs(o, &attrs, w.as4, false, max_attrs).is_some()
+                encoded(o, &attrs, w.as4, false, max_attrs).is_some()
             };
             self.bk[b as usize].attrs = attrs;
             if !ok {
