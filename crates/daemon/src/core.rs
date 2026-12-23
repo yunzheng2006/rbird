@@ -1373,27 +1373,38 @@ impl Daemon {
                 }
             }
             ProtoKind::Ospf(_) => {
-                self.waiting(id);
-                match self.ospf_args(id, &conf) {
-                    Some((cfg, channel, preference)) => self.send_ospf(OspfMsg::Start {
-                        rib: self.rib.clone(),
-                        proto: id,
-                        cfg,
-                        channel,
-                        preference,
-                    }),
-                    None => self.igp_notice(id, IgpNotice::State(ProtoState::Down)),
+                let up = self
+                    .ospf_args(id, &conf)
+                    .is_some_and(|(cfg, channel, preference)| {
+                        let (reply, rx) = std::sync::mpsc::channel();
+                        self.send_ospf(OspfMsg::Start {
+                            rib: self.rib.clone(),
+                            proto: id,
+                            cfg,
+                            channel,
+                            preference,
+                            reply,
+                        });
+                        rx.recv().unwrap_or(false)
+                    });
+                self.waiting(id, ProtoState::Up);
+                if up {
+                    self.igp_notice(id, IgpNotice::Channel(ChannelState::Up));
+                    self.send_ospf(OspfMsg::Run(id));
+                } else {
+                    self.igp_notice(id, IgpNotice::State(ProtoState::Down));
                 }
             }
             ProtoKind::Bfd(_) => {
-                self.waiting(id);
-                match rbird_bfd::from_conf::config(&conf, self.vrf_index(&conf.vrf)) {
-                    Some(c) => self.hub.start(id, c),
-                    None => self.igp_notice(id, IgpNotice::State(ProtoState::Down)),
+                let c = rbird_bfd::from_conf::config(&conf, self.vrf_index(&conf.vrf));
+                let up = c.is_some_and(|c| self.hub.start(id, c));
+                self.waiting(id, ProtoState::Up);
+                if !up {
+                    self.igp_notice(id, IgpNotice::State(ProtoState::Down));
                 }
             }
             ProtoKind::Rpki(k) => {
-                self.waiting(id);
+                self.waiting(id, ProtoState::Start);
                 let find = |t| conf.channels.iter().find(|c| c.net_type == t);
                 let of = [find(NetType::Roa4), find(NetType::Roa6)];
                 let m = RpkiMsg::Start {
@@ -1410,9 +1421,11 @@ impl Daemon {
         }
     }
 
-    /// 起停由别的线程报告的协议:先算 start,并等它的答复。`vrf` 设备的编号在这时定下。
-    fn waiting(&mut self, id: ProtoId) {
-        self.set_state(id, ProtoState::Start);
+    /// 起停由别的线程报告的协议:先算 `first`,并等它的答复。`vrf` 设备的编号在这时定下。
+    ///
+    /// BIRD 的 `start` 钩子直接返回 up 的(BFD、OSPF),`first` 也是 up,不露出中间的 start。
+    fn waiting(&mut self, id: ProtoId, first: ProtoState) {
+        self.set_state(id, first);
         let vrf = self.proto(id).map(|p| p.conf.vrf.clone());
         let vrf = vrf.and_then(|v| self.vrf(&v));
         if let Some(p) = self.proto(id) {

@@ -53,7 +53,6 @@ impl OspfShow {
 }
 
 pub enum OspfMsg {
-    /// 起来后报 `State(Up)`、`Channel(Up)`。
     Start {
         rib: Arc<Rib>,
         proto: ProtoId,
@@ -61,7 +60,11 @@ pub enum OspfMsg {
         channel: Box<ChannelConfig>,
         /// 通道的 `preference`。
         preference: u16,
+        /// 建好了(日志也写完了)答真,通道打不开答假。之后主线程记 up,再发 `Run`。
+        reply: Sender<bool>,
     },
+    /// 可以用接口了。与 `Start` 分开,日志的次序才和 BIRD 一样:先是区域,再是 up,再是接口。
+    Run(ProtoId),
     /// 停下、路由的清空请求送进各分片之后报 `State(Down)`。
     Stop(ProtoId),
     Reconfigure {
@@ -499,7 +502,20 @@ impl Worker {
                 cfg,
                 channel,
                 preference,
-            } => self.start(rib, proto, *cfg, *channel, preference),
+                reply,
+            } => {
+                let ok = self.start(rib, proto, *cfg, *channel, preference);
+                // 日志也走这条路,排在它们后面
+                self.back.give(Back::Answer(reply, ok));
+            }
+            OspfMsg::Run(p) => {
+                if let Some(x) = self.at(p).and_then(|i| self.insts.get_mut(i)) {
+                    for i in self.ifaces.iter() {
+                        let e = IfaceEvent::Update(i.clone());
+                        x.p.handle(now, Input::Iface(e));
+                    }
+                }
+            }
             OspfMsg::Stop(p) => self.stop(p),
             OspfMsg::Reconfigure {
                 proto,
@@ -577,12 +593,11 @@ impl Worker {
         cfg: OspfConfig,
         mut ch: ChannelConfig,
         preference: u16,
-    ) {
+    ) -> bool {
         let now = BTime::now();
         let down = |w: &mut Self, m: String| {
             w.log(BLevel::Error, m);
-            let n = IgpNotice::State(ProtoState::Down);
-            w.back.give(Back::Notice(proto, n));
+            false
         };
         let slot = match self.slots.iter().position(|s| !s) {
             Some(i) => i,
@@ -617,9 +632,6 @@ impl Worker {
         let name = cfg.name.clone();
         let mut p = Ospf::new(Arc::new(cfg), Limits::default(), seed, now);
         p.set_wall_base(wall_base());
-        for i in self.ifaces.iter() {
-            p.handle(now, Input::Iface(IfaceEvent::Update(i.clone())));
-        }
         self.insts.push(Inst {
             rib,
             proto,
@@ -636,12 +648,8 @@ impl Worker {
             pending: true,
             err_at: None,
         });
-        for n in [
-            IgpNotice::State(ProtoState::Up),
-            IgpNotice::Channel(ChannelState::Up),
-        ] {
-            self.back.give(Back::Notice(proto, n));
-        }
+        self.outputs(self.insts.len() - 1);
+        true
     }
 
     fn stop(&mut self, p: ProtoId) {
@@ -818,14 +826,17 @@ mod tests {
             "ospf1: is not up"
         );
         for _ in 0..3 {
+            let (reply, rx) = channel();
             send(OspfMsg::Start {
                 rib: rib.clone(),
                 proto: p,
                 cfg: cfg(1),
                 channel: chan(),
                 preference: 150,
+                reply,
             });
-            assert_eq!(wait(2), ["Channel(Up)", "State(Up)"]);
+            assert!(rx.recv().unwrap());
+            send(OspfMsg::Run(p));
             let (reply, rx) = channel();
             send(OspfMsg::Reconfigure {
                 proto: p,

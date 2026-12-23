@@ -116,7 +116,7 @@ fn bfd_thread_does_not_touch_the_heap() {
     let mut c = BfdConfig::new("bfd1");
     c.ifaces.push((IfacePattern::name("*"), o.clone()));
     c.multihop = Some(o);
-    hub.start(ProtoId(1), c);
+    assert!(hub.start(ProtoId(1), c));
     // 同一个实例自己跟自己:单跳、多跳各一对
     let pairs = [
         ("127.0.0.1", "127.0.0.2", Some(IfIndex(1))),

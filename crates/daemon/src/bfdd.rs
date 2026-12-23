@@ -324,7 +324,7 @@ impl Keep {
 }
 
 enum BfdMsg {
-    Start(ProtoId, Arc<BfdConfig>),
+    Start(ProtoId, Arc<BfdConfig>, Sender<bool>),
     Stop(ProtoId),
     Reconfigure(ProtoId, Arc<BfdConfig>, Sender<bool>),
     Debug(ProtoId, Debug),
@@ -417,11 +417,14 @@ impl BfdHub {
             log!(Bug, "BFD thread is gone");
         }
     }
-    /// 起来后报 `State(Up)`。配置用 `rbird_bfd::from_conf::config` 换算。
-    pub fn start(&self, p: ProtoId, c: BfdConfig) {
+    /// 等它起来:挂着的请求都建成会话、日志都写完才返回,之后主线程再记 up,次序与 BIRD 一样。
+    /// 配置用 `rbird_bfd::from_conf::config` 换算。假表示线程没了。
+    pub fn start(&self, p: ProtoId, c: BfdConfig) -> bool {
         let c = Arc::new(c);
         self.keep_config(&c);
-        self.send(BfdMsg::Start(p, c));
+        let (tx, rx) = channel();
+        self.send(BfdMsg::Start(p, c, tx));
+        rx.recv().unwrap_or(false)
     }
     /// 停下后报 `State(Down)`。各请求方得到 `AdminDown`,请求留着等下一个实例。
     pub fn stop(&self, p: ProtoId) {
@@ -769,7 +772,13 @@ impl Worker {
     fn msg(&mut self, m: BfdMsg) {
         let now = BTime::now();
         match m {
-            BfdMsg::Start(p, c) => self.start(p, c, now),
+            BfdMsg::Start(p, c, tx) => {
+                self.start(p, c, now);
+                // 会话的日志先送出去
+                self.flush();
+                self.back.give(Back::Answer(tx, true));
+                return;
+            }
             BfdMsg::Stop(p) => self.stop(p, now),
             BfdMsg::Reconfigure(p, c, tx) => {
                 let x = self.insts.iter_mut().find(|x| x.proto == p);
@@ -851,8 +860,6 @@ impl Worker {
         for id in wait {
             self.place(id, now);
         }
-        let n = IgpNotice::State(ProtoState::Up);
-        self.back.give(Back::Notice(p, n));
     }
 
     /// 打开还没开成的套接字。设备仍不在的继续留着;别的错误记日志后放弃,与 bird 相同。
@@ -1128,8 +1135,7 @@ mod tests {
             }
         };
         for _ in 0..3 {
-            hub.start(p, c.clone());
-            assert_eq!(next(), IgpNotice::State(ProtoState::Up));
+            assert!(hub.start(p, c.clone()));
             let late = ask();
             assert!(hub.reconfigure(p, c.clone()));
             assert_eq!(show().len(), 2);
