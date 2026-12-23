@@ -1997,6 +1997,8 @@ fn a_channel_that_never_takes_bgp_is_not_woken_for_it() {
         for step in 0..6000 {
             if step == 300 {
                 e.start();
+                // 开始和下一条变化谁先到分片不一定,计数会差一条
+                rib.settle();
             }
             // 大半是 BGP 的变化,与真的一样
             let k = [0, 0, 0, 0, 1, 1, 1, 2, 3, 4][r.below(10) as usize];

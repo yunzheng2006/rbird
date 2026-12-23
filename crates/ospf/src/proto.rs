@@ -865,14 +865,6 @@ impl Ospf {
 
     // ---- 引入外部路由 ----
 
-    fn main_area(&self) -> Option<&Area> {
-        if self.areas.len() == 1 {
-            self.areas.first()
-        } else {
-            self.area(0)
-        }
-    }
-
     /// `ort_to_lsaid()`
     pub(crate) fn lsa_id(&mut self, n: &Net) -> u32 {
         let Net::Ip4(p) = n else {
