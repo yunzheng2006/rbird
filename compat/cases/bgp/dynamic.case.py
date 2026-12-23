@@ -16,19 +16,19 @@ filter imp {{ if proto = "rs002" then bgp_local_pref = 222; bgp_community.add((6
 protocol static s4 {{ ipv4; route 203.0.113.0/24 unreachable; }}
 protocol bgp rs {{ description "range"; debug {{ states, events }}; local 192.0.2.1 as 64500; neighbor range 192.0.2.0/28 external; dynamic name "rs"; dynamic name digits 3; password "k1"; hold time 90; {T}
   ipv4 {{ import filter imp; export where source = RTS_STATIC; import limit 10 action block; }}; }}
-protocol bgp fixed {{ local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64504; passive; {T} ipv4 {{ import all; export none; }}; }}
+protocol bgp fixed {{ local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64504; passive; password "k1"; {T} ipv4 {{ import all; export none; }}; }}
 protocol bgp v6 {{ local 2001:db8::1 as 64500; neighbor range 2001:db8::/64 external; passive; {T} ipv6 {{ import all; export all; }}; }}
 """
 
 
 def peers():
-    # 2、3 在地址段里;4 在段里但有写明的会话;20 在段外
+    # 2、3 在地址段里;4 在段里但有写明的会话(钥匙装在整段上,它也得有);20 在段外
     def one(k, pw='password "k1";'):
         return f"""
 protocol static r{k} {{ ipv4; route 198.18.{k}.0/24 unreachable; }}
 protocol bgp p{k} {{ disabled; local 192.0.2.{k} as {64500 + k}; neighbor 192.0.2.1 as 64500; {pw} {T} ipv4 {{ import all; export where proto = "r{k}"; }}; }}"""
     v6 = f'protocol bgp q6 {{ disabled; local 2001:db8::6 as 64506; neighbor 2001:db8::1 as 64500; {T} ipv6 {{ import all; export all; }}; }}'
-    return head(2) + one(2) + one(3) + one(4, "") + one(20, "") + v6
+    return head(2) + one(2) + one(3) + one(4) + one(20, "") + v6
 
 
 def established(d, name):
