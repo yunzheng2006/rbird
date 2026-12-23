@@ -100,6 +100,8 @@ pub struct Shown {
     pub route: Route,
     /// 表里的最优路由(`*`)。
     pub best: bool,
+    /// 协议自用的标志位(见 [`RouteView::pflags`]),只供显示:BGP 的组内落选要在优先级后加 `-`。
+    pub pflags: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +169,7 @@ pub(crate) struct NetView {
 pub(crate) struct Found {
     pub route: Route,
     pub best: bool,
+    pub pflags: u8,
     pub mergable: bool,
     #[allow(dead_code)]
     pub nh_group: Option<NhGroup>,
@@ -505,6 +508,7 @@ impl QueryIter {
             out.push(Shown {
                 route: r,
                 best: f.best,
+                pflags: f.pflags,
             });
         }
         self.totals.shown += out.len() as u64;
