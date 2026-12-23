@@ -1571,8 +1571,13 @@ impl Daemon {
             return o.more(8006, format!("{n}: reload failed"));
         }
         log!(Info, "Reloading protocol {n}");
-        let what = vec![(dir != Reload::Out, dir != Reload::In); p.conf.channels.len()];
-        self.reload(id, &what);
+        let (import, export) = (dir != Reload::Out, dir != Reload::In);
+        if matches!(p.driver, Driver::Pipe) {
+            self.reload_pipe(id, import, export);
+        } else {
+            let what = vec![(import, export); p.conf.channels.len()];
+            self.reload(id, &what);
+        }
         o.more(15, format!("{n}: reloading"));
     }
 

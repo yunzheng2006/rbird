@@ -831,6 +831,7 @@ impl Daemon {
                     .iter()
                     .any(|x| x.id == c.id && x.state == ChannelState::Up)
             });
+            let mut fed = [false; 2];
             // (通道名,入方向变了,出方向变了)。pipe 的过滤都在出方向:导入那侧是 sec,导出那侧是 pri
             let sides = match is_pipe {
                 true => vec![("pri", false, *o), ("sec", false, *i)],
@@ -844,7 +845,12 @@ impl Daemon {
                             log!(Info, "Channel {name}.{n} changed {dir}");
                         }
                     }
-                    false if i || o => log!(Info, "Reloading channel {name}.{n}"),
+                    false if i || o => {
+                        log!(Info, "Reloading channel {name}.{n}");
+                        if is_pipe {
+                            self.pipe_feed(id, usize::from(n == "sec"), &mut fed);
+                        }
+                    }
                     false => {}
                 }
                 if c.debug & rbird_conf::debug::STATES != 0 {
@@ -855,7 +861,8 @@ impl Daemon {
         if new.debug & rbird_conf::debug::STATES != 0 {
             log!(Trace, "{name}: Reconfigured");
         }
-        if !soft {
+        // pipe 换过滤器时路由表已经自己重灌了,不必再来一遍
+        if !soft && !is_pipe {
             self.reload(id, &reload);
         }
         true
@@ -1218,6 +1225,7 @@ impl Daemon {
                     state: ChannelState::Down,
                     importer: None,
                     gr_lock: false,
+                    feeding: false,
                     open: false,
                     // 别的协议没有 `reload_routes`
                     reloadable: matches!(
@@ -1359,6 +1367,62 @@ impl Daemon {
         }
     }
 
+    /// pipe 从这几头重新灌(0 是 pri,1 是 sec),按次序写日志(`channel_request_feeding`)。
+    /// `done`:同一条命令里已经要求过的,官方只多写一行请求。
+    fn pipe_feed(&mut self, id: ProtoId, from: usize, done: &mut [bool; 2]) {
+        let Some(p) = self.proto(id) else { return };
+        let on = pipe_sides(&p.conf);
+        if let Some((c, _)) = on.get(from) {
+            log!(Trace, "{}.{c}: Feeding requested", p.name);
+            if !done[from] {
+                log!(Trace, "{}.{c}: State changed to UP/FEEDING", p.name);
+            }
+        }
+        done[from] = true;
+        if let Some(x) = p.chans.get_mut(from) {
+            x.feeding = true;
+        }
+    }
+
+    /// `reload` 一个 pipe(`proto_cmd_reload`、`pipe_reload_routes`):一头重新导入就是另一头重新灌,
+    /// 所以不管写的是哪个方向,两头都重灌。
+    pub fn reload_pipe(&mut self, id: ProtoId, import: bool, export: bool) {
+        let mut done = [false; 2];
+        for (on, side) in [(import, 0), (import, 1)] {
+            if !on {
+                continue;
+            }
+            if let Some(p) = self.proto(id) {
+                if let Some((c, _)) = pipe_sides(&p.conf).get(side) {
+                    log!(Trace, "{}.{c}: Reload requested", p.name);
+                }
+            }
+            self.pipe_feed(id, 1 - side, &mut done);
+        }
+        if export {
+            self.pipe_feed(id, 0, &mut done);
+            self.pipe_feed(id, 1, &mut done);
+        }
+        self.rib.reload_pipe(id, true, true);
+    }
+
+    fn pipe_fed(&mut self, c: ChannelId) {
+        let hit =
+            |p: &&mut Proto| matches!(p.driver, Driver::Pipe) && p.chans.iter().any(|x| x.id == c);
+        let Some(p) = self.protos.iter_mut().find(hit) else {
+            return;
+        };
+        let sides = pipe_sides(&p.conf);
+        for (i, x) in p.chans.iter_mut().enumerate().filter(|(_, x)| x.id == c) {
+            // 停下来之后才轮到的旧消息不写
+            if std::mem::take(&mut x.feeding) && x.state == ChannelState::Up {
+                if let Some((n, _)) = sides.get(i) {
+                    log!(Trace, "{}.{n}: State changed to UP/READY", p.name);
+                }
+            }
+        }
+    }
+
     fn log_state(&mut self, id: ProtoId) {
         let Some(p) = self.proto(id) else { return };
         if p.debug & rbird_conf::debug::STATES == 0 {
@@ -1433,11 +1497,13 @@ impl Daemon {
             }
             ProtoKind::Pipe(k) => match self.rib.open_pipe(pipe_config(&conf, k, rid)) {
                 Ok(()) => {
-                    // 灌对端表由分片去做,做完了没有通知,这两行紧挨着写
                     self.log_pipe(id, "State changed to UP/FEEDING");
                     self.set_state(id, ProtoState::Up);
                     self.all_channels(id, ChannelState::Up);
-                    self.log_pipe(id, "State changed to UP/READY");
+                    // 灌完由分片报([`Msg::PipeFed`]),那时才写 `UP/READY`
+                    for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+                        c.feeding = true;
+                    }
                 }
                 Err(e) => log!(Err, "{name}: Cannot start pipe: {e}"),
             },
@@ -2130,6 +2196,7 @@ impl Daemon {
                     self.new_ifaces(s, Some(n));
                 }
             }
+            Msg::PipeFed(c) => self.pipe_fed(c),
             Msg::Flushed(c) => {
                 let _ = self.rib.close_channel(c);
                 self.overload.gone(c);
@@ -2652,6 +2719,7 @@ mod tests {
             state,
             importer: None,
             gr_lock: false,
+            feeding: false,
             open: false,
             reloadable,
             rate_only: false,
