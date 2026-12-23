@@ -228,7 +228,7 @@ def source(kinds, mh=False):
         # b 是收到"换了源地址"的报文的一方
         want = not (mh and b.kind == "rbird")
         ok = (t is not None) == want
-        else:
+        if want:
             # 建立了还不够:源地址必须是会话绑定的那个,不能是接口的主地址
             got = set(re.findall(r"CTL received from (\S+)", open(f"{b.d}/log").read()))
             ok &= got == {"192.0.2.11" if mh else "10.0.1.11"}
