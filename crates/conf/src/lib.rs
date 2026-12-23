@@ -14,6 +14,7 @@ pub mod testing;
 pub mod ties;
 
 pub use config::*;
+pub use lang::program::Site;
 pub use parser::{custom_attr_name, Symbol};
 pub use sources::Sources;
 pub use ties::{static_ties, Tie};

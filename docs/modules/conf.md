@@ -22,6 +22,7 @@ rbird_filter::set_logger(f)                                         // print 与
 - `diff::filter_same(新配置, 新编号, 旧配置, 旧编号)`:常量和集合按值比(编译时已代入),被调函数一层层比进去;
   具名过滤器或函数改名算变化,与 BIRD 相同;引用的 ROA 表只比表名,不看表里的内容。
 - `static_ties(&cfg)`:同表、同前缀、同优先级、来自不同静态协议的路由,按声明次序列出有关协议;`certain` 为假表示只是可能。
+- `cfg.program.assigns(过滤器, 属性编号)`:给某个属性赋值的每一处(文件、行、列、所在函数),含间接调用的;静态路由的附加语句也能查。
 - `rbird_conf::KEYWORDS`、`is_keyword`:全部关键字。
 - 控制口:`rbird_conf::cli::{parse_filter, eval, symbols}`。
 

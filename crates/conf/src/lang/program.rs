@@ -4,7 +4,7 @@
 use super::inst::{mask_item, mask_push, BinOp, Block, Case, Ea, Inst, PmElem, Sa, UnOp, K};
 use super::set::Set;
 use super::value::{FType, PathMask, Value};
-use rbird_core::{FilterId, ProtoId, TableId, Verdict};
+use rbird_core::{AttrCode, FilterId, ProtoId, TableId, Verdict};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -159,6 +159,19 @@ pub struct Program {
     /// ROA 表的地址族(按表编号),`true` 为 IPv6。
     pub(crate) roa_v6: Vec<Option<bool>>,
     pub(super) uid: Uid,
+    /// 给扩展属性赋值的每一处,按在配置里出现的次序:(所在代码的下标, 属性, 位置)。
+    pub(crate) sites: Vec<(u32, AttrCode, Site)>,
+}
+
+/// 一条赋值语句的位置。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Site {
+    /// 写着它的函数或过滤器的名字;匿名过滤器、静态路由的附加语句为 `None`。
+    pub unit: Option<Arc<str>>,
+    pub file: Arc<str>,
+    pub line: u32,
+    /// 语句开头所在的列。
+    pub col: u32,
 }
 
 /// 保留的前两个编号是 ACCEPT 与 REJECT。
@@ -241,25 +254,46 @@ impl Program {
         }
     }
 
-    /// 过滤器(含它调用的函数)里有没有给 `preference` 赋值的语句。
-    pub fn sets_preference(&self, id: FilterId) -> bool {
-        let Some((f, _)) = self.filter(id) else {
-            return false;
-        };
-        let (mut todo, mut seen) = (vec![f.unit], vec![false; self.units.len()]);
-        while let Some(u) = todo.pop() {
-            if std::mem::replace(&mut seen[u as usize], true) {
-                continue;
-            }
-            for op in &self.units[u as usize].code {
-                match op {
-                    Op::SaSet(Sa::Preference) => return true,
-                    Op::Call(g) => todo.push(*g),
-                    _ => {}
+    /// 过滤器用到的全部代码(自己、调用的、内联进来的)在 [`Program::units`] 里的下标。
+    pub(crate) fn units_of(&self, id: FilterId) -> Vec<u32> {
+        let mut out: Vec<u32> = self.filter(id).iter().map(|(f, _)| f.unit).collect();
+        let mut at = 0;
+        while at < out.len() {
+            let u = &self.units[out[at] as usize];
+            let calls = u.code.iter().filter_map(|op| match op {
+                Op::Call(g) => Some(g),
+                _ => None,
+            });
+            for g in calls.chain(&u.inlined) {
+                if !out.contains(g) {
+                    out.push(*g);
                 }
             }
+            at += 1;
         }
-        false
+        out
+    }
+
+    /// 过滤器给属性 `code` 赋值的每一处,含它直接、间接调用的函数;`add`、`delete` 一类也算,
+    /// `unset` 不算。每个位置只出现一次。不判断会不会真的执行到。
+    /// 静态路由的附加语句([`crate::StaticRoute::cmds`])同样可以查。
+    pub fn assigns(&self, id: FilterId, code: AttrCode) -> Vec<Site> {
+        // 绝大多数配置里没有,先看有没有再去找代码
+        if !self.sites.iter().any(|s| s.1 == code) {
+            return Vec::new();
+        }
+        let units = self.units_of(id);
+        let hit = |s: &&(u32, AttrCode, Site)| s.1 == code && units.contains(&s.0);
+        self.sites.iter().filter(hit).map(|s| s.2.clone()).collect()
+    }
+
+    /// 过滤器(含它调用的函数)里有没有给 `preference` 赋值的语句。
+    pub fn sets_preference(&self, id: FilterId) -> bool {
+        let set = Op::SaSet(Sa::Preference);
+        let units = self.units_of(id);
+        units
+            .iter()
+            .any(|u| self.units[*u as usize].code.contains(&set))
     }
 
     /// 列出一个过滤器的字节码,调优时看。

@@ -127,6 +127,10 @@ pub(crate) struct Parser<'c> {
     prog: Program,
     msgs: Messages,
     cur_fn: Option<CurFn>,
+    /// 当前语句开头的位置。
+    stmt: Option<Pos>,
+    /// 正在解析的函数 / 过滤器里给扩展属性赋值的地方,解析完归到那段代码名下。
+    assigned: Vec<(rbird_core::AttrCode, Pos)>,
     /// 当前函数 / 过滤器用到的最大槽数。
     max_slots: u32,
     depth: u32,
@@ -305,6 +309,8 @@ impl<'c> Parser<'c> {
             prog: Program::default(),
             msgs: Messages::default(),
             cur_fn: None,
+            stmt: None,
+            assigned: Vec::new(),
             max_slots: 0,
             depth: 0,
             prev,

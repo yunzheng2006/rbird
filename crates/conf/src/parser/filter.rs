@@ -7,6 +7,7 @@ use crate::lang::flow::{self, ty, Flow, Part};
 use crate::lang::inst::{self, BinOp, Block, Case, Ea, EaKind, Inst, PmElem, Sa, K};
 use crate::lang::net::{FNet, NetKind, Px};
 use crate::lang::ops::EC_GENERIC;
+use crate::lang::program::Site;
 use crate::lang::program::Unit;
 use crate::lang::set::Set;
 use crate::lang::trie::Builder;
@@ -1469,6 +1470,8 @@ impl Parser<'_> {
     }
 
     pub(super) fn cmd(&mut self) -> PResult<Inst> {
+        self.peek()?;
+        self.stmt = Some(self.lex.pos.clone());
         self.nest(|p| p.cmd_())
     }
     /// 单条语句,摊平成块。
@@ -1659,6 +1662,9 @@ impl Parser<'_> {
     }
     /// `x = …;` 或 `x.method(…);`
     fn lvalue_cmd(&mut self, lv: LVal, assign: bool) -> PResult<Inst> {
+        if let (LVal::Ea(e), Some(at)) = (&lv, &self.stmt) {
+            self.assigned.push((AttrCode(e.code), at.clone()));
+        }
         let v = if assign {
             self.term()?
         } else {
@@ -1828,13 +1834,35 @@ impl Parser<'_> {
         let ret = self.prog.units[unit as usize].ret;
         let u = Unit::compile(Some(name), args, ret, self.max_slots, false, b);
         self.prog.units[unit as usize] = Arc::new(u);
+        self.keep_sites(unit);
         Ok(())
     }
 
     fn add_filter(&mut self, name: Option<Rc<str>>, slots: u32, b: Block, cmds: bool) -> FilterId {
         let name = name.map(|n| (&*n).into());
         let u = Unit::compile(name, Vec::new(), FType::Void, slots, true, b);
-        self.prog.add_filter(u, cmds)
+        let id = self.prog.add_filter(u, cmds);
+        self.keep_sites(self.prog.units.len() as u32 - 1);
+        id
+    }
+    /// 把刚解析完的这段代码里记下的位置归到它名下。
+    fn keep_sites(&mut self, unit: u32) {
+        let name = self.prog.units[unit as usize].name.clone();
+        for (code, p) in self.assigned.drain(..) {
+            // 同一个文件的共用一份文件名
+            let last = self.prog.sites.last().map(|s| &s.2.file);
+            let file = match last {
+                Some(f) if **f == *p.file => f.clone(),
+                _ => (&*p.file).into(),
+            };
+            let site = Site {
+                unit: name.clone(),
+                file,
+                line: p.line,
+                col: p.col,
+            };
+            self.prog.sites.push((unit, code, site));
+        }
     }
     fn filter_body(&mut self, name: Option<Rc<str>>) -> PResult<FilterId> {
         self.push_scope(false);
