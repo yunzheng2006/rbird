@@ -252,6 +252,7 @@ fn assemble(
         },
     };
     // 信号要在起线程之前屏蔽,新线程继承
+    rbird_sys::signal::die_when_told();
     let signals = rbird_sys::signal::Signals::new()?;
     r.register(&signals, core::TOK_SIGNAL, Interest::READ)?;
     let echo = mb.clone();
