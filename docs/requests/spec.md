@@ -34,7 +34,7 @@ DESIGN 没有写死下面这些,用例需要一个确定的写法。集中写在
 | 应答码 | 拒绝一律 ≥ 8000,成功 < 8000。脚本靠 `birdc` 的退出码判断 |
 | `configure plan` | 一行 `Plan <编号>`;宣告增减写成 `会话.通道: +增 -减`;没算完写 `not finished`;入过滤器改动写 `import filter: not counted`;没建立的会话写 `会话.通道: session down`;会重启的会话写 `restart` |
 | `configure history` | 每个版本一行,行首是版本号;行里有 `confirmed` / `unconfirmed`,当前版本带 `current` |
-| 与磁盘不一致 | 日志总是写,含 `differs from`;应答里只有用过新命令之后才加,且加在 `show status` 最后一行之前 |
+| 与磁盘不一致 | 日志总是写,含 `differs from`;应答里只在本次运行用过新命令、或启动时用的是存档时才加,且加在 `show status` 最后一行之前 |
 | 客户端 | rbird 自带的客户端与守护进程同目录,叫 `birdc`;提示里含 `yes` |
 | 不带版本号的 `rollback` | 退到"内容与当前不同的、最近一个确认过的版本"。这样连做两次能退回来 |
 

@@ -498,7 +498,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
 | CMT-001 | 4 | 检查不通过就停:在跑的配置、版本记录都不变 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
-| CMT-002 | 4 | 列出影响:增、删、改的协议,会重启的会话,变了的过滤器。没有变化时如实说没有 | DESIGN 6.1 | 用例:每类一处改动 | daemon, conf | commit/plan.only(专有) | 未测 |
+| CMT-002 | 4 | 列出影响:增、删、改的协议,会重启的会话(含"入过滤器变了而对端不支持路由刷新"的),变了的过滤器。没有变化时如实说没有 | DESIGN 6.1 | 用例:每类一处改动 | daemon, conf | commit/plan.only(专有) | 未测 |
 | CMT-003 | 4 | 列出每个会话对外宣告的增减条数。用新过滤器试算,**不改路由表、不发报文**。入过滤器改动的影响写"未计入",没建立的会话写"会话未建立",都不写成没有变化 | DESIGN 6.1 | 用例:与真正应用后的增减相等;试算期间对端收不到报文 | daemon, rib, bgp | commit/plan.only(专有) | 未测 |
 | CMT-004 | 4 | 限时内算不完时写"未算完",不得写成没有变化 | DESIGN 6.1 | 用例:大表 + 很短的时限 | daemon, rib | commit/plan.only(专有) | 未测 |
 | CMT-005 | 4 | 第一次确认只认 `yes`;其他输入、回车、断开连接都不应用 | DESIGN 6.1 | 用例:伪终端 | cli, daemon | commit/tty.only(专有) | 未测 |
@@ -540,7 +540,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-032 | 4 | 存档目录 0700、文件 0600;密码不进日志,`history` 与影响清单不显示内容 | DESIGN 6.4 | 用例:搜日志与应答里的密码 | daemon | commit/rollback.only(专有) | 未测 |
 | CMT-033 | 4 | 回退不要求第一次确认;回退本身也留版本,可以再退回来 | DESIGN 6.4 | 用例 | daemon | commit/rollback.only(专有) | 未测 |
 | CMT-034 | 4 | 回退走正常的重配置:只重启真正变了的协议 | DESIGN 6.4 | 用例:其余会话的建立时间不变 | daemon | commit/rollback.only(专有) | 未测 |
-| CMT-035 | 4 | 运行的配置与磁盘不一致时,日志总要说明;用过新命令之后,`configure status`、`show status` 也说明,一致后不再提示。**只用 bird 原有命令时应答一字不变** | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
+| CMT-035 | 4 | 运行的配置与磁盘不一致时,日志总要说明;本次运行中用过新命令、或启动时用的是存档时,`configure status`、`show status` 也说明(最后一行不变),一致后不再提示;重启后"用过新命令"不保留。**只用 bird 原有命令时应答一字不变** | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
 | CMT-036 | 4 | 程序不改写用户的配置文件 | DESIGN 6.4 | 用例:前后比对文件 | daemon | commit/rollback.only(专有) | 未测 |
 | CMT-037 | 4 | 倒计时中进程崩溃、被强杀或重启:用**上一个确认过的版本**启动,哪怕磁盘上又成了第三份内容,并写日志。没有未确认的提交时一律读磁盘 | DESIGN 6.4 | 用例:`kill -9` 后再起 | daemon | commit/crash.only(专有) | 未测 |
 | CMT-038 | 4 | 应用后短时间内崩溃:按没确认处理,下次启动用上一个确认过的版本;与反复崩溃保护共用记录 | DESIGN 6.4 | 用例 | daemon | — | 未测 |

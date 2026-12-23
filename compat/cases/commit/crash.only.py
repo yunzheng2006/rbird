@@ -29,6 +29,10 @@ def run(t):
         need(any("current" in x and "unconfirmed" not in x for _, x in c.history()), "当前版本应是确认过的")
         need("unconfirmed" in c.d.log(), "日志没有说明丢弃了未确认的提交")
         need("differs from" in c.d.log(), "日志没有说明与磁盘不一致")
+        # 启动时用的是存档:两条命令都要说明,最后一行不变
+        for cmd in ("show status", "configure status"):
+            need("differs from" in c.ask(cmd), f"`{cmd}` 没有说明用的是存档")
+        need(c.ask("show status").split("\n")[-1] == "Daemon is up and running", "show status 的末行变了")
         t.rec(name, "通过")
     # 确认之后强杀:用新版本
     c = C(t, t.lab.node("z"), BASE)
@@ -41,4 +45,8 @@ def run(t):
     c.d.write(V3)
     c.d.start()
     c.running(v3=True)
+    # 读磁盘启动:之前用过新命令也不保留,磁盘再变应答也与 bird 一致
+    c.d.write(BASE)
+    for cmd in ("show status", "configure status"):
+        need("differs from" not in c.ask(cmd), f"`{cmd}`:重启后没用过新命令,不该多一行")
     t.rec("确认之后", "通过")

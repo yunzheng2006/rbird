@@ -146,6 +146,26 @@ protocol bgp up2 {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; hold 
     t.rec("影响清单", "通过")
 
 
+def norefresh(t):
+    """改入过滤器:对端不支持路由刷新的会话要标明会重启,支持的不标。"""
+    x, y, z = (t.lab.node(n) for n in ("nx", "ny", "nz"))
+    link(x, y, "e1", "e1", ["192.0.2.1/30"], ["192.0.2.2/30"], 1)
+    link(x, z, "e2", "e2", ["192.0.2.5/30"], ["192.0.2.6/30"], 2)
+    conf = lambda n: head() + "".join(
+        f"protocol bgp {name} {{ local 192.0.2.{k} as 64500; neighbor 192.0.2.{k + 1} as {asn}; {T} ipv4 {{ import where net.len = {n}; export none; }}; }}\n"
+        for name, k, asn in (("can", 1, 64501), ("cannot", 5, 64502)))
+    c = C(t, x, conf(24))
+    for node, k, asn, opt in ((y, 2, 64501, ""), (z, 6, 64502, "enable route refresh off; enable enhanced route refresh off;")):
+        t.peer(node, head(k) + f"protocol bgp p {{ local 192.0.2.{k} as {asn}; neighbor 192.0.2.{k - 1} as 64500; {opt} {T} ipv4 {{ import all; export all; }}; }}\n")
+    for n in ("can", "cannot"):
+        c.d.wait_proto(n)
+    _, txt = c.plan(conf(25))
+    line = {n: [ln for ln in txt.split("\n") if re.search(rf"\b{n}\b", ln)] for n in ("can", "cannot")}
+    need(any("restart" in ln for ln in line["cannot"]), f"没有标明 cannot 会重启:{txt}")
+    need(line["can"] and not any("restart" in ln for ln in line["can"]), f"can 不会重启,却标了或没列:{txt}")
+    t.rec("对端不支持刷新", "标明重启")
+
+
 def slow(t):
     """算不完要写明,不能写成没有变化。"""
     many = "\n".join(f"route 11.{i >> 8}.{i & 255}.0/24 unreachable;" for i in range(60000))
@@ -164,4 +184,5 @@ def run(t):
     lifecycle(t)
     stale(t)
     impact(t)
+    norefresh(t)
     slow(t)

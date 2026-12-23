@@ -5,7 +5,8 @@
 - `configure plan` 的应答里有一行 `Plan <编号>`;宣告增减写成 `会话.通道: +增 -减`,没算完写 `not finished`,
   入过滤器改动的影响不试算,写 `import filter: not counted`,没建立的会话写 `会话.通道: session down`。
 - `configure history` 每个版本一行,行首是版本号,行里有 `confirmed` 或 `unconfirmed`,当前版本带 `current`。
-- 运行版本与磁盘不一致时有 `differs from`:日志总是写;应答里只有用过新命令之后才加,只用 bird 原有命令时输出一字不变。
+- 运行版本与磁盘不一致时有 `differs from`:日志总是写;应答里只在两种情况下加:本次运行中用过新命令,或启动时用的是存档而不是磁盘。
+  其余时候输出与 bird 一字不差;进程重启后"用过新命令"不保留。最后一行任何时候都不变。
 """
 import os
 import re
