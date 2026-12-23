@@ -142,8 +142,16 @@ class Node:
         return {k: (i, one(n)) for k, (i, n) in r.items()}
 
 
+def guard():
+    """只许在实验虚拟机里、与 1 号进程不同的网络命名空间里建网口。"""
+    own, init = (os.stat(f"/proc/{p}/ns/net").st_ino for p in ("self", 1))
+    if not os.path.exists("/etc/rbird-lab") or own == init:
+        raise SystemExit("拒绝:要在实验虚拟机里用 unshare -n 跑")
+
+
 class Lab:
     def __init__(self, kinds, insts, prefix=lambda n: []):
+        guard()
         self.insts, self.prefix = insts, prefix
         shutil.rmtree(DIR, ignore_errors=True)
         os.makedirs(DIR)

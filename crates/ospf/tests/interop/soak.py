@@ -37,7 +37,8 @@ def main():
     try:
         c.build(lab)
         for i, n in lab.n.items():
-            n.start(c.conf(i))
+            # 开事件日志,好数中途掉过几次邻居
+            n.start(re.sub(r"(protocol ospf \S+ \S+ \{)", r"\1 debug { events };", c.conf(i)))
             n.pid = n.p.pid
         time.sleep(60)
         snap = lambda: {(i, x): lsas(n, x) for i, n in lab.n.items() for x in c.insts}
@@ -45,6 +46,7 @@ def main():
         a, ra = snap(), {i: n.routes() for i, n in lab.n.items()}
         m = {i: rss(n) for i, n in lab.n.items()}
         s = {i: stat(n) for i, n in lab.n.items() if n.kind == "rbird"}
+        pos = {i: os.path.getsize(f"{n.d}/log") for i, n in lab.n.items()}
         t0 = time.monotonic()
         while time.monotonic() - t0 < secs:
             time.sleep(min(300, secs))
@@ -65,6 +67,12 @@ def main():
         if ra != {i: n.routes() for i, n in lab.n.items()}:
             bad += 1
             print("路由变了")
+        logs = {i: open(f"{n.d}/log").read() for i, n in lab.n.items()}
+        # 反证:启动阶段必然有邻居进入 Full 的记录,没有就说明日志没开、下面的计数无效
+        assert all("to Full" in l[:pos[i]] for i, l in logs.items()), "没有邻居状态日志"
+        drops = {i: l[pos[i]:].count("changed state from Full") for i, l in logs.items()}
+        print("期间掉邻居次数", drops)
+        bad += any(drops.values())
         for i, x in s.items():
             n = lab.n[i]
             y = stat(n)
@@ -72,6 +80,9 @@ def main():
             print("  " + n.cmd("stats").replace("\n", "\n  ").rstrip())
             if x != y:
                 bad += 1
+            if rss(n) - m[i] > 256:
+                bad += 1
+                print("  内存涨了 256 KiB 以上")
     finally:
         lab.close()
     print("没有泄漏或反复刷新" if not bad else f"{bad} 处异常")
