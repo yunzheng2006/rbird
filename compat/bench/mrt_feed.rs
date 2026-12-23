@@ -10,7 +10,8 @@
 //!   `<目录>/vrp`:真实前缀与起源里约 55% 有 ROA,其中约 1% 起源对不上。
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
-//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)。标准输入一行一个命令,见 [`peer`]。
+//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、
+//!   `churn=1`(限了 `max` 也照样能按 `rate` 重放更新)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -416,7 +417,7 @@ fn peer(a: &[String]) {
             }
             total += n;
             let p = format!("{f}.{}u", if *v6 { 6 } else { 4 });
-            if max == usize::MAX && std::path::Path::new(&p).exists() {
+            if (max == usize::MAX || o.contains_key("churn")) && std::path::Path::new(&p).exists() {
                 for (a, l) in load(&p) {
                     let n = nets(&l).len();
                     feed.push((*v6, a, l, n));
@@ -548,7 +549,10 @@ fn peer(a: &[String]) {
                 println!("dumped {}", g.len());
             }
             ["drop"] => {
-                *conn.lock().unwrap() = None;
+                // 读的线程也拿着一份,只放手关不掉
+                if let Some(c) = conn.lock().unwrap().take() {
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                }
                 println!("dropped");
             }
             _ => println!("?"),
