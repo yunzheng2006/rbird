@@ -10,7 +10,7 @@
 //!   `<目录>/vrp`:真实前缀与起源里约 55% 有 ROA,其中约 1% 起源对不上。
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
-//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、`gr=1`(声明平滑重启能力,整表后发 End-of-RIB)。标准输入一行一个命令,见 [`peer`]。
+//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、`gr=1`(声明平滑重启能力,整表后发 End-of-RIB)、`gr=120`(同上,并声明重启时限 120 秒、各地址族保留转发:它断开时被测会替它留着路由)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -385,6 +385,7 @@ fn wall() -> f64 {
 /// - `announce` / `withdraw`:整表。
 /// - `rate N`:每秒改 N 条前缀,用这个对端的真实更新循环放,每圈属性都不同;0 停。不等做完。
 /// - `churn N`:每秒改 N 条,把整张表从头到尾循环地改属性,每次改出来的都是以前没出现过的;五分之一的条目先撤、约一秒后再宣告。0 停,回 `churn 0 <共改了几条>`。
+/// - `renew`:以后宣告的整表换成从没出现过的属性。`reset`:直接断 TCP;`cease`:先发 NOTIFICATION 再断。
 /// - `probe <v4 网段>`:轮流宣告、撤销这个 /24,回 `probe <1 宣告|0 撤销> <发出的墙上时间>`。
 /// - `count`:回 `count <收到的 UPDATE> <其中的前缀> <已按 rate 发出的前缀>`。
 /// - `dump <文件>`:此刻被测向它宣告着的全部路由,一行一条:前缀、下一跳、按编号排好的属性(都是十六进制)。
@@ -447,7 +448,11 @@ fn peer(a: &[String]) {
     // gr=1:像官方缺省的 aware 那样声明平滑重启能力,整表发完后发 End-of-RIB
     let gr = o.contains_key("gr");
     if gr {
-        caps.extend([64, 2, 0, 0]);
+        let t: u16 = o["gr"].parse().unwrap();
+        let full: &[bool] = if t > 1 { &af } else { &[] };
+        caps.extend([64, 2 + 4 * full.len() as u8]);
+        caps.extend(if t > 1 { t } else { 0 }.to_be_bytes());
+        full.iter().for_each(|v6| caps.extend([0, if *v6 { 2 } else { 1 }, 1, 0x80]));
     }
     open.extend([caps.len() as u8 + 2, 2, caps.len() as u8]);
     open.extend(caps);
@@ -628,6 +633,33 @@ fn peer(a: &[String]) {
                 let k: BTreeSet<_> = held.lock().unwrap().keys().cloned().collect();
                 println!("marked {}", k.len());
                 *marked.lock().unwrap() = k;
+            }
+            ["renew"] => {
+                first += 1 << 10;
+                let mut fresh = vec![];
+                for (v6, f) in af.iter().filter_map(|v6| Some((*v6, o.get("file")?))) {
+                    let mut n = 0;
+                    for (a, l) in load(&format!("{f}.{}", if v6 { 6 } else { 4 })) {
+                        if n >= max {
+                            break;
+                        }
+                        n += nets(&l).len();
+                        fresh.extend(opt.update(v6, &a, &l, first));
+                    }
+                }
+                up = fresh;
+                println!("renewed");
+            }
+            ["reset" | "cease"] => {
+                if w[0] == "cease" {
+                    let mut m = Vec::new();
+                    message(&mut m, 3, &[6, 4]);
+                    send(&m);
+                }
+                if let Some(c) = conn.lock().unwrap().take() {
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                }
+                println!("reset");
             }
             ["drop"] => {
                 *conn.lock().unwrap() = None;
