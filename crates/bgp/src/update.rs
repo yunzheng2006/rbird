@@ -30,6 +30,30 @@ pub struct Ctx {
     pub rr_cluster_id: u32,
 }
 
+/// 一条 UPDATE(连报文头)是哪个地址族的,只粗看一眼,不查对错;看不出来返回 `None`。
+pub fn family(m: &[u8]) -> Option<Af> {
+    let b = m.get(19..)?;
+    let (gone, len) = (be16(b, 0)?, be16(b, 2)? as usize);
+    let mut a = b.get(4..)?;
+    // 有 IPv4 的撤销或发布,或者是 IPv4 的 End-of-RIB
+    if gone != 0 || len < a.len() || len == 0 {
+        return Some(Af::IPV4);
+    }
+    while let [flags, code, rest @ ..] = a {
+        let (n, body) = match flags & EXT_LEN {
+            0 => (*rest.first()? as usize, rest.get(1..)?),
+            _ => (be16(rest, 0)? as usize, rest.get(2..)?),
+        };
+        if matches!(*code, MP_REACH | MP_UNREACH) {
+            return body
+                .get(..n)
+                .and_then(|b| Some(Af::new(be16(b, 0)?, *b.get(2)?)));
+        }
+        a = body.get(n..)?;
+    }
+    None
+}
+
 /// 解析一条 UPDATE 的结果。切片都指向原报文。
 #[derive(Default, Debug)]
 pub struct Update<'a> {

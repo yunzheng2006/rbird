@@ -268,8 +268,10 @@ impl Parser<'_> {
                 if self.kw("protocols")? {
                     self.defaults.mrtdump = self.mrtdump_mask()?;
                 } else {
-                    self.cfg.mrtdump_file = Some(self.text()?.to_string());
-                    return self.err("MRT dump ('mrtdump') is not supported");
+                    let f = self.text()?.to_string();
+                    let p = &self.lex.pos;
+                    let at = format!("{}:{}:{}", p.file, p.line, p.col);
+                    self.cfg.mrtdump_file = Some((f, at));
                 }
                 self.expect_ch(b';')
             }

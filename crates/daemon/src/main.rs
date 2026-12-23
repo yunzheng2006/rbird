@@ -20,6 +20,7 @@ mod impact;
 mod krt;
 mod learn;
 mod limits;
+mod mrt;
 mod listen;
 mod locks;
 mod logging;
@@ -144,7 +145,12 @@ fn main() {
         (Some(t), b)
     };
     let cfg = boot.cfg;
-    if let Err(e) = core::check_supported(&cfg) {
+    // `-p` 不碰 `mrtdump` 的文件
+    let r = match txn {
+        Some(_) => core::check_supported(&cfg),
+        None => core::check_protocols(&cfg),
+    };
+    if let Err(e) = r {
         die(e);
     }
     let Some(mut txn) = txn.take() else {
@@ -197,6 +203,7 @@ fn main() {
         let _ = std::fs::remove_file(p);
     }
     d.clients.close_all();
+    mrt::finish();
     crash.0.clean_exit();
     log!(Fatal, "Shutdown completed");
     exit(0);

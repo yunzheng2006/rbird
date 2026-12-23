@@ -89,6 +89,17 @@ pub struct ShowRoute {
     pub count: bool,
 }
 
+/// `mrt dump`。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct MrtDump {
+    /// 指名的表优先于通配符。
+    pub table: Option<String>,
+    pub pattern: Option<String>,
+    /// `where …` 或 `filter …` 的原文。
+    pub filter: Option<String>,
+    pub to: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ShowBfd {
     pub proto: Option<String>,
@@ -197,6 +208,7 @@ pub enum Command {
     Debug(Which, u32),
     DebugChannel(String, String, u32),
     Mrtdump(Which, u32),
+    MrtDump(MrtDump),
     Echo {
         mask: u32,
         size: usize,
@@ -247,6 +259,7 @@ impl Command {
             Reload(..) => "reload",
             Debug(..) | DebugChannel(..) => "debug",
             Mrtdump(..) => "mrtdump",
+            MrtDump(_) => "mrt dump",
             Echo { .. } => "echo",
             Restrict => "restrict",
             TimeFormat(_) => "timeformat",
@@ -277,6 +290,7 @@ impl Command {
                 | Debug(..)
                 | DebugChannel(..)
                 | Mrtdump(..)
+                | MrtDump(_)
                 | Unsupported(_)
         )
     }
@@ -689,12 +703,55 @@ impl<'a> P<'a> {
                 ];
                 return self.unsupported("dump", &what);
             }
-            "mrt" => return self.unsupported("mrt", &["dump"]),
+            "mrt" => {
+                if !self.eat("dump")? {
+                    return self.unexpected(&["DUMP"]);
+                }
+                Command::MrtDump(self.mrt_dump()?)
+            }
             _ => {
                 self.pos = start;
                 return self.unexpected(&[]);
             }
         })
+    }
+
+    /// `mrt dump` 的选项,次序不限,重复的以后写的为准。
+    fn mrt_dump(&mut self) -> R<MrtDump> {
+        let mut r = MrtDump::default();
+        loop {
+            let (t, end) = self.scan()?;
+            let frag = self.rest().trim_start();
+            match t {
+                Tok::End => return Ok(r),
+                Tok::Word("table") => {
+                    self.pos = end;
+                    if let Some(p) = self.opt_text()? {
+                        r.pattern = Some(p);
+                        continue;
+                    }
+                    let (n, c) = self.known(&["CF_SYM_KNOWN", "TEXT"])?;
+                    if c != SymClass::Table {
+                        return Err("Table name required".into());
+                    }
+                    r.table = Some(n.into());
+                }
+                Tok::Word("to") => {
+                    self.pos = end;
+                    match self.opt_text()? {
+                        Some(f) => r.to = Some(f),
+                        None => return self.unexpected(&["CF_SYM_KNOWN", "TEXT"]),
+                    }
+                }
+                Tok::Word("where" | "filter") => {
+                    let at = self.text.len() - frag.len();
+                    let n = self.st.filter_len(frag)?;
+                    r.filter = Some(frag.get(..n).unwrap_or(frag).trim_end().to_string());
+                    self.pos = at + n;
+                }
+                _ => return self.unexpected(&["END", "TABLE", "FILTER", "WHERE", "TO"]),
+            }
+        }
     }
 
     /// 认得但没做的命令:整行吃掉,执行时明确报错。

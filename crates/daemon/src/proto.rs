@@ -98,6 +98,8 @@ pub enum Driver {
     Ospf,
     Bfd,
     Rpki,
+    /// 正在写文件时是叫停的标志。
+    Mrt(Option<Arc<std::sync::atomic::AtomicBool>>),
 }
 
 /// 为什么停(`down_code`)。
@@ -125,6 +127,7 @@ pub struct Proto {
     pub disabled: bool,
     pub message: Option<String>,
     pub debug: u32,
+    pub mrtdump: u32,
     pub since: BTime,
     pub chans: Vec<Chan>,
     pub driver: Driver,
@@ -168,6 +171,7 @@ impl Proto {
             Driver::Ospf => ProtoClass::Ospf,
             Driver::Bfd => ProtoClass::Bfd,
             Driver::Rpki => ProtoClass::Rpki,
+            Driver::Mrt(_) => ProtoClass::Mrt,
         }
     }
 }

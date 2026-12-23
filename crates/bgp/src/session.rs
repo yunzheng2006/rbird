@@ -42,6 +42,8 @@ pub struct SessionParams {
     /// 随机数种子,计时抖动用。
     pub seed: u64,
     pub debug: u32,
+    /// 旁听什么,见 [`crate::api::tap`];0 是不旁听。
+    pub tap: u32,
     /// 每个通道的待发队列上限。
     pub tx_cap: usize,
     /// 对端报文引起的错误日志每秒最多几条(积攒 10 秒的量),0 不限。平时用 [`DEFAULT_LOG_RATE`]。
@@ -59,6 +61,17 @@ enum St {
     Close,
 }
 impl St {
+    /// RFC 6396 里的编号。
+    fn mrt(self) -> u8 {
+        match self {
+            St::Idle | St::Close => 1,
+            St::Connect => 2,
+            St::Active => 3,
+            St::OpenSent => 4,
+            St::OpenConfirm => 5,
+            St::Established => 6,
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             St::Idle => "Idle",
@@ -106,6 +119,8 @@ type Timer = Option<BTime>;
 struct Conn {
     st: St,
     sock: Option<SockId>,
+    /// 这条连接的本地地址。
+    local: Option<IpAddr>,
     connect: Timer,
     hold: Timer,
     keepalive: Timer,
@@ -146,6 +161,7 @@ impl Conn {
         Conn {
             st: St::Idle,
             sock: None,
+            local: None,
             connect: None,
             hold: None,
             keepalive: None,
@@ -323,7 +339,8 @@ pub struct Session {
     rr_cluster_id: u32,
     link_addr: Option<Ipv6Addr>,
     neigh: Option<neigh::Neighbor>,
-    postponed: Option<SockId>,
+    /// 动态会话还没起好就先收着的连接,和它的本地地址。
+    postponed: Option<(SockId, IpAddr)>,
     listening: Option<ListenSpec>,
     bfd: Option<BfdSpec>,
     route_refresh: bool,
@@ -427,6 +444,58 @@ impl Session {
     }
     pub fn set_debug(&mut self, debug: u32) {
         self.p.debug = debug;
+    }
+    /// 旁听什么,见 [`crate::api::tap`]。
+    pub fn set_tap(&mut self, mask: u32) {
+        self.p.tap = mask;
+    }
+
+    fn tap(&mut self, c: usize, what: Tapped) {
+        let k = &self.conns[c];
+        self.out.push_back(Output::Tap(Box::new(Tap {
+            peer_as: self.remote_as,
+            local_as: self.cf.local_as,
+            iface: self.neigh.map_or(IfIndex(0), |n| n.iface),
+            v4: self.remote_ip.is_some_and(|a| a.is_ipv4()),
+            peer_ip: k.sock.and(self.remote_ip),
+            local_ip: k.sock.and(k.local),
+            what,
+        })));
+    }
+    fn enter(&mut self, c: usize, st: St) {
+        let old = std::mem::replace(&mut self.conns[c].st, st);
+        self.tap_state(c, old);
+    }
+    /// 连接 `c` 刚从 `old` 变成现在的状态。
+    fn tap_state(&mut self, c: usize, old: St) {
+        let (old, new) = (old.mrt(), self.conns[c].st.mrt());
+        if self.p.tap & tap::STATES != 0 && old != new {
+            self.tap(c, Tapped::State { old, new });
+        }
+    }
+    /// 收到的报文。很少开,所以判断放在外面。
+    #[cold]
+    fn tap_message(&mut self, c: usize, m: &[u8]) {
+        // 解析之前就要知道前缀带不带路径号:各通道不一致时看这条是哪个地址族的
+        let rx = |f: fn(&Chan) -> bool| self.chans.iter().filter(|x| x.active).any(f);
+        let add_path = m[18] == msg::UPDATE
+            && rx(|x| x.add_path_rx)
+            && (!rx(|x| !x.add_path_rx)
+                || update::family(m).is_some_and(|f| {
+                    let mut all = self.cf.channels.iter().zip(&self.chans);
+                    all.any(|(cc, ch)| cc.af == f && ch.active && ch.add_path_rx)
+                }));
+        let k = &self.conns[c];
+        let as4 = k.st >= St::OpenConfirm && k.as4;
+        let message = m.to_vec();
+        self.tap(
+            c,
+            Tapped::Received {
+                message,
+                as4,
+                add_path,
+            },
+        );
     }
 
     fn log(&mut self, c: LogClass, s: impl std::fmt::Display) {
@@ -854,9 +923,10 @@ impl Session {
         if !self.passive() {
             self.active();
         }
-        if let Some(s) = self.postponed.take() {
+        if let Some((s, local)) = self.postponed.take() {
             self.conns[IN] = Conn::new();
             self.conns[IN].sock = Some(s);
+            self.conns[IN].local = Some(local);
             self.send_open(IN);
         }
     }
@@ -888,7 +958,7 @@ impl Session {
         if self.bfd.take().is_some() {
             self.out.push_back(Output::Bfd(None));
         }
-        if let Some(s) = self.postponed.take() {
+        if let Some((s, _)) = self.postponed.take() {
             self.out.push_back(Output::Close(s));
         }
         self.neigh = None;
@@ -1057,6 +1127,7 @@ impl Session {
     fn enter_idle(&mut self, c: usize) {
         let was = self.conns[c].st;
         self.drop_conn(c);
+        self.tap_state(c, was);
         self.decide = true;
         if was == St::Established {
             self.leave_established();
@@ -1069,6 +1140,7 @@ impl Session {
         k.keepalive = None;
         k.hold = hold;
         k.rx = vec![];
+        self.tap_state(c, was);
         if was == St::Established {
             self.leave_established();
         }
@@ -1085,7 +1157,7 @@ impl Session {
         let d = self.cf.connect_delay_time.max(1);
         self.trace(D_EVENTS, format_args!("Connect delayed by {d} seconds"));
         self.conns[OUT] = Conn::new();
-        self.conns[OUT].st = St::Active;
+        self.enter(OUT, St::Active);
         self.conns[OUT].connect = self.jitter(d);
     }
 
@@ -1120,7 +1192,8 @@ impl Session {
         let s = self.new_sock();
         self.conns[OUT] = Conn::new();
         self.conns[OUT].sock = Some(s);
-        self.conns[OUT].st = St::Connect;
+        self.conns[OUT].local = local;
+        self.enter(OUT, St::Connect);
         self.conns[OUT].connect = self.jitter(self.cf.connect_retry_time);
         self.out.push_back(Output::Connect(
             s,
@@ -1153,6 +1226,7 @@ impl Session {
             return;
         }
         self.trace(D_EVENTS, "Connected");
+        self.conns[OUT].local = Some(local);
         self.local_ip = self.local_ip.or(Some(local));
         self.send_open(OUT);
         self.finish();
@@ -1161,7 +1235,7 @@ impl Session {
     /// 连接断开或出错,包括主动连接失败。`errno` 为 0 是对端正常关闭。
     pub fn closed(&mut self, now: BTime, s: SockId, errno: i32) {
         self.now = now;
-        if self.postponed == Some(s) {
+        if self.postponed.is_some_and(|p| p.0 == s) {
             self.postponed = None;
             self.out.push_back(Output::Close(s));
             return;
@@ -1206,7 +1280,7 @@ impl Session {
             && self.postponed.is_none()
         {
             let s = self.new_sock();
-            self.postponed = Some(s);
+            self.postponed = Some((s, i.local));
             return Accept::Yes(s, self.sock_opts());
         }
         let mut acc =
@@ -1242,6 +1316,7 @@ impl Session {
             self.local_ip = self.local_ip.or(Some(i.local));
             self.conns[IN] = Conn::new();
             self.conns[IN].sock = Some(s);
+            self.conns[IN].local = Some(i.local);
             self.send_open(IN);
             Accept::Yes(s, self.sock_opts())
         };
@@ -1256,8 +1331,9 @@ impl Session {
         k.connect = None;
         k.local_caps = caps;
         k.want_open = true;
-        k.st = St::OpenSent;
         k.hold = hold;
+        self.enter(c, St::OpenSent);
+        let k = &mut self.conns[c];
         self.kick(c);
     }
 
@@ -1534,7 +1610,7 @@ impl Session {
             as4: self.conns[c].as4,
             peer_llgr_aware: peer.llgr_aware,
         });
-        self.conns[c].st = St::Established;
+        self.enter(c, St::Established);
         self.out.push_back(Output::Established(info, infos));
         self.set_state(ProtoState::Up);
     }
@@ -1671,6 +1747,9 @@ impl Session {
     fn packet(&mut self, c: usize, m: &[u8]) {
         self.stats.rx_messages += 1;
         self.stats.rx_bytes += m.len() as u64;
+        if self.p.tap & tap::MESSAGES != 0 {
+            self.tap_message(c, m);
+        }
         let b = &m[msg::HEADER_LEN..];
         let hdr_len = &m[16..18];
         let bad_len = || msg::Error::new(1, 2, hdr_len);
@@ -1818,7 +1897,7 @@ impl Session {
         k.want_keepalive = true;
         k.hold = hold;
         k.send_hold = send_hold;
-        k.st = St::OpenConfirm;
+        self.enter(c, St::OpenConfirm);
         self.remote_id = o.id;
         self.kick(c);
         Ok(())

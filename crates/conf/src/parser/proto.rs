@@ -34,6 +34,16 @@ pub(crate) struct Chan {
     pub mpls: Option<MplsChannelConfig>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct MrtRaw {
+    table: Option<TableId>,
+    pattern: Option<String>,
+    filter: Option<FilterId>,
+    filename: Option<String>,
+    period: u32,
+    always_add_path: bool,
+}
+
 #[derive(Clone)]
 pub(crate) enum Kind {
     Device(DeviceConfig),
@@ -45,6 +55,7 @@ pub(crate) enum Kind {
     Bfd(BfdConfig),
     Ospf(OspfConfig),
     Rpki(Box<RpkiRaw>),
+    Mrt(MrtRaw),
 }
 
 #[derive(Clone)]
@@ -134,6 +145,16 @@ impl Raw {
             Kind::Bfd(c) => ProtoKind::Bfd(c),
             Kind::Ospf(c) => ProtoKind::Ospf(c),
             Kind::Rpki(c) => ProtoKind::Rpki(c.c),
+            Kind::Mrt(c) => ProtoKind::Mrt(MrtConfig {
+                tables: match (c.table, c.pattern) {
+                    (Some(t), _) => MrtTables::One(t),
+                    (None, p) => MrtTables::Match(p.ok_or_else(|| internal("table"))?),
+                },
+                filter: c.filter.unwrap_or(FILTER_ACCEPT),
+                filename: c.filename.ok_or_else(|| internal("file name"))?,
+                period: c.period,
+                always_add_path: c.always_add_path,
+            }),
         };
         Ok(ProtoConfig {
             id: self.id,
@@ -162,7 +183,7 @@ fn traits(k: &Kind) -> (&'static [NetKind], u16) {
         Ip4, Ip6, Vpn4, Vpn6, Roa4, Roa6, Flow4, Flow6, Ip6Sadr, Mpls, Aspa,
     ];
     match k {
-        Kind::Device(_) | Kind::Bfd(_) => (&[], 0),
+        Kind::Device(_) | Kind::Bfd(_) | Kind::Mrt(_) => (&[], 0),
         Kind::Direct(_) => (&[Ip4, Ip6, Ip6Sadr], 240),
         Kind::Static(_) => (ANY, 200),
         Kind::Kernel(_) => (&[Ip4, Ip6, Ip6Sadr, Mpls], 10),
@@ -184,6 +205,7 @@ fn type_name(k: &Kind) -> &'static str {
         Kind::Bfd(_) => "BFD",
         Kind::Ospf(_) => "OSPF",
         Kind::Rpki(_) => "RPKI",
+        Kind::Mrt(_) => "MRT",
     }
 }
 
@@ -245,7 +267,8 @@ impl Parser<'_> {
                 (Kind::Ospf(super::ospf::defaults(v3)), "ospf")
             }
             "rpki" => (Kind::Rpki(Box::new(rpki_defaults())), "rpki"),
-            "rip" | "babel" | "radv" | "mrt" | "perf" | "bmp" | "l3vpn" | "aggregator" => {
+            "mrt" => (Kind::Mrt(MrtRaw::default()), "mrt"),
+            "rip" | "babel" | "radv" | "perf" | "bmp" | "l3vpn" | "aggregator" => {
                 return self.err(format!("Protocol {w} is not supported"));
             }
             _ => {
@@ -413,6 +436,7 @@ impl Parser<'_> {
             Kind::Pipe(_) => self.pipe_item(p),
             Kind::Bfd(_) => self.bfd_item(p),
             Kind::Rpki(_) => self.rpki_item(p),
+            Kind::Mrt(_) => self.mrt_item(p),
         }
     }
 
@@ -686,6 +710,33 @@ impl Parser<'_> {
         } else {
             self.kws(&["check", "link"])?;
             c.check_link = self.bool()?;
+        }
+        Ok(())
+    }
+
+    // ---- mrt ----
+
+    fn mrt_item(&mut self, p: &mut Raw) -> PResult<()> {
+        let Kind::Mrt(c) = &mut p.kind else {
+            return self.syntax();
+        };
+        if self.kw("table")? {
+            if let Tok::Text(_) = self.peek()? {
+                c.pattern = Some(self.text()?.to_string());
+            } else {
+                c.table = Some(self.rtable()?);
+            }
+        } else if self.kw("filter")? {
+            c.filter = Some(self.filter_ref()?);
+        } else if self.is_kw("where")? {
+            c.filter = Some(self.where_filter()?);
+        } else if self.kw("filename")? {
+            c.filename = Some(self.text()?.to_string());
+        } else if self.kw("period")? {
+            c.period = self.expr()?;
+        } else {
+            self.kws(&["always", "add", "path"])?;
+            c.always_add_path = self.bool()?;
         }
         Ok(())
     }
@@ -1377,6 +1428,15 @@ impl Parser<'_> {
             Kind::Kernel(_) if !p.is_template => self.kernel_postconfig(p)?,
             Kind::Pipe(_) => self.pipe_postconfig(p)?,
             Kind::Rpki(_) => self.rpki_postconfig(p)?,
+            Kind::Mrt(c) => {
+                if c.table.is_none() && c.pattern.is_none() {
+                    return self.err("Table not specified");
+                } else if c.filename.is_none() {
+                    return self.err("File not specified");
+                } else if c.period == 0 {
+                    return self.err("Period not specified");
+                }
+            }
             Kind::Direct(_)
                 if [NetKind::Ip6, NetKind::Ip6Sadr]
                     .iter()

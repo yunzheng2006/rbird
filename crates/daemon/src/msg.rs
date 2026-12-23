@@ -45,6 +45,8 @@ pub enum Msg {
     /// 内核线程对第几次询问的回答。
     KernelProgress(u64, Vec<(ProtoId, crate::settled::Progress)>),
     /// 某个计划的宣告试算完了。
+    /// 路由表写成文件了(或没写成)。
+    Dumped(crate::mrt::Who, Vec<String>),
     Trial(u64, Vec<rbird_rib::TrialResult>),
     /// 日志线程以外产生的日志,转给控制口的 `echo`。
     Echo(u32, String),

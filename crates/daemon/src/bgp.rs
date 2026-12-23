@@ -69,6 +69,8 @@ pub enum BgpMsg {
     Adopt(ProtoId, Box<Arrival>),
     ListenFailed(ProtoId, bool),
     Debug(ProtoId, u32),
+    /// 旁听什么。
+    Tap(ProtoId, u32),
     /// 平滑重启恢复结束,放开推迟的导出。
     GrDone,
     /// 各会话手里攒着的都送进路由表之后答复。
@@ -490,6 +492,7 @@ impl Worker {
             }
             Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
             Output::Bfd(spec) => self.bfd(p, spec),
+            Output::Tap(t) => crate::mrt::tapped(&t),
         }
     }
 
@@ -1165,6 +1168,11 @@ impl Worker {
             BgpMsg::Debug(p, d) => {
                 if let Some(x) = self.sess.get_mut(&p) {
                     x.s.set_debug(d);
+                }
+            }
+            BgpMsg::Tap(p, m) => {
+                if let Some(x) = self.sess.get_mut(&p) {
+                    x.s.set_tap(m);
                 }
             }
             BgpMsg::GrDone => {

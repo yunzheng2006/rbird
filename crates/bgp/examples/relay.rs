@@ -484,6 +484,7 @@ fn main() {
             } else {
                 D_EVENTS
             },
+            tap: 0,
             tx_cap: g.get("tx_cap").map_or(100_000, |v| v.parse().unwrap()),
             log_rate: 0,
         };

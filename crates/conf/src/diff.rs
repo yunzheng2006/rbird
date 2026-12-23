@@ -170,6 +170,8 @@ fn kind_restart(old: &Config, o: &ProtoConfig, new: &Config, n: &ProtoConfig) ->
             };
             key(a) != key(b)
         }
+        // 都能原地换:下一次写文件时用新的
+        (ProtoKind::Mrt(_), ProtoKind::Mrt(_)) => false,
         _ => true,
     }
 }

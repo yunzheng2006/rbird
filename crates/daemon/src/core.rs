@@ -87,6 +87,11 @@ pub const T_WAIT: TimerId = TimerId(8);
 pub const T_QUERY: TimerId = TimerId(4);
 pub const T_KERNEL: TimerId = TimerId(9);
 pub const T_ACCEPT: TimerId = TimerId(10);
+/// `protocol mrt` 各有一个,低 32 位是协议编号。
+const T_MRT: u64 = 1 << 32;
+pub fn mrt_timer(p: ProtoId) -> TimerId {
+    TimerId(T_MRT | u64::from(p.0))
+}
 pub const TOK_SIGNAL: Token = Token(0);
 
 pub struct Daemon {
@@ -224,6 +229,16 @@ fn warn_ties(c: &Config, starting: bool) {
 }
 
 pub fn check_supported(c: &Config) -> Result<(), String> {
+    if let Some((f, at)) = &c.mrtdump_file {
+        crate::mrt::open(f).map_err(|e| {
+            let e = rbird_sys::process::strerror(&e);
+            format!("{at} Unable to open MRTDump file '{f}': {e}")
+        })?;
+    }
+    check_protocols(c)
+}
+
+pub fn check_protocols(c: &Config) -> Result<(), String> {
     for p in &c.protos {
         let bad = |what: &str| Err(format!("{}:{}:1 {what}", p.location.0, p.location.1));
         match &p.kind {
@@ -466,6 +481,23 @@ impl Daemon {
         self.load = BTime::now();
     }
 
+    /// `mrtdump` 的文件。读配置时已经试着打开过。
+    fn commit_mrtdump(&mut self, c: &Config) {
+        let f = c.mrtdump_file.as_ref().and_then(|(name, _)| {
+            match crate::mrt::open(name) {
+                Ok(f) => Some((name.clone(), f)),
+                Err(e) => {
+                    log!(Err, "Unable to open MRTDump file '{name}': {e}");
+                    None
+                }
+            }
+        });
+        crate::mrt::switch(f);
+        for p in self.ids(|p| matches!(p.driver, Driver::Bgp)) {
+            self.retap(p);
+        }
+    }
+
     fn commit_tables(&mut self, c: &Config) {
         for t in &c.tables {
             let us = |d: std::time::Duration| BTime(d.as_micros().min(i64::MAX as u128) as i64);
@@ -606,6 +638,7 @@ impl Daemon {
         };
         self.router_id = rid;
         self.commit_tables(&c);
+        self.commit_mrtdump(&c);
         self.commit_protos(&c, how);
         self.drain();
         warn_ties(&c, false);
@@ -721,6 +754,7 @@ impl Daemon {
         }
         let old = std::mem::replace(&mut p.conf, new.clone());
         p.debug = new.debug;
+        p.mrtdump = new.mrtdump;
         let name = p.name.clone();
         let mut reload: Vec<(bool, bool)> =
             ndiff.iter().map(|d| (d.reload_in, d.reload_out)).collect();
@@ -802,6 +836,25 @@ impl Daemon {
                         let v = new.main_channel().map_or(10, |c| c.preference);
                         let m = KrtMsg::Preference(id, v);
                         let _ = self.krt.send_wait(Lane::Control, m);
+                    }
+                    (Driver::Mrt(_), ProtoKind::Mrt(k)) => {
+                        let was = match &old.kind {
+                            ProtoKind::Mrt(o) => o.period,
+                            _ => k.period,
+                        };
+                        if was != k.period {
+                            if p.debug & rbird_conf::debug::EVENTS != 0 {
+                                log!(
+                                    Trace,
+                                    "{name}: Changing period from {was} to {} s",
+                                    k.period
+                                );
+                            }
+                            let (t, now) = (mrt_timer(id), BTime::now());
+                            let at = self.r.timers.deadline(t).unwrap_or(now);
+                            let by = (i64::from(k.period) - i64::from(was)) * 1_000_000;
+                            self.r.timers.set(t, BTime(now.0.max(at.0 + by)));
+                        }
                     }
                     (Driver::Device, ProtoKind::Device(k)) => {
                         let _ = self.ifmon.send_wait(Lane::Control, device_msg(k));
@@ -1114,6 +1167,7 @@ impl Daemon {
                             ^ (u64::from(p.id.0) << 40)
                             ^ u64::from(std::process::id()),
                         debug: p.debug,
+                        tap: self.tap_mask(p.mrtdump),
                         tx_cap: rbird_bgp::session::DEFAULT_TX_CAP,
                         log_rate: rbird_bgp::session::DEFAULT_LOG_RATE,
                     };
@@ -1148,6 +1202,7 @@ impl Daemon {
             ProtoKind::Ospf(_) => Driver::Ospf,
             ProtoKind::Bfd(_) => Driver::Bfd,
             ProtoKind::Rpki(_) => Driver::Rpki,
+            ProtoKind::Mrt(_) => Driver::Mrt(None),
             // 其余类型在 `check_supported` 已经拒绝
             _ => Driver::Device,
         };
@@ -1160,6 +1215,7 @@ impl Daemon {
             disabled: c.disabled,
             message: None,
             debug: c.debug,
+            mrtdump: c.mrtdump,
             since: BTime::now(),
             chans: chan_ids(&c)
                 .map(|id| Chan {
@@ -1445,6 +1501,10 @@ impl Daemon {
                 if !up {
                     self.igp_notice(id, IgpNotice::State(ProtoState::Down));
                 }
+            }
+            ProtoKind::Mrt(k) => {
+                self.after(mrt_timer(id), i64::from(k.period) * 1_000_000);
+                self.set_state(id, ProtoState::Up);
             }
             ProtoKind::Rpki(k) => {
                 self.waiting(id, ProtoState::Start);
@@ -1742,6 +1802,18 @@ impl Daemon {
                     _ => {}
                 }
             }
+            Driver::Mrt(run) => {
+                // 与官方相同:正在写的让它写完;关机时不等
+                if let Some(c) = run {
+                    if self.shutting_down {
+                        c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.r.timers.cancel(mrt_timer(id));
+                    self.set_state(id, ProtoState::Stop);
+                    return;
+                }
+                self.r.timers.cancel(mrt_timer(id));
+            }
             Driver::Device => {
                 self.set_state(id, ProtoState::Down);
                 self.new_ifaces(Arc::default(), None);
@@ -2005,6 +2077,7 @@ impl Daemon {
 
     fn timer(&mut self, t: TimerId) {
         match t {
+            TimerId(n) if n & T_MRT != 0 => self.mrt_timer(ProtoId(n as u32)),
             T_LOAD => self.overload_step(),
             T_SETTLE => self.settle_late(),
             T_QUERY => self.start_queries(),
@@ -2124,6 +2197,7 @@ impl Daemon {
             Msg::QueryEnded(s) => self.query_ended(s),
             Msg::KernelWaited(id, r) => self.kernel_waited(id, r),
             Msg::KernelProgress(n, v) => self.kernel_progress(n, v),
+            Msg::Dumped(w, e) => self.mrt_done(w, e),
             Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
             Msg::Pressure(r) => {
                 let level = r.mem.0.max(r.cpu.0);

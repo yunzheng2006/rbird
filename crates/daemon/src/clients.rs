@@ -21,6 +21,14 @@ const MAX_RESTRICTED: usize = 384;
 /// 接不下新连接的警告至少隔这么久(微秒)。
 const WARN_GAP: i64 = 60_000_000;
 
+/// 丢掉就叫停。
+pub struct Stop(pub Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Client {
     pub s: Session,
     stream: UnixStream,
@@ -37,6 +45,8 @@ pub struct Client {
     pub cont: Option<Stream>,
     /// 正在等内核写完。
     pub wait: Option<crate::settled::Wait>,
+    /// 正在把表写成文件;连接断了就停。
+    pub dump: Option<Stop>,
     /// 等着"自动回退"通知的那个连接。
     wants_undo: bool,
     closed: bool,
@@ -175,6 +185,7 @@ impl Clients {
                 ask: None,
                 cont: None,
                 wait: None,
+                dump: None,
                 wants_undo: false,
                 closed: false,
             };

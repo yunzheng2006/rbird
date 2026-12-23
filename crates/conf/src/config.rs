@@ -34,7 +34,8 @@ pub struct Config {
     pub logs: Vec<LogConfig>,
     pub clis: Vec<CliConfig>,
     pub timeformat: TimeFormats,
-    pub mrtdump_file: Option<String>,
+    /// `mrtdump "文件"`,以及写在哪里(`文件:行:列`),打不开时报错用。
+    pub mrtdump_file: Option<(String, String)>,
     pub cli_debug: u32,
     pub latency_debug: bool,
     pub latency_limit: Duration,
@@ -198,6 +199,7 @@ pub enum ProtoKind {
     Bfd(BfdConfig),
     Ospf(OspfConfig),
     Rpki(RpkiConfig),
+    Mrt(MrtConfig),
 }
 
 impl ProtoKind {
@@ -212,6 +214,7 @@ impl ProtoKind {
             ProtoKind::Bfd(_) => "BFD",
             ProtoKind::Ospf(_) => "OSPF",
             ProtoKind::Rpki(_) => "RPKI",
+            ProtoKind::Mrt(_) => "MRT",
         }
     }
 }
@@ -256,6 +259,25 @@ pub struct ChannelConfig {
     pub merge_limit: u32,
     pub bgp: Option<Box<BgpChannelConfig>>,
     pub mpls: Option<MplsChannelConfig>,
+}
+
+/// `protocol mrt`:定时把路由表写成文件。
+#[derive(Clone, PartialEq, Debug)]
+pub struct MrtConfig {
+    pub tables: MrtTables,
+    pub filter: FilterId,
+    /// 可以带 `%N`(表名)和 `strftime` 的记号。
+    pub filename: String,
+    /// 秒。
+    pub period: u32,
+    pub always_add_path: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum MrtTables {
+    One(TableId),
+    /// 表名的通配符。
+    Match(String),
 }
 
 #[derive(Clone, PartialEq, Debug)]
