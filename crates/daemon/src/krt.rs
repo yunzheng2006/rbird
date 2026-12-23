@@ -961,6 +961,57 @@ impl Worker {
 mod tests {
     use super::*;
 
+    /// 随机到达、速率在门槛(约每秒 60 条)上下来回变:任何时候都不比不攒醒得多。
+    #[test]
+    fn gathering_never_wakes_more_than_plain() {
+        // 每条变化单独来时醒一次。返回攒的时候醒几次对变化条数的千分比
+        let wakes = |rates: &[i64], period: i64| {
+            let mut x = 12345u64;
+            let mut rnd = || {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as f64 / (1u64 << 31) as f64
+            };
+            let (mut at, mut t) = (Vec::new(), 0i64);
+            while t < 60_000_000 {
+                let r = rates[(t / period) as usize % rates.len()];
+                t += (-(1.0 - rnd()).ln() * 1e6 / r as f64) as i64 + 1;
+                at.push(t);
+            }
+            let (mut g, mut i, mut n) = (Gather::new(25_000), 0, 0);
+            while i < at.len() {
+                // 被叫醒,取走这一条
+                let (mut now, mut got) = (at[i], 1);
+                i += 1;
+                n += 1;
+                while let Some(until) = g.took(BTime(now), got, ProtoId(1)) {
+                    // 定时回来,取走其间到的
+                    now = until.0;
+                    g.due();
+                    n += 1;
+                    got = at[i..].iter().take_while(|t| **t <= now).count();
+                    i += got;
+                }
+            }
+            n * 1000 / at.len()
+        };
+        for r in [5, 20, 40, 50, 60, 70, 100, 143, 500] {
+            assert!(wakes(&[r], 1_000_000) <= 1005, "每秒 {r} 条");
+        }
+        for (r, period) in [
+            ([40, 80], 1_000_000),
+            ([40, 80], 100_000),
+            ([20, 100], 200_000),
+            ([10, 200], 100_000),
+            ([55, 65], 500_000),
+        ] {
+            let w = wakes(&r, period);
+            assert!(w <= 1000, "{r:?} 每 {period} 微秒换一次:{w}");
+        }
+        assert!(wakes(&[500], 1_000_000) < 150);
+    }
+
     #[test]
     fn steady_changes_are_gathered() {
         let (a, b) = (ProtoId(1), ProtoId(2));
