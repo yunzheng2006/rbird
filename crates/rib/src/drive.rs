@@ -9,7 +9,9 @@ use crate::shard::{Next, Shard};
 use crate::sync::{lock, try_lock, Mutex};
 use crate::wave::Tagged;
 use crate::{Rib, Tuning};
+use rbird_core::BTime;
 use std::sync::Arc;
+use std::time::Duration;
 
 type Msg = Tagged<crate::shard::Msg>;
 type Urgent = Tagged<crate::shard::Urgent>;
@@ -19,6 +21,10 @@ pub(crate) trait Step<U, M> {
     /// 能不能当场处理:只有更新可以。对整个通道的操作也只按一条计,却可能要做很久。
     fn small(m: &M) -> bool;
     fn step(&mut self, buf: &mut Taken<U, M>) -> Next;
+    /// 分片线程闲下来时收拾一下,返回隔多久再来;`None` 表示有事再叫醒。
+    fn rest(&mut self) -> Option<Duration> {
+        None
+    }
 }
 impl Step<Urgent, Msg> for Shard {
     fn small(m: &Msg) -> bool {
@@ -26,6 +32,9 @@ impl Step<Urgent, Msg> for Shard {
     }
     fn step(&mut self, buf: &mut Taken<Urgent, Msg>) -> Next {
         Shard::step(self, buf)
+    }
+    fn rest(&mut self) -> Option<Duration> {
+        Shard::rest(self, BTime::now())
     }
 }
 
@@ -58,11 +67,16 @@ impl<S: Step<U, M>, U, M> Driver<S, U, M> {
     /// 分片线程的主循环,邮箱关闭且取空后返回。
     pub fn run(&self) {
         let mut next = Next::Idle;
+        let mut rest = None;
         loop {
             // 睡着时不能拿着锁
             match next {
                 Next::Busy => {}
-                Next::Idle => self.mb.wait(),
+                // 定时醒来只为收拾。`core.next` 仍是 `Idle`,所以这期间零散更新照样当场处理
+                Next::Idle => match rest {
+                    Some(d) => self.mb.wait_timeout(d),
+                    None => self.mb.wait(),
+                },
                 Next::Sleep(d) => self.mb.wait_timeout(d),
             }
             let mut g = lock(&self.core);
@@ -79,6 +93,10 @@ impl<S: Step<U, M>, U, M> Driver<S, U, M> {
                 c.next = s.step(&mut c.buf);
             }
             next = c.next;
+            rest = match next {
+                Next::Idle => s.rest(),
+                _ => None,
+            };
         }
     }
 
