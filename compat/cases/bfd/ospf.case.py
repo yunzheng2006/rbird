@@ -26,7 +26,9 @@ def run(t):
     t.rec("一个协议", show("show bfd sessions fast"))
     # 标识号随机、收发计时在变;其余字段都比
     det = re.sub(r"(discriminator:\s+)\d+", r"\1<号>", re.sub(r"timer:(\s+)[\d.-]+( / )", r"timer:\1<剩余>\2", d("show bfd sessions all").raw))
-    t.times("详情", "\n\n".join(sorted(det.split("\n1020 \n"))))
+    # 各会话的先后取决于随机的标识号,排了序再比;协议名那一行单独记
+    top, _, rest = det.partition("\n")
+    t.times("详情", top + "\n" + "\n\n".join(sorted(x.strip("\n") for x in rest.split("\n1020 \n"))))
     t.cmd(d, "show protocols fast")
 
     def cut(on):

@@ -74,6 +74,7 @@ def run(t):
     why("协议删除", lambda: conf(dut(both=False)), lambda: conf(dut()))
     why("我方超限", lambda: (conf(dut(lim="import limit 2 action disable;")), p.write(peer(n=5)), p("configure")), lambda: (p.write(peer()), p("configure"), conf(dut()), d("enable up")))
     why("对端强杀再起", lambda: p.kill(), lambda: (lab.wait_until("没了", lambda: p.pid() is None), p.start()))
+    wait_from(d, "up", "203.0.0.0/24")
     t.routes("强杀再起后路由不重复", d("show route protocol up all").raw)
     why("接口断", lambda: a.ip("link set eth0 down"), lambda: a.ip("link set eth0 up"))
     why("对端正常停", lambda: p.stop(), lambda: p.start())
