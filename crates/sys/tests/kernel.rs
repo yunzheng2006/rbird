@@ -1,5 +1,5 @@
 //! 在真实内核上验证路由同步。要在独立网络命名空间里、有 CAP_NET_ADMIN 时跑:
-//! `CAPS=1 rbx.sh <工作树> "cargo test --offline -p rbird-sys --test kernel -- --ignored"`
+//! 在有网络权限的独立网络命名空间里跑:`cargo test -p rbird-sys --test kernel -- --ignored`
 
 use rbird_core::{Dest, IfIndex, Net, NextHop, Prefix4, Prefix6};
 use rbird_sys::krt::{scan, KrtConfig, KrtId, NetlinkIo, Syncer};

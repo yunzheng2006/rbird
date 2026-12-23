@@ -338,6 +338,16 @@ impl TcpStream {
             )
         })
     }
+    /// 接收缓冲里有没有还没读的(出错和对端关闭也算)。
+    pub fn readable(&self) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: 单个本地 pollfd,不等待。
+        unsafe { libc::poll(&mut p, 1, 0) > 0 }
+    }
     pub fn set_ttl(&self, ttl: u8) -> io::Result<()> {
         set_ttl(self.fd.as_raw_fd(), self.af, ttl)
     }

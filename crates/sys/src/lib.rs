@@ -8,6 +8,7 @@ pub mod krt;
 pub mod log;
 pub mod nl;
 pub mod pressure;
+pub mod process;
 pub mod signal;
 pub mod sock;
 pub mod thread;
