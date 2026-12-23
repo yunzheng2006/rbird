@@ -3,6 +3,7 @@
 进程从启动起就在自己的 cgroup 里(内存才记在这个组上),不许换页;写完内核后把上限压到用量的一半,由内核把它杀掉。
 只在自己的组里触发,不影响整机。手工跑大表用同目录的 `oom.py`。
 """
+import json
 import os
 import signal
 import sys
@@ -25,6 +26,7 @@ class Group:
     """一个 cgroup:先放进起进程的助手,子进程随它进组,起完再把助手搬走。"""
 
     def __init__(self, tag):
+        self.since = time.time()
         self.dir = f"/sys/fs/cgroup/compat-{tag}-{os.getpid()}"
         os.mkdir(self.dir)
         self.put("memory.swap.max", "0")
@@ -50,6 +52,10 @@ class Group:
             self.put("cgroup.procs", str(node.p.pid), home)
 
     def close(self):
+        """删组之前先把内核记下的 OOM 和 memory.events 打出来;两种程序的数本来就不同,不参加比较。"""
+        import lab
+
+        print("本组内存记录", json.dumps(lab.oom_report(self.dir, self.since), ensure_ascii=False), flush=True)
         for _ in range(100):
             try:
                 return os.rmdir(self.dir)
