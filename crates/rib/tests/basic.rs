@@ -1581,7 +1581,7 @@ fn queries_run_elsewhere_and_can_be_cancelled() {
     assert!(left.join().unwrap() < 20_000);
 }
 
-/// 压力再大也不拒绝查询,只是走得慢;歇着的时候照样能取消。
+/// 压力再大也不拒绝查询;歇着的时候照样能取消。歇多久见 `query::pause` 的用例。
 #[test]
 fn queries_slow_down_but_are_never_refused() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -1602,14 +1602,7 @@ fn queries_slow_down_but_are_never_refused() {
     i.flush_wait();
     rib.settle();
     p.set(PressureLevel::Critical, PressureLevel::Normal);
-    let t = Instant::now();
     assert_eq!(rib.query(Query::all(T0)).unwrap().count(), 5000);
-    // 每个分片约 10 批
-    assert!(
-        t.elapsed() >= Duration::from_millis(300),
-        "{:?}",
-        t.elapsed()
-    );
     // 只数个数的在分片里数,一批能走几千个前缀,本来就快
     assert_eq!(rib.query_count(Query::all(T0)).routes, 5000);
     // 取消随时生效
