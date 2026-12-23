@@ -18,7 +18,7 @@ use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -140,6 +140,8 @@ pub(crate) struct Inner {
     pub sources: Sources,
     pub hosts: Hosts,
     pub clock: Clock,
+    /// 正在启动,见 `Rib::set_starting`。
+    pub starting: AtomicBool,
     pub roa_new: Mutex<Vec<RoaBuild>>,
     hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
@@ -191,6 +193,7 @@ impl Inner {
             sources: Sources::default(),
             hosts: Hosts::default(),
             clock: Clock::default(),
+            starting: AtomicBool::new(false),
             roa_new: Mutex::new(Vec::new()),
             hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
@@ -776,6 +779,14 @@ impl Rib {
             .collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1));
         v
+    }
+
+    /// 启动期间:同一前缀几条优先级相同、分不出好坏的静态路由,按协议编号小的(声明在前的)
+    /// 优先,不看谁先到。建表之前设为真;所有协议都起来、第一批路由都提交之后,先等
+    /// [`fence`](Self::fence) 再设回假,这样递归下一跳、多级 pipe 引出的也都按同一规则定过了。
+    /// 设回假之后平局恢复先到先得,已经选定的不变。
+    pub fn set_starting(&self, on: bool) {
+        self.inner.starting.store(on, Relaxed);
     }
 
     /// 收件箱里排着多少条更新。

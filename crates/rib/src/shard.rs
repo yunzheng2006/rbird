@@ -986,7 +986,18 @@ impl Shard {
         if nc != oc {
             return nc.rank() > oc.rank();
         }
-        self.ops.get(nc).is_some_and(|f| f.better(&n, &o))
+        let Some(f) = self.ops.get(nc) else {
+            return false;
+        };
+        if f.better(&n, &o) {
+            return true;
+        }
+        // 平局本来是先到先得。启动时谁先到要看线程快慢,改按协议的声明次序,每次都一样;
+        // 之后维持先到先得(与 BIRD 相同),已经选定的不会因此变动
+        nc == ProtoClass::Static
+            && self.rib.starting.load(Relaxed)
+            && !f.better(&o, &n)
+            && (n.src.proto.0, n.src.private) < (o.src.proto.0, o.src.private)
     }
 
     /// `rte_mergable()`

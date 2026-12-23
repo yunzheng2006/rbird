@@ -1239,6 +1239,57 @@ fn next_hop_changes_go_first() {
     assert_eq!(ev.len(), 101);
 }
 
+/// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
+#[test]
+fn ties_follow_declaration_order_while_starting() {
+    // 三条(声明次序 1、2、3)按六种先后到达
+    for order in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ] {
+        let (rib, _) = rib(1, Tuning::default());
+        rib.set_starting(true);
+        table(&rib, T0, "a", NetType::Ip4);
+        let gw = |k: u32| format!("198.51.100.{k}");
+        let mut im: Vec<_> = (1..=3)
+            .map(|k| chan(&rib, k, T0, |_| {}).importer())
+            .collect();
+        for k in order {
+            send(
+                &mut im[k as usize - 1],
+                "10.0.0.0/24",
+                Some(attrs(200, &gw(k))),
+            );
+            // 优先级高的总是赢,不看声明次序
+            let p = if k == 3 { 201 } else { 200 };
+            send(
+                &mut im[k as usize - 1],
+                "10.0.1.0/24",
+                Some(attrs(p, &gw(k))),
+            );
+        }
+        rib.settle();
+        let best = |ip| gw_of(&rib, T0, ip).unwrap();
+        assert_eq!(
+            (best("10.0.0.1"), best("10.0.1.1")),
+            (gw(1), gw(3)),
+            "{order:?}"
+        );
+        rib.set_starting(false);
+        // 启动之后:最优的撤了再来,排到后面,不抢回去
+        send(&mut im[0], "10.0.0.0/24", None);
+        rib.settle();
+        let second = best("10.0.0.1");
+        send(&mut im[0], "10.0.0.0/24", Some(attrs(200, &gw(1))));
+        rib.settle();
+        assert_eq!(best("10.0.0.1"), second, "{order:?}");
+    }
+}
+
 /// 两条 pipe 连着同样两张表,路由先在:与 BIRD 2.17.5 一样报一次环、两边各报一次冲突。
 #[test]
 fn parallel_pipes_report_like_bird() {
