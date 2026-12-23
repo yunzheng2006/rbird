@@ -104,6 +104,7 @@ impl<B> Queue<B> {
     /// 取的一方要歇一会儿,到时自己回来看。返回假:又有了,先别歇。
     pub fn rest(&self) -> bool {
         let mut g = lock(&self.inner);
+        debug_assert!(g.gather.is_some(), "没先调 `gather`");
         g.resting = g.gather.is_some() && g.q.is_empty();
         g.resting
     }
@@ -123,7 +124,11 @@ impl<B> Queue<B> {
         g.out[shard] += 1;
         g.items[shard] += items;
         let wake = match g.resting {
-            true => urgent || g.gather.is_none_or(|n| g.items[shard] >= n),
+            // 批数也要看:分片一被挡住,急的就压不进来了,得在那之前叫
+            true => {
+                let full = g.out[shard] >= self.window * GATHER_WINDOW / 2;
+                urgent || full || g.gather.is_none_or(|n| g.items[shard] >= n)
+            }
             false => g.q.is_empty(),
         };
         g.resting &= !wake;
@@ -971,6 +976,64 @@ mod loom_tests {
         });
     }
 
+    /// 歇着时条数攒满把分片挡住:挡住之前叫过,取走之后分片又被叫醒,都走得完。
+    #[test]
+    fn gathering_consumer_and_stalled_shard() {
+        // 不限抢占次数要跑近两分钟
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(|| {
+            let q = loom::sync::Arc::new(Queue::<u8>::new(1, 1));
+            // 攒 1 条就叫,2 条就挡住
+            q.gather(1);
+            // (叫取的一方, 叫分片)
+            let bell = loom::sync::Arc::new((
+                loom::sync::Mutex::new((false, false)),
+                loom::sync::Condvar::new(),
+            ));
+            let b2 = bell.clone();
+            q.set_waker(Some(Arc::new(move || {
+                b2.0.lock().unwrap().0 = true;
+                b2.1.notify_all();
+            })));
+            let (p, b) = (q.clone(), bell.clone());
+            let t = loom::thread::spawn(move || {
+                for i in 0..3 {
+                    while !p.credit(0) {
+                        let mut g = b.0.lock().unwrap();
+                        while !g.1 {
+                            g = b.1.wait(g).unwrap();
+                        }
+                        g.1 = false;
+                    }
+                    p.push(0, i, 1, false);
+                }
+            });
+            let mut got = vec![];
+            while got.len() < 3 {
+                match q.pop() {
+                    Some((_, x, wake, _)) => {
+                        got.push(x);
+                        if wake {
+                            bell.0.lock().unwrap().1 = true;
+                            bell.1.notify_all();
+                        }
+                    }
+                    None if q.rest() => {
+                        let mut g = bell.0.lock().unwrap();
+                        while !g.0 {
+                            g = bell.1.wait(g).unwrap();
+                        }
+                        g.0 = false;
+                    }
+                    None => {}
+                }
+            }
+            assert_eq!(got, [0, 1, 2]);
+            t.join().unwrap();
+        });
+    }
+
     /// 窗口为 1:分片被挡住后一定会被叫醒,事件不丢、不乱序;通道一侧也不会漏掉唤醒。
     #[test]
     fn stalled_shard_is_woken() {
@@ -1020,5 +1083,36 @@ mod loom_tests {
             assert_eq!(got, [0, 1]);
             t.join().unwrap();
         });
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod queue_tests {
+    use super::*;
+
+    /// 歇着时不断压普通的:不管是条数还是批数先到顶,挡住分片之前都已经叫过,
+    /// 之后来的急批才有机会压进来。
+    #[test]
+    fn a_resting_consumer_is_woken_before_the_shard_stalls() {
+        for each in [0, 1, 3, 128] {
+            let q = Queue::<()>::new(2, 8);
+            q.gather(512);
+            let n = Arc::new(AtomicUsize::new(0));
+            let m = n.clone();
+            q.set_waker(Some(Arc::new(move || {
+                m.fetch_add(1, Relaxed);
+            })));
+            assert!(q.rest());
+            let mut pushed = 0;
+            while q.credit(0) {
+                // 每秒 500 条、歇 25 毫秒只有十来批,不该叫
+                assert!(pushed > 20 || each > 3 || n.load(Relaxed) == 0);
+                q.push(0, (), each, false);
+                pushed += 1;
+            }
+            assert_eq!(n.load(Relaxed), 1, "每批 {each} 条,压了 {pushed} 批");
+            // 别的分片没被连累
+            assert!(q.credit(1));
+        }
     }
 }

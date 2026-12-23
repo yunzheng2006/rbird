@@ -1287,6 +1287,65 @@ fn next_hop_changes_go_first() {
     assert_eq!(ev.len(), 101);
 }
 
+/// 取的一方歇着时:普通变化只攒不叫;急的一来就叫,而且把攒着的一起带走,同一前缀先后不乱,
+/// 最后一次一定是最新的样子。
+#[test]
+fn urgent_changes_take_the_gathered_ones_along() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let to = |g: u8| Some(attrs(200, &format!("198.51.100.{g}")));
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), to(1));
+    }
+    let n = Arc::new(AtomicUsize::new(0));
+    let m = n.clone();
+    let wake: Waker = Arc::new(move || {
+        m.fetch_add(1, Relaxed);
+    });
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    collect(&rib, &mut e);
+    for urgent in ["10.0.3.0/24", "0.0.0.0/0"] {
+        assert!(e.rest());
+        n.store(0, Relaxed);
+        // 先攒着:每个前缀来回改,包括马上要撤的那个
+        for g in [2, 3, 4] {
+            for k in 0..20 {
+                send(&mut i, &format!("10.0.{k}.0/24"), to(g));
+            }
+            rib.settle();
+        }
+        assert_eq!(n.load(Relaxed), 0, "普通变化不该叫");
+        let last = if urgent == "0.0.0.0/0" { to(9) } else { None };
+        send(&mut i, urgent, last.clone());
+        rib.settle();
+        assert_eq!(n.load(Relaxed), 1);
+        let mut now: BTreeMap<Net, Vec<Option<String>>> = BTreeMap::new();
+        for x in collect(&rib, &mut e) {
+            if let ExportEvent::Route(c) = x {
+                let gw = c
+                    .new
+                    .map(|r| r.attrs.dest.next_hops()[0].gw.unwrap().to_string());
+                now.entry(c.net).or_default().push(gw);
+            }
+        }
+        let g = |g: u8| Some(format!("198.51.100.{g}"));
+        let u = now.remove(&net(urgent)).unwrap();
+        assert_eq!(u.last(), Some(&last.map(|_| g(9).unwrap())));
+        assert!(now.len() >= 19, "攒着的没有一起带走");
+        for (k, v) in now {
+            assert!(v.is_sorted() && v.last() == Some(&g(4)), "{k}: {v:?}");
+        }
+        // 前一轮撤掉的加回来,取干净再歇
+        send(&mut i, "10.0.3.0/24", to(1));
+        rib.settle();
+        collect(&rib, &mut e);
+    }
+}
+
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
 #[test]
 fn ties_follow_declaration_order_while_starting() {
