@@ -7,13 +7,11 @@
 //! 所以每个条目记下最近一次改动发生在第几轮扫描,本轮扫描期间改过的不参加对账。
 
 use crate::fd::Af;
-use crate::hash::FastHasher;
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::BuildHasherDefault;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,7 +47,8 @@ impl SyncStatus {
     }
 }
 
-type Map<K> = HashMap<K, Entry, BuildHasherDefault<FastHasher>>;
+/// 前缀是对端宣告来的,可以挑着凑碰撞,把写内核的线程拖慢:散列每次启动换一个随机种子。
+type Map<K> = HashMap<K, Entry, ahash::RandomState>;
 
 /// 一条应该在内核里的路由。全表时有上百万个,所以只有 8 字节。
 #[derive(Clone, Copy)]
@@ -1052,6 +1051,15 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+
+    /// 换个进程(这里是换张表)散列就不同,事先凑好的碰撞不管用。
+    #[test]
+    fn prefix_hashes_cannot_be_predicted() {
+        let (a, b) = (Map::<Prefix4>::default(), Map::<Prefix4>::default());
+        let p = |i: u32| Prefix4::new((0xc633_6400 + i).into(), 32).unwrap();
+        let same = |i: &u32| a.hasher().hash_one(p(*i)) == b.hasher().hash_one(p(*i));
+        assert_eq!((0..256).filter(same).count(), 0);
+    }
 
     /// 假内核:按 (前缀, metric) 存,语义照 Linux。
     #[derive(Default)]
