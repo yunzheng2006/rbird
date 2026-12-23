@@ -357,7 +357,13 @@ fn psi_trigger(p: &Path, permille: u32) -> Option<File> {
     })
 }
 
+/// 睡着时每隔多久醒一下,只为看出进程停住过。只有一次系统调用,不读文件。
+pub const TICK: i64 = 1_000_000;
+
 /// 整个进程停住过(被停、整机被抢占)时,那段时间不算排队:停住不等于忙。
+///
+/// 只认监视线程自己的证据:该醒的时候没醒,而且那段时间它不在等 CPU。别的线程排队再久,只要
+/// 监视线程按时醒了,就是真的过载;监视线程自己也抢不到 CPU,同样是真的过载。
 #[derive(Default)]
 pub struct Frozen {
     end: i64,
@@ -365,19 +371,57 @@ pub struct Frozen {
 }
 
 impl Frozen {
-    /// `late`:本该醒来的时刻之后过了多久才醒。
-    pub fn woke(&mut self, now: BTime, late: i64) {
-        // 只是抢不到核时晚不了这么久;真晚这么久,排队时延也已经没有意义
-        if late >= 1_000_000 {
-            (self.end, self.len) = (now.0, late);
+    /// 监视线程打算睡 `plan`,实际 `took` 之后才接着跑。`waited`:这期间它等 CPU 等了多久,
+    /// 晚了才问。
+    pub fn woke(&mut self, now: BTime, plan: i64, took: i64, waited: impl FnOnce() -> i64) {
+        const LATE: i64 = 300_000;
+        if took - plan < LATE {
+            return;
+        }
+        let took = took - waited();
+        if took - plan >= LATE {
+            // 停住发生在这一觉的哪一刻不知道,整觉都算进去:最多少算 `plan` 那么久的排队
+            (self.end, self.len) = (now.0, took);
         }
     }
-    /// 停住之前就在排的,扣掉停住的时间。
+    /// 停住之前就在排的,扣掉停住的时间;剩下的照算。
     pub fn fix(&self, now: BTime, delay: i64) -> i64 {
         match now.0 - delay < self.end {
             true => (delay - self.len).max(0),
             false => delay,
         }
+    }
+}
+
+/// 本线程想跑却没有 CPU 的累计时间(`schedstat` 第二列)。
+pub struct CpuWait {
+    file: Option<File>,
+    last: i64,
+}
+
+impl CpuWait {
+    /// 要在被量的那个线程上建。
+    pub fn new() -> Self {
+        let file = File::open("/proc/thread-self/schedstat").ok();
+        let mut w = Self { file, last: 0 };
+        w.since();
+        w
+    }
+    /// 上次问过之后又等了多久,微秒。内核没有这项统计时总是 0。
+    pub fn since(&mut self) -> i64 {
+        let mut b = [0; 96];
+        let total = self.file.as_ref().and_then(|f| {
+            let ns: i64 = read(f, &mut b).split_whitespace().nth(1)?.parse().ok()?;
+            Some(ns / 1000)
+        });
+        let now = total.unwrap_or(0);
+        now - std::mem::replace(&mut self.last, now)
+    }
+}
+
+impl Default for CpuWait {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -709,18 +753,66 @@ mod tests {
         assert!(b.wait(1000) != Woke::Rung);
     }
 
+    /// 整个进程停 3 秒:监视线程晚醒,又没有在等 CPU。
     #[test]
-    fn being_stopped_is_not_queueing() {
-        let s = |s: i64| BTime::from_secs(s);
+    fn a_stopped_process_is_not_overloaded() {
+        const S: i64 = 1_000_000;
+        let at = BTime::from_secs;
         let mut f = Frozen::default();
-        f.woke(s(10), 300_000);
-        assert_eq!(f.fix(s(10), 2_000_000), 2_000_000);
-        // 停了 120 秒
-        f.woke(s(130), 120_000_000);
-        assert_eq!(f.fix(s(130), 120_050_000), 50_000);
-        assert_eq!(f.fix(s(131), 121_000_000), 1_000_000);
-        // 醒来之后才进队的照算
-        assert_eq!(f.fix(s(135), 3_000_000), 3_000_000);
+        // 睡下 0.4 秒后停住,到第 13.4 秒才接着跑;停之前 0.1 秒进队的消息看着等了 3.1 秒
+        f.woke(BTime(13_400_000), S, 3_400_000, || 0);
+        assert_eq!(f.fix(BTime(13_400_000), 3_100_000), 0);
+        // 接着跑了之后还是没人处理:从接着跑算起
+        assert_eq!(f.fix(at(15), 4_700_000), 1_300_000);
+        // 之后才进队的照算
+        assert_eq!(f.fix(at(20), 3 * S), 3 * S);
+    }
+
+    /// 一个线程被占住 3 秒,监视线程按时醒:照实报。
+    #[test]
+    fn a_stuck_thread_is_overload() {
+        const S: i64 = 1_000_000;
+        let mut f = Frozen::default();
+        f.woke(BTime(13 * S), S, 1_000_300, || panic!("没晚,不用问"));
+        f.woke(BTime(13 * S), S, 1_290_000, || panic!("没晚,不用问"));
+        assert_eq!(f.fix(BTime(13 * S), 3 * S), 3 * S);
+        // 被叫醒的,比打算的还早
+        f.woke(BTime(13 * S), S, 50_000, || panic!("没晚,不用问"));
+        assert_eq!(f.fix(BTime(13 * S), 3 * S), 3 * S);
+    }
+
+    /// CPU 被抢光,监视线程自己也晚醒 3 秒:它在等 CPU,是真的过载。
+    #[test]
+    fn a_starved_monitor_does_not_hide_overload() {
+        const S: i64 = 1_000_000;
+        let mut f = Frozen::default();
+        f.woke(BTime(20 * S), S, 4 * S, || 2_950_000);
+        assert_eq!(f.fix(BTime(20 * S), 3 * S), 3 * S);
+    }
+
+    /// 先有线程被占住 3 秒,接着整个进程又停 3 秒:只扣停住的那段。
+    #[test]
+    fn a_stop_on_top_of_a_stuck_thread() {
+        const S: i64 = 1_000_000;
+        let mut f = Frozen::default();
+        // 醒着,一轮 0.2 秒
+        f.woke(BTime(20 * S), PERIOD, 3_200_000, || 0);
+        assert_eq!(f.fix(BTime(20 * S), 6 * S), 2_800_000);
+        // 睡着(卡住的线程还没人发现):最多少算一觉
+        f.woke(BTime(30 * S), TICK, 4 * S, || 0);
+        assert_eq!(f.fix(BTime(30 * S), 6 * S), 2 * S);
+        // 停住加上抢不到 CPU:只扣停住的
+        f.woke(BTime(40 * S), PERIOD, 5 * S, || 2 * S);
+        assert_eq!(f.fix(BTime(40 * S), 6 * S), 3 * S);
+    }
+
+    #[test]
+    fn cpu_wait_reads_this_thread() {
+        let mut w = CpuWait::new();
+        let t = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let n = w.since();
+        assert!((0..=t.elapsed().as_micros() as i64).contains(&n), "{n}");
     }
 
     #[test]

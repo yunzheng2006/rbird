@@ -7,7 +7,8 @@ use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{
-    judge_cpu, judge_memory, Bell, Frozen, Hysteresis, Pace, Reason, Sample, Sampler, Woke, PERIOD,
+    judge_cpu, judge_memory, Bell, CpuWait, Frozen, Hysteresis, Pace, Reason, Sample, Sampler,
+    Woke, PERIOD, TICK,
 };
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
@@ -56,6 +57,7 @@ pub fn monitor(
         let mut next = lag;
         let (mut pace, mut frozen) = (Pace::default(), Frozen::default());
         let mut stall = false;
+        let mut starved = CpuWait::new();
         // 队列里现在的时延,看过就清零
         let delays = |now| {
             let queues = gauges.iter().map(|g| g.take_delay(now)).max();
@@ -74,6 +76,7 @@ pub fn monitor(
                     log!(Warn, "Returning unused memory took {ms} ms");
                 }
             }
+            starved.since();
             let mut x = s.sample(now, frozen.fix(now, delays(now)));
             if std::mem::take(&mut stall) {
                 // 睡了很久,按整段时间平均会看不出来;内核已经量过,到了界线
@@ -101,9 +104,10 @@ pub fn monitor(
             alarm.take_moved(pace.step());
 
             let Some(nap) = pace.nap(now, bell.told()) else {
+                let from = BTime::now();
                 std::thread::sleep(Duration::from_micros(PERIOD as u64));
-                let late = BTime::now().0 - now.0 - PERIOD;
-                frozen.woke(BTime::now(), late);
+                let now = BTime::now();
+                frozen.woke(now, PERIOD, now.0 - from.0, || starved.since());
                 continue;
             };
             // 内核写入落后到了界线要准时告警
@@ -113,27 +117,29 @@ pub fn monitor(
             // 睡下之前再看一遍:叫人只在睡下之后有用
             let d = delays(BTime::now());
             if d >= early.into() || alarm.has_moved() {
+                // 刚取走的要还回去,不然下一轮看不到
+                p.report_delay(d.clamp(0, u32::MAX.into()) as u32);
                 pace.stir(now);
                 continue;
             }
-            let from = BTime::now();
-            let why = bell.wait(nap);
-            let now = BTime::now();
-            match why {
-                Woke::Timeout => frozen.woke(now, now.0 - from.0 - nap),
-                Woke::Stall => {
-                    stall = bell.own;
+            // 分成小段睡:停住过没有,只能从自己醒晚了看出来,一觉太长就看不准
+            let mut from = BTime::now();
+            let end = from.0 + nap;
+            loop {
+                let plan = (end - from.0).min(TICK);
+                let why = bell.wait(plan);
+                let now = BTime::now();
+                frozen.woke(now, plan, now.0 - from.0, || starved.since());
+                stall = why == Woke::Stall && bell.own;
+                if why != Woke::Timeout {
+                    // 排队的时延原样留着,醒来第一轮就判
                     pace.stir(now);
+                    break;
                 }
-                Woke::Rung => {
-                    pace.stir(now);
-                    // 排队一到界线就会叫,睡着时冒出这么久的排队只能是整个进程停住过
-                    let d = delays(now);
-                    frozen.woke(now, d);
-                    if d < 1_000_000 {
-                        p.report_delay(d as u32);
-                    }
+                if now.0 >= end {
+                    break;
                 }
+                from = now;
             }
         }
     })
