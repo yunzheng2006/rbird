@@ -1136,8 +1136,7 @@ impl Shard {
             return false;
         }
         let class = self.src(key).class;
-        let ops = self.ops.clone();
-        let Some(f) = ops.get(class) else {
+        let Some(f) = self.ops.get(class) else {
             return false;
         };
         let wants = |r: u32| r != NONE && f.needs_recalculate(self.view(r).attrs);

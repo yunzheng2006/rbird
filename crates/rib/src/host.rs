@@ -14,7 +14,7 @@ use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ pub(crate) struct Host {
     pub key: Arc<Recursive>,
     /// 第一次解析完之前为 `None`。
     cur: Mutex<Option<Arc<HostState>>>,
+    /// `cur` 的版本,没有结果时为 `u32::MAX`。每条路由都要问一次变了没有,不值得上锁。
+    version: AtomicU32,
     ready: Condvar,
 }
 
@@ -59,8 +61,16 @@ impl Host {
             dest: Dest::Blackhole,
             igp_metric,
         });
-        *lock(&self.cur) = Some(s.clone());
+        self.put(&mut lock(&self.cur), s.clone());
         s
+    }
+    fn put(&self, cur: &mut Option<Arc<HostState>>, s: Arc<HostState>) {
+        self.version.store(s.version, Release);
+        *cur = Some(s);
+    }
+    /// `s` 还是不是当前结果。
+    pub fn is(&self, s: &HostState) -> bool {
+        self.version.load(Acquire) == s.version
     }
     /// 当前结果。第一次解析要等一圈各分片的答复;`max` 内没等到就先当不可达,
     /// 之后结果出来会照常通知。
@@ -167,6 +177,7 @@ impl Hosts {
             id,
             key: key.clone(),
             cur: Mutex::new(None),
+            version: AtomicU32::new(u32::MAX),
             ready: Condvar::new(),
         });
         g.by_key.insert(key.clone(), h.clone());
@@ -358,7 +369,7 @@ impl Aux {
                 }
                 self.version = ver;
                 let new = Arc::new(new);
-                *g = Some(new.clone());
+                h.put(&mut g, new.clone());
                 drop(g);
                 changed.push((h.clone(), new));
             }

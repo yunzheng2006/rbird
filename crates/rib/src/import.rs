@@ -21,6 +21,10 @@ use std::time::Duration;
 const HOST_WAIT: Duration = Duration::from_millis(500);
 /// 最近用过的属性,按哈希直接寻址。
 const CACHE: usize = 1024;
+/// 协议给的原件,按地址直接寻址。真实的更新流里相邻两条属性相同的极少,隔几十上百条再来的却很多。
+const RECENT: usize = 256;
+
+type Map<K, V> = HashMap<K, V, ahash::RandomState>;
 
 struct Done {
     full: Arc<RouteAttrs>,
@@ -51,10 +55,15 @@ pub struct Importer {
     id: u64,
     waker: Option<Waker>,
     env: RibEnv,
-    sources: HashMap<u32, RouteSrc>,
+    sources: Map<u32, RouteSrc>,
     source_gen: u32,
-    hosts: HashMap<Arc<Recursive>, Arc<Host>>,
-    last: Option<Prepared>,
+    hosts: Map<Arc<Recursive>, Arc<Host>>,
+    /// 最近整理过的;原件的 `Arc` 留在里面,地址不会被别的属性用上。
+    recent: Vec<Option<Prepared>>,
+    /// 正在处理的这条在 `recent` 里的位置。
+    at: usize,
+    /// 还没记进共用计数的:收到的更新、撤销。这两个计数几个句柄可能共用,逐条去加不值得。
+    counted: [u32; 2],
     /// 跨前缀去重:过滤器逐条改属性,结果常常相同。各分片因此拿到同一份 `Arc`,
     /// 不会每个分片各存一份。
     cache: Vec<Option<(u32, Arc<RouteAttrs>)>>,
@@ -96,10 +105,12 @@ impl Importer {
             cfg: ch.cfg(),
             id: rib.next_gen() as u64,
             waker: None,
-            sources: HashMap::new(),
+            sources: Map::default(),
             source_gen: 0,
-            hosts: HashMap::new(),
-            last: None,
+            hosts: Map::default(),
+            recent: Vec::new(),
+            at: 0,
+            counted: [0; 2],
             cache: Vec::new(),
             batch: (0..n).map(|_| Vec::new()).collect(),
             given: (0..n).map(|_| Vec::new()).collect(),
@@ -152,19 +163,19 @@ impl Importer {
 
     /// `replay` 是从 `import table` 取出来的那份属性。
     fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>) {
-        let st = self.ch.imp();
         let hash = self.rib.seeds.net(&u.net);
         let s = Seeds::shard(hash, self.batch.len());
         let (mut rejected, mut raw) = (false, RawPart::None);
         let kind = match u.attrs {
             None => {
-                st.imp_withdraws_received.fetch_add(1, Relaxed);
+                self.counted[1] += 1;
                 ItemKind::Withdraw
             }
             Some(a) => {
-                st.imp_updates_received.fetch_add(1, Relaxed);
+                self.counted[0] += 1;
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
-                raw = match (replay, &self.last) {
+                let last = self.recent.get(self.at).and_then(Option::as_ref);
+                raw = match (replay, last) {
                     (Some(a), _) => RawPart::Replay(a),
                     (None, Some(p)) if self.cfg.import_table => {
                         let host = p.host.as_ref().map(|h| &h.0);
@@ -272,14 +283,17 @@ impl Importer {
         given: Arc<RouteAttrs>,
         rejected: &mut bool,
     ) -> ItemKind {
-        if !self
-            .last
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(&p.given, &given) && p.fresh())
-        {
-            self.last = Some(self.prepare(given));
+        if self.recent.is_empty() {
+            self.recent.resize_with(RECENT, || None);
         }
-        let Some(p) = &self.last else {
+        // 分配器给的地址低几位没有区别
+        let at = Arc::as_ptr(&given) as usize;
+        self.at = (at >> 4 ^ at >> 12) % RECENT;
+        let hit = |p: &Prepared| Arc::ptr_eq(&p.given, &given) && p.fresh();
+        if !self.recent[self.at].as_ref().is_some_and(hit) {
+            self.recent[self.at] = Some(self.prepare(given));
+        }
+        let Some(p) = &self.recent[self.at] else {
             return ItemKind::Drop;
         };
         let st = self.ch.imp();
@@ -294,7 +308,8 @@ impl Importer {
             self.trace("invalid", &net, src, p.full.dest.as_str());
             return ItemKind::Drop;
         }
-        let mut full = p.full.clone();
+        // 没过过滤器、或过滤器没改时为 `None`
+        let mut full = None;
         let ok = match &self.cfg.in_filter {
             FilterSpec::Accept => true,
             FilterSpec::Reject => false,
@@ -303,7 +318,7 @@ impl Importer {
                     net,
                     src,
                     sender: self.ch.id,
-                    attrs: full.clone(),
+                    attrs: p.full.clone(),
                     lastmod: BTime(0),
                     filtered: false,
                 };
@@ -315,24 +330,25 @@ impl Importer {
                 };
                 let ok = f.run(&ctx, &mut r) == Verdict::Accept;
                 // 被拒绝的也留下改动:`import keep filtered` 存的是改过的
-                full = r.attrs;
+                full = (!Arc::ptr_eq(&r.attrs, &p.full)).then_some(r.attrs);
                 ok
             }
         };
         if !ok {
             *rejected = true;
-            self.trace("filtered out", &net, src, full.dest.as_str());
+            let now = full.as_ref().unwrap_or(&p.full);
+            self.trace("filtered out", &net, src, now.dest.as_str());
             if !self.cfg.keep_filtered {
                 return ItemKind::Drop;
             }
         }
-        if Arc::ptr_eq(&full, &p.full) {
+        let Some(full) = full else {
             let host = p.host.as_ref().map(|h| &h.0);
             return ItemKind::Route {
                 at: put(&mut self.given[shard], &p.base, p.hash, host),
                 filtered: !ok,
             };
-        }
+        };
         if let Some(d) = p.done.as_ref().filter(|d| Arc::ptr_eq(&d.full, &full)) {
             return ItemKind::Route {
                 at: put(&mut self.given[shard], &d.attrs, d.hash, d.host.as_ref()),
@@ -355,7 +371,7 @@ impl Importer {
         let hash = self.rib.attr_hash(&attrs);
         let attrs = self.dedup(attrs, hash);
         let at = put(&mut self.given[shard], &attrs, hash, host.as_ref());
-        if let Some(p) = &mut self.last {
+        if let Some(p) = &mut self.recent[self.at] {
             p.done = Some(Done {
                 full,
                 attrs,
@@ -481,6 +497,17 @@ impl Importer {
         ));
     }
 
+    fn count(&mut self) {
+        let st = self.ch.imp();
+        let [up, down] = std::mem::take(&mut self.counted);
+        if up > 0 {
+            st.imp_updates_received.fetch_add(up, Relaxed);
+        }
+        if down > 0 {
+            st.imp_withdraws_received.fetch_add(down, Relaxed);
+        }
+    }
+
     /// 返回真表示这个分片的都送出去了。
     fn send(&mut self, s: usize, mut owed: Option<&mut Owed>) -> bool {
         let who = self.waker.as_ref().map(|w| (self.id, w));
@@ -514,6 +541,7 @@ impl Importer {
     }
 
     fn flush_to(&mut self, mut owed: Option<&mut Owed>) -> bool {
+        self.count();
         self.refresh();
         let mut ok = true;
         for s in 0..self.batch.len() {
@@ -539,6 +567,7 @@ impl Importer {
 /// 句柄没了,已经提交的不能丢(里面可能有 `Flush`)。
 impl Drop for Importer {
     fn drop(&mut self) {
+        self.count();
         for s in 0..self.batch.len() {
             self.seal(s);
             for (_, m) in self.backlog[s].drain(..) {
@@ -553,7 +582,7 @@ impl Prepared {
     fn fresh(&self) -> bool {
         match &self.host {
             None => true,
-            Some((h, s)) => Arc::ptr_eq(&h.state(Duration::ZERO), s),
+            Some((h, s)) => h.is(s),
         }
     }
 }
