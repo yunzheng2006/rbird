@@ -87,3 +87,27 @@ fn never_panics() {
     // 太少说明大多卡在开头,后面的代码没测到
     assert!(ok > n / 50, "{ok}");
 }
+
+/// 数字和地址的捷径不能改变取最长匹配的结果:后面跟着各种字符逐个试,
+/// 与官方规则的结论(32 位十六进制是字节串、带冒号的是 RD 或 IPv6)对照。
+#[test]
+fn number_shortcuts_keep_longest_match() {
+    let hex = "12345678901234567890123456789012";
+    for (text, want) in [
+        ("1.2.3.4", "1.2.3.4"),
+        ("1.2.3.4/32", "1.2.3.4/32"),
+        ("(1.2.3.4:5)", "1.2.3.4:5"),
+        ("(1:2)", "1:2"),
+        ("0x10", "16"),
+        ("1::2", "1::2"),
+        ("4294967295", "4294967295"),
+        (hex, "12:34:56:78:90:12:34:56:78:90:12:34:56:78:90:12"),
+    ] {
+        let c =
+            format!("protocol device {{}}\nfunction f() {{ print {text}; }}\ndefine x = f();\n");
+        match rbird_conf::parse_text("t.conf", c, None) {
+            Ok(c) => assert_eq!(c.messages, [want], "{text}"),
+            Err(e) => panic!("{text}: {e}"),
+        }
+    }
+}

@@ -326,6 +326,7 @@ dependencies = [
 name = "rbird-filter"
 version = "0.1.0"
 dependencies = [
+ "rbird-bgp-types",
  "rbird-conf",
  "rbird-core",
 ]

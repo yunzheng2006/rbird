@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 rbird-core.workspace = true
 rbird-conf.workspace = true
+
+[dev-dependencies]
+rbird-bgp-types.workspace = true

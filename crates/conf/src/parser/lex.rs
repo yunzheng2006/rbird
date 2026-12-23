@@ -77,7 +77,8 @@ pub const SYM_MAX_LEN: usize = 64;
 
 struct Source {
     name: Rc<str>,
-    text: Arc<[u8]>,
+    /// 每个记号都要借一次,外面再包一层是为了不动原子计数。
+    text: Rc<Arc<[u8]>>,
     at: usize,
     line: u32,
     /// 当前行的起点。
@@ -252,7 +253,7 @@ impl Lexer {
             },
             stack: vec![Source {
                 name,
-                text,
+                text: text.into(),
                 at: 0,
                 line: 1,
                 bol: 0,
@@ -298,7 +299,7 @@ impl Lexer {
         };
         self.stack.push(Source {
             name: path.to_string_lossy().into(),
-            text,
+            text: text.into(),
             at: 0,
             line: 1,
             bol: 0,
@@ -538,6 +539,25 @@ impl Lexer {
         let c = s[0];
         let digit = is_digit(c);
         let rd3 = matches!(c, b'0' | b'2') && s.get(1) == Some(&b':');
+        if digit {
+            // 大集合里全是地址和数字。后面紧跟的字符排除了别的规则能匹配得更长时,不用逐条试
+            let ends = |n: usize| s.get(n).is_none_or(|c| b" \t\n/,;+-{})]=".contains(c));
+            let n = run(s, is_digit);
+            if ends(n) && n < 32 {
+                return match str(&s[..n]).parse() {
+                    Ok(v) => Ok(Some((Tok::Num(v), n))),
+                    Err(_) => self.err("Number out of range"),
+                };
+            }
+            if s.get(n) == Some(&b'.') {
+                if let Some(n) = len_ip4(s).filter(|n| ends(*n)) {
+                    return match parse_ip4(str(&s[..n])) {
+                        Some(a) => Ok(Some((Tok::Ip4(a), n))),
+                        None => self.err(format!("Invalid IPv4 address {}", str(&s[..n]))),
+                    };
+                }
+            }
+        }
         let ip4 = if digit { len_ip4(s) } else { None };
         let ip_rd = ip4.and_then(|n| {
             let d = (s.get(n) == Some(&b':')).then(|| run(&s[n + 1..], is_digit))?;

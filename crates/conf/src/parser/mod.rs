@@ -642,6 +642,7 @@ impl<'c> Parser<'c> {
                 _ => None,
             };
         }
+        self.prog.optimize();
         self.cfg.program = Arc::new(std::mem::take(&mut self.prog));
     }
 }

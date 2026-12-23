@@ -188,7 +188,102 @@ fn runaway() {
     }
 }
 
+/// 像一份全表那样的路由:相邻 `group` 条来自同一个报文,共用一份属性。
+fn table(n: u32, group: u32) -> Vec<Route> {
+    let mut out = Vec::with_capacity(n as usize);
+    while (out.len() as u32) < n {
+        let k = out.len() as u32 / group;
+        let base = routes(1, 65540, &[]).remove(0);
+        let x = k.wrapping_mul(2_654_435_761);
+        let mut path = vec![2u8, 3 + (x >> 28) as u8 % 4];
+        path.extend(65540u32.to_be_bytes());
+        for i in 1..path[1] as u32 {
+            path.extend((1000 + (x >> i) % 59_000).to_be_bytes());
+        }
+        let mut a = RouteAttrs::clone(&base.attrs);
+        let f = AttrFlags::default();
+        a.ext = ExtAttrs::default();
+        a.ext.set(AttrCode::BGP_ORIGIN, f, AttrRef::U32(0));
+        a.ext.set(AttrCode::BGP_AS_PATH, f, AttrRef::AsPath(&path));
+        a.ext.set(
+            AttrCode::BGP_NEXT_HOP,
+            f,
+            AttrRef::NextHop([192, 0, 2, 1].into(), None),
+        );
+        a.ext
+            .set(AttrCode::BGP_COMMUNITY, f, AttrRef::Clist(&[x | 1, x | 2]));
+        a.ext.normalize();
+        let a = Arc::new(a);
+        for _ in 0..group.min(n - out.len() as u32) {
+            let ip = Ipv4Addr::from((1 << 24) + ((out.len() as u32) << 8));
+            out.push(Route {
+                net: Net::Ip4(Prefix4::masked(ip, 24).unwrap()),
+                attrs: a.clone(),
+                ..base.clone()
+            });
+        }
+    }
+    out
+}
+
+/// `bench conf 配置 [协议名]`:用配置里每个 BGP 会话的过滤器跑同一批路由。
+fn real(path: &str, only: Option<&str>) {
+    let cfg = match rbird_conf::parse(path) {
+        Ok(c) => c,
+        Err(e) => panic!("{e}"),
+    };
+    let group = std::env::var("GROUP").ok().and_then(|g| g.parse().ok());
+    let raw = table(300_000, group.unwrap_or(6));
+    let ctx = FilterCtx {
+        proto: ProtoId(1),
+        router_id: RouterId(1),
+        silent: true,
+        env: &Env,
+    };
+    let v4 = |p: &&rbird_conf::ProtoConfig| {
+        matches!(p.kind, rbird_conf::ProtoKind::Bgp(_)) && p.channels[0].net_type == NetType::Ip4
+    };
+    let list: Vec<_> = cfg.protos.iter().filter(v4).collect();
+    // 出方向的输入:先过一遍名字里带 upstream 的(没有就第一个)入方向过滤器
+    let first = list.iter().find(|p| p.name.contains("upstream"));
+    let first = first.or(list.first()).unwrap();
+    let f = rbird_filter::compile(&cfg, first.channels[0].in_filter);
+    let mut tagged: Vec<Route> = Vec::new();
+    for r in &raw {
+        let mut r = r.clone();
+        if f.run(&ctx, &mut r) == Verdict::Accept {
+            // 和路由表一样:清标志、内容相同的合成一份
+            Arc::make_mut(&mut r.attrs).ext.normalize();
+            let same: Option<&Route> = tagged.last();
+            if let Some(o) = same.filter(|o| o.attrs == r.attrs) {
+                r.attrs = o.attrs.clone();
+            }
+            tagged.push(r);
+        }
+    }
+    for p in list
+        .iter()
+        .filter(|p| only.is_none_or(|n| p.name.contains(n)))
+    {
+        let c = &p.channels[0];
+        for (dir, id, rts) in [("入", c.in_filter, &raw), ("出", c.out_filter, &tagged)] {
+            if id.0 > 1 {
+                bench(
+                    &format!("{dir} {}", p.name),
+                    &*rbird_filter::compile(&cfg, id),
+                    rts,
+                    1,
+                );
+            }
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("conf") {
+        let a: Vec<String> = std::env::args().collect();
+        return real(&a[2], a.get(3).map(|s| &**s));
+    }
     if std::env::args().nth(1).as_deref() == Some("runaway") {
         return runaway();
     }

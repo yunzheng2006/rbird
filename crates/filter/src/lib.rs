@@ -73,11 +73,7 @@ impl RouteFilter for CompiledFilter {
             sink: &Global,
             verbose: !ctx.silent,
         };
-        let (v, attrs) = exec::run(host, self.id, route);
-        if let Some(a) = attrs {
-            route.attrs = Arc::new(a);
-        }
-        v
+        exec::run(host, self.id, route)
     }
 
     fn same(&self, other: &dyn RouteFilter) -> bool {

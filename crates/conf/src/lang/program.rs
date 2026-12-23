@@ -15,6 +15,8 @@ pub(super) enum Op {
     /// 检查类型后存入。
     VarSet(u8, FType),
     VarInit0(u8, FType),
+    /// 内联时放参数,不查类型(与函数调用一样)。
+    Store(u8),
     Bin(BinOp),
     Un(UnOp),
     /// 右边是常量的比较与匹配。
@@ -25,6 +27,18 @@ pub(super) enum Op {
     InC(u32),
     /// `net ~ 前缀集合常量`
     NetIn(u32),
+    /// `net = 常量`
+    NetEq(u32),
+    /// `net.type`、`net.len`。
+    NetKind,
+    NetLen,
+    /// `net.len` 与常量比较。
+    LenCmp(Cmp, u32),
+    /// `常量 ~ 属性`、`属性 ~ 常量`,不把属性搬上栈。
+    EaIn(Ea, u32),
+    EaMatch(Ea, u32),
+    /// `属性.add(栈顶)`、`delete`、`filter`:就地改。
+    EaEdit(BinOp, Ea),
     Lc,
     PathMask(u32),
     /// 栈顶为假就跳走并留下它,否则弹掉(`&&`);`OrJump` 相反。
@@ -49,11 +63,52 @@ pub(super) enum Op {
     Flush,
     RoaImplicit(TableId),
     Roa(TableId),
+    /// `roa_check(表, net, 栈顶)`
+    RoaNet(TableId),
     Aspa(TableId),
     Assert(u32),
 }
 
-#[derive(PartialEq, Debug)]
+/// 左边是 `net.len`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+impl Cmp {
+    #[inline]
+    pub fn test(self, a: u32, b: u32) -> bool {
+        match self {
+            Cmp::Lt => a < b,
+            Cmp::Le => a <= b,
+            Cmp::Gt => a > b,
+            Cmp::Ge => a >= b,
+            Cmp::Eq => a == b,
+            Cmp::Ne => a != b,
+        }
+    }
+}
+
+/// 每个 [`Program`] 对象一个号,克隆出来的也是新号。执行结果沿用时用来认程序:
+/// 控制口的临时程序是克隆后再加过滤器,同一个编号可能指不同的代码。
+pub(super) struct Uid(pub u64);
+impl Default for Uid {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Uid(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+impl Clone for Uid {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub(super) struct CaseTable {
     pub set: Set,
     pub target: Box<[u32]>,
@@ -76,6 +131,8 @@ pub struct Unit {
     pub(super) masks: Box<[Vec<Option<super::MaskPart>>]>,
     /// 参数加局部变量要多少个槽。
     pub(super) slots: u32,
+    /// 内联进来的函数。比较两份配置时要像调用一样按名字和内容比。
+    pub(super) inlined: Box<[u32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -95,12 +152,17 @@ pub struct Program {
     pub(crate) table_names: Vec<Option<Arc<str>>>,
     /// ROA 表的地址族(按表编号),`true` 为 IPv6。
     pub(crate) roa_v6: Vec<Option<bool>>,
+    pub(super) uid: Uid,
 }
 
 /// 保留的前两个编号是 ACCEPT 与 REJECT。
 const RESERVED: u32 = 2;
 
 impl Program {
+    /// 解析完成后整理一遍代码,见 [`super::opt`]。
+    pub(crate) fn optimize(&mut self) {
+        super::opt::run(self);
+    }
     pub(crate) fn add_filter(&mut self, unit: Unit, is_cmds: bool) -> FilterId {
         self.units.push(Arc::new(unit));
         self.filters.push(Filter {
@@ -133,10 +195,20 @@ impl Program {
             return false;
         }
         seen.push((a, b));
+        if x.inlined.len() != y.inlined.len() {
+            return false;
+        }
+        let calls = x.inlined.iter().zip(&y.inlined);
+        for (f, g) in calls {
+            if !self.unit_same(*f, o, *g, seen) {
+                return false;
+            }
+        }
         x.code.iter().zip(y.code.iter()).all(|(p, q)| match (p, q) {
             (Op::Call(f), Op::Call(g)) => self.unit_same(*f, o, *g, seen),
             (Op::RoaImplicit(t), Op::RoaImplicit(u))
             | (Op::Roa(t), Op::Roa(u))
+            | (Op::RoaNet(t), Op::RoaNet(u))
             | (Op::Aspa(t), Op::Aspa(u)) => self.table_name(*t) == o.table_name(*u),
             _ => p == q,
         })
@@ -183,7 +255,7 @@ impl Program {
         for op in &u.code {
             // 刚压栈的操作数确定是标量
             let scalar = match prev.replace(op) {
-                Some(Op::SaGet(_) | Op::Un(_) | Op::Lc) => true,
+                Some(Op::SaGet(_) | Op::NetLen | Op::Un(_) | Op::Lc) => true,
                 Some(Op::EaGet(e)) => matches!(e.ty, FType::Int | FType::Ip),
                 Some(Op::Const(i)) => matches!(
                     u.consts[*i as usize],
@@ -194,7 +266,12 @@ impl Program {
             sum += 1 + match op {
                 Op::ForInit(_) => return None,
                 Op::Call(g) => self.worst_unit(*g, n, memo)?,
-                Op::EqC(i) | Op::NeqC(i) | Op::MatchC(i) | Op::InC(i) => {
+                Op::EqC(i)
+                | Op::NeqC(i)
+                | Op::MatchC(i)
+                | Op::InC(i)
+                | Op::EaIn(_, i)
+                | Op::EaMatch(_, i) => {
                     // 一个元素:ASN、团体 4 字节,扩展团体 8 字节,大团体 12 字节
                     match &u.consts[*i as usize] {
                         Value::PathMask(m) => n / 4 * m.len() as u64,
@@ -203,9 +280,9 @@ impl Program {
                         Value::Eclist(_) => n / 8,
                         Value::Set(_) | Value::Path(_) | Value::Clist(_) => n / 4,
                         // 标量 ~ 列表
-                        Value::Lc(_) if matches!(op, Op::InC(_)) => n / 12,
-                        Value::Ec(_) if matches!(op, Op::InC(_)) => n / 8,
-                        _ if matches!(op, Op::InC(_)) => n / 4,
+                        Value::Lc(_) if matches!(op, Op::InC(_) | Op::EaIn(..)) => n / 12,
+                        Value::Ec(_) if matches!(op, Op::InC(_) | Op::EaIn(..)) => n / 8,
+                        _ if matches!(op, Op::InC(_) | Op::EaIn(..)) => n / 4,
                         _ => 0,
                     }
                 }
@@ -217,6 +294,7 @@ impl Program {
                 Op::Bin(BinOp::Lt | BinOp::Lte | BinOp::Eq | BinOp::Neq) if scalar => 0,
                 Op::Bin(BinOp::PathPrepend) => n / 4 / super::exec::COPY_DISCOUNT as u64,
                 Op::Un(UnOp::Format) => n / 4 * super::exec::FORMAT_COST as u64,
+                Op::EaEdit(..) => n / 4,
                 Op::Bin(_) | Op::Un(_) | Op::RoaImplicit(_) | Op::Aspa(_) => n / 4,
                 _ => 0,
             };
@@ -240,7 +318,9 @@ impl Program {
             for op in &self.units[u as usize].code {
                 match op {
                     Op::Call(g) => todo.push(*g),
-                    Op::RoaImplicit(t) | Op::Roa(t) | Op::Aspa(t) if !out.contains(t) => {
+                    Op::RoaImplicit(t) | Op::Roa(t) | Op::RoaNet(t) | Op::Aspa(t)
+                        if !out.contains(t) =>
+                    {
                         out.push(*t)
                     }
                     _ => {}
@@ -298,6 +378,7 @@ impl Unit {
             cases: g.cases.into(),
             masks: g.masks.into(),
             slots,
+            inlined: Box::default(),
         }
     }
     /// 编译单个表达式,结果留在栈上返回。
@@ -364,10 +445,50 @@ impl Gen {
 
     fn bin(&mut self, op: BinOp, a: Inst, b: Inst) {
         let line = self.line;
+        let is_len = |i: &Inst| match &i.k {
+            K::Un(UnOp::Len, x) => matches!(x.k, K::SaGet(Sa::Net)),
+            _ => false,
+        };
+        let int = |i: &Inst| match i.as_const() {
+            Some(Value::Int(x)) => Some(*x),
+            _ => None,
+        };
+        let cmp = |ours: [Cmp; 4]| match op {
+            BinOp::Lt => Some(ours[0]),
+            BinOp::Lte => Some(ours[1]),
+            BinOp::Eq => Some(ours[2]),
+            BinOp::Neq => Some(ours[3]),
+            _ => None,
+        };
+        // `net.len` 与常量比较。反过来写的(`常量 < net.len`,即 `net.len > 常量`)也认
+        let found = match (is_len(&a), int(&b), int(&a), is_len(&b)) {
+            (true, Some(k), ..) => cmp([Cmp::Lt, Cmp::Le, Cmp::Eq, Cmp::Ne]).map(|c| (c, k)),
+            (_, _, Some(k), true) => cmp([Cmp::Gt, Cmp::Ge, Cmp::Eq, Cmp::Ne]).map(|c| (c, k)),
+            _ => None,
+        };
+        if let Some((c, k)) = found {
+            self.emit(Op::LenCmp(c, k));
+            return;
+        }
         match (op, a.k, b.k) {
             (BinOp::Match, K::SaGet(Sa::Net), K::Const(v @ Value::PrefixSet(_))) => {
                 let c = self.konst(v);
                 self.emit(Op::NetIn(c));
+            }
+            (BinOp::Eq | BinOp::Neq, K::SaGet(Sa::Net), K::Const(v)) => {
+                let c = self.konst(v);
+                self.emit(Op::NetEq(c));
+                if op == BinOp::Neq {
+                    self.emit(Op::Un(UnOp::Not));
+                }
+            }
+            (BinOp::Match, K::EaGet(e), K::Const(v)) => {
+                let c = self.konst(v);
+                self.emit(Op::EaMatch(e, c));
+            }
+            (BinOp::Match, K::Const(v), K::EaGet(e)) => {
+                let c = self.konst(v);
+                self.emit(Op::EaIn(e, c));
             }
             (BinOp::Eq | BinOp::Neq | BinOp::Match, ak, K::Const(v)) => {
                 self.inst(Inst { k: ak, ..a });
@@ -462,6 +583,13 @@ impl Gen {
                 self.emit(Op::VarInit0(s, t));
             }
             K::Bin(op, ab) => self.bin(op, ab.0, ab.1),
+            K::Un(op @ (UnOp::Len | UnOp::NetType), a) if matches!(a.k, K::SaGet(Sa::Net)) => {
+                self.emit(if op == UnOp::Len {
+                    Op::NetLen
+                } else {
+                    Op::NetKind
+                });
+            }
             K::Un(op, a) => {
                 self.inst(*a);
                 self.line = line;
@@ -503,6 +631,14 @@ impl Gen {
             }
             K::EaGet(e) => {
                 self.emit(Op::EaGet(e));
+            }
+            K::EaSet(e, v) if edits(&e, &v).is_some() => {
+                let Some(op) = edits(&e, &v) else { return };
+                if let K::Bin(_, ab) = v.k {
+                    self.inst(ab.1);
+                    self.line = line;
+                    self.emit(Op::EaEdit(op, e));
+                }
             }
             K::EaSet(e, v) => {
                 self.inst(*v);
@@ -570,6 +706,11 @@ impl Gen {
             K::RoaImplicit(t) => {
                 self.emit(Op::RoaImplicit(t));
             }
+            K::Roa(t, ab) if matches!(ab.0.k, K::SaGet(Sa::Net)) => {
+                self.inst(ab.1);
+                self.line = line;
+                self.emit(Op::RoaNet(t));
+            }
             K::Roa(t, ab) => {
                 self.inst(ab.0);
                 self.inst(ab.1);
@@ -612,6 +753,25 @@ impl Gen {
             };
         }
     }
+}
+
+/// `v` 是不是"对同一个列表属性 `e` 加、删、筛一次"。
+/// 右边先算完再读属性,所以右边不能有会改属性的函数调用。
+fn edits(e: &Ea, v: &Inst) -> Option<BinOp> {
+    fn pure(i: &Inst) -> bool {
+        match &i.k {
+            K::Const(_) | K::VarGet(_) | K::SaGet(_) | K::EaGet(_) => true,
+            K::Un(_, a) => pure(a),
+            K::Bin(_, ab) => pure(&ab.0) && pure(&ab.1),
+            K::Lc(v) => v.iter().all(pure),
+            _ => false,
+        }
+    }
+    let K::Bin(op @ (BinOp::ListAdd | BinOp::ListDelete | BinOp::ListFilter), ab) = &v.k else {
+        return None;
+    };
+    let list = matches!(e.ty, FType::Clist | FType::Eclist | FType::Lclist);
+    (list && matches!(ab.0.k, K::EaGet(x) if x == *e) && pure(&ab.1)).then_some(*op)
 }
 
 /// 把模板和栈上的值合成路径掩码。

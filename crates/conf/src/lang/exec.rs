@@ -5,14 +5,16 @@
 
 use super::env::{LogClass, Sink};
 use super::inst::{BinOp, Ea, EaKind, Inst, Sa, UnOp};
+use super::memo::{self, Query, Trace};
 use super::net::{from_v6, opt_ip, to_v6, FNet};
 use super::ops::{self, MAX_LIST};
 use super::program::{build_mask, Op, Program, Unit};
 use super::value::{FType, Value, R};
 use rbird_bgp_types::{aspath, attr};
 use rbird_core::{
-    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, FilterEnv, FilterId, IfIndex, Label, Net, NetType,
-    NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope, Verdict,
+    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, ExtBuilder, FilterEnv, FilterId, IfIndex, Label,
+    Net, NetType, NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope,
+    TableId, Verdict,
 };
 use smallvec::{smallvec, SmallVec};
 use std::cell::Cell;
@@ -90,13 +92,41 @@ impl Eval<'_> {
     }
 }
 
-/// 对一条路由执行过滤器。改了属性就给出新的一份;`Reject` / `Error` 时没有。
-pub fn run(host: Host<'_>, id: FilterId, route: &Route) -> (Verdict, Option<RouteAttrs>) {
+/// 对一条路由执行过滤器。改了属性就换成新的一份;`Reject` / `Error` 时不动。
+///
+/// 同一个报文里的路由共用一份属性,过滤器对它们大多得出同样的结果。所以记下执行中所有
+/// 取决于前缀的提问和答案,下一条属性相同(同一块内存)的路由只重问一遍;答案全同,
+/// 执行过程就必然相同,直接沿用结果,连改过的属性也共用。见 [`super::memo`]。
+pub fn run(host: Host<'_>, id: FilterId, route: &mut Route) -> Verdict {
+    let net = FNet::Core(route.net);
+    let ask = |q: &Query| q.holds(&host, &net);
+    if let Some(v) = memo::reuse(host.prog, id, route, ask) {
+        return v;
+    }
+    let (verdict, out, trace) = run_once(host, id, route);
+    let out = out.map(Arc::new);
+    if let Some(t) = trace {
+        memo::keep(host.prog, id, route, t, verdict, out.clone());
+    }
+    if let Some(a) = out {
+        route.attrs = a;
+    }
+    verdict
+}
+
+/// 不管有没有可沿用的结果,都从头执行。`trace` 为 `None` 表示结果不能给别的路由用。
+pub(super) fn run_once(
+    host: Host<'_>,
+    id: FilterId,
+    route: &Route,
+) -> (Verdict, Option<RouteAttrs>, Option<Trace>) {
     let Some((f, unit)) = host.prog.filter(id) else {
-        return (Verdict::Error, None);
+        return (Verdict::Error, None, None);
     };
     let net = FNet::Core(route.net);
     let mut st = State::new(host, Some((route, &net)));
+    st.at = f.unit;
+    st.trace = Some(Trace::new());
     let stack = STACK.take();
     let (end, stack) = st.go_with(unit, stack);
     let verdict = match end {
@@ -116,12 +146,16 @@ pub fn run(host: Host<'_>, id: FilterId, route: &Route) -> (Verdict, Option<Rout
     };
     let keep = verdict == Verdict::Accept || f.is_cmds;
     let changes = if keep { st.changes(route) } else { None };
+    // 出错要逐条记日志
+    let trace = st.trace.take().filter(|_| verdict != Verdict::Error);
     drop(st);
     recycle(stack);
-    (if f.is_cmds { Verdict::Accept } else { verdict }, changes)
+    let verdict = if f.is_cmds { Verdict::Accept } else { verdict };
+    (verdict, changes, trace)
 }
 
 thread_local! {
+    static BUILD: Cell<ExtBuilder> = Cell::default();
     /// 值栈在同一线程里反复用,省掉每条路由一次分配。
     static STACK: Cell<Vec<Value<'static>>> = const { Cell::new(Vec::new()) };
 }
@@ -147,7 +181,7 @@ struct State<'a> {
     host: Host<'a>,
     route: Option<(&'a Route, &'a FNet)>,
     /// 改过的扩展属性;`None` 表示删掉。
-    eas: SmallVec<[(Ea, Option<Value<'a>>); 4]>,
+    eas: SmallVec<[(Ea, Slot<'a>); 4]>,
     pref: Option<u32>,
     from: Option<Ipv6Addr>,
     dest: Option<Dest>,
@@ -156,8 +190,36 @@ struct State<'a> {
     scope: Option<Scope>,
     /// 改过标签:递归路由自带的标签也要跟着换。
     relabel: bool,
+    /// 上一次在路由里查的属性。过滤器常常连着几十次查同一个。
+    last: Cell<Option<(u16, Option<AttrRef<'a>>)>>,
     steps: usize,
     out: String,
+    /// 正在执行的代码在 `Program::units` 里的下标。
+    at: u32,
+    /// 取决于前缀的提问;做了别的事(打印、问接口、把 `net` 整个拿走)就变成 `None`。
+    trace: Option<Trace>,
+}
+
+/// 改过的扩展属性。团体列表多半要连着改几次,摊开放着就地改,用到整个列表时才变回值。
+enum Slot<'a> {
+    Unset,
+    Val(Value<'a>),
+    Clist(SmallVec<[u32; 16]>),
+    Eclist(SmallVec<[u64; 8]>),
+    Lclist(SmallVec<[[u32; 3]; 12]>),
+}
+impl Slot<'_> {
+    /// 借出当前值;`None` 表示已删除。
+    #[inline]
+    fn view(&self) -> Option<Value<'_>> {
+        Some(match self {
+            Slot::Unset => return None,
+            Slot::Val(v) => v.borrow(),
+            Slot::Clist(l) => Value::Clist(R::S(l)),
+            Slot::Eclist(l) => Value::Eclist(R::S(l)),
+            Slot::Lclist(l) => Value::Lclist(R::S(l)),
+        })
+    }
 }
 
 macro_rules! pop {
@@ -188,8 +250,11 @@ impl<'a> State<'a> {
             unlink: false,
             scope: None,
             relabel: false,
+            last: Cell::new(None),
             steps: 0,
             out: String::new(),
+            at: 0,
+            trace: None,
         }
     }
 
@@ -225,8 +290,8 @@ impl<'a> State<'a> {
         pc: &mut usize,
         s: &mut Vec<Value<'a>>,
     ) -> Result<End<'a>, String> {
-        // (调用者, 返回地址, 调用者的帧底)
-        let mut calls: SmallVec<[(&'a Unit, usize, usize); 4]> = SmallVec::new();
+        // (调用者, 它的下标, 返回地址, 帧底)
+        let mut calls: SmallVec<[(&'a Unit, u32, usize, usize); 4]> = SmallVec::new();
         let mut base = 0usize;
         s.resize(unit.slots as usize, Value::Void);
 
@@ -251,6 +316,7 @@ impl<'a> State<'a> {
                     }
                     s[base + v as usize] = x;
                 }
+                Op::Store(v) => s[base + v as usize] = pop!(s),
                 Op::VarInit0(v, t) => s[base + v as usize] = Value::empty(t),
                 Op::Bin(op) => {
                     let b = pop!(s);
@@ -296,7 +362,63 @@ impl<'a> State<'a> {
                     let Value::PrefixSet(t) = &u.consts[i as usize] else {
                         return Err("~ applied on unknown type pair".into());
                     };
-                    s.push(Value::Bool(t.matches(n)));
+                    let yes = t.matches(n);
+                    self.asked(Query::In(self.at, i, yes));
+                    s.push(Value::Bool(yes));
+                }
+                Op::NetEq(i) => {
+                    let (_, n) = self.rte()?;
+                    let yes = Value::Net(R::S(n)).same(&u.consts[i as usize]);
+                    self.asked(Query::Eq(self.at, i, yes));
+                    s.push(Value::Bool(yes));
+                }
+                Op::NetKind => {
+                    let k = self.rte()?.1.kind();
+                    self.asked(Query::Kind(k));
+                    s.push(Value::Enum(FType::EnumNetType, k as u32));
+                }
+                Op::NetLen => {
+                    let n = self.rte()?.1.plen();
+                    self.asked(Query::Len(n));
+                    s.push(Value::Int(n));
+                }
+                Op::LenCmp(c, k) => {
+                    let yes = c.test(self.rte()?.1.plen(), k);
+                    self.asked(Query::Cmp(c, k, yes));
+                    s.push(Value::Bool(yes));
+                }
+                Op::EaIn(e, i) => {
+                    let c = &u.consts[i as usize];
+                    // 最常见的一种:查有没有某个大团体
+                    if let (Value::Lc(x), EaKind::Lclist) = (c, e.kind) {
+                        if let Some(l) = self.lclist(&e)? {
+                            let (n, r) = (l.len(), l.contains(x));
+                            self.charge(n)?;
+                            s.push(Value::Bool(r));
+                            continue;
+                        }
+                    }
+                    let v = self.ea_view(&e)?;
+                    let (n, r) = (work(c, &v), c.in_range(&v));
+                    self.charge(n)?;
+                    match r {
+                        Some(r) => s.push(Value::Bool(r)),
+                        None => return Err("~ applied on unknown type pair".into()),
+                    }
+                }
+                Op::EaMatch(e, i) => {
+                    let c = &u.consts[i as usize];
+                    let v = self.ea_view(&e)?;
+                    let (n, r) = (work(&v, c), v.in_range(c));
+                    self.charge(n)?;
+                    match r {
+                        Some(r) => s.push(Value::Bool(r)),
+                        None => return Err("~ applied on unknown type pair".into()),
+                    }
+                }
+                Op::EaEdit(op, e) => {
+                    let b = pop!(s);
+                    self.ea_edit(op, e, &b)?;
                 }
                 Op::Lc => {
                     let (c, b, a) = (pop!(s), pop!(s), pop!(s));
@@ -356,7 +478,7 @@ impl<'a> State<'a> {
                 }
                 Op::EaUnset(e) => {
                     self.rte()?;
-                    self.ea_store(e, None);
+                    self.ea_store(e, Slot::Unset);
                 }
                 Op::Call(f) => {
                     self.charge(0)?;
@@ -364,7 +486,8 @@ impl<'a> State<'a> {
                     if calls.len() >= MAX_CALLS || s.len() + next.slots as usize > MAX_STACK {
                         return Err("Too deep recursion".into());
                     }
-                    calls.push((u, *pc, base));
+                    calls.push((u, self.at, *pc, base));
+                    self.at = f;
                     base = s
                         .len()
                         .checked_sub(next.args.len())
@@ -375,12 +498,13 @@ impl<'a> State<'a> {
                 }
                 Op::Return => {
                     let v = pop!(s);
-                    let Some((c, at, b)) = calls.pop() else {
+                    let Some((c, i, at, b)) = calls.pop() else {
                         return Ok(End::Value(v));
                     };
                     s.truncate(base);
                     s.push(v);
                     *unit = c;
+                    self.at = i;
                     *pc = at;
                     base = b;
                 }
@@ -417,6 +541,7 @@ impl<'a> State<'a> {
                     }
                 }
                 Op::Print => {
+                    self.trace = None;
                     let v = pop!(s);
                     self.charge(weight(&v) * FORMAT_COST)?;
                     if self.host.verbose && self.out.len() < MAX_LIST {
@@ -424,6 +549,7 @@ impl<'a> State<'a> {
                     }
                 }
                 Op::Flush => {
+                    self.trace = None;
                     if self.host.verbose {
                         self.host.sink.log(LogClass::Info, &self.out);
                     }
@@ -446,10 +572,23 @@ impl<'a> State<'a> {
                         }
                         _ => return Err("Missing AS_PATH attribute".into()),
                     };
-                    let v = self.roa(t, &r.net, asn)?;
+                    let v = self.roa_net(t, &r.net, asn)?;
+                    s.push(v);
+                }
+                Op::RoaNet(t) => {
+                    let asn = pop!(s);
+                    let (r, _) = self.rte()?;
+                    let Value::Int(asn) = asn else {
+                        return Err(format!(
+                            "Argument 2 of ROA_CHECK_EXPLICIT must be of type int, got type {}",
+                            asn.ty().name()
+                        ));
+                    };
+                    let v = self.roa_net(t, &r.net, asn)?;
                     s.push(v);
                 }
                 Op::Roa(t) => {
+                    self.trace = None;
                     let asn = pop!(s);
                     let net = pop!(s);
                     let v = match (&net, &asn) {
@@ -468,6 +607,7 @@ impl<'a> State<'a> {
                     s.push(v);
                 }
                 Op::Aspa(t) => {
+                    self.trace = None;
                     let up = pop!(s);
                     let path = pop!(s);
                     let (Value::Path(p), Value::Bool(up)) = (&path, &up) else {
@@ -478,6 +618,7 @@ impl<'a> State<'a> {
                     s.push(Value::Enum(FType::EnumAspa, v));
                 }
                 Op::Assert(i) => {
+                    self.trace = None;
                     let ok = matches!(pop!(s), Value::Bool(true));
                     let line = u.lines[*pc - 1];
                     self.host
@@ -509,20 +650,15 @@ impl<'a> State<'a> {
             .ok_or_else(|| "Filter environment not available".to_string())
     }
 
-    fn roa(&self, t: rbird_core::TableId, n: &Net, asn: u32) -> Result<Value<'a>, String> {
-        let want = match n.net_type() {
-            NetType::Ip4 => Some(false),
-            _ => Some(true),
-        };
-        let r = match self.host.prog.roa_v6.get(t.index()).copied().flatten() {
-            None => return Err("Table type must be either ROA4 or ROA6".into()),
-            // 地址族对不上:一律 unknown;VPN 等前缀在 BIRD 里也落到这里
-            v6 if v6 != want || !matches!(n, Net::Ip4(_) | Net::Ip6(_)) => RoaResult::Unknown,
-            _ => self.env()?.roa_check(t, n, asn),
-        };
+    fn roa(&self, t: TableId, n: &Net, asn: u32) -> Result<Value<'a>, String> {
+        let r = roa(&self.host, t, n, asn)?;
         Ok(Value::Enum(FType::EnumRoa, r as u32))
     }
 
+    fn dynamic_name(&mut self, id: ProtoId) -> Result<Option<Arc<str>>, String> {
+        self.trace = None;
+        Ok(self.env()?.proto_name(id))
+    }
     fn cur_dest(&self) -> Option<&Dest> {
         self.dest
             .as_ref()
@@ -535,20 +671,21 @@ impl<'a> State<'a> {
         }
     }
 
-    fn sa_get(&self, a: Sa) -> Result<Value<'a>, String> {
+    fn sa_get(&mut self, a: Sa) -> Result<Value<'a>, String> {
         let (r, net) = self.rte()?;
         let opt = |ip: Option<IpAddr>| ip.map_or(Ipv6Addr::UNSPECIFIED, to_v6);
         Ok(match a {
             Sa::Net => {
-                // 路由的前缀就在调用者栈上,借不出 Arc,复制一份
-                Value::net(net.clone())
+                self.trace = None;
+                Value::Net(R::S(net))
             }
             Sa::Source => Value::Enum(FType::EnumRts, r.attrs.source as u32),
             Sa::Proto => {
                 let id = r.src.proto;
                 match self.host.prog.proto_name(id) {
                     Some(n) => Value::Str(R::B(n)),
-                    None => match self.env()?.proto_name(id) {
+                    // 接口名、动态会话名会变,不能沿用
+                    None => match self.dynamic_name(id)? {
                         Some(n) => Value::Str(R::O(n)),
                         None => return Err("Unknown protocol of route".into()),
                     },
@@ -568,6 +705,7 @@ impl<'a> State<'a> {
                 Value::Enum(FType::EnumRtd, d)
             }
             Sa::Ifname => {
+                self.trace = None;
                 let i = self.hop().map_or(IfIndex(0), |h| h.iface);
                 let n = if i.0 == 0 { None } else { self.env()?.iface(i) };
                 Value::str(n.as_ref().map_or("", |i| &i.name))
@@ -613,6 +751,7 @@ impl<'a> State<'a> {
         match (a, v) {
             (Sa::From, Value::Ip(ip)) => self.from = Some(ip),
             (Sa::Gw, Value::Ip(ip)) => {
+                self.trace = None;
                 let (onlink, cur) = self
                     .hop()
                     .map_or((false, IfIndex(0)), |h| (h.onlink, h.iface));
@@ -649,6 +788,7 @@ impl<'a> State<'a> {
                 self.unlink = true;
             }
             (Sa::Ifname, Value::Str(n)) => {
+                self.trace = None;
                 let i = self
                     .env()?
                     .iface_by_name(&n)
@@ -717,13 +857,16 @@ impl<'a> State<'a> {
         if !self.eas.is_empty() {
             if let Some((_, v)) = self.eas.iter().find(|x| x.0.code == e.code) {
                 return match (v, e.kind) {
-                    (Some(Value::Int(x)), EaKind::Bit(b)) => Some(Value::Bool(x >> b & 1 != 0)),
-                    (v, _) => v.clone(),
+                    (Slot::Val(Value::Int(x)), EaKind::Bit(b)) => {
+                        Some(Value::Bool(x >> b & 1 != 0))
+                    }
+                    (Slot::Val(v), _) => Some(v.clone()),
+                    // 摊开的列表在 `ea_get` 里先变回值
+                    _ => None,
                 };
             }
         }
-        let (r, _) = self.route?;
-        Some(match r.attrs.get(AttrCode(e.code))? {
+        Some(match self.attr(e.code)? {
             AttrRef::U32(x) | AttrRef::Bitfield(x) => match e.kind {
                 EaKind::Bit(b) => Value::Bool(x >> b & 1 != 0),
                 _ if e.ty.is_enum() => Value::Enum(e.ty, x),
@@ -741,15 +884,143 @@ impl<'a> State<'a> {
         })
     }
     #[inline]
-    fn ea_get(&self, e: &Ea) -> Result<Value<'a>, String> {
+    fn ea_get(&mut self, e: &Ea) -> Result<Value<'a>, String> {
         self.rte()?;
+        if let Some((_, v)) = self.eas.iter_mut().find(|x| x.0.code == e.code) {
+            let whole = match v {
+                Slot::Clist(l) => Value::Clist(R::O(l[..].into())),
+                Slot::Eclist(l) => Value::Eclist(R::O(l[..].into())),
+                Slot::Lclist(l) => Value::Lclist(R::O(l[..].into())),
+                _ => Value::Void,
+            };
+            if !matches!(whole, Value::Void) {
+                *v = Slot::Val(whole);
+            }
+        }
         Ok(self.ea_lookup(e).unwrap_or_else(|| Value::empty(e.ty)))
     }
-    fn ea_store(&mut self, e: Ea, v: Option<Value<'a>>) {
+    fn ea_store(&mut self, e: Ea, v: Slot<'a>) {
         match self.eas.iter_mut().find(|x| x.0.code == e.code) {
             Some(x) => *x = (e, v),
             None => self.eas.push((e, v)),
         }
+    }
+    /// 大团体列表的当前内容。`None`:没有这个属性,或者存成了别的样子。
+    #[inline]
+    fn lclist(&self, e: &Ea) -> Result<Option<&[[u32; 3]]>, String> {
+        self.rte()?;
+        if let Some((_, v)) = self.eas.iter().find(|x| x.0.code == e.code) {
+            return Ok(match v {
+                Slot::Lclist(l) => Some(l),
+                Slot::Val(Value::Lclist(l)) => Some(l),
+                _ => None,
+            });
+        }
+        Ok(match self.attr(e.code) {
+            Some(AttrRef::Lclist(l)) => Some(l),
+            _ => None,
+        })
+    }
+    /// 路由原有的属性,记住上一次查的。
+    #[inline]
+    fn attr(&self, code: u16) -> Option<AttrRef<'a>> {
+        let (r, _) = self.route?;
+        match self.last.get() {
+            Some((c, v)) if c == code => v,
+            _ => {
+                let v = r.attrs.get(AttrCode(code));
+                self.last.set(Some((code, v)));
+                v
+            }
+        }
+    }
+
+    /// 只看一眼当前值,不搬动。
+    #[inline]
+    fn ea_view(&self, e: &Ea) -> Result<Value<'_>, String> {
+        self.rte()?;
+        let v = match self.eas.iter().find(|x| x.0.code == e.code) {
+            Some((_, Slot::Val(_))) => self.ea_lookup(e),
+            Some((_, l)) => l.view(),
+            None => self.ea_lookup(e),
+        };
+        Ok(v.unwrap_or_else(|| Value::empty(e.ty)))
+    }
+
+    /// `属性.add / delete / filter (b)`。常见的几种就地改,其余照一般的算法来。
+    /// 与 `ops::bin` 的结果必须一样,包括"没有变化时还是原来那个空列表"(影响 `defined`)。
+    fn ea_edit(&mut self, op: BinOp, e: Ea, b: &Value<'a>) -> Result<(), String> {
+        // 列表已经摊开时直接加在后面
+        if let (BinOp::ListAdd, Value::Lc(x)) = (op, b) {
+            if let Some((_, Slot::Lclist(l))) = self.eas.iter_mut().find(|x| x.0.code == e.code) {
+                if l.len() < MAX_LIST / 24 {
+                    if !l.contains(x) {
+                        l.push(*x);
+                    }
+                    let n = l.len();
+                    return self.charge(n);
+                }
+            }
+        }
+        let v = self.ea_view(&e)?;
+        let n = work(&v, b);
+        // 已经摊开的不会是"原来那个空列表"
+        let next = match (v, b) {
+            (Value::Clist(l), Value::Pair(x)) => edit(op, &l, x).map(|x| x.map(Slot::Clist)),
+            (Value::Eclist(l), Value::Ec(x)) => edit(op, &l, x).map(|x| x.map(Slot::Eclist)),
+            (Value::Lclist(l), Value::Lc(x)) => edit(op, &l, x).map(|x| x.map(Slot::Lclist)),
+            (Value::Clist(l), Value::Set(s)) if op != BinOp::ListAdd => s
+                .clist_element()
+                .map(|q| pick(op, &l, |x| s.find_community(q, *x)).map(Slot::Clist)),
+            (Value::Eclist(l), Value::Set(s)) if op != BinOp::ListAdd && s.is_ec() => {
+                Some(pick(op, &l, |x| s.find_ec(*x)).map(Slot::Eclist))
+            }
+            (Value::Lclist(l), Value::Set(s)) if op != BinOp::ListAdd && s.is_lc() => {
+                Some(pick(op, &l, |x| s.find_lc(x)).map(Slot::Lclist))
+            }
+            _ => None,
+        };
+        self.charge(n)?;
+        match next {
+            Some(Some(new)) => self.ea_store(e, new),
+            // 没有变化也算赋过值;已经在 `eas` 里的不用动
+            Some(None) => {
+                if !self
+                    .eas
+                    .iter()
+                    .any(|x| x.0.code == e.code && !matches!(x.1, Slot::Unset))
+                {
+                    let v = self.ea_get(&e)?;
+                    self.ea_store(e, Slot::Val(v));
+                }
+            }
+            None => {
+                let a = self.ea_get(&e)?;
+                let v = ops::bin(op, &a, b)?;
+                self.ea_set(e, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 记一个取决于前缀的提问。
+    #[inline]
+    fn asked(&mut self, q: Query) {
+        if let Some(t) = &mut self.trace {
+            if t.contains(&q) {
+                return;
+            }
+            if t.len() < memo::MAX_TRACE {
+                t.push(q);
+            } else {
+                self.trace = None;
+            }
+        }
+    }
+    fn roa_net(&mut self, t: TableId, n: &Net, asn: u32) -> Result<Value<'a>, String> {
+        let r = roa(&self.host, t, n, asn)?;
+        self.asked(Query::Roa(t, asn, r));
+        Ok(Value::Enum(FType::EnumRoa, r as u32))
     }
     fn ea_set(&mut self, e: Ea, v: Value<'a>) -> Result<(), String> {
         self.rte()?;
@@ -769,7 +1040,7 @@ impl<'a> State<'a> {
             }
             (_, v) => v,
         };
-        self.ea_store(e, Some(v));
+        self.ea_store(e, Slot::Val(v));
         Ok(())
     }
 
@@ -806,15 +1077,121 @@ impl<'a> State<'a> {
         if let Some(s) = self.scope {
             a.scope = s;
         }
-        for (e, v) in self.eas.drain(..) {
+        if self.eas.is_empty() {
+            return Some(a);
+        }
+        // 一次写成,不用每改一个属性就把整块重建一遍。
+        // 原来那块里要是有"已删除"的记号(BGP 解码、静态路由自己的语句会留),`iter` 看不见它,
+        // 而它影响标志;这时长度对不上,老老实实逐个改
+        let ext = &route.attrs.ext;
+        let seen: usize = ext.iter().map(|x| 2 + words(&x.value)).sum();
+        let whole = seen * 4 + 16 == ext.heap_bytes() || seen == 0 && ext.heap_bytes() == 0;
+        let mut b = whole.then(|| BUILD.take());
+        if let Some(b) = &mut b {
+            for x in ext.iter() {
+                b.push(x.code, x.flags, x.value);
+            }
+        }
+        for (e, v) in &self.eas {
             let code = AttrCode(e.code);
-            match v.as_ref().and_then(|v| to_attr(&e, v)) {
-                Some(v) => a.ext.set(code, wire_flags(code), v),
-                None => a.unset(code),
+            let v = v.view();
+            let Some(v) = v.as_ref().and_then(|v| to_attr(e, v)) else {
+                continue;
+            };
+            match &mut b {
+                Some(b) => {
+                    // 标志规则见 `ExtAttrs::set`
+                    let old = ext.entry(code).map(|x| x.flags);
+                    let mut f = wire_flags(code).with(AttrFlags::FRESH);
+                    if old.is_none_or(|f| f.contains(AttrFlags::ORIGINATED)) {
+                        f = f.with(AttrFlags::ORIGINATED);
+                    }
+                    b.push(code, f, v);
+                }
+                None => a.ext.set(code, wire_flags(code), v),
+            }
+        }
+        if let Some(mut b) = b {
+            a.ext = b.finish();
+            BUILD.set(b);
+        }
+        for (e, v) in &self.eas {
+            if v.view().as_ref().and_then(|v| to_attr(e, v)).is_none() {
+                a.unset(AttrCode(e.code));
             }
         }
         Some(a)
     }
+}
+
+/// 属性值在 [`rbird_core::ExtAttrs`] 里占几个字(不含两个字的头)。
+fn words(v: &AttrRef<'_>) -> usize {
+    let ip = |a: &IpAddr| if a.is_ipv4() { 1 } else { 4 };
+    match v {
+        AttrRef::U32(_) | AttrRef::Bitfield(_) | AttrRef::RouterId(_) => 1,
+        AttrRef::Ip(a) | AttrRef::NextHop(a, None) => ip(a),
+        AttrRef::NextHop(_, Some(_)) => 8,
+        AttrRef::AsPath(b) | AttrRef::Opaque(b) => b.len().div_ceil(4),
+        AttrRef::Str(s) => s.len().div_ceil(4),
+        AttrRef::Clist(l) => l.len(),
+        AttrRef::Eclist(l) => l.len() * 2,
+        AttrRef::Lclist(l) => l.len() * 3,
+    }
+}
+
+/// `roa_check(表, 前缀, ASN)`
+pub(super) fn roa(host: &Host<'_>, t: TableId, n: &Net, asn: u32) -> Result<RoaResult, String> {
+    let want = match n.net_type() {
+        NetType::Ip4 => Some(false),
+        _ => Some(true),
+    };
+    Ok(match host.prog.roa_v6.get(t.index()).copied().flatten() {
+        None => return Err("Table type must be either ROA4 or ROA6".into()),
+        // 地址族对不上:一律 unknown;VPN 等前缀在 BIRD 里也落到这里
+        v6 if v6 != want || !matches!(n, Net::Ip4(_) | Net::Ip6(_)) => RoaResult::Unknown,
+        _ => host
+            .env
+            .ok_or("Filter environment not available")?
+            .roa_check(t, n, asn),
+    })
+}
+
+/// 加或删一个元素。外层 `None`:不归这里管(超长之类,要报错);内层 `None`:没有变化。
+#[inline]
+fn edit<T: Copy + PartialEq, A: smallvec::Array<Item = T>>(
+    op: BinOp,
+    l: &[T],
+    x: &T,
+) -> Option<Option<SmallVec<A>>> {
+    let has = l.contains(x);
+    match op {
+        BinOp::ListAdd if has => Some(None),
+        BinOp::ListAdd if std::mem::size_of_val(l) >= MAX_LIST / 2 => None,
+        BinOp::ListAdd => {
+            let mut v = SmallVec::with_capacity(l.len() + 1);
+            v.extend_from_slice(l);
+            v.push(*x);
+            Some(Some(v))
+        }
+        BinOp::ListDelete if !has => Some(None),
+        BinOp::ListDelete => Some(Some(l.iter().copied().filter(|y| y != x).collect())),
+        // `filter` 不接受单个元素,让一般的算法去报错
+        _ => None,
+    }
+}
+/// 按集合筛。`None`:全都留下。
+#[inline]
+fn pick<T: Copy, A: smallvec::Array<Item = T>>(
+    op: BinOp,
+    l: &[T],
+    hit: impl Fn(&T) -> bool,
+) -> Option<SmallVec<A>> {
+    let keep = op == BinOp::ListFilter;
+    let first = l.iter().position(|x| hit(x) != keep)?;
+    let mut v = SmallVec::with_capacity(l.len());
+    v.extend_from_slice(&l[..first]);
+    v.extend(l[first..].iter().copied().filter(|x| hit(x) == keep));
+    Some(v)
 }
 
 /// BGP 属性的线路标志(`dynamic_attr` 里的 `$$.flags`);自定义的按可选可传递。
