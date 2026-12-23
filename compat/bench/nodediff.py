@@ -10,7 +10,7 @@
      全表下换程序:先跑现用的,灌完停稳,停掉它、起另一个;每 0.2 秒记内核路由条数、可用内存,列出各步用时、
      空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
      另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
-     --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap),看新程序的峰值与收齐时间。
+     --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -181,7 +181,8 @@ def swap(a):
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
             f.write("+memory")
         os.mkdir(cg)
-        box = ["sh", "-c", f'echo $$ > {cg}/cgroup.procs; exec "$@"', "sh", *(["taskset", "-c", a.cpus] if a.cpus else [])]
+        # 限额只由内核执行,不让被测看见:rbird 会沿控制组往上读 memory.max 来定档,而真机上没有这层上限
+        box = ["unshare", "-m", "sh", "-c", f'echo $$ > {cg}/cgroup.procs; mount -t tmpfs none /sys/fs/cgroup; exec "$@"', "sh", *(["taskset", "-c", a.cpus] if a.cpus else [])]
 
     def mem(k):
         with open(f"{cg}/{k}") as f:
@@ -269,7 +270,7 @@ def swap(a):
         def up(exe, tag, recover=False):
             note(f"{tag} 起动")
             with open(tmp + "/limits", "w") as f:
-                f.write(f"state-dir = {tmp}/state\n")
+                f.write(f"state-dir = {tmp}/state\n" + (f"memory-limit = {a.limit}M\n" if a.limit else ""))
             extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(exe) else []
             d = shape.spawn([*box, *net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
             ask = lambda q: shape.ctl(sock, q)
@@ -295,6 +296,10 @@ def swap(a):
             note(f"{tag} BGP 全部建立")
             shape.quiet(d.pid, 8)
             note(f"{tag} 停稳(含判定用的 8 秒)")
+            if box:
+                lim = a.limit or 1
+                rss, all_ = shape.rss(d.pid)["VmRSS"], int(mem("memory.current")[0]) / (1 << 20)
+                say(f"{tag}:稳定后常驻 {rss} MB,控制组用量 {all_:.0f} MB(内核 {stat('kernel') >> 20},文件缓存 {stat('file') >> 20});占上限 {lim} MB 的 {rss / lim:.0%} / {all_ / lim:.0%}", "" if "rbird" not in exe else " | ".join(x.strip() for x in ask("show status load").splitlines()[1:4]))
             return d
 
         def down(d, tag):
@@ -748,6 +753,7 @@ q.add_argument("--want", action="append", default=[])
 q.add_argument("--cpus")
 q.add_argument("--avail", type=int, default=0)
 q.add_argument("--swap", type=int, default=0)
+q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
 q.add_argument("one")
 q.add_argument("two")
