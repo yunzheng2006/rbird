@@ -623,6 +623,20 @@ impl Rib {
 
     // ---- pipe ----
 
+    /// 每个分片报一次,报齐为止。
+    fn countdown(&self) -> Arc<Countdown> {
+        Arc::new(Countdown::new(self.shards()))
+    }
+    fn pipe_feed(&self, from: ChannelId, to: ChannelId) {
+        let done = self.countdown();
+        let m = || Msg::PipeFeed {
+            from,
+            to,
+            done: done.clone(),
+        };
+        self.inner.control(m);
+    }
+
     fn pipe_sides(p: &PipeConfig) -> [ChannelConfig; 2] {
         // 与 `pipe_configure_channels()` 相同:过滤都在出方向做
         [
@@ -654,7 +668,8 @@ impl Rib {
             let _ = self.close_channel(p.primary);
             return Err(e);
         }
-        self.inner.control(|| Msg::AddPipe(p.primary, p.peer));
+        let sides = [p.primary, p.peer].map(|c| (c, self.countdown()));
+        self.inner.control(|| Msg::AddPipe(sides.clone()));
         write(&self.inner.pipes).insert(p.proto, p);
         Ok(())
     }
@@ -665,7 +680,7 @@ impl Rib {
         for (c, to) in [(a, p.peer), (b, p.primary)] {
             let from = c.id;
             if self.reconfigure_channel(c)?.export {
-                self.inner.control(|| Msg::PipeFeed { from, to });
+                self.pipe_feed(from, to);
             }
         }
         write(&self.inner.pipes).insert(p.proto, p);
@@ -679,7 +694,7 @@ impl Rib {
         };
         for (on, from, to) in [(export, p.primary, p.peer), (import, p.peer, p.primary)] {
             if on {
-                self.inner.control(|| Msg::PipeFeed { from, to });
+                self.pipe_feed(from, to);
             }
         }
     }
@@ -690,8 +705,7 @@ impl Rib {
         let p = write(&self.inner.pipes)
             .remove(&proto)
             .ok_or(RibError::NoChannel)?;
-        let n = self.shards();
-        let (a, b) = (Arc::new(Countdown::new(n)), Arc::new(Countdown::new(n)));
+        let (a, b) = (self.countdown(), self.countdown());
         self.inner
             .control(|| Msg::DelPipe([(p.primary, a.clone()), (p.peer, b.clone())]));
         Ok(())

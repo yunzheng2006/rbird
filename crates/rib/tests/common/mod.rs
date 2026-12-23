@@ -9,6 +9,7 @@ pub struct Log {
     pub warns: Mutex<Vec<String>>,
     pub limits: Mutex<Vec<(ChannelId, LimitDir)>>,
     pub flushed: Mutex<Vec<ChannelId>>,
+    pub fed: Mutex<Vec<ChannelId>>,
     pub roa: Mutex<Vec<TableId>>,
     pub traces: Mutex<Vec<String>>,
 }
@@ -21,6 +22,9 @@ impl RibHooks for Log {
     }
     fn flushed(&self, c: ChannelId) {
         self.flushed.lock().unwrap().push(c);
+    }
+    fn pipe_fed(&self, c: ChannelId) {
+        self.fed.lock().unwrap().push(c);
     }
     fn roa_changed(&self, t: TableId) {
         self.roa.lock().unwrap().push(t);

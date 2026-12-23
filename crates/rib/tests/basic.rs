@@ -2126,3 +2126,84 @@ fn some_peer(id: u32) -> PeerRef {
         deterministic_med: false,
     }))
 }
+
+/// pipe 灌完才报:每一侧各报一次,报的时候对端表里已经齐了;重灌再报,表空也报;灌到一半停掉不报。
+#[test]
+fn pipe_reports_when_fed() {
+    const N: usize = 3000;
+    for shards in [1, 4] {
+        let t = Tuning {
+            quantum: 8,
+            ..Tuning::default()
+        };
+        let (rib, log) = rib(shards, t);
+        table(&rib, T0, "master4", NetType::Ip4);
+        table(&rib, T1, "other", NetType::Ip4);
+        let mut i = chan(&rib, 1, T0, |_| {}).importer();
+        for k in 0..N {
+            let n = format!("10.{}.{}.0/24", k >> 8, k & 255);
+            send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+        }
+        rib.settle();
+        rib.add_proto(ProtoId(9), "pipe1", ProtoClass::Pipe);
+        let cfg = PipeConfig {
+            proto: ProtoId(9),
+            router_id: RouterId(1),
+            primary: ChannelId(10),
+            primary_table: T0,
+            peer: ChannelId(11),
+            peer_table: T1,
+            import: FilterSpec::Accept,
+            export: FilterSpec::Accept,
+            import_limit: None,
+            export_limit: None,
+            trace_routes: false,
+            trace_filters: false,
+        };
+        let (a, b) = (cfg.primary, cfg.peer);
+        let take = || {
+            let mut v = std::mem::take(&mut *log.fed.lock().unwrap());
+            v.sort();
+            v
+        };
+        // 首灌;对端表是空的,那一侧照样报
+        rib.open_pipe(cfg.clone()).unwrap();
+        until("灌完", || log.fed.lock().unwrap().contains(&a));
+        assert_eq!(dump(&rib, T1).len(), N, "报早了");
+        rib.settle();
+        assert_eq!(take(), [a, b]);
+        // 只重灌一个方向
+        rib.reload_pipe(cfg.proto, false, true);
+        rib.settle();
+        assert_eq!(take(), [a]);
+        // 换过滤器引起的重灌
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let g = gate.clone();
+        let less = PipeConfig {
+            export: filter("gate", move |_, _| {
+                drop(g.lock().unwrap());
+                true
+            }),
+            ..cfg.clone()
+        };
+        rib.reconfigure_pipe(less).unwrap();
+        rib.settle();
+        assert_eq!(take(), [a]);
+        // 灌到一半又重灌:只报最后一遍。过滤器卡着,各分片都走不完第一遍
+        let hold = gate.lock().unwrap();
+        for _ in 0..5 {
+            rib.reload_pipe(cfg.proto, false, true);
+        }
+        drop(hold);
+        rib.settle();
+        assert_eq!(take(), [a]);
+        // 灌到一半停掉
+        let hold = gate.lock().unwrap();
+        rib.reload_pipe(cfg.proto, false, true);
+        rib.close_pipe(cfg.proto).unwrap();
+        drop(hold);
+        rib.settle();
+        assert_eq!(take(), []);
+        assert_eq!(dump(&rib, T1).len(), 0);
+    }
+}

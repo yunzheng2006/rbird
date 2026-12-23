@@ -242,6 +242,9 @@ pub trait RibHooks: Send + Sync {
     fn limit_hit(&self, channel: ChannelId, dir: LimitDir, limit: Limit);
     /// `ChannelOp::Flush` 在所有分片都做完了。
     fn flushed(&self, channel: ChannelId);
+    /// pipe 从这一侧的表往对端表灌的一遍,在所有分片都做完了:开 pipe 时的首灌、换过滤器和
+    /// `reload` 引起的重灌都报,表空也报。灌到一半又重灌的,只在最后一遍做完时报;停了就不报。
+    fn pipe_fed(&self, _from: ChannelId) {}
     /// ROA 表有变化并且已经安静下来(`rpki reload`)。
     fn roa_changed(&self, table: TableId);
     /// `debug routes / filters` 的逐条跟踪。

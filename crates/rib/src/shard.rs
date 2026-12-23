@@ -118,13 +118,14 @@ pub(crate) enum Msg {
     /// 参数变了。
     Refresh(ChannelId),
     DelChannel(ChannelId),
-    /// 两个通道都已加好。
-    AddPipe(ChannelId, ChannelId),
+    /// 两个通道都已加好。各带一个,从那一侧灌完时报。
+    AddPipe([(ChannelId, Arc<Countdown>); 2]),
     DelPipe([(ChannelId, Arc<Countdown>); 2]),
     /// 这一侧的出方向过滤器变了,重新过一遍。
     PipeFeed {
         from: ChannelId,
         to: ChannelId,
+        done: Arc<Countdown>,
     },
     SubStart {
         q: Arc<SubQueue>,
@@ -401,6 +402,7 @@ enum JobKind {
     ShedRaw,
     PipeFeed {
         to: ChannelId,
+        done: Arc<Countdown>,
     },
 }
 
@@ -766,11 +768,11 @@ impl Shard {
                     c.l.sh.stats[self.id].reset();
                 }
             }
-            Msg::AddPipe(a, b) => {
-                for (x, y) in [(a, b), (b, a)] {
+            Msg::AddPipe([(a, da), (b, db)]) => {
+                for (x, y, done) in [(a, b, da), (b, a, db)] {
                     if let Some(t) = self.table_of(x) {
                         self.tab_mut(t).pipes.push((x, y));
-                        self.add_job(x, JobKind::PipeFeed { to: y });
+                        self.add_job(x, JobKind::PipeFeed { to: y, done });
                     }
                 }
             }
@@ -803,7 +805,7 @@ impl Shard {
                 self.flush(a, Some(da));
                 self.flush(b, Some(db));
             }
-            Msg::PipeFeed { from, to } => self.add_job(from, JobKind::PipeFeed { to }),
+            Msg::PipeFeed { from, to, done } => self.add_job(from, JobKind::PipeFeed { to, done }),
             Msg::SubStart {
                 q,
                 table,
@@ -1023,7 +1025,12 @@ impl Shard {
                 (JobKind::ModifyStale, JobKind::ModifyStale)
                 | (JobKind::Shed, JobKind::Shed)
                 | (JobKind::ShedRaw, JobKind::ShedRaw) => {}
-                (JobKind::PipeFeed { to: a }, JobKind::PipeFeed { to: b }) if a == b => {}
+                (JobKind::PipeFeed { to: a, done }, JobKind::PipeFeed { to: b, done: d })
+                    if a == b =>
+                {
+                    // 从头再来,前一遍就不报了
+                    *done = d.clone();
+                }
                 _ => continue,
             }
             if j.span != span {
@@ -2983,6 +2990,11 @@ impl Shard {
                 c.begins = c.epoch.wrapping_sub(*keep) as u32;
             }
         }
+        if let JobKind::PipeFeed { done, .. } = &j.kind {
+            if done.done() {
+                self.rib.hooks.pipe_fed(ch);
+            }
+        }
         if let JobKind::Purge { done, .. } | JobKind::PurgeRaw { done, .. } = j.kind {
             // 两份都清完才算清空:调用方接着就会关通道,那时再清剩下的会一口气占住分片
             let raw = self.jobs.iter_mut().find_map(|o| match &mut o.kind {
@@ -3008,7 +3020,7 @@ impl Shard {
             JobKind::ShedRaw => self.shed_raw_net(j.ch, t, n),
             JobKind::ModifyStale => self.stale_net(j.ch, t, n),
             JobKind::Shed => self.shed_net(j.ch, t, n),
-            JobKind::PipeFeed { to } => {
+            JobKind::PipeFeed { to, .. } => {
                 let mut ids: SmallVec<[u32; 8]> = SmallVec::new();
                 let mut r = self.tab(t).nets.head(n);
                 while r != NONE {
