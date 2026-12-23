@@ -88,6 +88,10 @@ pub(crate) struct Neigh {
     pub ack_direct: VecDeque<LsaHdr>,
     pub ack_delay: VecDeque<LsaHdr>,
     pub inactivity_at: Option<BTime>,
+    /// 停顿后给过宽限,还没再收到 hello。
+    pub graced: bool,
+    /// 在这之前再停顿也不给第二次宽限。
+    pub grace_from: BTime,
     pub dbdes_at: Option<BTime>,
     pub lsrq_at: Option<BTime>,
     pub lsrt_at: Option<BTime>,
@@ -143,6 +147,8 @@ impl Ospf {
                 ack_direct: VecDeque::new(),
                 ack_delay: VecDeque::new(),
                 inactivity_at: None,
+                graced: false,
+                grace_from: BTime(i64::MIN),
                 dbdes_at: None,
                 lsrq_at: None,
                 lsrt_at: None,
@@ -262,6 +268,9 @@ impl Ospf {
             Ev::Hello => {
                 let dead = self.ifaces.get(&n.iface).map_or(40, |i| i.cf.dead);
                 n.inactivity_at = Some(after(now, dead));
+                if std::mem::take(&mut n.graced) {
+                    n.grace_from = after(now, dead);
+                }
                 if st < NState::Init {
                     self.neigh_state(id, NState::Init, now);
                 }
@@ -370,6 +379,46 @@ impl Ospf {
             self.trace(|| format!("BFD session down for nbr {name}"));
             self.neigh_sm(id, Ev::Inactivity, now);
         }
+    }
+
+    // ---- 自身停顿 ----
+
+    /// 本线程醒晚了 `late` 微秒(进程被停过、整机被抢占过、自己忙过头)。要在收包和 [`poll`](Self::poll) 之前调用。
+    ///
+    /// 停顿不短于失联时间的邻居,没收到 hello 说明不了它不在了:给一次宽限,期限定了不再改:两个 hello 间隔,至少 3 秒,
+    /// 但不超过失联时间。邻居还在的话,一个间隔内必有 hello 到,留两个是防丢一个。
+    /// 再收到 hello 并连续一个失联时间没再停顿,才有下一次。与 BFD 的规则相同,BIRD 没有这一层。
+    pub fn stalled(&mut self, now: BTime, late: i64) {
+        let mut count = 0;
+        for n in self.neighs.values_mut() {
+            let (hello, dead) = self
+                .ifaces
+                .get(&n.iface)
+                .map_or((10, 40), |i| (u32::from(i.cf.hello), i.cf.dead));
+            if n.graced || n.inactivity_at.is_none() || late < dead as i64 * SEC {
+                continue;
+            }
+            let again = now < n.grace_from;
+            n.grace_from = after(now, dead);
+            if !again {
+                n.graced = true;
+                n.inactivity_at = Some(after(now, hello.saturating_mul(2).max(3).min(dead)));
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let (name, secs) = (&self.cf.name, late as f64 / 1e6);
+            let m = format!("{name}: This process was stalled for {secs:.1} s, waiting for hello from {count} neighbors before dropping any");
+            self.out
+                .push_back(Output::Log(rbird_bfd::util::Level::Warn, m));
+        }
+    }
+
+    /// 有没有邻居到了失联的时刻。有的话先把套接字收空再 [`poll`](Self::poll):hello 可能已经到了,只是还没读。
+    pub fn inactivity_due(&self, now: BTime) -> bool {
+        self.neighs
+            .values()
+            .any(|n| n.inactivity_at.is_some_and(|t| t <= now))
     }
 
     // ---- 计时器 ----
