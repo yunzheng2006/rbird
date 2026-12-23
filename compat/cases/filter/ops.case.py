@@ -122,7 +122,8 @@ def run(t):
     lab.wait_until("ROA 到位", lambda: "198.51.100.0/24" in d("show route table r4").text)
     for p in ("two", "err1", "err2", "err3"):
         exits(t, d, ("enable", p))
-    d.wait_route("198.51.100.0/28")
+    # 最后那条没有路径,检查时出错,进不了表
+    d.wait_route("198.51.100.128/25")
     d.wait_route("198.18.2.0/26")
     t.rec("出错的没进表", d("show route where net ~ [ 198.18.0.0/16+ ]").raw)
     skip = ("Started", "Reconfig", "Chosen", "Enabling", "Restarting")

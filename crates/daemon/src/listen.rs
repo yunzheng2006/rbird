@@ -45,6 +45,11 @@ impl Keys {
     fn same(a: &Md5Key, b: &Md5Key) -> bool {
         (a.remote, a.plen, a.scope) == (b.remote, b.plen, b.scope)
     }
+    /// 内核里现在生效的就是这一把:后装的盖掉先装的,所以只看同一范围的最后一条。
+    fn holds(&self, k: &Md5Key) -> bool {
+        let last = self.0.iter().rev().find(|o| Self::same(&o.1, k));
+        last.is_some_and(|o| o.1.password == k.password)
+    }
     fn add(&mut self, who: ProtoId, k: Md5Key) {
         self.0.push((who, k));
     }
@@ -156,7 +161,12 @@ impl Listeners {
         };
         let e = &mut self.list[at];
         let mut early = Vec::new();
-        if let Some(m) = md5(l, ifs) {
+        // 同一把已经装着的不用再装,排着的连接也都是验证过的
+        let held = |k: &Md5Key| e.keys.holds(k);
+        let have = md5(l, ifs);
+        if let Some(m) = have.clone().filter(held) {
+            e.keys.add(who, m);
+        } else if let Some(m) = have {
             if let Err(err) = e.sock.add_md5(&m) {
                 if e.users.is_empty() {
                     self.list.remove(at);
@@ -258,9 +268,14 @@ mod tests {
         assert_eq!(k.remove(a), None);
         assert_eq!(k.remove(a), None);
         assert_eq!(k.remove(b), Some(Fix::Remove(key_for("x"))));
+        assert!(!k.holds(&key_for("x")));
+        k.add(a, key_for("x"));
+        assert!(k.holds(&key_for("x")) && !k.holds(&key_for("y")));
+        k.remove(a);
         // 密码不同:后装的生效,它走了要换回前一个的,而不是删光
         k.add(a, key_for("x"));
         k.add(b, key_for("y"));
+        assert!(!k.holds(&key_for("x")), "已经被盖掉了");
         assert_eq!(k.remove(b), Some(Fix::Set(key_for("x"))));
     }
 

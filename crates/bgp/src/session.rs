@@ -775,16 +775,14 @@ impl Session {
         } else {
             ZERO6
         };
-        let peer = self
-            .remote_ip
-            .map(|a| IpRange {
-                addr: a,
-                len: if a.is_ipv4() { 32 } else { 128 },
-            })
-            .or(cf.remote_range);
+        // 动态邻居生成的会话也登记整段的钥匙:原协议停了,内核里这把还得在,否则不带密码的也连得上。
+        // 不按单个地址各装一把:内核给每个套接字的钥匙有上限
+        let peer = cf.remote_range.or(self.remote_ip.map(|a| IpRange {
+            addr: a,
+            len: if a.is_ipv4() { 32 } else { 128 },
+        }));
         let md5 = match (&cf.password, peer) {
-            // 动态子会话用父会话设好的钥匙
-            (Some(k), Some(peer)) if self.p.dynamic_ip.is_none() => Some(Md5Spec {
+            (Some(k), Some(peer)) => Some(Md5Spec {
                 local: cf.local_ip,
                 peer,
                 iface: cf.iface.clone(),
