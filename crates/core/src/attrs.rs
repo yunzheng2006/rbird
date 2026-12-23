@@ -191,7 +191,7 @@ pub struct RouteAttrs {
     /// 过滤器改了 `gw`、`dest`、`ifname` 时要清成 `None`;经 pipe 进别的表的副本也是 `None`,
     /// 靠源表重新通知来更新(`proto/pipe/pipe.c`:`a->hostentry = NULL`)。
     pub recursive: Option<Arc<Recursive>>,
-    /// 有对端的,`source` 一定是 [`RtsSource::Bgp`]:路由表凭它就地挡下过滤器必拒的 BGP 路由,造出别的组合会漏送。
+    /// 从哪个 BGP 会话来的。有对端的,`source` 应当是 [`RtsSource::Bgp`];判断来源时看 `source`,不从这里推。
     pub bgp: Option<PeerRef>,
     pub ext: ExtAttrs,
 }
