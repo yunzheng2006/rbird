@@ -15,6 +15,13 @@ pub mod testing;
 pub use config::*;
 pub use parser::{custom_attr_name, Symbol};
 pub use sources::Sources;
+
+/// BIRD 2.17.5 的全部关键字(配置和控制口共用一份),按字节序排好。不含 `RTS_BGP` 这类枚举常量。
+pub use parser::keywords::KEYWORDS;
+/// 是不是关键字。区分大小写,与 BIRD 相同:`tag` 是,`Tag` 不是。
+pub fn is_keyword(w: &str) -> bool {
+    KEYWORDS.binary_search(&w).is_ok()
+}
 use std::path::Path;
 
 /// 配置错误。显示格式与 BIRD 相同:`文件:行:列 说明`。

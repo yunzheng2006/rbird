@@ -92,7 +92,8 @@ impl Eval<'_> {
     }
 }
 
-/// 对一条路由执行过滤器。改了属性就换成新的一份;`Reject` / `Error` 时不动。
+/// 对一条路由执行过滤器。改了属性就换成新的一份,`Reject` / `Error` 时也一样
+/// (`import keep filtered` 要存改过的属性);不要的由调用方丢弃。
 ///
 /// 同一个报文里的路由共用一份属性,过滤器对它们大多得出同样的结果。所以记下执行中所有
 /// 取决于前缀的提问和答案,下一条属性相同(同一块内存)的路由只重问一遍;答案全同,
@@ -144,8 +145,8 @@ pub(super) fn run_once(
             Verdict::Error
         }
     };
-    let keep = verdict == Verdict::Accept || f.is_cmds;
-    let changes = if keep { st.changes(route) } else { None };
+    // 拒绝、出错时也留下此前的改动:`import keep filtered` 存的就是改过的,BIRD 显示的也是
+    let changes = st.changes(route);
     // 出错要逐条记日志
     let trace = st.trace.take().filter(|_| verdict != Verdict::Error);
     drop(st);

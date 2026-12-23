@@ -111,3 +111,11 @@ fn number_shortcuts_keep_longest_match() {
         }
     }
 }
+
+/// 关键字表是二分查找的,必须有序、不重复。
+#[test]
+fn keywords_are_sorted() {
+    assert!(rbird_conf::KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+    assert!(rbird_conf::is_keyword("tag") && rbird_conf::is_keyword("show"));
+    assert!(!rbird_conf::is_keyword("Tag") && !rbird_conf::is_keyword("my_filter"));
+}

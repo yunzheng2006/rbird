@@ -110,6 +110,42 @@ fn same_as_official() {
     }
 }
 
+/// 被拒绝、出错的路由也带着此前的改动(官方 bird 的 `show route filtered all` 就这样显示)。
+#[test]
+fn rejected_routes_keep_changes() {
+    let text = "protocol device {}\nprotocol static { ipv4 { import filter { bgp_med = 5; preference = 77; \
+        if net.len = 24 then reject; bgp_med = 1 / (net.len - 25); accept; }; }; }";
+    let cfg = match rbird_conf::parse_text("t.conf", text, None) {
+        Ok(c) => c,
+        Err(e) => panic!("{e}"),
+    };
+    let f = rbird_filter::compile(&cfg, cfg.protos[1].channels[0].in_filter);
+    let env = World(&cfg);
+    for (len, want) in [(24, Verdict::Reject), (25, Verdict::Error)] {
+        let mut rt = Route {
+            net: Net::Ip4(Prefix4::new([198, 51, 100, 0].into(), len).unwrap()),
+            src: RouteSrc {
+                proto: cfg.protos[1].id,
+                private: 0,
+                global: 1,
+            },
+            sender: ChannelId(1),
+            attrs: Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Unreachable, 200)),
+            lastmod: BTime::default(),
+            filtered: false,
+        };
+        let ctx = FilterCtx {
+            proto: cfg.protos[1].id,
+            router_id: RouterId(1),
+            silent: true,
+            env: &env,
+        };
+        assert_eq!(f.run(&ctx, &mut rt), want);
+        assert_eq!(rt.attrs.get_u32(AttrCode::BGP_MED), Some(5));
+        assert_eq!(rt.attrs.preference, 77);
+    }
+}
+
 /// 分成入方向(逐行)和出方向(每条路由一组)。
 /// 出方向的先后取决于 BIRD 遍历路由表的次序,与过滤器无关,排序后再比。
 fn split(s: &str) -> (Vec<String>, Vec<String>) {

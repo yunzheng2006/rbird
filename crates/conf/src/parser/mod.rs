@@ -7,7 +7,7 @@
 mod bgp;
 mod filter;
 pub(crate) mod glob;
-mod keywords;
+pub(crate) mod keywords;
 pub(crate) mod lex;
 mod ospf;
 mod proto;

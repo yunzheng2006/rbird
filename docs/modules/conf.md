@@ -13,6 +13,7 @@ rbird_filter::set_logger(f)                                         // print 与
 - `Config` 里模板已展开、`*_postconfig` 的检查和默认值都已做完,协议模块不用再查一遍。
 - 编号:协议、通道、表按名字跨配置稳定;`FilterId` 只在本配置内有效。`FILTER_ACCEPT`(0)、`FILTER_REJECT`(1)是固定的。
 - 过滤器运行时要问外面的(接口、邻居、ROA 表)都从 `FilterCtx::env` 取。协议名先查配置里的名字表,动态会话才问环境。
+- 过滤器拒绝或出错时,`route.attrs` 也带着此前的改动:`import keep filtered` 要存改过的,其余场合由调用方丢弃。
 - 静态路由后面 `{ … }` 里的语句也是过滤器(`StaticRoute::cmds`),执行后总是 `Accept`,改动总是保留。
 - `rbird_conf::diff::proto_diff(旧配置, 旧协议, 新配置, 新协议)` 给出 相同 / 原地换(每个通道要不要重载入、出方向)/ 重启。
 - `rbird_conf::iface::iface_match`:接口匹配,direct / device / OSPF / BFD / `router id from` 共用。
@@ -20,6 +21,7 @@ rbird_filter::set_logger(f)                                         // print 与
   不碰磁盘;`Sources::changed_on_disk()` 找出之后改过的。内容可能含口令,`Debug` 只写文件名和字节数。
 - `diff::filter_same(新配置, 新编号, 旧配置, 旧编号)`:常量和集合按值比(编译时已代入),被调函数一层层比进去;
   具名过滤器或函数改名算变化,与 BIRD 相同;引用的 ROA 表只比表名,不看表里的内容。
+- `rbird_conf::KEYWORDS`、`is_keyword`:全部关键字。
 - 控制口:`rbird_conf::cli::{parse_filter, eval, symbols}`。
 
 ## 过滤器的执行上限
@@ -47,6 +49,22 @@ rbird_filter::set_logger(f)                                         // print 与
 BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方级。
 
 内存:五十万条前缀的集合(10 MB 文本)解析后峰值 31 MB,新旧两份同在 52 MB;官方 `bird -p` 是 89 MB。
+
+## 执行为什么快
+
+一条路由过一遍过滤器,按下面的次序省:
+
+1. **沿用上一次的结果**(`lang/memo.rs`)。结果只取决于程序、属性、来源协议,以及执行中关于前缀的每个提问的答案
+   (集合查找、长度、类型、ROA)。执行时把提问和答案记下来;下一条路由的属性是同一块内存时只重问一遍,
+   答案全同就直接用上次的判定和属性,连改过的属性都是同一份。打印、出错、问接口和邻居、动态会话名一律不沿用。
+   调用方要得到好处,**内容相同的属性就要传同一个 `Arc`**;拿到结果后也可以按地址认出"和上一条一样"。
+   每个线程最多留 64 个结果,单份属性超过 2 KB 的不留。
+2. **小函数内联、常量参数算掉**(`lang/opt.rs`),解析完做一次。`function f(int n) -> bool { return (X, 1, n) ~ bgp_large_community; }`
+   这种调用最后只剩一条指令。重配置比较仍按被调函数的名字和内容来。
+3. **不搬动数据**:读到的列表直接借用路由里的;团体列表连着改时摊开就地改;改过的属性最后一次写成。
+
+改动执行引擎后用 `examples/dump.rs` 对照:改动前后各跑一遍,两个输出文件必须完全相同
+(随机拼的过滤器加给出的配置,每条路由比较判定、属性、日志)。
 
 ## 与 BIRD 2.17.5 不一样的地方
 
@@ -88,4 +106,4 @@ flowspec / SADR / ASPA 的表和通道(这些类型的字面量和运算在过�
 | `crates/filter/tests/configs.rs` | `compat/configs` 的样例 |
 
 官方结果用 `crates/conf/tests/data/golden.sh`、`compat/filter/golden.sh` 重新生成,不手改。
-速度:`cargo run --release -p rbird-filter --example bench [线程数]`。
+速度:`cargo run --release -p rbird-filter --example bench [线程数]`;`bench conf 配置 [协议名]` 用某份配置的过滤器跑,`GROUP=1` 让每条路由的属性都不同。
