@@ -1,4 +1,4 @@
-"""配置写法:注释与非 ASCII、没写 router id、接口模式、引号里的名字、空文件、两个 direct、默认 metric、常量求值、类型不符。"""
+"""配置写法:注释与非 ASCII、没写 router id、接口模式、引号里的名字(可带 - . :)、空文件、两个 direct、默认 metric、常量求值、类型不符。"""
 import os
 import re
 import sys
@@ -21,15 +21,15 @@ timeformat protocol iso long; timeformat route iso long; timeformat base iso lon
 include "sessions/*.conf";
 define KEEP = [ 198.18.0.0/16+ ];
 protocol device 'dev-1' { description "带 # 号与中文 /* 不是注释 */"; }
-ipv4 table 'side table';
+ipv4 table 'side-table';
 protocol direct d1 { ipv4; interface "dum*", -"dum3*", "eth0"; }
 protocol direct d2 { ipv4; interface -"eth*", "dum1", "?um2"; }
-protocol direct d3 { ipv4 { table 'side table'; }; }
+protocol direct d3 { ipv4 { table 'side-table'; }; }
 filter 'my-filter' {
   if net.type = NET_IP4 && !(net ~ KEEP) then reject;
   accept;
 }
-protocol static 'st 1' { ipv4 { import filter 'my-filter'; }; route 198.18.99.0/24 unreachable; route 203.0.113.0/24 unreachable; }
+protocol static 'st-1' { ipv4 { import filter 'my-filter'; }; route 198.18.99.0/24 unreachable; route 203.0.113.0/24 unreachable; }
 protocol kernel k { ipv4 { export filter 'my-filter'; }; kernel table 3100; }
 """
 BAD = {
@@ -53,8 +53,8 @@ def run(t):
     time.sleep(1.5)
     t.routes("路由", d("show route table all").raw)
     t.rec("内核", a.routes(3100))
-    exits(t, d, ("show", "protocols"), ("show", "protocols", "'st 1'"), ("show", "protocols", "all", "'dev-1'"), ("show", "route", "table", "'side table'"),
-          ("show", "route", "filter", "'my-filter'"), ("disable", "'st 1'"), ("show", "protocols", '"st*"'), ("enable", "'st 1'"))
+    exits(t, d, ("show", "protocols"), ("show", "protocols", "'st-1'"), ("show", "protocols", "all", "'dev-1'"), ("show", "route", "table", "'side-table'"),
+          ("show", "route", "filter", "'my-filter'"), ("disable", "'st-1'"), ("show", "protocols", '"st*"'), ("enable", "'st-1'"))
     # 没写 router id:按接口地址选
     t.rec("router id", [x for x in d("show status").text.split("\n") if "Router ID" in x])
     for w, act in (("换个更小的地址", lambda: a.ip("addr add 10.9.9.9/32 dev dum2")), ("环回口上的", lambda: a.ip("addr add 10.1.1.1/32 dev lo"))):

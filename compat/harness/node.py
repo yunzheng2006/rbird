@@ -5,6 +5,7 @@
 """
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -52,7 +53,7 @@ def reap():
     """外面的进程没了(标准输入到头):清掉本命名空间里的全部进程再退出,不留抢占程序和守护进程。
 
     只认网络命名空间相同的;启动时已核对过它不是主命名空间。"""
-    sys.stdin.buffer.read()
+    keep = sys.stdin.buffer.read()
     me = os.stat("/proc/self/ns/net").st_ino
     end = time.monotonic() + 30
     left = True
@@ -67,6 +68,8 @@ def reap():
             except OSError:
                 continue
         time.sleep(0.02)
+    if not keep:
+        shutil.rmtree(os.path.dirname(os.path.dirname(sys.argv[1])), ignore_errors=True)
     os._exit(0)
 
 

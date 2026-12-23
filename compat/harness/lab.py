@@ -385,6 +385,8 @@ class Lab:
         for n in self.nodes.values():
             for d in n.daemons:
                 d.kill()
+            if keep:
+                n.p.stdin.write(b"keep")
             n.p.stdin.close()
             n.p.wait()
         if keep:

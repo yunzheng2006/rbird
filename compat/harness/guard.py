@@ -44,10 +44,11 @@ def need_lab():
         try:
             with open(f"/proc/{p}/comm") as f:
                 comm = f.read().strip()
-            if comm in DAEMONS and _netns(p) == host:
-                raise Refused(f"拒绝:本机主网络命名空间里有路由守护进程({comm},进程 {p})")
+            s = os.stat(f"/proc/{p}/ns/net")
         except OSError:
             continue  # 进程刚退出
+        if comm in DAEMONS and (s.st_dev, s.st_ino) == host:
+            raise Refused(f"拒绝:本机主网络命名空间里有路由守护进程({comm},进程 {p})")
 
 
 def need_isolated():
