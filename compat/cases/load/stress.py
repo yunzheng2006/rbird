@@ -195,7 +195,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             time.sleep(1)
             if d.pid() is None:
                 break
-            peak = max(peak, d.rss_kb())
+            try:
+                peak = max(peak, d.rss_kb())
+            except (OSError, TypeError):  # 正在退出:下一轮就看得到没了
+                continue
             if loaded is None and inj().get("phase") == "churn":
                 loaded = time.monotonic() - t0
                 if o.squeeze:

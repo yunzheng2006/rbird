@@ -52,7 +52,7 @@ def run(t):
 
     a, b = t.lab.node("a"), t.lab.node("b")
     link(a, b, "eth0", "eth0", ["192.0.2.1/30"], ["192.0.2.2/30"])
-    d, p = t.dut(a, conf(1)), t.peer(b, conf(2, "debug protocols { states };\n"))
+    d, p = t.dut(a, conf(1)), t.peer(b, conf(2, "debug protocols { events };\n"))
     up = lambda x: x("show ospf neighbors").text.count("Full/") == 2 and x("show bfd sessions").text.count("Up") >= 2
     lab.wait_until("邻居", lambda: up(d) and up(p) and "198.18.1.0" in p("show route").text and "198.18.2.0" in d("show route").text, 60)
     time.sleep(1)
@@ -75,5 +75,10 @@ def run(t):
     t.rec("限速:没有记满 40 条", len(got) < 20)
     time.sleep(2)
     t.rec("进程没换、都还在", (d.pid() == pid, up(d), up(p)))
-    t.rec("对端没看到断开", re.findall(r".*(?:from Full|State changed from Up).*", p.log()[mark:]))
+    cut = lambda m, k: re.findall(rf".*changed state from {k}.*", p.log()[m:])
+    t.rec("对端没看到断开", (cut(mark, "Full"), cut(mark, "Up")))
     t.routes("路由", d("show route where source ~ [ RTS_OSPF, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ]").raw)
+    # 靠"日志里没有"来判:真断一次,两种都必须看得到,否则上面不算数
+    mark = len(p.log())
+    a.sh(["nft", "add table inet z; add chain inet z i { type filter hook input priority 0; policy drop; }; add chain inet z o { type filter hook output priority 0; policy drop; }"])
+    lab.wait_until("真断时对端日志里看得到", lambda: cut(mark, "Full") and cut(mark, "Up"), 40)

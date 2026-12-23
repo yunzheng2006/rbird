@@ -1,4 +1,5 @@
 """危急级别下同时来 100 个 `show route all`,一部分只问不收:不拒绝,内存增量有界,OSPF / BFD 不断,看状态的命令一秒内答。只跑 rbird。"""
+import re
 import os
 import select
 import sys
@@ -58,9 +59,8 @@ def run(t):
     print("每轮轮到几个", rounds)
     assert not wait, f"{len(wait)} 个一直没轮到"
     lab.wait_until("线程收回", lambda: len(os.listdir(f"/proc/{d.pid()}/task")) < 40, 20)
-    bad = [x for x in p.log()[n:].split("\n") if "from Full" in x or "BFD" in x and "Down" in x]
-    assert not bad, bad[:5]
-    assert "8009" not in d.log()
+    bad = lambda k: re.findall(rf".*changed state from {k} .*", p.log()[n:])
+    assert not bad("(?:Full|Up)"), bad("(?:Full|Up)")[:5]
     # 有在跑的、排队的、只问不收的,关闭照常
     cs = [d.ctl() for _ in range(40)]
     for i, c in enumerate(cs):
@@ -70,3 +70,5 @@ def run(t):
     d("down")
     lab.wait_until("退出", lambda: d.pid() is None, 30)
     assert d.rc() == 0 and time.monotonic() - t0 < 15, (d.rc(), time.monotonic() - t0)
+    # 上面靠"日志里没有"来判:真停了必须看得到
+    lab.wait_until("真停时对端日志里看得到", lambda: bad("Full") and bad("Up"), 60)

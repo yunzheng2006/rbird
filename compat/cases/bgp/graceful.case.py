@@ -22,7 +22,9 @@ protocol bgp up {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; gracef
 
 def peer(n, gr="yes"):
     r = " ".join(f"route 203.0.{i}.0/24 unreachable;" for i in range(n))
-    return head(2) + f"""graceful restart wait 10;
+    # routes:撤路由要写进日志,下面靠它判断
+    return head(2) + f"""debug protocols {{ routes }};
+graceful restart wait 10;
 protocol static own {{ ipv4; {r} }}
 protocol kernel k {{ persist; ipv4 {{ export where source = RTS_BGP; }}; kernel table 3100; scan time 5; }}
 protocol bgp d {{ local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; graceful restart {gr}; graceful restart time 8; {T} ipv4 {{ import all; export where source = RTS_STATIC; }}; }}
@@ -78,6 +80,9 @@ def run(t):
     wait_from(p, "d", "198.51.100.0/24")
     time.sleep(1)
 
+    # 只认会话 d 收到的那条,不认对端自己的静态路由
+    cut = lambda n: bool(re.search(r"\bd\.ipv4 > removed(?! \[replaced\])", p.log()[n:]))
+
     # 本机重启:内核与对端的路由都不断
     def restart(w, stop):
         n = len(p.log())
@@ -92,11 +97,17 @@ def run(t):
         lab.wait_until("恢复完", lambda: "raceful" not in d("show status").text, 40)
         time.sleep(1)
         snap(w + ":恢复后")
-        t.rec(w + ":对端期间撤过路由吗", bool(re.search(r"removed|withdraw", p.log()[n:])))
+        t.rec(w + ":对端期间撤过路由吗", cut(n))
         d.args = []
 
     restart("强杀后 -R", d.kill)
     restart("birdc graceful restart", lambda: d("graceful restart"))
+    # 上面靠"日志里没有"来判:真撤一次,必须看得到,否则那几项不算数
+    n = len(p.log())
+    d("disable own")
+    lab.wait_until("真撤路由时对端日志里看得到", lambda: cut(n), 10)
+    d("enable own")
+    wait_from(p, "d", "198.51.100.0/24")
     # 默认:只配合,不自称能重启
     d.write(dut().replace("graceful restart yes; graceful restart time 8;", ""))
     d("configure")

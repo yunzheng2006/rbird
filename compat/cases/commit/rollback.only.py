@@ -129,7 +129,7 @@ protocol bgp other {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; str
 
     c = C(t, a, conf())
     d = c.d
-    p = t.peer(b, head(2) + "debug protocols { states };\n" + "".join(
+    p = t.peer(b, head(2) + "debug protocols { events };\n" + "".join(
         f"protocol bgp p{k} {{ local 192.0.2.{x} as {n}; neighbor 192.0.2.{x - 1} as 64500; {T} ipv4 {{ import all; export none; }}; }}\n" for k, x, n in ((1, 2, 64501), (2, 6, 64502))))
     for k in ("p1", "p2"):
         wait_from(p, k, "198.51.101.0/24")
@@ -141,6 +141,7 @@ protocol bgp other {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; str
 
     # 只改过滤器,再回退
     s0, u0 = (since("mgmt"), since("other")), (ups("p1"), ups("p2"))
+    need(all(u0), "对端日志里看不到会话建立,数次数就不算数")
     c.commit(conf(cut="198.51.100.0/24"), confirm=True)
     c.wait("过滤器生效", lambda: "198.51.100.0/24" not in p("show route protocol p1").text)
     c.ask("configure rollback")

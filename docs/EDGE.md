@@ -3,7 +3,7 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 352 条:绿 318,红 7,未测 27**(其中没有用例 20)。全绿才可以上线。
+**必需 352 条:绿 315,红 7,未测 30**(其中没有用例 20)。全绿才可以上线。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
@@ -19,15 +19,18 @@
 | OVL-018 | bgp | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;以下按 1、2、4 核各自判定(8 核只作参考);**CPU 低于… | — |
 | OVL-019 | sys | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | — |
 
-## 有用例,还没有有效结果(7)
+## 有用例,还没有有效结果(10)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | RIB-006 | rib, sys | 协议停用 / 会话断开时撤掉它的全部路由,别的协议同前缀的次优立即顶上,内核不出现空档 | kernel/restart |
+| BGP-016 | bgp, rib | `graceful restart yes;` 与默认(aware):OPEN 能力位;对端重启时保留陈旧路由、超时清掉 | bgp/graceful |
+| BGP-017 | daemon, bgp | 本端 `graceful restart` 恢复(`-R` 与 `birdc graceful restart`) | bgp/graceful |
 | RCF-018 | sys, rib | 从旧配置到新配置,内核里没有变化的路由不闪断 | kernel/restart |
 | KRN-003 | sys | v6:替换用"先加后删"还是 replace、metric 相同的并存规则,与 bird 的可见结果一致(不出现重复、不丢) | kernel/restart |
 | KRN-008 | sys, daemon | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | kernel/restart |
 | KRN-009 | sys | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的 | kernel/swap |
+| EXC-009 | daemon | 系统时钟跳变(前跳、后跳):计时器不受影响 | daemon/clock |
 | OVL-027 | rib | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长。**40 核未实测**:以 1、2、4、8 核实测加单元测试(默认不按核数开线程)为… | daemon/threads.only(专有) |
 | OVL-029 | sys | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | load/ceiling.only(专有) |
 
