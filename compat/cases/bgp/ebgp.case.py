@@ -1,6 +1,7 @@
 """eBGP 双栈会话:导入导出过滤、属性、团体清洗、对端看到的结果、内核;断开与恢复。"""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head, link, wait_from  # noqa: E402, F401
@@ -46,12 +47,12 @@ protocol bgp up4 { description "AS64501 — 上游 #1"; local as MYAS; neighbor 
 protocol bgp up6 { local as MYAS; neighbor 2001:db8::2 as 64501; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv6 { import filter imp; export filter exp; next hop self; }; }
 """
 PEER = head(2) + """
-protocol static p4 { ipv4;
+protocol static p4 { disabled; ipv4;
   route 198.51.100.0/24 unreachable { bgp_community.add((64501, 80)); bgp_community.add((64999, 3)); bgp_large_community.add((64500, 9, 9)); bgp_large_community.add((64501, 9, 9)); bgp_med = 77; };
   route 198.51.101.0/24 unreachable { bgp_path.prepend(65010); bgp_path.prepend(4200000001); };
   route 198.51.102.0/24 unreachable { bgp_path.prepend(64500); };
   route 198.51.103.0/25 unreachable; route 10.1.0.0/16 unreachable; }
-protocol static p6 { ipv6; route 2001:db8:100::/48 unreachable; route 2001:db8:101::/64 unreachable; }
+protocol static p6 { disabled; ipv6; route 2001:db8:100::/48 unreachable; route 2001:db8:101::/64 unreachable; }
 protocol bgp d4 { local as 64501; neighbor 192.0.2.1 as 64500; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 { import all; export all; }; }
 protocol bgp d6 { local as 64501; neighbor 2001:db8::1 as 64500; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv6 { import all; export all; }; }
 """
@@ -67,6 +68,12 @@ def run(t):
         for x, names in ((d, ("up4", "up6")), (p, ("d4", "d6"))):
             for n in names:
                 x.wait_proto(n)
+        # 首轮下发做完再放出路由:正好撞上时统计会多数一遍
+        wait_from(p, "d4", "198.18.2.0/24")
+        wait_from(p, "d6", "2001:db8:5::/48")
+        time.sleep(1)
+        p("enable p4")
+        p("enable p6")
         d.wait_route("198.51.101.0/24")
         d.wait_route("2001:db8:100::/48")
         wait_from(p, "d4", "198.18.2.0/24")

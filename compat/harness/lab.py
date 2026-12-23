@@ -1,6 +1,6 @@
 """对拍用的小型实验网:每个节点一个网络命名空间,里面跑官方 bird 或 rbird。
 
-只用标准库。需要 CAP_NET_ADMIN、CAP_NET_RAW、CAP_NET_BIND_SERVICE、CAP_SYS_ADMIN(构建机上用 CAPS=1)。
+只用标准库。以 root 在专用的虚拟机里跑。不要在有别的路由程序的机器上跑:命名空间隔离不了内核改路由用的锁。
 """
 import json
 import os

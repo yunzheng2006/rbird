@@ -4,7 +4,7 @@
   python3 -B compat/cases/load/stress.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--secs 60] [--json 文件]
 
 被测进程 a:一个 OSPFv2 邻居带 BFD(对端官方 bird)、一条灌全表并不停变动的 eBGP、一条普通 eBGP(看我方宣告变没变)。
-不写内核。内存上限由外面的 cgroup 给(构建机上 MEM=…);--hog 另起抢 CPU 与内存的程序。
+不写内核。内存上限由外面的 cgroup 给(`systemd-run -p MemoryMax=…`);--hog 另起抢 CPU 与内存的程序。
 """
 import argparse
 import json
