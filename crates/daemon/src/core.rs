@@ -391,6 +391,7 @@ impl Daemon {
         let cfg = self.cfg.clone();
         self.apply_globals(&cfg);
         self.rib.set_starting(true);
+        self.commit_mrtdump(&cfg);
         self.commit_tables(&cfg);
         for i in 0..cfg.protos.len() {
             self.add_proto(Conf::new(&cfg, i));
@@ -729,6 +730,7 @@ impl Daemon {
         let rid = self.router_id;
         let ifaces = self.ifaces.clone();
         let soft = how == Reconf::Soft;
+        let tap = self.tap_mask(new.mrtdump);
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
             return false;
         };
@@ -788,6 +790,8 @@ impl Daemon {
                     p.conf = old;
                     return false;
                 };
+                // 掩码可能被 `mrtdump` 命令改过,换配置就回到配置里的
+                self.bgp.send(id, BgpMsg::Tap(id, tap));
                 for (r, n) in reload.iter_mut().zip(needs) {
                     *r = (r.0 || n.0, r.1 || n.1);
                 }
