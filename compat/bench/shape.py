@@ -2,7 +2,7 @@
 """整机基准:拿一台在用路由器的配置副本,照它的样子搭出全部邻居,灌公开的全表,再按真实更新流稳定地跑。
 
   python3 compat/bench/shape.py <配置目录> <mrt_feed> <数据目录> <被测程序> [--rates 0,500,2000,5000] [--secs 600]
-     [--set 'shards=1,…'] [--perf 文件]     只在专用实验机里跑
+     [--cpus 2] [--mem MiB] [--set 'shards=1,…'] [--perf 文件]     只在专用实验机里跑
 
 配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
   {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
@@ -11,7 +11,11 @@
 环境全从配置里推:OSPF 的每个接口各接一个跑官方 bird 的邻居,iBGP 对端的环回地址由它宣告;上行网关和 eBGP 对端
 在另一个命名空间;其余提到的接口用 dummy。副本里只改三处:去掉密码、RPKI 改连本机、不写 syslog。
 
+--cpus N:被测从启动起只用前 N 个核,别的(对端、灌表、本脚本)都用其余的核。
+--mem N:被测从启动起放进内存上限 N MiB、不许换页的 cgroup,看小内存机器灌不灌得完。
+
 先输出灌表用时与各处条数,再每档输出一行:
+- VmHWM:从启动到现在的峰值内存,MiB
 - cpu%:占单核的百分比,含内核态;sys% 是其中的内核态;busy 是最忙的一个线程
 - ginst、kinst:用户态指令数(十亿),每条前缀变化折合多少千条
 - wake/s:每秒线程主动让出又被唤醒的次数
@@ -359,7 +363,7 @@ def kernel(pid):
     return n
 
 
-def quiet(pid, still=6, limit=600):
+def quiet(pid, still=6, limit=900):
     """等到连续 still 秒几乎不占 CPU,返回开始安静的时刻。"""
     t0 = last = time.monotonic()
     c = sum(ran(pid)[0].values())
@@ -368,6 +372,8 @@ def quiet(pid, still=6, limit=600):
             sys.exit("一直停不下来")
         time.sleep(0.5)
         n = sum(ran(pid)[0].values())
+        if not os.path.exists(f"/proc/{pid}/fd/0") and open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z":
+            sys.exit("被测没了(看 --keep 的日志和 memory.events)")
         if n - c > 0.05:
             last = time.monotonic()
         c = n
@@ -390,11 +396,28 @@ def main():
     p.add_argument("dut")
     p.add_argument("--rates", default="0,500,2000,5000")
     p.add_argument("--secs", type=float, default=600)
+    p.add_argument("--cpus", type=int, default=0)
+    p.add_argument("--mem", type=int, default=0)
     p.add_argument("--set", default="")
     p.add_argument("--perf", default="", help="最后一档采样,写到这个文件")
     p.add_argument("--dump", default="", help="灌完、停稳、重放之前,把结果逐条存到这个目录:路由表与内核(bestdiff.py)、各对端实际收到的内容。两种程序各存一份再比")
     p.add_argument("--keep", default="", help="结束时把被测的日志拷到这里")
     a = p.parse_args()
+    pre = []
+    if a.cpus:
+        cores = sorted(os.sched_getaffinity(0))
+        if a.cpus >= len(cores):
+            sys.exit("核不够:要给对端和灌表留几个")
+        pre = ["taskset", "-c", ",".join(map(str, cores[: a.cpus]))]
+        os.sched_setaffinity(0, cores[a.cpus :])  # 之后起的都跟着
+    cg = f"/sys/fs/cgroup/shape-{os.getpid()}"
+    if a.mem:
+        os.mkdir(cg)
+        for k, v in (("memory.max", a.mem << 20), ("memory.swap.max", 0)):
+            with open(f"{cg}/{k}", "w") as f:
+                f.write(str(v))
+        # 线程数、内存档位在启动时定,所以一开始就要在组里
+        pre = ["sh", "-c", f'echo $$ > {cg}/cgroup.procs; exec "$@"', "sh", *pre]
     tmp = tempfile.mkdtemp(prefix="shape-")
     feeds, dut = {}, None
     try:
@@ -423,7 +446,7 @@ def main():
         probe = spare(a.data)
         krt = Krt(net.d, probe)
         krt.start()
-        dut = spawn([*net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        dut = spawn([*pre, *net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
         pid = dut.pid
         until("控制口", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
         if dut.poll() is not None:
@@ -446,6 +469,9 @@ def main():
             if f.total:
                 f.cmd("announce")
         took = quiet(pid) - t0
+        if a.mem:
+            grab = lambda k: open(f"{cg}/{k}").read().split("\n")
+            print(json.dumps({"mem_max": a.mem, "peak": int(grab("memory.peak")[0]) >> 20, "events": grab("memory.events")[:-1], "log": [x for x in open(log).read().split("\n") if re.search("overload|pressure|memory", x, re.I)][-20:]}, ensure_ascii=False), flush=True)
         time.sleep(1)
         got = {k: f.count()[1] for k, f in feeds.items()}
         print(json.dumps({"load_s": round(took, 1), "cpu_s": round(sum(ran(pid)[0].values()) - before, 1), "ginst": count.since(i0, count.now())[0], **rss(pid), **{k + "_ms": v for k, v in sn.take().items()},
@@ -515,6 +541,12 @@ def main():
         if a.keep and os.path.exists(tmp + "/dut.log"):
             shutil.copy(tmp + "/dut.log", a.keep)
         shutil.rmtree(tmp, ignore_errors=True)
+        for _ in range(50 if a.mem else 0):
+            try:
+                os.rmdir(cg)
+                break
+            except OSError:
+                time.sleep(0.1)
 
 
 main()
