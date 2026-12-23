@@ -142,6 +142,32 @@ impl Stream {
         self.waited + self.blocked.map_or(0, |t| now.0 - t.0)
     }
 
+    /// 不起线程的一头,连同查询线程那边收到的"接着出"。
+    #[cfg(test)]
+    pub fn idle(query: u64) -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (more, go) = channel();
+        for _ in 0..AHEAD {
+            let _ = more.send(());
+        }
+        let s = Self {
+            query,
+            slot: Slot {
+                single: false,
+                restricted: false,
+            },
+            cfg: Arc::new(
+                rbird_conf::parse_text("t", "router id 192.0.2.1; protocol device {}\n", None)
+                    .unwrap(),
+            ),
+            more,
+            owed: 0,
+            blocked: None,
+            waited: 0,
+            cancel: Arc::default(),
+        };
+        (s, go)
+    }
+
     /// 起查询线程。结果由 `Msg::Rows` 送回。
     pub fn spawn(
         mut s: RouteShow,

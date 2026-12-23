@@ -148,27 +148,22 @@ impl Daemon {
 
     /// 每轮事件之后:执行收到的命令、继续没输出完的、把应答写出去。
     pub fn serve_clients(&mut self) {
-        let ids: Vec<u64> = self.clients.list.keys().copied().collect();
-        for id in ids {
-            if !self.clients.flush(&self.r, id) {
-                continue;
-            }
-            self.continue_route(id);
-            while let Some(i) = self
-                .clients
-                .list
-                .get_mut(&id)
-                .and_then(|c| c.s.next_command())
-            {
-                let from = BTime::now();
-                let what = self.execute(id, i);
-                self.drain();
-                self.took(from, what);
-                if !self.clients.flush(&self.r, id) {
-                    break;
+        loop {
+            let mut ran = false;
+            let ids: Vec<u64> = self.clients.list.keys().copied().collect();
+            for id in ids {
+                while let Some(i) = self.clients.advance(&self.r, id) {
+                    let from = BTime::now();
+                    let what = self.execute(id, i);
+                    self.drain();
+                    self.took(from, what);
+                    ran = true;
                 }
             }
-            self.clients.flush(&self.r, id);
+            // 一条命令可能让前面已经看过的连接也有了要送的
+            if !ran {
+                return;
+            }
         }
     }
 
@@ -1849,16 +1844,6 @@ impl Daemon {
         })
     }
 
-    /// 接着输出一批 `show route`;输出够一轮就回去处理别的事件。
-    /// 客户端腾出了地方就让查询接着出。
-    fn continue_route(&mut self, id: u64) {
-        if let Some(c) = self.clients.list.get_mut(&id).filter(|c| c.s.has_room()) {
-            if let Some(s) = &mut c.cont {
-                s.resume();
-            }
-        }
-    }
-
     /// 有空位就开始排着的查询,先来的先。
     pub fn start_queries(&mut self) {
         // 每种名额各看各的:单个前缀的不等翻大表的,主控制口的不等受限口的
@@ -1948,9 +1933,8 @@ impl Daemon {
             None => {
                 s.owed += 1;
                 s.blocked = s.blocked.or(Some(BTime::now()));
-                if self.clients.flush(&self.r, id) {
-                    self.continue_route(id);
-                }
+                // 查询还没完,不会有下一条命令
+                let _ = self.clients.advance(&self.r, id);
             }
         }
     }

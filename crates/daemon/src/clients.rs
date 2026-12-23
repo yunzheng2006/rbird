@@ -2,6 +2,7 @@
 
 use crate::commands::{Held, KernelAsk};
 use crate::route::{Queued, Room, Running, Slot, Stream};
+use rbird_cli::session::Input;
 use rbird_cli::Session;
 use rbird_conf::TimeFormat;
 use rbird_core::BTime;
@@ -61,6 +62,9 @@ pub struct Clients {
     pub list: HashMap<u64, Client>,
     next: u64,
     warned: Option<BTime>,
+    /// 每次要往套接字里写之前先叫它:让对方恰好在这个空当里收。
+    #[cfg(test)]
+    gap: Option<Box<dyn FnMut()>>,
 }
 
 impl Clients {
@@ -296,12 +300,34 @@ impl Clients {
         }
     }
 
+    /// 把积着的写出去,再按写完后的样子决定下一步:有地方就让查询接着出;全送完了就给下一条命令,
+    /// 执行完要再来一次,直到没有。
+    ///
+    /// 判断之后不能再写。对方随时会收,先判断"没地方"、后来又全写完的话,可写的登记已经取消,
+    /// 查询和排着的命令都没人叫,要等到别的事碰巧弄醒主线程。
+    pub fn advance<M>(&mut self, r: &Reactor<M>, id: u64) -> Option<Input> {
+        if !self.flush(r, id) {
+            return None;
+        }
+        let c = self.list.get_mut(&id)?;
+        if c.s.has_room() {
+            if let Some(s) = &mut c.cont {
+                s.resume();
+            }
+        }
+        c.s.next_command()
+    }
+
     /// 把积着的输出写出去,并按需要改登记。返回假:连接已关。
-    pub fn flush<M>(&mut self, r: &Reactor<M>, id: u64) -> bool {
+    fn flush<M>(&mut self, r: &Reactor<M>, id: u64) -> bool {
         let Some(c) = self.list.get_mut(&id) else {
             return false;
         };
         while !c.s.output().is_empty() && !c.closed {
+            #[cfg(test)]
+            if let Some(f) = &mut self.gap {
+                f();
+            }
             match c.stream.write(c.s.output()) {
                 Ok(n) => c.s.sent(n),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -350,5 +376,202 @@ impl Clients {
     pub fn update_echo(&self) {
         let m = self.list.values().fold(0, |a, c| a | c.s.echo_mask());
         rbird_sys::log::set_echo_mask(m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::Stream;
+    use rbird_sys::ReactorSize;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::rc::Rc;
+    use std::sync::mpsc::Receiver;
+
+    const ROWS: usize = 5;
+
+    /// 对方:套接字、收到的字节数、最后几个字节。只在被叫到时收。
+    struct Peer(std::os::unix::net::UnixStream, usize, Vec<u8>);
+    impl Peer {
+        /// 收一段。
+        fn some(&mut self) {
+            self.upto(1);
+        }
+        /// 收空。
+        fn take(&mut self) {
+            self.upto(usize::MAX);
+        }
+        fn upto(&mut self, times: usize) {
+            let mut b = [0; 65536];
+            for _ in 0..times {
+                let Ok(n) = self.0.read(&mut b) else { return };
+                assert!(n > 0, "连接断了");
+                self.1 += n;
+                self.2 = b[n.saturating_sub(8)..n].to_vec();
+            }
+        }
+    }
+
+    /// 接下来每个岔口怎么走;走完了一律走 0。
+    #[derive(Default)]
+    struct Plan {
+        way: Vec<usize>,
+        /// 每个岔口有几条路。
+        arity: Vec<usize>,
+    }
+    impl Plan {
+        fn pick(&mut self, n: usize) -> usize {
+            let at = self.arity.len();
+            self.arity.push(n);
+            self.way.get(at).copied().unwrap_or(0)
+        }
+        /// 换到下一种走法。都走过了返回假。
+        fn next(&mut self) -> bool {
+            let mut w = self.way.clone();
+            w.resize(self.arity.len(), 0);
+            while let Some(x) = w.pop() {
+                if x + 1 < self.arity[w.len()] {
+                    w.push(x + 1);
+                    (self.way, self.arity) = (w, Vec::new());
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    struct Rig {
+        r: Reactor<()>,
+        c: Clients,
+        id: u64,
+        peer: Rc<RefCell<Peer>>,
+        more: Receiver<()>,
+    }
+
+    /// 一个连上来的客户端,正在收 `show route`,后面还排着一条命令。
+    fn rig(name: &str) -> Rig {
+        let path = std::env::temp_dir().join(format!("rbird-cl-{}-{name}", std::process::id()));
+        let (r, _mb) = Reactor::new(ReactorSize::default()).unwrap();
+        let mut c = Clients::default();
+        c.listen(&r, path.to_str().unwrap(), false, true).unwrap();
+        let mut p = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert!(c.accept(&r, Token(c.listen[0].token)));
+        c.close_all();
+        p.write_all(b"show route\nshow status\n").unwrap();
+        p.set_nonblocking(true).unwrap();
+        let id = *c.list.keys().next().unwrap();
+        c.read(id);
+        assert!(matches!(c.advance(&r, id), Some(Input::Line(l)) if l == "show route"));
+        let (s, more) = Stream::idle(1);
+        let x = c.list.get_mut(&id).unwrap();
+        x.s.busy = true;
+        x.cont = Some(s);
+        let peer = Rc::new(RefCell::new(Peer(p, 0, Vec::new())));
+        Rig {
+            r,
+            c,
+            id,
+            peer,
+            more,
+        }
+    }
+
+    impl Rig {
+        /// 查询出了一批,够写满套接字还剩下不少。
+        fn rows(&mut self, last: bool) {
+            let x = self.c.list.get_mut(&self.id).unwrap();
+            for _ in 0..400 {
+                x.s.more(1007, &"x".repeat(400));
+            }
+            let q = x.cont.as_mut().unwrap();
+            q.owed += 1;
+            if last {
+                x.cont = None;
+                x.s.busy = false;
+                x.s.reply(0, "");
+            }
+        }
+        /// 登记着可写:对方一收就会有事件。
+        fn waits(&self) -> bool {
+            self.c.list[&self.id].interest.write
+        }
+    }
+
+    /// 头一次写满之后、下一次写之前,对方恰好收空:查询和排着的命令都不能落下。
+    #[test]
+    fn a_reader_that_drains_between_two_writes_is_not_forgotten() {
+        let mut g = rig("gap");
+        while g.more.try_recv().is_ok() {}
+        // 写满:剩下的超过上限,不再要
+        while g.c.list[&g.id].s.has_room() {
+            g.rows(false);
+            assert!(g.c.advance(&g.r, g.id).is_none());
+        }
+        while g.more.try_recv().is_ok() {}
+        g.rows(false);
+        // 从现在起,每次写之前对方都收空,只有这一轮的头一次例外
+        let (p, mut n) = (g.peer.clone(), 0);
+        g.c.gap = Some(Box::new(move || {
+            n += 1;
+            if n > 1 {
+                p.borrow_mut().take();
+            }
+        }));
+        assert!(g.c.advance(&g.r, g.id).is_none());
+        g.peer.borrow_mut().take();
+        assert!(g.more.try_recv().is_ok() || g.waits(), "没人叫查询接着出");
+    }
+
+    /// 对方在任何一次写之前不收、收一段或收空、查询和可写事件谁先到,全部走一遍:都要走到底。
+    #[test]
+    fn every_interleaving_reaches_the_end() {
+        let plan = Rc::new(RefCell::new(Plan::default()));
+        let mut runs = 0;
+        loop {
+            one(&plan);
+            runs += 1;
+            if !plan.borrow_mut().next() {
+                break;
+            }
+        }
+        assert!(runs > 100, "岔口没走开:{runs}");
+        println!("走了 {runs} 种");
+    }
+
+    fn one(plan: &Rc<RefCell<Plan>>) {
+        let mut g = rig("all");
+        let (p, w) = (g.peer.clone(), plan.clone());
+        g.c.gap = Some(Box::new(move || match w.borrow_mut().pick(3) {
+            0 => {}
+            1 => p.borrow_mut().some(),
+            _ => p.borrow_mut().take(),
+        }));
+        let (mut left, mut may, mut status) = (ROWS, 0, false);
+        for _ in 0..200 {
+            may += g.more.try_iter().count();
+            let rows = may > 0 && left > 0;
+            let write = g.waits();
+            if status && !write {
+                break;
+            }
+            // 查询的一批到了,还是对方收空、内核报可写
+            if rows && (!write || plan.borrow_mut().pick(2) == 0) {
+                (may, left) = (may - 1, left - 1);
+                g.rows(left == 0);
+            } else {
+                g.peer.borrow_mut().take();
+                assert!(write, "停住了:还差 {left} 批,走法 {:?}", plan.borrow().way);
+            }
+            if let Some(i) = g.c.advance(&g.r, g.id) {
+                assert!(matches!(i, Input::Line(l) if l == "show status"));
+                status = true;
+            }
+        }
+        g.peer.borrow_mut().take();
+        assert!(left == 0 && status, "没走到底,走法 {:?}", plan.borrow().way);
+        assert!(g.peer.borrow().2.ends_with(b"0000 \n"));
+        let hello = format!("0001 BIRD {} ready.\n", rbird_cli::VERSION).len();
+        assert_eq!(g.peer.borrow().1, hello + ROWS * 400 * 402 + 4 + 6);
     }
 }
