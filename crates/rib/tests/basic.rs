@@ -1239,6 +1239,45 @@ fn next_hop_changes_go_first() {
     assert_eq!(ev.len(), 101);
 }
 
+/// 两条 pipe 连着同样两张表,路由先在:与 BIRD 2.17.5 一样报一次环、两边各报一次冲突。
+#[test]
+fn parallel_pipes_report_like_bird() {
+    let (rib, log) = rib(1, Tuning::default());
+    table(&rib, T0, "loop_a", NetType::Ip4);
+    table(&rib, T1, "loop_b", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    send(&mut i, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+    for k in [10, 20] {
+        rib.add_proto(ProtoId(k), "pipe", ProtoClass::Pipe);
+        rib.open_pipe(PipeConfig {
+            proto: ProtoId(k),
+            router_id: RouterId(1),
+            primary: ChannelId(k),
+            primary_table: T0,
+            peer: ChannelId(k + 1),
+            peer_table: T1,
+            import: FilterSpec::Accept,
+            export: FilterSpec::Accept,
+            import_limit: None,
+            export_limit: None,
+            trace_routes: false,
+            trace_filters: false,
+        })
+        .unwrap();
+    }
+    rib.settle();
+    let mut w = log.warns.lock().unwrap().clone();
+    w.sort();
+    let n = "when sending 10.0.0.0/24 to table";
+    let want = [
+        format!("Pipe collision detected {n} loop_a"),
+        format!("Pipe collision detected {n} loop_b"),
+        format!("Pipe loop detected {n} loop_a"),
+    ];
+    // 两次开 pipe 之间分片可能已经把前一条做完,那就没有"环"那一句,其余不变
+    assert!(w == want || w == want[..2], "{w:?}");
+}
+
 /// 平滑重启回来 add-path 可能变了:通道留着,导出停着时可以换方式,正在导出时不行。
 #[test]
 fn export_mode_changes_only_while_stopped() {

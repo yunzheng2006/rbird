@@ -2465,6 +2465,12 @@ impl Shard {
         let ch = j.ch;
         self.cause = j.waves();
         if let Some(t) = self.table_of(ch) {
+            // pipe 的首次下发轮到时才定范围:排在前面的 pipe 刚送进来的也要走到,与 BIRD 一样
+            if matches!(j.kind, JobKind::PipeFeed { .. }) && j.seen == 0 {
+                let top = self.tab(t).nets.top();
+                j.owed.iter_mut().for_each(|o| o.1 = top.into());
+                (j.span, j.left) = (top, top);
+            }
             let mut look = quantum;
             while j.left > 0 && look > 0 {
                 if j.at >= j.span {
