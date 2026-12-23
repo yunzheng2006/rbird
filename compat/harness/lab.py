@@ -385,9 +385,12 @@ class Lab:
         for n in self.nodes.values():
             for d in n.daemons:
                 d.kill()
+        # 都停完了再关节点:节点退出时会删整个目录,包括别的节点的套接字
+        for n in self.nodes.values():
             if keep:
                 n.p.stdin.write(b"keep")
             n.p.stdin.close()
+        for n in self.nodes.values():
             n.p.wait()
         if keep:
             print(f"现场保留在 {self.dir}")
