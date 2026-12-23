@@ -4,6 +4,7 @@ pub mod af;
 pub mod aspath;
 pub mod attr;
 pub mod community;
+pub mod select;
 pub mod util;
 
 pub use af::{Af, AfDesc};

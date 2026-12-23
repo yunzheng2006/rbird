@@ -135,6 +135,7 @@ dependencies = [
 name = "rbird-bgp"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "rbird-bgp-types",
  "rbird-core",
 ]

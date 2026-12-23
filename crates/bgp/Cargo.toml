@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 rbird-bgp-types.workspace = true
 rbird-core.workspace = true
+hashbrown.workspace = true

@@ -29,6 +29,16 @@ impl Af {
     pub fn is_ipv4(self) -> bool {
         self.afi() == 1
     }
+    /// 显示用的名字。比 [`Af::desc`] 多认几个只会在对端能力里看到的。
+    pub fn name(self) -> Option<&'static str> {
+        match (self.afi(), self.safi()) {
+            (1, 129) => Some("vpn4-mc"),
+            (2, 129) => Some("vpn6-mc"),
+            (1, 133) => Some("flow4"),
+            (2, 133) => Some("flow6"),
+            _ => self.desc().map(|d| d.name),
+        }
+    }
     /// RFC 9234 的角色只管单播。
     pub fn role_applicable(self) -> bool {
         self == Af::IPV4 || self == Af::IPV6

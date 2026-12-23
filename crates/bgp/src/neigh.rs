@@ -1,20 +1,12 @@
 //! 在接口快照里找直连邻居(参照 `nest/neighbor.c`)和地址分类(`lib/ip.c`)。
 
-use rbird_core::{IfIndex, Iface};
+use rbird_core::net::{host_scope4, host_scope6};
+use rbird_core::{AddrKind, IfIndex, Iface, Scope};
 use std::net::IpAddr;
 use std::sync::Arc;
 
 /// 全部接口的只读快照。接口线程整体替换它。
 pub type Ifaces = Arc<[Arc<Iface>]>;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Scope {
-    Host,
-    Link,
-    Site,
-    Universe,
-    Undefined,
-}
 
 pub fn is_link_local(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80)
@@ -34,35 +26,8 @@ pub(crate) fn in_prefix(ip: IpAddr, net: IpAddr, len: u8) -> bool {
 /// 可以当邻居的单播地址返回范围;组播、广播、非法地址返回 `None`。
 pub fn classify_host(ip: IpAddr) -> Option<Scope> {
     match ip {
-        IpAddr::V4(a) => {
-            let [b0, b1, ..] = a.octets();
-            match b0 {
-                0 => None,
-                127 => Some(Scope::Host),
-                10 => Some(Scope::Site),
-                192 if b1 == 168 => Some(Scope::Site),
-                172 if b1 & 0xf0 == 16 => Some(Scope::Site),
-                1..=223 => Some(Scope::Universe),
-                224..=239 => None,
-                _ if a.is_broadcast() => None,
-                _ => Some(Scope::Site),
-            }
-        }
-        IpAddr::V6(a) => {
-            let s = a.segments();
-            match s[0] {
-                x if x & 0xe000 == 0x2000 => Some(Scope::Universe),
-                x if x & 0xffc0 == 0xfe80 => Some(Scope::Link),
-                x if x & 0xffc0 == 0xfec0 || x & 0xfe00 == 0xfc00 => Some(Scope::Site),
-                x if x & 0xff00 == 0xff00 => None,
-                _ if a.is_loopback() => Some(Scope::Host),
-                _ => match a.to_ipv4_mapped().or_else(|| a.to_ipv4()) {
-                    Some(v4) => classify_host(IpAddr::V4(v4)),
-                    None if s[..4] == [0; 4] => None,
-                    None => Some(Scope::Undefined),
-                },
-            }
-        }
+        IpAddr::V4(a) => host_scope4(a),
+        IpAddr::V6(a) => host_scope6(a),
     }
 }
 
@@ -81,35 +46,34 @@ fn connected(a: IpAddr, i: &Iface) -> Option<(usize, u8, bool)> {
     if let Some(n) = i.addrs.iter().position(|b| b.ip == a) {
         return Some((n, i.addrs[n].plen, true));
     }
-    if !i.flags.admin_up {
+    if !i.flags.up {
         return None;
     }
     let mut best: Option<(usize, u8, bool)> = None;
     for (n, b) in i.addrs.iter().enumerate() {
-        let better = best.is_none_or(|x| b.plen > x.1);
-        match b.peer {
-            Some(p) if p == a && better => best = Some((n, b.plen, false)),
-            Some(_) => {}
-            None if in_prefix(a, b.ip, b.plen) && better => {
-                if let (IpAddr::V4(x), true) = (a, b.plen < 31) {
-                    let host = u32::MAX >> b.plen;
-                    let h = u32::from(x) & host;
-                    if h == 0 || h == host {
-                        return None;
-                    }
-                }
-                best = Some((n, b.plen, false));
-            }
-            None => {}
+        let hit = match b.kind {
+            AddrKind::Peer => b.peer == Some(a),
+            _ => b.contains(a),
+        };
+        if !hit || best.is_some_and(|x| b.plen <= x.1) {
+            continue;
         }
+        // IPv4 的网络地址和广播地址不能当邻居
+        if a.is_ipv4() && b.plen < 31 && (a == b.prefix || Some(a) == b.brd) {
+            return None;
+        }
+        best = Some((n, b.plen, false));
     }
     best
 }
 
-/// 找直连邻居。`iface` 给定时只看那个接口;`vrf` 非 0 时只看属于它的接口。
+/// 会话所属 VRF:外层 `None` 是没配置(不限),`Some(None)` 是 `vrf default`。
+pub type Vrf = Option<Option<IfIndex>>;
+
+/// 找直连邻居。`iface` 给定时只看那个接口;没给接口时按 `vrf` 限制。
 pub fn find(
     ifaces: &[Arc<Iface>],
-    vrf: IfIndex,
+    vrf: Vrf,
     a: IpAddr,
     iface: Option<IfIndex>,
 ) -> Option<Neighbor> {
@@ -122,7 +86,7 @@ pub fn find(
     for i in ifaces {
         match iface {
             Some(x) if x != i.index => continue,
-            None if vrf != IfIndex(0) && i.master != vrf && i.index != vrf => continue,
+            None if vrf.is_some_and(|v| !i.in_vrf(v)) => continue,
             _ => {}
         }
         let Some(m) = connected(a, i) else { continue };
@@ -145,38 +109,31 @@ pub fn by_name<'a>(ifaces: &'a [Arc<Iface>], name: &str) -> Option<&'a Arc<Iface
 pub fn by_index(ifaces: &[Arc<Iface>], ix: IfIndex) -> Option<&Arc<Iface>> {
     ifaces.iter().find(|i| i.index == ix)
 }
-/// 接口上首选的地址:非本地链路、非辅助地址优先(BIRD 的 `addr4` / `addr6`)。
-pub fn preferred(i: &Iface, v4: bool) -> Option<IpAddr> {
-    let fits = |a: &&rbird_core::IfaceAddr| a.ip.is_ipv4() == v4 && !is_link_local(a.ip);
-    i.addrs
-        .iter()
-        .find(|a| fits(a) && !a.secondary)
-        .or_else(|| i.addrs.iter().find(fits))
-        .map(|a| a.ip)
-}
-pub fn link_local(i: &Iface) -> Option<IpAddr> {
-    i.addrs.iter().map(|a| a.ip).find(|a| is_link_local(*a))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use rbird_core::{IfaceAddr, IfaceFlags};
 
     pub fn iface(ix: u32, name: &str, addrs: &[(&str, u8)]) -> Arc<Iface> {
+        let one = |(a, l): &(&str, u8)| {
+            let mut a = IfaceAddr::new(a.parse().unwrap(), *l, None);
+            if let IpAddr::V4(x) = a.prefix {
+                a.brd = Some(std::net::Ipv4Addr::from(u32::from(x) | u32::MAX >> *l).into());
+            }
+            a.primary = true;
+            a
+        };
+        let up = IfaceFlags {
+            up: true,
+            admin_up: true,
+            link_up: true,
+            ..Default::default()
+        };
         Arc::new(Iface {
             index: IfIndex(ix),
             name: name.into(),
-            mtu: 1500,
-            flags: IfaceFlags {
-                admin_up: true,
-                link_up: true,
-                ..Default::default()
-            },
-            addrs: addrs
-                .iter()
-                .map(|(a, l)| IfaceAddr::new(a.parse().unwrap(), *l, None))
-                .collect(),
+            flags: up,
+            addrs: addrs.iter().map(one).collect(),
             ..Default::default()
         })
     }
@@ -187,7 +144,7 @@ pub(crate) mod tests {
             iface(1, "eth0", &[("192.0.2.1", 24), ("fe80::1", 64)]),
             iface(2, "eth1", &[("192.0.2.129", 25)]),
         ];
-        let f = |a: &str, i: Option<u32>| find(&l, IfIndex(0), a.parse().unwrap(), i.map(IfIndex));
+        let f = |a: &str, i: Option<u32>| find(&l, None, a.parse().unwrap(), i.map(IfIndex));
         assert_eq!(f("192.0.2.2", None).unwrap().iface, IfIndex(1));
         assert_eq!(f("192.0.2.130", None).unwrap().iface, IfIndex(2));
         assert!(f("192.0.2.1", None).unwrap().is_local);

@@ -8,6 +8,7 @@ BGP 数据的底层函数,只依赖 `rbird-core`。过滤器、路由表、控�
 | `community` | 三种团体共用 `add` / `retain` / `union` / `prepend` / `sorted`;`ec_as` / `ec_ip4` / `ec_generic` 拼扩展团体;`format_*` 单项,`format_all` 整个集合,`format_part` 按 BIRD 的断行规则分段(`show route all`) |
 | `attr` | 属性编号(`code(id)` 得到 `AttrCode`)、名字、标准标志、origin / aggregator / AIGP 的显示 |
 | `af` | 地址族编号与名字 |
+| `select` | `BgpOps`:注册给路由表的 `RouteOps`(优劣、合并、`deterministic med`、LLGR);`total_aigp`、`neighbor_as` |
 | `util` | 测试用随机数、快速哈希 |
 
 过滤器对应关系:

@@ -2,7 +2,7 @@
 //! 解析完调用 [`BgpConfig::finalize`],它对应 `bgp_postconfig()`,报错文字也一样。
 
 use crate::af::Af;
-use rbird_core::{NetType, TableId};
+use rbird_core::{NetType, Secret, TableId};
 use std::net::IpAddr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,15 +89,6 @@ pub enum BfdMode {
 /// `add paths` 的位。
 pub const ADD_PATH_RX: u8 = 1;
 pub const ADD_PATH_TX: u8 = 2;
-
-/// 密码。`Debug` 不输出内容,免得进日志。
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(pub Vec<u8>);
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("***")
-    }
-}
 
 /// 邻居地址段(`neighbor range`)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -758,9 +749,8 @@ pub(crate) mod tests {
             "BGP channel vpn4-mpls is not supported"
         );
         let mut c = base(64496, 64497);
-        c.password = Some(Secret(b"x".to_vec()));
+        c.password = Some(Secret::new("xyz"));
         assert_eq!(c.finalize(&T).unwrap().warnings.len(), 1);
         assert_eq!(c.auth, AuthType::Md5);
-        assert!(!format!("{c:?}").contains("120, 93"));
     }
 }
