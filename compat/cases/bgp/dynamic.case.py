@@ -47,7 +47,8 @@ def dyn_log(d):
     # 重连时谁先连上看时机;同时来的几个对端先后也不定
     out = [l for l in out if not re.search(r"rs\d+: (Connected|Incoming)", l)]
     first = {l: k for k, l in reversed(list(enumerate(out))) if "Incoming" not in l}
-    return "\n".join(sorted(out, key=lambda l: (l.split(":")[0], "Incoming" in l, first.get(l, 0), l)))
+    # Down 由会话线程写,状态变化由主线程写,两行紧挨着时先后不定:只比条数
+    return "\n".join(sorted(out, key=lambda l: (l.split(":")[0], "Incoming" in l, l.endswith(": Down"), first.get(l, 0), l)))
 
 
 def run(t):
