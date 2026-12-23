@@ -1,0 +1,407 @@
+//! 导入:校验、填递归下一跳、入方向过滤、去重、按分片攒批。在收报文的线程里跑。
+
+use crate::api::*;
+use crate::channel::ChannelShared;
+use crate::env::RibEnv;
+use crate::host::{Countdown, Host, HostState};
+use crate::mailbox::Waker;
+use crate::rib::Inner;
+use crate::shard::{Item, ItemKind, Msg};
+use rbird_core::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 第一次见到的下一跳最多等这么久。等不到先当不可达,结果出来后照常更新。
+const HOST_WAIT: Duration = Duration::from_millis(500);
+/// 最近用过的属性,按哈希直接寻址。
+const CACHE: usize = 1024;
+
+struct Prepared {
+    /// 协议给的原件;同一个报文里的前缀共用它。
+    given: Arc<RouteAttrs>,
+    /// 填好解析结果,给过滤器看。
+    full: Arc<RouteAttrs>,
+    /// 存进表的样子(没填解析结果),过滤器没改时直接用。
+    base: Arc<RouteAttrs>,
+    hash: u32,
+    host: Option<(Arc<Host>, Arc<HostState>)>,
+}
+
+pub struct Importer {
+    rib: Arc<Inner>,
+    ch: Arc<ChannelShared>,
+    cfg: Arc<ChannelConfig>,
+    version: u32,
+    id: u64,
+    waker: Option<Waker>,
+    env: RibEnv,
+    sources: HashMap<u32, RouteSrc>,
+    source_gen: u32,
+    hosts: HashMap<Arc<Recursive>, Arc<Host>>,
+    last: Option<Prepared>,
+    /// 跨前缀去重:过滤器逐条改属性,结果常常相同。各分片因此拿到同一份 `Arc`,
+    /// 不会每个分片各存一份。
+    cache: Vec<Option<(u32, Arc<RouteAttrs>)>>,
+    batch: Vec<Vec<Item>>,
+    /// 按分片排着还没送出去的。
+    backlog: Vec<VecDeque<(usize, Msg)>>,
+    blocked: bool,
+}
+
+impl Importer {
+    pub(crate) fn new(rib: Arc<Inner>, ch: Arc<ChannelShared>) -> Self {
+        let n = rib.shards.len();
+        Self {
+            env: RibEnv::new(rib.clone()),
+            version: ch.version.load(Acquire),
+            cfg: ch.cfg(),
+            id: rib.next_gen() as u64,
+            waker: None,
+            sources: HashMap::new(),
+            source_gen: 0,
+            hosts: HashMap::new(),
+            last: None,
+            cache: Vec::new(),
+            batch: (0..n).map(|_| Vec::new()).collect(),
+            backlog: (0..n).map(|_| VecDeque::new()).collect(),
+            blocked: false,
+            rib,
+            ch,
+        }
+    }
+
+    /// 分片忙过之后有空位时调;可能来自任何线程,不得阻塞。
+    pub fn set_waker(&mut self, w: Waker) {
+        self.waker = Some(w);
+    }
+
+    pub fn channel(&self) -> ChannelId {
+        self.ch.id
+    }
+
+    /// 本协议的一个路由来源。`private` 由协议自定,没有区分的传 0。
+    pub fn source(&mut self, private: u32) -> RouteSrc {
+        let g = self.rib.sources.generation();
+        if g != self.source_gen {
+            self.source_gen = g;
+            self.sources.clear();
+        }
+        let (rib, proto) = (&self.rib, self.ch.proto);
+        *self
+            .sources
+            .entry(private)
+            .or_insert_with(|| rib.sources.get(proto, private))
+    }
+
+    fn refresh(&mut self) {
+        let v = self.ch.version.load(Acquire);
+        if v != self.version {
+            self.version = v;
+            self.cfg = self.ch.cfg();
+        }
+    }
+
+    /// 提交一条更新。不阻塞(第一次见到的递归下一跳除外,最多等一圈分片的答复)。
+    /// 处理完一批后要调 [`flush`](Self::flush)。
+    pub fn update(&mut self, u: RouteUpdate) {
+        let st = self.ch.imp();
+        let kind = match u.attrs {
+            None => {
+                st.imp_withdraws_received.fetch_add(1, Relaxed);
+                ItemKind::Withdraw
+            }
+            Some(a) => {
+                st.imp_updates_received.fetch_add(1, Relaxed);
+                self.route(u.net, u.src, a)
+            }
+        };
+        let class = if u.src.proto == self.ch.proto {
+            self.ch.class
+        } else {
+            self.rib
+                .proto(u.src.proto)
+                .map_or(self.ch.class, |p| p.class)
+        };
+        let s = self.rib.shard_of(&u.net);
+        self.batch[s].push(Item {
+            net: u.net,
+            src: u.src,
+            class,
+            kind,
+        });
+        if self.batch[s].len() >= self.rib.tuning.import_batch {
+            self.seal(s);
+            self.send(s);
+        }
+    }
+
+    fn route(&mut self, net: Net, src: RouteSrc, given: Arc<RouteAttrs>) -> ItemKind {
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.given, &given) && p.fresh())
+        {
+            self.last = Some(self.prepare(given));
+        }
+        let Some(p) = &self.last else {
+            return ItemKind::Drop;
+        };
+        let st = self.ch.imp();
+        if let Err(m) = validate(&net, &p.full) {
+            self.rib.hooks.warn(&format!(
+                "Ignoring {m} {net} received via {}",
+                self.rib
+                    .proto(self.ch.proto)
+                    .map_or_else(|| "?".into(), |p| p.name)
+            ));
+            st.imp_updates_invalid.fetch_add(1, Relaxed);
+            self.trace("invalid", &net, src);
+            return ItemKind::Drop;
+        }
+        let mut full = p.full.clone();
+        let ok = match &self.cfg.in_filter {
+            FilterSpec::Accept => true,
+            FilterSpec::Reject => false,
+            FilterSpec::Filter(f) => {
+                let mut r = Route {
+                    net,
+                    src,
+                    sender: self.ch.id,
+                    attrs: full.clone(),
+                    lastmod: BTime(0),
+                    filtered: false,
+                };
+                let ctx = FilterCtx {
+                    proto: self.cfg.proto,
+                    router_id: self.cfg.router_id,
+                    silent: false,
+                    env: &self.env,
+                };
+                let ok = f.run(&ctx, &mut r) == Verdict::Accept;
+                if ok {
+                    full = r.attrs;
+                }
+                ok
+            }
+        };
+        if !ok {
+            st.imp_updates_filtered.fetch_add(1, Relaxed);
+            self.trace("filtered out", &net, src);
+            if !self.cfg.keep_filtered {
+                return ItemKind::Drop;
+            }
+        }
+        if Arc::ptr_eq(&full, &p.full) {
+            return ItemKind::Route {
+                attrs: p.base.clone(),
+                hash: p.hash,
+                filtered: !ok,
+                host: p.host.as_ref().map(|h| h.0.clone()),
+            };
+        }
+        let host = full
+            .recursive
+            .is_some()
+            .then(|| p.host.as_ref().map(|h| h.0.clone()))
+            .flatten();
+        let a = Arc::make_mut(&mut full);
+        if host.is_some() {
+            strip(a);
+        } else {
+            a.recursive = None;
+        }
+        a.ext.normalize();
+        let hash = self.rib.attr_hash(&full);
+        ItemKind::Route {
+            attrs: self.dedup(full, hash),
+            hash,
+            filtered: !ok,
+            host,
+        }
+    }
+
+    fn dedup(&mut self, a: Arc<RouteAttrs>, hash: u32) -> Arc<RouteAttrs> {
+        if self.cache.is_empty() {
+            self.cache.resize(CACHE, None);
+        }
+        let s = &mut self.cache[hash as usize % CACHE];
+        if let Some((h, x)) = s {
+            if *h == hash && **x == *a {
+                return x.clone();
+            }
+        }
+        *s = Some((hash, a.clone()));
+        a
+    }
+
+    fn prepare(&mut self, given: Arc<RouteAttrs>) -> Prepared {
+        let mut base = given.clone();
+        let mut full = given.clone();
+        let mut host = None;
+        if let Some(k) = &given.recursive {
+            let h = match self.hosts.get(k) {
+                Some(h) => h.clone(),
+                None => {
+                    if self.hosts.len() >= 1024 {
+                        // 只是缓存:对端不断换下一跳时别跟着涨
+                        self.hosts.clear();
+                    }
+                    let h = self.rib.hosts.get(k, &self.rib.aux);
+                    self.hosts.insert(k.clone(), h.clone());
+                    h
+                }
+            };
+            let s = h.state(HOST_WAIT);
+            strip(Arc::make_mut(&mut base));
+            let f = Arc::make_mut(&mut full);
+            f.dest = s.dest.clone();
+            f.igp_metric = s.igp_metric;
+            host = Some((h, s));
+        }
+        let mut ext = base.ext.clone();
+        ext.normalize();
+        if !ext.ptr_eq(&base.ext) {
+            Arc::make_mut(&mut base).ext = ext;
+        }
+        let hash = self.rib.attr_hash(&base);
+        let base = self.dedup(base, hash);
+        Prepared {
+            given,
+            full,
+            base,
+            hash,
+            host,
+        }
+    }
+
+    fn trace(&self, m: &str, net: &Net, src: RouteSrc) {
+        if self.cfg.trace_filters {
+            self.rib.hooks.trace(self.ch.id, false, m, net, src);
+        }
+    }
+
+    /// 对通道全部路由的操作,与之前提交的更新保序。
+    pub fn op(&mut self, op: ChannelOp) {
+        let done = Arc::new(Countdown::new(self.batch.len()));
+        for s in 0..self.batch.len() {
+            self.seal(s);
+            let ch = self.ch.id;
+            self.backlog[s].push_back((
+                0,
+                match op {
+                    ChannelOp::Flush => Msg::Flush(ch, done.clone()),
+                    _ => Msg::Op { ch, op },
+                },
+            ));
+        }
+        self.flush();
+    }
+
+    /// 重置接收、导入上限的状态(请对端重发之前调,`channel_request_reload()`)。
+    pub fn reset_limits(&mut self) {
+        self.ch.receive.reset();
+        self.ch.import.reset();
+    }
+
+    fn seal(&mut self, s: usize) {
+        if self.batch[s].is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.batch[s]);
+        self.backlog[s].push_back((
+            items.len(),
+            Msg::Updates {
+                ch: self.ch.id,
+                items,
+                at: BTime::now(),
+            },
+        ));
+    }
+
+    /// 返回真表示这个分片的都送出去了。
+    fn send(&mut self, s: usize) -> bool {
+        let who = self.waker.as_ref().map(|w| (self.id, w));
+        while let Some((n, m)) = self.backlog[s].pop_front() {
+            if n == 0 {
+                self.rib.shards[s].push_control(m);
+            } else if let Err(m) = self.rib.shards[s].try_push(n, m, who) {
+                self.backlog[s].push_front((n, m));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 送出攒着的。返回假:有分片忙不过来,先别再读对端的数据,等 waker 叫了再调。
+    pub fn flush(&mut self) -> bool {
+        self.refresh();
+        let mut ok = true;
+        for s in 0..self.batch.len() {
+            self.seal(s);
+            ok &= self.send(s);
+        }
+        self.blocked = !ok;
+        ok
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    /// 一直等到全部送出。只给测试和不怕等的协议(静态路由)用。
+    pub fn flush_wait(&mut self) {
+        while !self.flush() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+/// 句柄没了,已经提交的不能丢(里面可能有 `Flush`)。
+impl Drop for Importer {
+    fn drop(&mut self) {
+        for s in 0..self.batch.len() {
+            self.seal(s);
+            for (_, m) in self.backlog[s].drain(..) {
+                self.rib.shards[s].push_control(m);
+            }
+        }
+    }
+}
+
+impl Prepared {
+    /// 下一跳的解析结果还是当时那个。
+    fn fresh(&self) -> bool {
+        match &self.host {
+            None => true,
+            Some((h, s)) => Arc::ptr_eq(&h.state(Duration::ZERO), s),
+        }
+    }
+}
+
+/// 去掉解析结果,同一份属性不随 IGP 变。
+fn strip(a: &mut RouteAttrs) {
+    a.dest = Dest::None;
+    a.igp_metric = 0;
+}
+
+/// `rte_validate()`。返回日志里 `Ignoring` 后面的说法。
+fn validate(net: &Net, a: &RouteAttrs) -> Result<(), &'static str> {
+    if !net.is_routable() {
+        return Err("bogus route");
+    }
+    let wants_dest = !matches!(net, Net::Roa4 { .. } | Net::Roa6 { .. });
+    if wants_dest == (a.dest == Dest::None) {
+        return Err("route with invalid dest");
+    }
+    let sorted = a
+        .dest
+        .next_hops()
+        .windows(2)
+        .all(|w| w[0].order(&w[1]).is_lt());
+    if !sorted {
+        return Err("unsorted multipath route");
+    }
+    Ok(())
+}

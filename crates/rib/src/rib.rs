@@ -1,0 +1,701 @@
+//! 对外的总句柄:线程、表、通道、pipe 的登记。
+
+use crate::api::*;
+use crate::channel::ChannelShared;
+use crate::env::RibEnv;
+use crate::export::{Exporter, SubQueue};
+use crate::hash::Seeds;
+use crate::host::*;
+use crate::import::Importer;
+use crate::mailbox::{Mailbox, Waker};
+use crate::ops::{OspfOps, StaticOps};
+use crate::query::*;
+use crate::roa::{RoaBuild, RoaTable};
+use crate::shard::{Msg, Shard, Urgent};
+use crate::sync::{lock, Mutex};
+use rbird_core::*;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// 分片数上限。
+pub const MAX_SHARDS: usize = 16;
+
+#[derive(Clone)]
+pub struct RibConfig {
+    /// 0 表示按核数,最多 [`MAX_SHARDS`]。
+    pub shards: usize,
+    pub pressure: Arc<Pressure>,
+    pub hooks: Arc<dyn RibHooks>,
+    pub tuning: Tuning,
+}
+
+impl RibConfig {
+    pub fn new(hooks: Arc<dyn RibHooks>) -> Self {
+        Self {
+            shards: 0,
+            pressure: Arc::default(),
+            hooks,
+            tuning: Tuning::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProtoInfo {
+    pub name: Arc<str>,
+    pub class: ProtoClass,
+}
+
+/// 各类协议的选路规则。
+#[derive(Clone)]
+pub(crate) struct OpsTable([Option<Arc<dyn RouteOps>>; 18]);
+impl OpsTable {
+    #[inline]
+    pub fn get(&self, c: ProtoClass) -> Option<&dyn RouteOps> {
+        self.0.get(c as usize)?.as_deref()
+    }
+}
+
+/// 路由来源的登记:分配全局编号,没有路由用着的定期清掉。
+/// add-path 的对端可以不断换 path id,不清理会一直涨。
+#[derive(Default)]
+pub(crate) struct Sources {
+    map: Mutex<HashMap<(ProtoId, u32), SrcInfo>>,
+    next: AtomicU32,
+    gen: AtomicU32,
+}
+struct SrcInfo {
+    src: RouteSrc,
+    refs: u32,
+    used: Instant,
+}
+/// 平时允许多少个闲着的来源。
+const IDLE_SOURCES: usize = 4096;
+/// 闲多久才清:还在队列里的更新要来得及用上。
+const SOURCE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Sources {
+    /// 清理过一次加一:各导入句柄据此扔掉自己的缓存。
+    pub fn generation(&self) -> u32 {
+        self.gen.load(Acquire)
+    }
+    pub fn get(&self, proto: ProtoId, private: u32) -> RouteSrc {
+        let mut g = lock(&self.map);
+        let now = Instant::now();
+        if g.len() >= IDLE_SOURCES && g.len().is_power_of_two() {
+            let n = g.len();
+            g.retain(|_, s| s.refs > 0 || now - s.used < SOURCE_TTL);
+            if g.len() < n {
+                self.gen.fetch_add(1, Release);
+            }
+        }
+        let e = g.entry((proto, private)).or_insert_with(|| SrcInfo {
+            src: RouteSrc {
+                proto,
+                private,
+                // 编号只增不减:清理后同名来源拿到新编号,不会和旧的混
+                global: self.next.fetch_add(1, Relaxed) + 1,
+            },
+            refs: 0,
+            used: now,
+        });
+        e.used = now;
+        e.src
+    }
+    pub fn hold(&self, s: RouteSrc) {
+        if let Some(e) = lock(&self.map).get_mut(&(s.proto, s.private)) {
+            e.refs += 1;
+        }
+    }
+    pub fn release(&self, s: RouteSrc) {
+        if let Some(e) = lock(&self.map).get_mut(&(s.proto, s.private)) {
+            e.refs = e.refs.saturating_sub(1);
+            e.used = Instant::now();
+        }
+    }
+}
+
+/// 各线程共用的部分。
+pub(crate) struct Inner {
+    pub shards: Vec<Arc<Mailbox<Urgent, Msg>>>,
+    pub aux: Arc<Mailbox<AuxMsg, ()>>,
+    pub seeds: Seeds,
+    pub tuning: Tuning,
+    pub pressure: Arc<Pressure>,
+    pub hooks: Arc<dyn RibHooks>,
+    pub sources: Sources,
+    pub hosts: Hosts,
+    pub roa_new: Mutex<Vec<RoaBuild>>,
+    hasher: ahash::RandomState,
+    ops: RwLock<Arc<OpsTable>>,
+    ifaces: IfaceCell,
+    roa: RwLock<HashMap<TableId, (Arc<RoaTable>, u32)>>,
+    chans: RwLock<Vec<Option<Arc<ChannelShared>>>>,
+    tables: RwLock<Vec<Option<Arc<TableConfig>>>>,
+    protos: RwLock<Vec<Option<ProtoInfo>>>,
+    defaults: RwLock<HashMap<TableId, HashMap<usize, Vec<ChannelId>>>>,
+    pipes: RwLock<HashMap<ProtoId, PipeConfig>>,
+    gen: AtomicU32,
+    /// 导出订阅编号:闲置的、下一个。
+    subs: Mutex<(Vec<u32>, u32)>,
+}
+
+fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+}
+fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(PoisonError::into_inner)
+}
+fn put<T>(v: &mut Vec<Option<T>>, i: usize, x: Option<T>) -> Option<T> {
+    if i >= v.len() {
+        v.resize_with(i + 1, || None);
+    }
+    std::mem::replace(&mut v[i], x)
+}
+
+impl Inner {
+    pub fn shard_of(&self, n: &Net) -> usize {
+        Seeds::shard(self.seeds.net(n), self.shards.len())
+    }
+    pub fn attr_hash(&self, a: &RouteAttrs) -> u32 {
+        self.hasher.hash_one(a) as u32
+    }
+    pub fn ops(&self) -> Arc<OpsTable> {
+        read(&self.ops).clone()
+    }
+    pub fn ifaces(&self) -> Arc<IfaceTable> {
+        read(&self.ifaces).clone()
+    }
+    pub fn roa_table(&self, t: TableId) -> Option<Arc<RoaTable>> {
+        read(&self.roa).get(&t).map(|x| x.0.clone())
+    }
+    pub fn proto(&self, p: ProtoId) -> Option<ProtoInfo> {
+        read(&self.protos).get(p.index())?.clone()
+    }
+    pub fn channel(&self, c: ChannelId) -> Option<Arc<ChannelShared>> {
+        read(&self.chans).get(c.index())?.clone()
+    }
+    pub fn next_gen(&self) -> u32 {
+        self.gen.fetch_add(1, Relaxed).wrapping_add(1)
+    }
+    pub fn set_default_senders(&self, t: TableId, v: Vec<ChannelId>) {
+        // 一张表只有一条 0.0.0.0/0(或 ::/0),归一个分片;键留着分片号以防混用
+        write(&self.defaults).entry(t).or_default().insert(0, v);
+    }
+    /// 这张表的默认路由有没有不是 `ch` 送来的。
+    pub fn default_elsewhere(&self, t: TableId, ch: ChannelId) -> bool {
+        read(&self.defaults)
+            .get(&t)
+            .is_some_and(|m| m.values().flatten().any(|c| *c != ch))
+    }
+    /// 表里有多少个前缀。
+    pub fn table_len(&self, t: TableId) -> u64 {
+        let (tx, rx) = channel();
+        for s in &self.shards {
+            s.push_urgent(Urgent::Size(t, tx.clone()));
+        }
+        drop(tx);
+        rx.iter().sum()
+    }
+    fn control(&self, f: impl Fn() -> Msg) {
+        for s in &self.shards {
+            s.push_control(f());
+        }
+    }
+    fn new_sub(&self) -> u32 {
+        let mut g = lock(&self.subs);
+        g.0.pop().unwrap_or_else(|| {
+            g.1 += 1;
+            g.1 - 1
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RibError {
+    NoTable,
+    NoProto,
+    /// 编号已经被占用。
+    Exists,
+    NoChannel,
+    /// 表上还有通道。
+    InUse,
+    /// pipe 两端的表类型不同,或 `secondary` 而表没有 `sorted`。
+    Mismatch,
+}
+impl std::fmt::Display for RibError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoTable => "no such table",
+            Self::NoProto => "no such protocol",
+            Self::Exists => "identifier already in use",
+            Self::NoChannel => "no such channel",
+            Self::InUse => "table still has channels",
+            Self::Mismatch => "incompatible tables",
+        })
+    }
+}
+impl std::error::Error for RibError {}
+
+/// `reconfigure_*` 之后要做什么。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Changed {
+    /// 入方向变了:要请协议重发(BIRD 的 `reload in`)。
+    pub import: bool,
+    /// 出方向变了:要调 `Exporter::refeed()`。
+    pub export: bool,
+}
+
+/// 通道句柄。
+#[derive(Clone)]
+pub struct Channel {
+    rib: Arc<Inner>,
+    sh: Arc<ChannelShared>,
+}
+
+impl Channel {
+    pub fn id(&self) -> ChannelId {
+        self.sh.id
+    }
+    /// 每个收报文的线程一个。
+    pub fn importer(&self) -> Importer {
+        Importer::new(self.rib.clone(), self.sh.clone())
+    }
+    /// 一个通道同时只能有一个。
+    pub fn exporter(&self, waker: Waker) -> Exporter {
+        Exporter::new(self.rib.clone(), self.sh.clone(), waker)
+    }
+}
+
+/// 路由表总句柄。放进 `Arc` 共享;释放时停下所有分片线程。
+pub struct Rib {
+    inner: Arc<Inner>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Rib {
+    pub fn new(cfg: RibConfig) -> Self {
+        let n = match cfg.shards {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
+        .clamp(1, MAX_SHARDS);
+        let mut ops = OpsTable([const { None }; 18]);
+        ops.0[ProtoClass::Static as usize] = Some(Arc::new(StaticOps));
+        ops.0[ProtoClass::Ospf as usize] = Some(Arc::new(OspfOps));
+        let inner = Arc::new(Inner {
+            shards: (0..n)
+                .map(|_| Arc::new(Mailbox::new(cfg.tuning.inbox_limit)))
+                .collect(),
+            aux: Arc::new(Mailbox::new(1)),
+            seeds: Seeds::random(),
+            tuning: cfg.tuning,
+            pressure: cfg.pressure,
+            hooks: cfg.hooks,
+            sources: Sources::default(),
+            hosts: Hosts::default(),
+            roa_new: Mutex::new(Vec::new()),
+            hasher: ahash::RandomState::new(),
+            ops: RwLock::new(Arc::new(ops)),
+            ifaces: IfaceCell::default(),
+            roa: RwLock::default(),
+            chans: RwLock::default(),
+            tables: RwLock::default(),
+            protos: RwLock::default(),
+            defaults: RwLock::default(),
+            pipes: RwLock::default(),
+            gen: AtomicU32::new(0),
+            subs: Mutex::new((Vec::new(), 0)),
+        });
+        let mut threads = Vec::new();
+        for i in 0..n {
+            let s = Shard::new(i, inner.clone());
+            threads.push(spawn(format!("rib-{i}"), move || s.run()));
+        }
+        let a = Aux::new(inner.clone());
+        threads.push(spawn("rib-aux".into(), move || a.run()));
+        Self { inner, threads }
+    }
+
+    pub fn shards(&self) -> usize {
+        self.inner.shards.len()
+    }
+
+    /// 登记一类协议的选路规则。静态和 OSPF 已内置。
+    pub fn register_ops(&self, class: ProtoClass, ops: Arc<dyn RouteOps>) {
+        let mut g = write(&self.inner.ops);
+        let mut t = (**g).clone();
+        t.0[class as usize] = Some(ops);
+        *g = Arc::new(t);
+        let t = g.clone();
+        drop(g);
+        self.inner.control(|| Msg::Ops(t.clone()));
+    }
+
+    /// 登记协议实例;重名改配置时再调一次即可。
+    pub fn add_proto(&self, id: ProtoId, name: &str, class: ProtoClass) {
+        let p = ProtoInfo {
+            name: name.into(),
+            class,
+        };
+        put(&mut write(&self.inner.protos), id.index(), Some(p));
+    }
+    pub fn remove_proto(&self, id: ProtoId) {
+        put(&mut write(&self.inner.protos), id.index(), None);
+    }
+
+    // ---- 表 ----
+
+    /// 建表。同一编号再调一次是改参数(类型不能变)。
+    pub fn create_table(&self, id: TableId, cfg: TableConfig) -> Result<(), RibError> {
+        let cfg = Arc::new(cfg);
+        let mut g = write(&self.inner.tables);
+        if let Some(Some(t)) = g.get(id.index()) {
+            if t.net_type != cfg.net_type {
+                return Err(RibError::Exists);
+            }
+        }
+        let old = put(&mut g, id.index(), Some(cfg.clone()));
+        self.inner.control(|| Msg::AddTable(id, cfg.clone()));
+        if old.is_none() && matches!(cfg.net_type, NetType::Roa4 | NetType::Roa6) {
+            let sub = self.inner.new_sub();
+            let q = Arc::new(SubQueue::new(
+                sub,
+                self.shards(),
+                self.inner.tuning.export_window,
+            ));
+            q.set_waker(Some(aux_waker(self.inner.aux.clone())));
+            let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone());
+            lock(&self.inner.roa_new).push(b);
+            write(&self.inner.roa).insert(id, (t, sub));
+            let gen = self.inner.next_gen();
+            self.inner.control(|| Msg::SubStart {
+                q: q.clone(),
+                table: id,
+                mode: ExportMode::Optimal,
+                gen,
+                feed: 1,
+            });
+            self.inner.aux.push_urgent(AuxMsg::Roa);
+        }
+        Ok(())
+    }
+
+    /// 删表。要先关掉它的所有通道。
+    pub fn delete_table(&self, id: TableId) -> Result<(), RibError> {
+        let mut g = write(&self.inner.tables);
+        if !matches!(g.get(id.index()), Some(Some(_))) {
+            return Err(RibError::NoTable);
+        }
+        if read(&self.inner.chans)
+            .iter()
+            .flatten()
+            .any(|c| c.cfg().table == id)
+        {
+            return Err(RibError::InUse);
+        }
+        put(&mut g, id.index(), None);
+        if let Some((t, sub)) = write(&self.inner.roa).remove(&id) {
+            t.closed.store(true, Relaxed);
+            self.inner.control(|| Msg::SubStop(sub));
+            lock(&self.inner.subs).0.push(sub);
+        }
+        write(&self.inner.defaults).remove(&id);
+        self.inner.control(|| Msg::DelTable(id));
+        Ok(())
+    }
+
+    pub fn table(&self, id: TableId) -> Option<Arc<TableConfig>> {
+        read(&self.inner.tables).get(id.index())?.clone()
+    }
+
+    // ---- 通道 ----
+
+    fn add_channel(&self, cfg: ChannelConfig) -> Result<Arc<ChannelShared>, RibError> {
+        let i = &self.inner;
+        let t = self.table(cfg.table).ok_or(RibError::NoTable)?;
+        if cfg.mode == ExportMode::Accepted && !t.sorted {
+            return Err(RibError::Mismatch);
+        }
+        let p = i.proto(cfg.proto).ok_or(RibError::NoProto)?;
+        let mut g = write(&i.chans);
+        if matches!(g.get(cfg.id.index()), Some(Some(_))) {
+            return Err(RibError::Exists);
+        }
+        let mem = i.pressure.account(format!("{}.{}", p.name, cfg.name));
+        let id = cfg.id;
+        let sh = Arc::new(ChannelShared::new(
+            cfg,
+            p.class,
+            i.new_sub(),
+            i.shards.len(),
+            mem,
+        ));
+        put(&mut g, id.index(), Some(sh.clone()));
+        i.control(|| Msg::AddChannel(sh.clone()));
+        Ok(sh)
+    }
+
+    pub fn open_channel(&self, cfg: ChannelConfig) -> Result<Channel, RibError> {
+        Ok(Channel {
+            sh: self.add_channel(cfg)?,
+            rib: self.inner.clone(),
+        })
+    }
+
+    /// 关通道。要先 `ChannelOp::Flush` 并等到 [`RibHooks::flushed`],否则路由会留在表里。
+    pub fn close_channel(&self, id: ChannelId) -> Result<(), RibError> {
+        let c = put(&mut write(&self.inner.chans), id.index(), None).ok_or(RibError::NoChannel)?;
+        self.inner.control(|| Msg::SubStop(c.sub));
+        self.inner.control(|| Msg::DelChannel(id));
+        lock(&self.inner.subs).0.push(c.sub);
+        Ok(())
+    }
+
+    /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换表、换导出模式要关了重开。
+    /// `channel_reconfigure()`
+    pub fn reconfigure_channel(&self, cfg: ChannelConfig) -> Result<Changed, RibError> {
+        let c = self.inner.channel(cfg.id).ok_or(RibError::NoChannel)?;
+        let old = c.cfg();
+        if old.table != cfg.table || old.mode != cfg.mode {
+            return Err(RibError::Mismatch);
+        }
+        let ch = Changed {
+            import: !old.in_filter.same(&cfg.in_filter) || old.keep_filtered != cfg.keep_filtered,
+            export: !old.out_filter.same(&cfg.out_filter),
+        };
+        let (id, l) = (cfg.id, cfg.limits);
+        c.set_cfg(cfg);
+        self.inner.control(|| Msg::Refresh(id));
+        // `channel_verify_limits()`:新上限比现有条数还小,马上报
+        let s = c.stats();
+        for (l, cell, n, d) in [
+            (
+                l.receive,
+                &c.receive,
+                s.imp_routes + s.filt_routes,
+                LimitDir::Receive,
+            ),
+            (l.import, &c.import, s.imp_routes, LimitDir::Import),
+            (l.export, &c.export, s.exp_routes, LimitDir::Export),
+        ] {
+            match l {
+                None => cell.reset(),
+                Some(l) if n > l.max => {
+                    cell.check(l, n, || self.inner.hooks.limit_hit(id, d, l));
+                }
+                _ => {}
+            }
+        }
+        Ok(ch)
+    }
+
+    pub fn channel_config(&self, id: ChannelId) -> Option<Arc<ChannelConfig>> {
+        self.inner.channel(id).map(|c| c.cfg())
+    }
+
+    /// `show protocols all` 里的数字。只读原子量,不打扰分片。
+    pub fn channel_stats(&self, id: ChannelId) -> Option<ChannelStats> {
+        self.inner.channel(id).map(|c| c.stats())
+    }
+
+    /// 上限到了没有(`[HIT]`):接收、导入、导出。
+    pub fn limit_state(&self, id: ChannelId) -> Option<(bool, bool, bool)> {
+        self.inner
+            .channel(id)
+            .map(|c| (c.receive.hit(), c.import.hit(), c.export.hit()))
+    }
+
+    // ---- pipe ----
+
+    fn pipe_sides(p: &PipeConfig) -> [ChannelConfig; 2] {
+        // 与 `pipe_configure_channels()` 相同:过滤都在出方向做
+        [
+            (p.primary, "pri", p.primary_table, &p.export, p.import_limit),
+            (p.peer, "sec", p.peer_table, &p.import, p.export_limit),
+        ]
+        .map(|(id, name, table, f, limit)| ChannelConfig {
+            router_id: p.router_id,
+            mode: ExportMode::Any,
+            out_filter: f.clone(),
+            limits: Limits {
+                import: limit,
+                ..Default::default()
+            },
+            trace_routes: p.trace_routes,
+            trace_filters: p.trace_filters,
+            ..ChannelConfig::new(id, p.proto, name, table)
+        })
+    }
+
+    pub fn open_pipe(&self, p: PipeConfig) -> Result<(), RibError> {
+        let ty = |t| self.table(t).map(|c| c.net_type).ok_or(RibError::NoTable);
+        if p.primary_table == p.peer_table || ty(p.primary_table)? != ty(p.peer_table)? {
+            return Err(RibError::Mismatch);
+        }
+        let [a, b] = Self::pipe_sides(&p);
+        self.add_channel(a)?;
+        if let Err(e) = self.add_channel(b) {
+            let _ = self.close_channel(p.primary);
+            return Err(e);
+        }
+        self.inner.control(|| Msg::AddPipe(p.primary, p.peer));
+        write(&self.inner.pipes).insert(p.proto, p);
+        Ok(())
+    }
+
+    /// 换过滤器和上限;哪个方向的过滤器变了就重新过一遍(BIRD 要等 `reload`,这里直接做)。
+    pub fn reconfigure_pipe(&self, p: PipeConfig) -> Result<(), RibError> {
+        let [a, b] = Self::pipe_sides(&p);
+        for (c, to) in [(a, p.peer), (b, p.primary)] {
+            let from = c.id;
+            if self.reconfigure_channel(c)?.export {
+                self.inner.control(|| Msg::PipeFeed { from, to });
+            }
+        }
+        write(&self.inner.pipes).insert(p.proto, p);
+        Ok(())
+    }
+
+    /// 重新过一遍 pipe 的过滤器(`reload`)。`import` 是对端表 → 主表方向。
+    pub fn reload_pipe(&self, proto: ProtoId, import: bool, export: bool) {
+        let Some(p) = read(&self.inner.pipes).get(&proto).cloned() else {
+            return;
+        };
+        for (on, from, to) in [(export, p.primary, p.peer), (import, p.peer, p.primary)] {
+            if on {
+                self.inner.control(|| Msg::PipeFeed { from, to });
+            }
+        }
+    }
+
+    /// 停掉 pipe,清掉两边由它送的路由。两个通道各回调一次 [`RibHooks::flushed`],
+    /// 之后再各调一次 [`close_channel`](Self::close_channel)。
+    pub fn close_pipe(&self, proto: ProtoId) -> Result<(), RibError> {
+        let p = write(&self.inner.pipes)
+            .remove(&proto)
+            .ok_or(RibError::NoChannel)?;
+        let n = self.shards();
+        let (a, b) = (Arc::new(Countdown::new(n)), Arc::new(Countdown::new(n)));
+        self.inner
+            .control(|| Msg::DelPipe([(p.primary, a.clone()), (p.peer, b.clone())]));
+        Ok(())
+    }
+
+    // ---- 接口、查询 ----
+
+    pub fn iface_event(&self, ev: &IfaceEvent) {
+        let mut g = write(&self.inner.ifaces);
+        let mut t = (**g).clone();
+        if t.apply(ev) {
+            *g = Arc::new(t);
+            drop(g);
+            self.inner.aux.push_urgent(AuxMsg::Ifaces);
+        }
+    }
+
+    /// 压力大时拒绝全表遍历;单个前缀的查询和计数总是可以。
+    pub fn query(&self, q: Query) -> Result<QueryIter, Overloaded> {
+        let big = matches!(q.pick, Pick::Within(_));
+        if big && self.inner.pressure.level() >= PressureLevel::High {
+            return Err(Overloaded);
+        }
+        Ok(QueryIter::new(self.inner.clone(), q))
+    }
+
+    /// `show route count`
+    pub fn query_count(&self, q: Query) -> Totals {
+        QueryIter::new(self.inner.clone(), q).count()
+    }
+
+    /// 最长匹配的最优路由。
+    pub fn lookup(&self, table: TableId, ip: IpAddr) -> Option<Route> {
+        let q = Query {
+            pick: Pick::Longest(Net::host(ip)),
+            primary: true,
+            ..Query::all(table)
+        };
+        let n = QueryIter::new(self.inner.clone(), q).next()?;
+        n.routes.into_iter().next().map(|s| s.route)
+    }
+
+    /// 在路由表之外跑过滤器(`eval` 之类)时用的环境。
+    pub fn filter_env(&self) -> RibEnv {
+        RibEnv::new(self.inner.clone())
+    }
+
+    // ---- 过载保护 ----
+
+    pub fn set_intake(&self, id: ChannelId, v: Intake) {
+        if let Some(c) = self.inner.channel(id) {
+            c.intake.set(v);
+        }
+    }
+
+    /// 丢掉这个通道收到的、另有去路的路由(同一前缀有别的可达路由,或者有别处来的默认路由),
+    /// 并停止接受新路由。会话不受影响。恢复:`set_intake(Open)` 后请对端重发。
+    pub fn shed(&self, id: ChannelId) {
+        self.set_intake(id, Intake::KnownOnly);
+        self.inner.control(|| Msg::Shed(id));
+    }
+
+    /// 各通道收到的路由占多少内存,从多到少。挑丢弃对象用。
+    pub fn channels_by_memory(&self) -> Vec<(ChannelId, usize)> {
+        let mut v: Vec<_> = read(&self.inner.chans)
+            .iter()
+            .flatten()
+            .map(|c| (c.id, c.mem.used()))
+            .collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        v
+    }
+
+    /// 收件箱里排着多少条更新。
+    pub fn backlog(&self) -> usize {
+        self.inner.shards.iter().map(|s| s.load()).sum()
+    }
+
+    /// 正在跟踪的递归下一跳个数。
+    pub fn next_hops(&self) -> usize {
+        self.inner.hosts.len()
+    }
+
+    /// 等到所有已提交的都处理完(测试、测速用)。导出方没取走的不算。
+    pub fn settle(&self) {
+        // 分片和解析线程会互相触发,来回几遍才稳
+        for _ in 0..3 {
+            let (tx, rx) = channel();
+            self.inner.control(|| Msg::Barrier(tx.clone()));
+            drop(tx);
+            while rx.recv().is_ok() {}
+            let (tx, rx) = channel();
+            self.inner.aux.push_urgent(AuxMsg::Barrier(tx));
+            let _ = rx.recv();
+        }
+    }
+}
+
+impl Drop for Rib {
+    fn drop(&mut self) {
+        for s in &self.inner.shards {
+            s.close();
+        }
+        self.inner.aux.close();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn spawn(name: String, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    match std::thread::Builder::new().name(name).spawn(f) {
+        Ok(h) => h,
+        // 启动时就建不出线程,没有可以继续的办法
+        Err(e) => panic!("cannot start thread: {e}"),
+    }
+}

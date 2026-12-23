@@ -1,0 +1,2130 @@
+//! 一个分片:自己那部分前缀在所有表里的数据,只由一个线程读写,没有锁。
+//!
+//! 选路逐段照 BIRD `nest/rt-table.c` 的 `rte_recalculate()` 移植,包括路由在链表里的位置:
+//! 协议比较规则打平、BGP 的 MED 不满足传递性,位置不同结果就可能不同。
+//!
+//! 这里不碰线程:输入是消息,`step()` 走一步。测试直接单线程驱动它。
+
+use crate::api::*;
+use crate::channel::ChannelShared;
+use crate::export::{Batch, NetState, RouteOut, SubQueue};
+use crate::hash::Seeds;
+use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
+use crate::mailbox::Taken;
+use crate::nets::{covering, NetTab};
+use crate::query::{Found, NetView, Pick, Scan, ScanReply};
+use crate::rib::{Inner, OpsTable};
+use crate::slab::{PagedBits, Slab, Slot, NONE};
+use crate::tabs::*;
+use rbird_core::*;
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(crate) enum Urgent {
+    /// 开始报告覆盖 `ip` 的前缀的变化,并先答复现状。
+    Watch {
+        table: TableId,
+        ip: IpAddr,
+    },
+    Unwatch {
+        table: TableId,
+        ips: Vec<IpAddr>,
+    },
+    Hosts(Arc<[(u32, Arc<HostState>)]>),
+    /// 导出方腾出了位置。
+    Ready(u32),
+    Scan(Scan),
+    /// 问某张表有多少个前缀。
+    Size(TableId, std::sync::mpsc::Sender<u64>),
+}
+
+pub(crate) enum ItemKind {
+    Withdraw,
+    /// 导入方已经判了无效或过滤掉:相当于撤销,但统计不同。
+    Drop,
+    Route {
+        attrs: Arc<RouteAttrs>,
+        hash: u32,
+        filtered: bool,
+        host: Option<Arc<Host>>,
+    },
+}
+
+pub(crate) struct Item {
+    pub net: Net,
+    pub src: RouteSrc,
+    pub class: ProtoClass,
+    pub kind: ItemKind,
+}
+
+pub(crate) enum Msg {
+    Updates {
+        ch: ChannelId,
+        items: Vec<Item>,
+        at: BTime,
+    },
+    Op {
+        ch: ChannelId,
+        op: ChannelOp,
+    },
+    /// 删掉这个通道的全部路由,做完报一声。
+    Flush(ChannelId, Arc<Countdown>),
+    Shed(ChannelId),
+    /// 手头的活全部做完时回一声(测试、测速用)。
+    Barrier(std::sync::mpsc::Sender<()>),
+    AddTable(TableId, Arc<TableConfig>),
+    DelTable(TableId),
+    AddChannel(Arc<ChannelShared>),
+    /// 参数变了。
+    Refresh(ChannelId),
+    DelChannel(ChannelId),
+    /// 两个通道都已加好。
+    AddPipe(ChannelId, ChannelId),
+    DelPipe([(ChannelId, Arc<Countdown>); 2]),
+    /// 这一侧的出方向过滤器变了,重新过一遍。
+    PipeFeed {
+        from: ChannelId,
+        to: ChannelId,
+    },
+    SubStart {
+        q: Arc<SubQueue>,
+        table: TableId,
+        mode: ExportMode,
+        gen: u32,
+        feed: u32,
+    },
+    SubStop(u32),
+    Resend {
+        sub: u32,
+        net: Net,
+    },
+    Ops(Arc<OpsTable>),
+}
+
+const FILTERED: u8 = 1;
+
+/// 存着的一条路由,24 字节。
+#[derive(Clone, Copy)]
+struct Rte {
+    attr: u32,
+    src: u32,
+    next: u32,
+    time_lo: u32,
+    time_hi: u16,
+    /// 最近一次出现在第几轮刷新里。
+    epoch: u8,
+    flags: u8,
+    pflags: u8,
+}
+impl Default for Rte {
+    fn default() -> Self {
+        Self {
+            attr: NONE,
+            src: NONE,
+            next: NONE,
+            time_lo: 0,
+            time_hi: 0,
+            epoch: 0,
+            flags: 0,
+            pflags: 0,
+        }
+    }
+}
+impl Slot for Rte {
+    fn link(&self) -> u32 {
+        self.next
+    }
+    fn set_link(&mut self, v: u32) {
+        self.next = v
+    }
+}
+
+struct Table {
+    cfg: Arc<TableConfig>,
+    nets: NetTab,
+    /// 导出订阅编号。
+    subs: Vec<u32>,
+    /// (这张表一侧的通道, 对端表一侧的通道)
+    pipes: Vec<(ChannelId, ChannelId)>,
+    /// 正在经 pipe 往外送:再绕回来就是环(`pipe_busy`)。
+    busy: bool,
+    /// 有人拿来解析下一跳的地址,有序。
+    watched: Vec<IpAddr>,
+    /// 有递归下一跳的路由条数。
+    recursive: usize,
+    /// 默认路由的编号,判断"另有去路"用。
+    default: u32,
+}
+
+struct Chan {
+    sh: Arc<ChannelShared>,
+    cfg: Arc<ChannelConfig>,
+    table: TableId,
+    epoch: u8,
+    /// 上限需要跨分片计数时为真(本分片的条数已计入)。
+    count_imp: bool,
+    count_rx: bool,
+    /// 本分片记在它名下的字节数,以及已经报出去的。
+    bytes: usize,
+    reported: usize,
+    purges: u32,
+}
+
+struct Sub {
+    q: Arc<SubQueue>,
+    gen: u32,
+    table: TableId,
+    mode: ExportMode,
+    pending: PagedBits,
+    /// 已放进 `gone` 的。
+    pending_gone: PagedBits,
+    changed: VecDeque<u32>,
+    /// 前缀没了的优先发:晚了会把流量送进黑洞。
+    gone: VecDeque<u32>,
+    /// (下发编号, 走到哪)
+    feed: Option<(u32, u32)>,
+    stalled: bool,
+    queued: bool,
+}
+
+enum Job {
+    /// 删掉上次出现早于 `keep` 这一轮的路由。
+    Purge {
+        ch: ChannelId,
+        keep: u8,
+        at: u32,
+        done: Option<Arc<Countdown>>,
+    },
+    ModifyStale {
+        ch: ChannelId,
+        at: u32,
+    },
+    Shed {
+        ch: ChannelId,
+        at: u32,
+    },
+    PipeFeed {
+        from: ChannelId,
+        to: ChannelId,
+        at: u32,
+    },
+}
+
+/// 下次该怎么等。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Next {
+    Busy,
+    Idle,
+    /// 只剩可以缓一缓的活。
+    Sleep(Duration),
+}
+
+pub(crate) struct Shard {
+    id: usize,
+    rib: Arc<Inner>,
+    seeds: Seeds,
+    now: BTime,
+    tables: Vec<Option<Table>>,
+    chans: Vec<Option<Chan>>,
+    subs: Vec<Option<Box<Sub>>>,
+    ready: VecDeque<u32>,
+    rtes: Slab<Rte>,
+    attrs: AttrTab,
+    srcs: SrcTab,
+    hosts: Vec<HostSlot>,
+    ops: Arc<OpsTable>,
+    jobs: VecDeque<Job>,
+    /// 正在进行的下一跳重算:(第几张表, 走到哪)。
+    nhu: Option<(usize, u32)>,
+    nhu_again: bool,
+    /// 解析结果填好的属性,免得每发一条都复制一份。
+    mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
+    next_bulk: Option<Instant>,
+    mem: Arc<MemAccount>,
+    env: crate::env::RibEnv,
+    barriers: Vec<std::sync::mpsc::Sender<()>>,
+    /// 重算过的路由条数,测试用来确认只碰了相关的。
+    pub recomputed: u64,
+}
+
+fn slot<T>(v: &mut Vec<Option<T>>, i: usize) -> &mut Option<T> {
+    if i >= v.len() {
+        v.resize_with(i + 1, || None);
+    }
+    &mut v[i]
+}
+
+impl Shard {
+    pub fn new(id: usize, rib: Arc<Inner>) -> Self {
+        let seeds = rib.seeds.clone();
+        let mem = rib.pressure.account(format!("rib shard {id}"));
+        Self {
+            id,
+            seeds: seeds.clone(),
+            now: BTime::now(),
+            tables: Vec::new(),
+            chans: Vec::new(),
+            subs: Vec::new(),
+            ready: VecDeque::new(),
+            rtes: Slab::default(),
+            attrs: AttrTab::default(),
+            srcs: SrcTab::new(seeds),
+            hosts: Vec::new(),
+            ops: rib.ops(),
+            jobs: VecDeque::new(),
+            nhu: None,
+            nhu_again: false,
+            mats: Vec::new(),
+            next_bulk: None,
+            mem,
+            env: crate::env::RibEnv::new(rib.clone()),
+            barriers: Vec::new(),
+            recomputed: 0,
+            rib,
+        }
+    }
+
+    /// 线程主循环。
+    pub fn run(mut self) {
+        let mb = self.rib.shards[self.id].clone();
+        let mut buf = Taken::default();
+        let mut next = Next::Idle;
+        loop {
+            buf.urgent.clear();
+            buf.main.clear();
+            let alive = match next {
+                Next::Busy => mb.take(&mut buf, 1024, false),
+                Next::Idle => mb.take(&mut buf, 1024, true),
+                Next::Sleep(d) => {
+                    mb.take_timeout(&mut buf, 1024, d);
+                    true
+                }
+            };
+            if !alive {
+                return;
+            }
+            next = self.step(&mut buf);
+        }
+    }
+
+    pub fn step(&mut self, buf: &mut Taken<Urgent, Msg>) -> Next {
+        self.now = BTime::now();
+        for u in buf.urgent.drain(..) {
+            self.urgent(u);
+        }
+        for m in buf.main.drain(..) {
+            self.message(m);
+        }
+        let quantum = self.rib.tuning.quantum;
+        let mut left = 0;
+        // 下一跳变化不处理会把流量送进黑洞,先于其他后台工作
+        if self.nhu.is_some() {
+            self.nhu_step(quantum * 4);
+            left += 1;
+        }
+        let bulk = self.bulk_wait();
+        let waiting = self.drain(bulk.is_none());
+        left += waiting.0 as u32;
+        let mut lazy = waiting.1;
+        for _ in 0..self.jobs.len() {
+            let Some(j) = self.jobs.pop_front() else {
+                break;
+            };
+            let deferrable = matches!(j, Job::PipeFeed { .. });
+            if deferrable && bulk.is_some() {
+                lazy = true;
+                self.jobs.push_back(j);
+                continue;
+            }
+            left += 1;
+            if let Some(j) = self.job(j, quantum) {
+                self.jobs.push_back(j);
+            }
+        }
+        self.account();
+        if left > 0 || self.nhu.is_some() {
+            Next::Busy
+        } else if lazy {
+            Next::Sleep(bulk.unwrap_or(Duration::from_millis(1)))
+        } else {
+            for b in self.barriers.drain(..) {
+                let _ = b.send(());
+            }
+            Next::Idle
+        }
+    }
+
+    /// 有压力时完整下发一类的活隔一阵才做一小步。返回还要等多久;`None` 表示现在可以做。
+    ///
+    /// 不是完全停住:压力可能长期偏高,停住的话新会话永远收不到路由。
+    fn bulk_wait(&mut self) -> Option<Duration> {
+        let gap = match self.rib.pressure.level() {
+            PressureLevel::Normal => {
+                self.next_bulk = None;
+                return None;
+            }
+            PressureLevel::Elevated => 2,
+            PressureLevel::High => 10,
+            PressureLevel::Critical => 50,
+        };
+        let now = Instant::now();
+        match self.next_bulk {
+            Some(t) if t > now => Some(t - now),
+            _ => {
+                self.next_bulk = Some(now + Duration::from_millis(gap));
+                None
+            }
+        }
+    }
+
+    // ---- 消息 ----
+
+    fn message(&mut self, m: Msg) {
+        match m {
+            Msg::Updates { ch, items, at } => {
+                self.rib
+                    .pressure
+                    .report_delay((self.now.0 - at.0).clamp(0, u32::MAX as i64) as u32);
+                for it in items {
+                    self.update(ch, it);
+                }
+            }
+            Msg::Op { ch, op } => self.op(ch, op),
+            Msg::Shed(ch) => self.jobs.push_back(Job::Shed { ch, at: 0 }),
+            Msg::AddTable(id, cfg) => {
+                let s = slot(&mut self.tables, id.index());
+                match s {
+                    Some(t) => t.cfg = cfg,
+                    None => {
+                        *s = Some(Table {
+                            nets: NetTab::new(cfg.net_type, self.seeds.clone()),
+                            cfg,
+                            subs: Vec::new(),
+                            pipes: Vec::new(),
+                            busy: false,
+                            watched: Vec::new(),
+                            recursive: 0,
+                            default: NONE,
+                        })
+                    }
+                }
+            }
+            // 上层保证此时已没有通道,也就没有路由
+            Msg::DelTable(id) => *slot(&mut self.tables, id.index()) = None,
+            Msg::AddChannel(sh) => {
+                let cfg = sh.cfg();
+                let id = sh.id;
+                *slot(&mut self.chans, id.index()) = Some(Chan {
+                    table: cfg.table,
+                    count_imp: cfg.limits.import.is_some(),
+                    count_rx: cfg.limits.receive.is_some(),
+                    cfg,
+                    sh,
+                    epoch: 0,
+                    bytes: 0,
+                    reported: 0,
+                    purges: 0,
+                });
+            }
+            Msg::Refresh(ch) => self.refresh_cfg(ch),
+            Msg::DelChannel(ch) => {
+                if let Some(c) = slot(&mut self.chans, ch.index()).take() {
+                    c.sh.mem.sub(c.reported);
+                    c.sh.stats[self.id].reset();
+                }
+            }
+            Msg::AddPipe(a, b) => {
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(t) = self.table_of(x) {
+                        self.tab_mut(t).pipes.push((x, y));
+                        self.jobs.push_back(Job::PipeFeed {
+                            from: x,
+                            to: y,
+                            at: 0,
+                        });
+                    }
+                }
+            }
+            Msg::Flush(ch, done) => self.flush(ch, Some(done)),
+            Msg::Barrier(s) => self.barriers.push(s),
+            Msg::DelPipe([(a, da), (b, db)]) => {
+                for t in self.tables.iter_mut().flatten() {
+                    t.pipes.retain(|p| *p != (a, b) && *p != (b, a));
+                }
+                self.jobs.retain(
+                    |j| !matches!(j, Job::PipeFeed { from, .. } if *from == a || *from == b),
+                );
+                self.flush(a, Some(da));
+                self.flush(b, Some(db));
+            }
+            Msg::PipeFeed { from, to } => {
+                self.jobs
+                    .retain(|j| !matches!(j, Job::PipeFeed { from: f, .. } if *f == from));
+                self.jobs.push_back(Job::PipeFeed { from, to, at: 0 });
+            }
+            Msg::SubStart {
+                q,
+                table,
+                mode,
+                gen,
+                feed,
+            } => self.sub_start(q, table, mode, gen, feed),
+            Msg::SubStop(id) => self.sub_stop(id),
+            Msg::Resend { sub, net } => {
+                let Some(t) = self
+                    .subs
+                    .get(sub as usize)
+                    .and_then(|s| Some(s.as_ref()?.table))
+                else {
+                    return;
+                };
+                if self.tables[t.index()].is_none() {
+                    return;
+                }
+                // 前缀不在表里也要答复:内核里可能多出一条
+                if let Some(n) = self.tab_mut(t).nets.get_or_insert(&net) {
+                    self.mark(sub, t, n);
+                    self.reap(t, n);
+                }
+            }
+            Msg::Ops(o) => self.ops = o,
+        }
+    }
+
+    fn urgent(&mut self, u: Urgent) {
+        match u {
+            Urgent::Hosts(list) => {
+                for (id, st) in list.iter() {
+                    let Some(h) = self.hosts.get_mut(*id as usize) else {
+                        continue;
+                    };
+                    let newer = h
+                        .state
+                        .as_ref()
+                        .is_some_and(|o| (st.version.wrapping_sub(o.version) as i32) > 0);
+                    if h.host.is_none() || !newer {
+                        continue;
+                    }
+                    let old = h.state.replace(st.clone());
+                    if h.prev.is_none() {
+                        h.prev = old;
+                    }
+                    h.dirty = true;
+                    self.nhu_again = true;
+                }
+                self.nhu_start();
+            }
+            Urgent::Watch { table, ip } => {
+                let mut covers = Vec::new();
+                if let Some(Some(t)) = self.tables.get_mut(table.index()) {
+                    if let Err(i) = t.watched.binary_search(&ip) {
+                        t.watched.insert(i, ip);
+                    }
+                    for n in covering(ip) {
+                        if Seeds::shard(self.seeds.net(&n), self.rib.shards.len()) != self.id {
+                            continue;
+                        }
+                        let found = self.tab(table).nets.find(&n);
+                        if let Some(c) = found.and_then(|i| self.cover(table, i)) {
+                            covers.push((n, c));
+                        }
+                    }
+                }
+                self.rib
+                    .aux
+                    .push_urgent(AuxMsg::Covers { table, ip, covers });
+            }
+            Urgent::Unwatch { table, ips } => {
+                if let Some(Some(t)) = self.tables.get_mut(table.index()) {
+                    t.watched.retain(|w| !ips.contains(w));
+                }
+            }
+            Urgent::Ready(id) => {
+                if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+                    s.stalled = false;
+                    Self::enqueue(&mut self.ready, s, id);
+                }
+            }
+            Urgent::Scan(s) => self.scan(s),
+            Urgent::Size(t, to) => {
+                let n = self.tables.get(t.index()).and_then(Option::as_ref);
+                let _ = to.send(n.map_or(0, |t| t.nets.len() as u64));
+            }
+        }
+    }
+
+    fn op(&mut self, ch: ChannelId, op: ChannelOp) {
+        let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
+            return;
+        };
+        match op {
+            ChannelOp::RefreshBegin => {
+                // 轮次只有 8 位:很久没清理过就并进上一轮(宁可晚删,不可错删)
+                if c.purges < 200 {
+                    c.epoch = c.epoch.wrapping_add(1);
+                    c.purges += 1;
+                }
+            }
+            ChannelOp::RefreshEnd => {
+                let keep = c.epoch;
+                c.purges = 0;
+                self.jobs.push_back(Job::Purge {
+                    ch,
+                    keep,
+                    at: 0,
+                    done: None,
+                });
+            }
+            ChannelOp::ModifyStale => self.jobs.push_back(Job::ModifyStale { ch, at: 0 }),
+            ChannelOp::Flush => self.flush(ch, None),
+        }
+    }
+
+    fn flush(&mut self, ch: ChannelId, done: Option<Arc<Countdown>>) {
+        let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
+            self.finish(ch, done);
+            return;
+        };
+        // 等于"开始刷新 + 立刻结束":此后新来的路由属于新一轮,不会误删
+        c.epoch = c.epoch.wrapping_add(1);
+        c.purges = 0;
+        let keep = c.epoch;
+        self.jobs.push_back(Job::Purge {
+            ch,
+            keep,
+            at: 0,
+            done,
+        });
+    }
+
+    fn refresh_cfg(&mut self, ch: ChannelId) {
+        let id = self.id;
+        let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
+            return;
+        };
+        c.cfg = c.sh.cfg();
+        let (l, st) = (&c.cfg.limits, &c.sh.stats[id]);
+        let imp = st.imp_routes.load(Relaxed);
+        let all = imp + st.filt_routes.load(Relaxed);
+        for (on, was, cell, n) in [
+            (l.import.is_some(), &mut c.count_imp, &c.sh.import, imp),
+            (l.receive.is_some(), &mut c.count_rx, &c.sh.receive, all),
+        ] {
+            if on && !*was {
+                cell.count.fetch_add(n, Relaxed);
+            } else if !on && *was {
+                cell.count.fetch_sub(n, Relaxed);
+            }
+            *was = on;
+        }
+    }
+
+    // ---- 取用 ----
+
+    #[inline]
+    fn tab(&self, t: TableId) -> &Table {
+        match &self.tables[t.index()] {
+            Some(t) => t,
+            None => unreachable!("有通道的表不会被删"),
+        }
+    }
+    #[inline]
+    fn tab_mut(&mut self, t: TableId) -> &mut Table {
+        match &mut self.tables[t.index()] {
+            Some(t) => t,
+            None => unreachable!("有通道的表不会被删"),
+        }
+    }
+    /// 通道所在的表;通道或表已经没了返回 `None`。
+    fn table_of(&self, ch: ChannelId) -> Option<TableId> {
+        let t = self.chans.get(ch.index())?.as_ref()?.table;
+        self.tables.get(t.index())?.as_ref()?;
+        Some(t)
+    }
+    #[inline]
+    fn stat(&self, ch: ChannelId, f: impl FnOnce(&StatCell)) {
+        if let Some(Some(c)) = self.chans.get(ch.index()) {
+            f(&c.sh.stats[self.id]);
+        }
+    }
+    #[inline]
+    fn valid(&self, r: u32) -> bool {
+        r != NONE && self.rtes.get(r).flags & FILTERED == 0
+    }
+    fn src(&self, r: u32) -> &SrcEnt {
+        self.srcs.ents.get(self.rtes.get(r).src)
+    }
+
+    fn view(&self, r: u32) -> RouteView<'_> {
+        self.view_at(r, false)
+    }
+    /// `prev`:用这一轮下一跳重算之前的解析结果。
+    fn view_at(&self, r: u32, prev: bool) -> RouteView<'_> {
+        let e = self.rtes.get(r);
+        let a = self.attrs.ents.get(e.attr);
+        let attrs = self.attrs.arc(e.attr);
+        let (dest, igp_metric) = match self.host_state(a.host, prev) {
+            Some(s) => (&s.dest, s.igp_metric),
+            None => (&attrs.dest, attrs.igp_metric),
+        };
+        RouteView {
+            src: self.srcs.ents.get(e.src).src,
+            attrs,
+            dest,
+            igp_metric,
+            pflags: e.pflags,
+        }
+    }
+    #[inline]
+    fn host_state(&self, h: u32, prev: bool) -> Option<&Arc<HostState>> {
+        if h == NONE {
+            return None;
+        }
+        let s = self.hosts.get(h as usize)?;
+        if prev && s.prev.is_some() {
+            s.prev.as_ref()
+        } else {
+            s.state.as_ref()
+        }
+    }
+
+    // ---- 比较 ----
+
+    /// `rte_better()`:`new` 不比 `old` 差。
+    fn better(&self, new: u32, old: u32) -> bool {
+        if !self.valid(old) {
+            return true;
+        }
+        if !self.valid(new) {
+            return false;
+        }
+        let (n, o) = (self.view(new), self.view(old));
+        if n.attrs.preference != o.attrs.preference {
+            return n.attrs.preference > o.attrs.preference;
+        }
+        let (nc, oc) = (self.src(new).class, self.src(old).class);
+        if nc != oc {
+            return nc.rank() > oc.rank();
+        }
+        self.ops.get(nc).is_some_and(|f| f.better(&n, &o))
+    }
+
+    /// `rte_mergable()`
+    fn mergable(&self, pri: u32, sec: u32) -> bool {
+        if !self.valid(pri) || !self.valid(sec) {
+            return false;
+        }
+        let (p, s) = (self.view(pri), self.view(sec));
+        let class = self.src(pri).class;
+        p.attrs.preference == s.attrs.preference
+            && class == self.src(sec).class
+            && self.ops.get(class).is_some_and(|f| f.mergable(&p, &s))
+    }
+
+    /// 协议的整组预处理(`rte_recalculate` 钩子)。`prev` 见 [`view_at`](Self::view_at)。
+    fn pre_recalculate(
+        &mut self,
+        t: TableId,
+        net: u32,
+        new: u32,
+        old: u32,
+        old_best: u32,
+        prev: bool,
+    ) -> bool {
+        let key = if new != NONE { new } else { old };
+        if key == NONE {
+            return false;
+        }
+        let class = self.src(key).class;
+        let ops = self.ops.clone();
+        let Some(f) = ops.get(class) else {
+            return false;
+        };
+        let wants = |r: u32| r != NONE && f.needs_recalculate(self.view(r).attrs);
+        if !wants(new) && !wants(old) {
+            return false;
+        }
+        let mut ids: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut r = self.tab(t).nets.head(net);
+        while self.valid(r) {
+            if r != new {
+                ids.push(r);
+            }
+            r = self.rtes.get(r).next;
+        }
+        let mut views: SmallVec<[RouteView<'_>; 16]> = ids.iter().map(|&r| self.view(r)).collect();
+        let mut nv = (new != NONE).then(|| self.view(new));
+        let mut ov = (old != NONE).then(|| self.view_at(old, prev));
+        let bv = (old_best != NONE).then(|| self.view(old_best));
+        let force = f.recalculate(&mut views, nv.as_mut(), ov.as_mut(), bv.as_ref());
+        let mut out: SmallVec<[(u32, u8); 16]> = ids
+            .iter()
+            .copied()
+            .zip(views.iter().map(|v| v.pflags))
+            .collect();
+        if let (Some(v), true) = (&ov, old != new) {
+            out.push((old, v.pflags));
+        }
+        // 新路由放最后:下一跳重算时新旧是同一条
+        if let Some(v) = &nv {
+            out.push((new, v.pflags));
+        }
+        drop(views);
+        for (r, p) in out {
+            self.rtes.get_mut(r).pflags = p;
+        }
+        force
+    }
+
+    // ---- 更新 ----
+
+    fn update(&mut self, ch: ChannelId, it: Item) {
+        let Some(t) = self.table_of(ch) else {
+            return;
+        };
+        let found = self.tab(t).nets.find(&it.net);
+        let (attrs, hash, filtered, host) = match it.kind {
+            ItemKind::Withdraw => {
+                match found {
+                    Some(n) => {
+                        self.recalc(ch, t, n, NONE, it.src);
+                        self.reap(t, n);
+                    }
+                    None => self.stat(ch, |s| inc(&s.imp_withdraws_ignored)),
+                }
+                return;
+            }
+            ItemKind::Drop => {
+                if let Some(n) = found {
+                    self.recalc(ch, t, n, NONE, it.src);
+                    self.reap(t, n);
+                }
+                return;
+            }
+            ItemKind::Route {
+                attrs,
+                hash,
+                filtered,
+                host,
+            } => (attrs, hash, filtered, host),
+        };
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        if c.sh.intake.get() == Intake::KnownOnly
+            && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
+        {
+            self.stat(ch, |s| inc(&s.shed_routes));
+            return;
+        }
+        let proto = c.sh.proto;
+        let Some(net) = found.or_else(|| self.tab_mut(t).nets.get_or_insert(&it.net)) else {
+            // 前缀类型和表不符
+            self.stat(ch, |s| inc(&s.imp_updates_invalid));
+            return;
+        };
+        if it.net.plen() == 0 && matches!(it.net, Net::Ip4(_) | Net::Ip6(_)) {
+            self.tab_mut(t).default = net;
+        }
+        let src = SrcEnt {
+            src: it.src,
+            sender: ch,
+            sender_proto: proto,
+            class: it.class,
+            refs: 0,
+        };
+        let new = self.new_rte(ch, attrs, hash, host, src, filtered);
+        self.recalc(ch, t, net, new, it.src);
+        self.reap(t, net);
+    }
+
+    fn new_rte(
+        &mut self,
+        ch: ChannelId,
+        attrs: Arc<RouteAttrs>,
+        hash: u32,
+        host: Option<Arc<Host>>,
+        src: SrcEnt,
+        filtered: bool,
+    ) -> u32 {
+        let h = host.as_ref().map_or(NONE, |h| h.id);
+        let (attr, fresh) = self.attrs.intern(attrs, hash, h, ch.0);
+        if fresh {
+            let cost = attr_cost(self.attrs.arc(attr));
+            if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+                c.bytes += cost;
+            }
+            if let Some(host) = host {
+                if h as usize >= self.hosts.len() {
+                    self.hosts.resize_with(h as usize + 1, HostSlot::default);
+                }
+                let s = &mut self.hosts[h as usize];
+                s.attrs += 1;
+                if s.host.is_none() {
+                    // 导入方已经等到了结果;万一没有,先当不可达,后面会通知
+                    s.state = Some(host.state(Duration::ZERO));
+                    s.host = Some(host);
+                }
+            }
+        }
+        self.add_rte(ch, attr, src, filtered)
+    }
+
+    /// `attr` 的引用数已经加过。
+    fn add_rte(&mut self, ch: ChannelId, attr: u32, src: SrcEnt, filtered: bool) -> u32 {
+        let (s, fresh) = self.srcs.intern(src);
+        if fresh {
+            self.rib.sources.hold(src.src);
+        }
+        let epoch = match self.chans.get_mut(ch.index()) {
+            Some(Some(c)) => {
+                c.bytes += std::mem::size_of::<Rte>();
+                c.epoch
+            }
+            _ => 0,
+        };
+        self.rtes.insert(Rte {
+            attr,
+            src: s,
+            next: NONE,
+            time_lo: self.now.0 as u32,
+            time_hi: (self.now.0 >> 32) as u16,
+            epoch,
+            flags: if filtered { FILTERED } else { 0 },
+            pflags: 0,
+        })
+    }
+
+    fn free_rte(&mut self, r: u32) {
+        let e = self.rtes.remove(r);
+        if let Some(s) = self.srcs.release(e.src) {
+            self.rib.sources.release(s.src);
+            self.sub_bytes(s.sender, std::mem::size_of::<Rte>());
+        } else {
+            let ch = self.srcs.ents.get(e.src).sender;
+            self.sub_bytes(ch, std::mem::size_of::<Rte>());
+        }
+        self.free_attr(e.attr);
+    }
+    fn free_attr(&mut self, a: u32) {
+        let Some(a) = self.attrs.release(a) else {
+            return;
+        };
+        if let Some(x) = &a.arc {
+            self.sub_bytes(ChannelId(a.owner), attr_cost(x));
+        }
+        if a.host != NONE {
+            let s = &mut self.hosts[a.host as usize];
+            s.attrs -= 1;
+            if s.attrs == 0 {
+                *s = HostSlot::default();
+            }
+        }
+    }
+    fn sub_bytes(&mut self, ch: ChannelId, n: usize) {
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.bytes = c.bytes.saturating_sub(n);
+        }
+    }
+
+    /// 前缀空了、又没有待发的,就回收。
+    fn reap(&mut self, t: TableId, net: u32) {
+        let tab = self.tab_mut(t);
+        if tab.nets.head(net) == NONE && tab.nets.refs(net) == 0 {
+            if tab.default == net {
+                tab.default = NONE;
+            }
+            tab.nets.remove(net);
+        }
+    }
+
+    /// 某来源在这个前缀下的路由:(前一条, 自己)。
+    fn find_src(&self, t: TableId, net: u32, src: RouteSrc) -> Option<(u32, u32)> {
+        let (mut prev, mut r) = (NONE, self.tab(t).nets.head(net));
+        while r != NONE {
+            if self.src(r).src == src {
+                return Some((prev, r));
+            }
+            prev = r;
+            r = self.rtes.get(r).next;
+        }
+        None
+    }
+
+    fn link_after(&mut self, t: TableId, net: u32, prev: u32, r: u32) {
+        if prev == NONE {
+            let h = self.tab(t).nets.head(net);
+            self.rtes.get_mut(r).next = h;
+            self.tab_mut(t).nets.set_head(net, r);
+        } else {
+            let n = self.rtes.get(prev).next;
+            self.rtes.get_mut(r).next = n;
+            self.rtes.get_mut(prev).next = r;
+        }
+    }
+    fn unlink_after(&mut self, t: TableId, net: u32, prev: u32, r: u32) {
+        let n = self.rtes.get(r).next;
+        if prev == NONE {
+            self.tab_mut(t).nets.set_head(net, n);
+        } else {
+            self.rtes.get_mut(prev).next = n;
+        }
+    }
+
+    /// 选出最优的,挪到最前(`rte_recalculate()` 里的 do_recalculate)。
+    fn elect(&mut self, t: TableId, net: u32) {
+        let head = self.tab(t).nets.head(net);
+        if head == NONE {
+            return;
+        }
+        let (mut best, mut best_prev) = (head, NONE);
+        let (mut prev, mut r) = (head, self.rtes.get(head).next);
+        while r != NONE {
+            if self.better(r, best) {
+                (best, best_prev) = (r, prev);
+            }
+            prev = r;
+            r = self.rtes.get(r).next;
+        }
+        if best_prev != NONE {
+            self.unlink_after(t, net, best_prev, best);
+            self.link_after(t, net, NONE, best);
+        }
+    }
+
+    /// `rte_recalculate()`。`new` 是还没挂上链的路由,`NONE` 表示删除。
+    fn recalc(&mut self, ch: ChannelId, t: TableId, net: u32, new: u32, src: RouteSrc) {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        let (sh, cfg) = (c.sh.clone(), c.cfg.clone());
+        let (count_imp, count_rx) = (c.count_imp, c.count_rx);
+        let st = &sh.stats[self.id];
+        let old_best = self.tab(t).nets.head(net);
+        let mut new = new;
+
+        let (mut pos, mut old) = (NONE, NONE);
+        if let Some((prev, o)) = self.find_src(t, net, src) {
+            if self.src(o).sender_proto != sh.proto {
+                // 同一来源经两条 pipe 到了同一张表
+                if new != NONE {
+                    self.rib.hooks.warn(&format!(
+                        "Pipe collision detected when sending {} to table {}",
+                        self.tab(t).nets.net(net),
+                        self.tab(t).cfg.name
+                    ));
+                    self.free_rte(new);
+                }
+                return;
+            }
+            if new != NONE {
+                let (a, b) = (*self.rtes.get(o), *self.rtes.get(new));
+                if a.attr == b.attr && a.src == b.src && a.flags == b.flags {
+                    // 没变:只记下"这一轮又出现过"
+                    self.rtes.get_mut(o).epoch = b.epoch;
+                    if b.flags & FILTERED == 0 {
+                        inc(&st.imp_updates_ignored);
+                        self.trace(&cfg, new, net, t, "ignored");
+                    }
+                    self.free_rte(new);
+                    return;
+                }
+            }
+            self.unlink_after(t, net, prev, o);
+            (pos, old) = (prev, o);
+        } else {
+            // BIRD 的 `pos` 停在链尾
+            let mut r = old_best;
+            while r != NONE {
+                pos = r;
+                r = self.rtes.get(r).next;
+            }
+        }
+        if old == NONE && new == NONE {
+            inc(&st.imp_withdraws_ignored);
+            return;
+        }
+
+        let old_ok = self.valid(old);
+        let mut new_ok = self.valid(new);
+        let warn = |dir, l| self.rib.hooks.limit_hit(sh.id, dir, l);
+
+        if count_rx {
+            if old == NONE {
+                let n = sh.receive.count.fetch_add(1, Relaxed);
+                if let Some(l) = cfg.limits.receive {
+                    if sh.receive.check(l, n, || warn(LimitDir::Receive, l)) {
+                        sh.receive.count.fetch_sub(1, Relaxed);
+                        inc(&st.imp_updates_ignored);
+                        if cfg.trace_filters {
+                            self.trace_always(&cfg, new, net, t, "ignored [limit]");
+                        }
+                        self.free_rte(new);
+                        return;
+                    }
+                }
+            } else if new == NONE {
+                sh.receive.count.fetch_sub(1, Relaxed);
+            }
+        }
+        let mut limited = false;
+        if count_imp {
+            if !old_ok && new_ok {
+                let n = sh.import.count.fetch_add(1, Relaxed);
+                if let Some(l) = cfg.limits.import {
+                    if sh.import.check(l, n, || warn(LimitDir::Import, l)) {
+                        sh.import.count.fetch_sub(1, Relaxed);
+                        inc(&st.imp_updates_ignored);
+                        if cfg.trace_filters {
+                            self.trace_always(&cfg, new, net, t, "ignored [limit]");
+                        }
+                        // 当作被过滤的处理
+                        if cfg.keep_filtered {
+                            self.rtes.get_mut(new).flags |= FILTERED;
+                        } else {
+                            if count_rx {
+                                sh.receive.count.fetch_sub(1, Relaxed);
+                            }
+                            self.free_rte(new);
+                            new = NONE;
+                        }
+                        if old == NONE && new == NONE {
+                            return;
+                        }
+                        new_ok = false;
+                        limited = true;
+                    }
+                }
+            } else if old_ok && !new_ok {
+                sh.import.count.fetch_sub(1, Relaxed);
+            }
+        }
+        if !limited {
+            if new_ok {
+                inc(&st.imp_updates_accepted);
+            } else if old_ok {
+                inc(&st.imp_withdraws_accepted);
+            } else {
+                inc(&st.imp_withdraws_ignored);
+            }
+        }
+        if new != NONE {
+            inc(if new_ok {
+                &st.imp_routes
+            } else {
+                &st.filt_routes
+            });
+        }
+        if old != NONE {
+            dec(if old_ok {
+                &st.imp_routes
+            } else {
+                &st.filt_routes
+            });
+        }
+        for (r, up) in [(new, true), (old, false)] {
+            if r != NONE && self.attrs.ents.get(self.rtes.get(r).attr).host != NONE {
+                let n = &mut self.tab_mut(t).recursive;
+                *n = if up { *n + 1 } else { *n - 1 };
+            }
+        }
+
+        if self.tab(t).cfg.sorted {
+            if new != NONE {
+                // 前面的都不比它差:从原来的位置往后找
+                let (mut prev, mut r) = if old != NONE && pos != NONE && !self.better(new, pos) {
+                    (pos, self.rtes.get(pos).next)
+                } else {
+                    (NONE, self.tab(t).nets.head(net))
+                };
+                while r != NONE && !self.better(new, r) {
+                    prev = r;
+                    r = self.rtes.get(r).next;
+                }
+                self.link_after(t, net, prev, new);
+            }
+        } else if self.pre_recalculate(t, net, new, old, old_best, false) {
+            if new != NONE {
+                self.link_after(t, net, pos, new);
+            }
+            self.elect(t, net);
+        } else if new != NONE && self.better(new, old_best) {
+            self.link_after(t, net, NONE, new);
+        } else if old == old_best {
+            if new != NONE {
+                self.link_after(t, net, pos, new);
+            }
+            self.elect(t, net);
+        } else if new != NONE {
+            self.link_after(t, net, pos, new);
+        }
+
+        let best = self.tab(t).nets.head(net);
+        if cfg.trace_routes {
+            if new_ok {
+                let m = if new == best { "added [best]" } else { "added" };
+                self.trace_always(&cfg, new, net, t, m);
+            } else if old_ok {
+                let m = if old != old_best {
+                    "removed"
+                } else if self.valid(best) {
+                    "removed [replaced]"
+                } else {
+                    "removed [sole]"
+                };
+                self.trace_always(&cfg, old, net, t, m);
+            }
+        }
+        self.announce(t, net, Some((new, old)), Some((best, old_best)), false);
+        if self.tab(t).default == net {
+            self.note_default(t, net);
+        }
+        if old != NONE {
+            self.free_rte(old);
+        }
+    }
+
+    fn trace(&self, cfg: &ChannelConfig, r: u32, net: u32, t: TableId, m: &str) {
+        if cfg.trace_routes {
+            self.trace_always(cfg, r, net, t, m);
+        }
+    }
+    fn trace_always(&self, cfg: &ChannelConfig, r: u32, net: u32, t: TableId, m: &str) {
+        let n = self.tab(t).nets.net(net);
+        self.rib.hooks.trace(cfg.id, false, m, &n, self.src(r).src);
+    }
+
+    // ---- 通知 ----
+
+    /// `rte_announce()`。
+    ///
+    /// `one` 是变了的那一条(新, 旧),`best` 是最优的(新, 旧)。`changed` 为真表示编号没变
+    /// 但内容变了(下一跳重算)。
+    fn announce(
+        &mut self,
+        t: TableId,
+        net: u32,
+        one: Option<(u32, u32)>,
+        best: Option<(u32, u32)>,
+        changed: bool,
+    ) {
+        let ok = |r: u32| if self.valid(r) { r } else { NONE };
+        let (new, old) = one.map_or((NONE, NONE), |(a, b)| (ok(a), ok(b)));
+        let (nb, ob) = best.map_or((NONE, NONE), |(a, b)| (ok(a), ok(b)));
+        if new == NONE && old == NONE && nb == NONE && ob == NONE {
+            return;
+        }
+        let one_moved = new != old || (one.is_some() && changed);
+        let best_moved = nb != ob || (best.is_some() && changed);
+        if nb != ob {
+            if nb != NONE {
+                self.stat(self.src(nb).sender, |s| inc(&s.pref_routes));
+            }
+            if ob != NONE {
+                self.stat(self.src(ob).sender, |s| dec(&s.pref_routes));
+            }
+        }
+        if best_moved && !self.tab(t).watched.is_empty() {
+            self.report_cover(t, net);
+        }
+        for i in 0..self.tab(t).subs.len() {
+            let id = self.tab(t).subs[i];
+            let Some(Some(s)) = self.subs.get(id as usize) else {
+                continue;
+            };
+            let hit = match s.mode {
+                ExportMode::Optimal => best_moved,
+                ExportMode::Any | ExportMode::Accepted => one_moved || best_moved,
+                ExportMode::Merged(_) => {
+                    best_moved
+                        || (one.is_none() && best.is_some())
+                        || self.mergable(nb, new)
+                        || self.mergable(ob, old)
+                }
+            };
+            if hit {
+                self.mark(id, t, net);
+            }
+        }
+        if one_moved {
+            for i in 0..self.tab(t).pipes.len() {
+                let (from, to) = self.tab(t).pipes[i];
+                self.pipe_notify(from, to, t, net, new, old);
+            }
+        }
+    }
+
+    /// 覆盖着被跟踪地址的前缀变了,报给解析线程。
+    fn report_cover(&self, t: TableId, net: u32) {
+        let n = self.tab(t).nets.net(net);
+        let w = &self.tab(t).watched;
+        let first: IpAddr = match n {
+            Net::Ip4(p) => p.addr().into(),
+            Net::Ip6(p) => p.addr().into(),
+            _ => return,
+        };
+        let i = w.partition_point(|x| *x < first);
+        if w.get(i).is_some_and(|x| n.covers(&Net::host(*x))) {
+            self.rib.aux.push_urgent(AuxMsg::Changed {
+                table: t,
+                net: n,
+                cover: self.cover(t, net),
+            });
+        }
+    }
+
+    /// `rt_update_hostentry()` 需要的部分。
+    fn cover(&self, t: TableId, net: u32) -> Option<Cover> {
+        let head = self.tab(t).nets.head(net);
+        if !self.valid(head) {
+            return None;
+        }
+        let v = self.view(head);
+        let mut recursive = false;
+        let mut r = head;
+        while r != NONE {
+            let e = self.attrs.ents.get(self.rtes.get(r).attr);
+            recursive |= e.host != NONE && self.view(r).attrs.preference >= v.attrs.preference;
+            r = self.rtes.get(r).next;
+        }
+        let igp_metric = match v.attrs.get_u32(AttrCode::IGP_METRIC) {
+            Some(m) => m,
+            None if v.attrs.source == RtsSource::Device => 0,
+            None => self
+                .ops
+                .get(self.src(head).class)
+                .map_or(IGP_METRIC_UNKNOWN, |f| f.igp_metric(&v)),
+        };
+        Some(Cover {
+            dest: v.dest.clone(),
+            igp_metric,
+            recursive,
+        })
+    }
+
+    /// 记下默认路由现在有哪些来源,丢弃路由前判断"另有去路"用。
+    fn note_default(&self, t: TableId, net: u32) {
+        let mut v: Vec<ChannelId> = Vec::new();
+        let mut r = self.tab(t).nets.head(net);
+        while self.valid(r) {
+            if self.view(r).dest.is_reachable() {
+                v.push(self.src(r).sender);
+            }
+            r = self.rtes.get(r).next;
+        }
+        self.rib.set_default_senders(t, v);
+    }
+
+    // ---- pipe ----
+
+    /// `rt_notify_basic()` 接 `pipe_rt_notify()`:一条路由的变化直接转进对端表。
+    fn pipe_notify(
+        &mut self,
+        from: ChannelId,
+        to: ChannelId,
+        t: TableId,
+        net: u32,
+        new: u32,
+        old: u32,
+    ) {
+        let (Some(Some(fc)), Some(dst)) = (self.chans.get(from.index()), self.table_of(to)) else {
+            return;
+        };
+        let (fsh, fcfg) = (fc.sh.clone(), fc.cfg.clone());
+        let st = &fsh.stats[self.id];
+        inc(if new != NONE {
+            &st.exp_updates_received
+        } else {
+            &st.exp_withdraws_received
+        });
+        let n = self.tab(t).nets.net(net);
+        let mut pass = None;
+        if new != NONE {
+            if self.src(new).sender_proto == fsh.proto {
+                // 从这条 pipe 来的,不送回去
+                inc(&st.exp_updates_rejected);
+                if fcfg.trace_filters {
+                    let s = self.src(new).src;
+                    self.rib
+                        .hooks
+                        .trace(from, true, "rejected by protocol", &n, s);
+                }
+            } else {
+                pass = self.pipe_filter(&fcfg, new, n);
+                if pass.is_none() {
+                    inc(&st.exp_updates_filtered);
+                    if fcfg.trace_filters {
+                        let s = self.src(new).src;
+                        self.rib.hooks.trace(from, true, "filtered out", &n, s);
+                    }
+                }
+            }
+        }
+        // 之前送过去没有:看对端表里有没有这条 pipe 送的同一来源
+        let key = if new != NONE { new } else { old };
+        let src = *self.src(key);
+        let there = self.tab(dst).nets.find(&n);
+        let sent = |s: &Self, src: RouteSrc| {
+            there
+                .and_then(|d| s.find_src(dst, d, src))
+                .is_some_and(|(_, r)| s.src(r).sender == to)
+        };
+        let had = sent(self, src.src);
+        if pass.is_none() && !had {
+            return;
+        }
+        if self.tab(dst).busy {
+            self.rib.hooks.warn(&format!(
+                "Pipe loop detected when sending {n} to table {}",
+                self.tab(dst).cfg.name
+            ));
+            if let Some((a, _)) = pass {
+                self.free_attr(a);
+            }
+            return;
+        }
+        inc(if pass.is_some() {
+            &st.exp_updates_accepted
+        } else {
+            &st.exp_withdraws_accepted
+        });
+        self.tab_mut(t).busy = true;
+        match pass {
+            Some((attr, filtered)) => {
+                self.stat(to, |s| inc(&s.imp_updates_received));
+                let d = there.or_else(|| self.tab_mut(dst).nets.get_or_insert(&n));
+                if let Some(d) = d {
+                    if n.plen() == 0 && matches!(n, Net::Ip4(_) | Net::Ip6(_)) {
+                        self.tab_mut(dst).default = d;
+                    }
+                    let e = SrcEnt {
+                        sender: to,
+                        sender_proto: fsh.proto,
+                        ..src
+                    };
+                    let r = self.add_rte(to, attr, e, filtered);
+                    self.recalc(to, dst, d, r, src.src);
+                    self.reap(dst, d);
+                } else {
+                    self.free_attr(attr);
+                }
+            }
+            None => {
+                self.stat(to, |s| inc(&s.imp_withdraws_received));
+                if let Some(d) = there {
+                    self.recalc(to, dst, d, NONE, src.src);
+                    self.reap(dst, d);
+                }
+            }
+        }
+        self.tab_mut(t).busy = false;
+    }
+
+    /// 过 pipe 的过滤器,给出对端表里用的属性(引用数已加)。
+    /// 副本不再是递归路由:源表变化时会重新通知。
+    fn pipe_filter(&mut self, cfg: &ChannelConfig, r: u32, net: Net) -> Option<(u32, bool)> {
+        let attr = self.rtes.get(r).attr;
+        let host = self.attrs.ents.get(attr).host;
+        if matches!(cfg.out_filter, FilterSpec::Reject) {
+            return None;
+        }
+        let owner = cfg.id.0;
+        if let (FilterSpec::Accept, NONE) = (&cfg.out_filter, host) {
+            self.attrs.add_ref(attr);
+            return Some((attr, false));
+        }
+        let (full, _) = self.materialize(attr);
+        let mut out = full.clone();
+        if let FilterSpec::Filter(f) = &cfg.out_filter {
+            let mut route = self.route(r, net, full.clone());
+            let ctx = FilterCtx {
+                proto: cfg.proto,
+                router_id: cfg.router_id,
+                silent: false,
+                env: &self.env,
+            };
+            if f.run(&ctx, &mut route) != Verdict::Accept {
+                return None;
+            }
+            out = route.attrs;
+        }
+        if host == NONE && Arc::ptr_eq(&out, &full) {
+            self.attrs.add_ref(attr);
+            return Some((attr, false));
+        }
+        {
+            let a = Arc::make_mut(&mut out);
+            a.recursive = None;
+            a.ext.normalize();
+        }
+        let h = self.rib.attr_hash(&out);
+        let (i, fresh) = self.attrs.intern(out, h, NONE, owner);
+        if fresh {
+            let cost = attr_cost(self.attrs.arc(i));
+            if let Some(Some(c)) = self.chans.get_mut(owner as usize) {
+                c.bytes += cost;
+            }
+        }
+        Some((i, false))
+    }
+
+    fn route(&self, r: u32, net: Net, attrs: Arc<RouteAttrs>) -> Route {
+        let e = self.rtes.get(r);
+        let s = self.srcs.ents.get(e.src);
+        Route {
+            net,
+            src: s.src,
+            sender: s.sender,
+            attrs,
+            lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
+            filtered: e.flags & FILTERED != 0,
+        }
+    }
+
+    /// 填好解析结果的完整属性。
+    fn materialize(&mut self, attr: u32) -> (Arc<RouteAttrs>, Option<NhGroup>) {
+        const N: usize = 256;
+        let base = self.attrs.arc(attr).clone();
+        let Some(st) = self
+            .host_state(self.attrs.ents.get(attr).host, false)
+            .cloned()
+        else {
+            return (base, None);
+        };
+        let host = self.attrs.ents.get(attr).host;
+        let g = Some(NhGroup {
+            id: host,
+            version: st.version,
+        });
+        if self.mats.is_empty() {
+            self.mats.resize(N, None);
+        }
+        let slot = &mut self.mats[attr as usize % N];
+        if let Some((a, v, m)) = slot {
+            // 编号可能已换了内容,扩展属性块相同才算同一份
+            if *a == attr
+                && *v == st.version
+                && m.ext.ptr_eq(&base.ext)
+                && m.recursive.as_ref().map(Arc::as_ptr) == base.recursive.as_ref().map(Arc::as_ptr)
+                && m.from == base.from
+                && m.preference == base.preference
+                && m.scope == base.scope
+                && m.source == base.source
+                && m.bgp == base.bgp
+            {
+                return (m.clone(), g);
+            }
+        }
+        let full = Arc::new(RouteAttrs {
+            dest: st.dest.clone(),
+            igp_metric: st.igp_metric,
+            ..(*base).clone()
+        });
+        *slot = Some((attr, st.version, full.clone()));
+        (full, g)
+    }
+
+    // ---- 导出 ----
+
+    fn sub_start(&mut self, q: Arc<SubQueue>, t: TableId, mode: ExportMode, gen: u32, feed: u32) {
+        if !matches!(self.tables.get(t.index()), Some(Some(_))) {
+            return;
+        }
+        let id = q.id;
+        if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+            if s.gen == gen {
+                // 重新下发:从头再走,变化照常
+                s.feed = Some((feed, 0));
+                Self::enqueue(&mut self.ready, s, id);
+                return;
+            }
+            self.sub_stop(id);
+        }
+        *slot(&mut self.subs, id as usize) = Some(Box::new(Sub {
+            q,
+            gen,
+            table: t,
+            mode,
+            pending: PagedBits::default(),
+            pending_gone: PagedBits::default(),
+            changed: VecDeque::new(),
+            gone: VecDeque::new(),
+            feed: Some((feed, 0)),
+            stalled: false,
+            queued: true,
+        }));
+        self.ready.push_back(id);
+        self.tab_mut(t).subs.push(id);
+    }
+
+    fn sub_stop(&mut self, id: u32) {
+        let Some(s) = self.subs.get_mut(id as usize).and_then(Option::take) else {
+            return;
+        };
+        self.ready.retain(|x| *x != id);
+        let t = s.table;
+        if !matches!(self.tables.get(t.index()), Some(Some(_))) {
+            return;
+        }
+        self.tab_mut(t).subs.retain(|x| *x != id);
+        for n in s.pending.iter() {
+            self.tab_mut(t).nets.drop_ref(n);
+            self.reap(t, n);
+        }
+    }
+
+    fn enqueue(ready: &mut VecDeque<u32>, s: &mut Sub, id: u32) {
+        if !s.queued && !s.stalled {
+            s.queued = true;
+            ready.push_back(id);
+        }
+    }
+
+    /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
+    fn mark(&mut self, id: u32, t: TableId, net: u32) {
+        let gone = !self.valid(self.tab(t).nets.head(net));
+        let Some(Some(s)) = self.subs.get_mut(id as usize) else {
+            return;
+        };
+        let fresh = s.pending.set(net);
+        if gone {
+            if s.pending_gone.set(net) {
+                s.gone.push_back(net);
+            }
+        } else if fresh {
+            s.changed.push_back(net);
+        }
+        Self::enqueue(&mut self.ready, s, id);
+        if fresh {
+            self.tab_mut(t).nets.add_ref(net);
+        }
+    }
+
+    /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
+    fn drain(&mut self, bulk: bool) -> (bool, bool) {
+        let mut lazy = false;
+        for _ in 0..self.ready.len() {
+            let Some(id) = self.ready.pop_front() else {
+                break;
+            };
+            let Some(mut s) = self.subs.get_mut(id as usize).and_then(Option::take) else {
+                continue;
+            };
+            s.queued = false;
+            if !s.q.credit(self.id) {
+                s.stalled = true;
+                self.subs[id as usize] = Some(s);
+                continue;
+            }
+            let more = self.fill(&mut s, bulk);
+            if more {
+                s.queued = true;
+                self.ready.push_back(id);
+            } else if s.feed.is_some() {
+                // 只剩完整下发,而且现在不许做
+                lazy = true;
+                s.queued = true;
+                self.ready.push_back(id);
+            }
+            self.subs[id as usize] = Some(s);
+        }
+        // `ready` 里只剩缓着的时,不算忙
+        let busy = self.ready.iter().any(|id| {
+            self.subs[*id as usize]
+                .as_ref()
+                .is_some_and(|s| bulk || !s.changed.is_empty() || !s.gone.is_empty())
+        });
+        (busy, lazy)
+    }
+
+    /// 组一批发出去。返回还有没有(现在就能发的)。
+    fn fill(&mut self, s: &mut Sub, bulk: bool) -> bool {
+        let max = self.rib.tuning.export_batch;
+        let mut b = Batch {
+            gen: s.gen,
+            items: Vec::new(),
+            feed_end: None,
+        };
+        let mut turn = 0u32;
+        while b.items.len() < max {
+            // 撤销优先,但每四个里留一个给别的,免得一直轮不到
+            turn += 1;
+            let (first, second) = if turn.is_multiple_of(4) {
+                (&mut s.changed, &mut s.gone)
+            } else {
+                (&mut s.gone, &mut s.changed)
+            };
+            let Some(n) = first.pop_front().or_else(|| second.pop_front()) else {
+                break;
+            };
+            s.pending_gone.clear(n);
+            if s.pending.clear(n) {
+                let it = self.snapshot(s, n, false);
+                b.items.push(it);
+                self.tab_mut(s.table).nets.drop_ref(n);
+                self.reap(s.table, n);
+            }
+        }
+        // 前缀来回变时 `changed` 里会留下作废的编号,别让它一直长
+        if s.changed.len() > 1024 && s.changed.len() > 2 * self.tab(s.table).nets.len() {
+            let mut seen = PagedBits::default();
+            let p = &s.pending;
+            s.changed.retain(|n| p.test(*n) && seen.set(*n));
+        }
+        if let (Some((feed, mut at)), true) = (s.feed, bulk) {
+            let step = if self.rib.pressure.level() == PressureLevel::Normal {
+                usize::MAX
+            } else {
+                64
+            };
+            let mut look = self.rib.tuning.quantum.max(max) * 2;
+            let top = self.tab(s.table).nets.top();
+            while at < top && b.items.len() < max.min(step.max(1)) && look > 0 {
+                look -= 1;
+                let n = at;
+                at += 1;
+                let nets = &self.tab(s.table).nets;
+                if nets.live(n) && self.valid(nets.head(n)) {
+                    let it = self.snapshot(s, n, true);
+                    b.items.push(it);
+                    if s.pending.clear(n) {
+                        self.tab_mut(s.table).nets.drop_ref(n);
+                    }
+                }
+            }
+            s.feed = Some((feed, at));
+            if at >= self.tab(s.table).nets.top() {
+                b.feed_end = Some(feed);
+                s.feed = None;
+            }
+        }
+        if !b.items.is_empty() || b.feed_end.is_some() {
+            s.q.push(self.id, b);
+        }
+        !s.changed.is_empty() || !s.gone.is_empty() || (bulk && s.feed.is_some())
+    }
+
+    fn snapshot(&mut self, s: &Sub, net: u32, feed: bool) -> NetState {
+        let head = self.tab(s.table).nets.head(net);
+        let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
+        let mut r = head;
+        while self.valid(r) {
+            let take = match s.mode {
+                ExportMode::Merged(_) => r == head || self.mergable(head, r),
+                _ => true,
+            };
+            if take {
+                routes.push(self.route_out(r));
+            }
+            if s.mode == ExportMode::Optimal {
+                break;
+            }
+            r = self.rtes.get(r).next;
+        }
+        NetState {
+            id: net,
+            net: self.tab(s.table).nets.net(net),
+            routes,
+            feed,
+        }
+    }
+
+    fn route_out(&mut self, r: u32) -> RouteOut {
+        let (attrs, nh) = self.materialize(self.rtes.get(r).attr);
+        let e = self.rtes.get(r);
+        let s = self.srcs.ents.get(e.src);
+        RouteOut {
+            attrs,
+            src: s.src,
+            sender: s.sender,
+            lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
+            nh,
+        }
+    }
+
+    // ---- 下一跳重算 ----
+
+    fn nhu_start(&mut self) {
+        if self.nhu.is_some() || !self.nhu_again {
+            return;
+        }
+        self.nhu_again = false;
+        for h in &mut self.hosts {
+            if h.dirty {
+                h.dirty = false;
+                h.active = true;
+            }
+        }
+        self.nhu = Some((0, 0));
+    }
+
+    /// `rt_next_hop_update()` 的一步。
+    fn nhu_step(&mut self, quantum: usize) {
+        let Some((mut ti, mut at)) = self.nhu else {
+            return;
+        };
+        let mut look = quantum;
+        while look > 0 {
+            if ti >= self.tables.len() {
+                for h in &mut self.hosts {
+                    if h.active {
+                        h.active = false;
+                        if !h.dirty {
+                            h.prev = None;
+                        }
+                    }
+                }
+                self.nhu = None;
+                self.nhu_start();
+                return;
+            }
+            let t = TableId(ti as u32);
+            let top = match &self.tables[ti] {
+                Some(x) if x.recursive > 0 => x.nets.top(),
+                _ => 0,
+            };
+            if at >= top {
+                (ti, at) = (ti + 1, 0);
+                continue;
+            }
+            if self.tab(t).nets.live(at) {
+                self.nhu_net(t, at);
+            }
+            at += 1;
+            look -= 1;
+        }
+        self.nhu = Some((ti, at));
+    }
+
+    /// `rt_next_hop_update_net()`。路由条目不换,变的是共用的解析结果。
+    fn nhu_net(&mut self, t: TableId, net: u32) {
+        let old_best = self.tab(t).nets.head(net);
+        let mut hit: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut r = old_best;
+        while r != NONE {
+            let h = self.attrs.ents.get(self.rtes.get(r).attr).host;
+            if h != NONE && self.hosts[h as usize].active {
+                hit.push(r);
+            }
+            r = self.rtes.get(r).next;
+        }
+        if hit.is_empty() {
+            return;
+        }
+        self.recomputed += hit.len() as u64;
+        // pipe 处理途中不会动这张表的这个前缀(`busy` 挡着),编号一直有效
+        for &r in &hit {
+            self.announce(t, net, Some((r, r)), None, true);
+            self.pre_recalculate(t, net, r, r, NONE, true);
+        }
+        self.elect(t, net);
+        let best = self.tab(t).nets.head(net);
+        let moved = hit.contains(&best) || hit.contains(&old_best);
+        self.announce(t, net, None, Some((best, old_best)), moved);
+        if self.tab(t).default == net {
+            self.note_default(t, net);
+        }
+    }
+
+    // ---- 后台工作 ----
+
+    fn job(&mut self, j: Job, quantum: usize) -> Option<Job> {
+        let ch = match &j {
+            Job::Purge { ch, .. } | Job::ModifyStale { ch, .. } | Job::Shed { ch, .. } => *ch,
+            Job::PipeFeed { from, .. } => *from,
+        };
+        let Some(t) = self.table_of(ch) else {
+            if let Job::Purge { done, .. } = j {
+                self.finish(ch, done);
+            }
+            return None;
+        };
+        let (Job::Purge { at, .. }
+        | Job::ModifyStale { at, .. }
+        | Job::Shed { at, .. }
+        | Job::PipeFeed { at, .. }) = &j;
+        let mut at = *at;
+        let end = self
+            .tab(t)
+            .nets
+            .top()
+            .min(at.saturating_add(quantum as u32));
+        let mut over = false;
+        while at < end {
+            let n = at;
+            at += 1;
+            if !matches!(&self.tables[t.index()], Some(x) if x.nets.live(n)) {
+                continue;
+            }
+            match &j {
+                Job::Purge { keep, .. } => {
+                    self.purge_net(ch, t, n, *keep);
+                    if let Some(Some(c)) = self.chans.get(ch.index()) {
+                        let s = &c.sh.stats[self.id];
+                        // 它一条都没有了,不用再找
+                        if s.imp_routes.load(Relaxed) + s.filt_routes.load(Relaxed) == 0 {
+                            over = true;
+                        }
+                    }
+                }
+                Job::ModifyStale { .. } => self.stale_net(ch, t, n),
+                Job::Shed { .. } => self.shed_net(ch, t, n),
+                Job::PipeFeed { to, .. } => {
+                    let mut ids: SmallVec<[u32; 8]> = SmallVec::new();
+                    let mut r = self.tab(t).nets.head(n);
+                    while self.valid(r) {
+                        ids.push(r);
+                        r = self.rtes.get(r).next;
+                    }
+                    for r in ids {
+                        self.pipe_notify(ch, *to, t, n, r, r);
+                    }
+                }
+            }
+            if over {
+                break;
+            }
+        }
+        if over || at >= self.tab(t).nets.top() {
+            if let Job::Purge { done, .. } = j {
+                self.finish(ch, done);
+            }
+            return None;
+        }
+        Some(match j {
+            Job::Purge { ch, keep, done, .. } => Job::Purge { ch, keep, at, done },
+            Job::ModifyStale { ch, .. } => Job::ModifyStale { ch, at },
+            Job::Shed { ch, .. } => Job::Shed { ch, at },
+            Job::PipeFeed { from, to, .. } => Job::PipeFeed { from, to, at },
+        })
+    }
+
+    fn finish(&mut self, ch: ChannelId, done: Option<Arc<Countdown>>) {
+        if done.is_some_and(|d| d.done()) {
+            self.rib.hooks.flushed(ch);
+        }
+    }
+
+    /// 这个前缀下由 `ch` 送来、满足条件的路由。
+    fn of_channel(
+        &self,
+        ch: ChannelId,
+        t: TableId,
+        net: u32,
+        want: impl Fn(&Rte) -> bool,
+    ) -> SmallVec<[u32; 4]> {
+        let mut v = SmallVec::new();
+        let mut r = self.tab(t).nets.head(net);
+        while r != NONE {
+            let e = self.rtes.get(r);
+            if self.srcs.ents.get(e.src).sender == ch && want(e) {
+                v.push(r);
+            }
+            r = e.next;
+        }
+        v
+    }
+
+    fn purge_net(&mut self, ch: ChannelId, t: TableId, net: u32, keep: u8) {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        let cur = c.epoch;
+        // 按"距现在几轮"比:清理途中又开始新一轮也不会错
+        let max_age = cur.wrapping_sub(keep);
+        let v = self.of_channel(ch, t, net, |e| cur.wrapping_sub(e.epoch) > max_age);
+        for r in &v {
+            let src = self.src(*r).src;
+            self.recalc(ch, t, net, NONE, src);
+        }
+        if !v.is_empty() {
+            self.reap(t, net);
+        }
+    }
+
+    fn stale_net(&mut self, ch: ChannelId, t: TableId, net: u32) {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        let (cur, class) = (c.epoch, c.sh.class);
+        let v = self.of_channel(ch, t, net, |e| e.epoch != cur && e.flags & FILTERED == 0);
+        let ops = self.ops.clone();
+        let Some(f) = ops.get(class) else {
+            return;
+        };
+        for r in v {
+            let e = *self.rtes.get(r);
+            let src = *self.srcs.ents.get(e.src);
+            match f.modify_stale(self.attrs.arc(e.attr)) {
+                StaleAction::Keep => {}
+                StaleAction::Drop => self.recalc(ch, t, net, NONE, src.src),
+                StaleAction::Replace(mut a) => {
+                    a.ext.normalize();
+                    let h = self.attrs.ents.get(e.attr).host;
+                    let host = (h != NONE)
+                        .then(|| self.hosts[h as usize].host.clone())
+                        .flatten();
+                    let hash = self.rib.attr_hash(&a);
+                    let new = self.new_rte(ch, Arc::new(a), hash, host, src, false);
+                    // 仍然是陈旧的
+                    self.rtes.get_mut(new).epoch = e.epoch;
+                    self.recalc(ch, t, net, new, src.src);
+                }
+            }
+        }
+        self.reap(t, net);
+    }
+
+    /// 丢掉 `ch` 收来的路由,前提是流量另有去路。
+    fn shed_net(&mut self, ch: ChannelId, t: TableId, net: u32) {
+        let v = self.of_channel(ch, t, net, |_| true);
+        if v.is_empty() {
+            return;
+        }
+        let mut other = self.rib.default_elsewhere(t, ch) && self.tab(t).default != net;
+        let mut r = self.tab(t).nets.head(net);
+        while self.valid(r) && !other {
+            other = self.src(r).sender != ch && self.view(r).dest.is_reachable();
+            r = self.rtes.get(r).next;
+        }
+        for r in v {
+            // 被过滤的本来就不转发流量
+            if other || !self.valid(r) {
+                let src = self.src(r).src;
+                self.recalc(ch, t, net, NONE, src);
+                self.stat(ch, |s| inc(&s.shed_routes));
+            }
+        }
+        self.reap(t, net);
+    }
+
+    // ---- 查询 ----
+
+    fn scan(&mut self, s: Scan) {
+        let mut out = ScanReply {
+            shard: self.id,
+            ..Default::default()
+        };
+        let Some(Some(tab)) = self.tables.get(s.table.index()) else {
+            s.reply(out);
+            return;
+        };
+        match &s.pick {
+            Pick::Exact(n) => {
+                if let Some(i) = tab.nets.find(n) {
+                    self.scan_net(&s, i, &mut out);
+                }
+            }
+            Pick::Longest(n) => {
+                // 只看有有效路由的(`net_route()`),各分片各报一个,由调用方取最长的
+                let ip = match n {
+                    Net::Ip4(p) => IpAddr::from(p.addr()),
+                    Net::Ip6(p) => p.addr().into(),
+                    _ => {
+                        s.reply(out);
+                        return;
+                    }
+                };
+                for c in covering(ip).filter(|c| c.plen() <= n.plen()) {
+                    let hit = self.tab(s.table).nets.find(&c);
+                    if let Some(i) = hit.filter(|i| self.valid(self.tab(s.table).nets.head(*i))) {
+                        self.scan_net(&s, i, &mut out);
+                        break;
+                    }
+                }
+            }
+            Pick::Within(range) => {
+                let top = tab.nets.top();
+                let mut at = s.at;
+                let mut look = 4096;
+                while at < top && look > 0 && out.nets.len() < s.max {
+                    let i = at;
+                    at += 1;
+                    look -= 1;
+                    let nets = &self.tab(s.table).nets;
+                    if !nets.live(i) || nets.head(i) == NONE {
+                        continue;
+                    }
+                    if range.as_ref().is_some_and(|r| !r.covers(&nets.net(i))) {
+                        continue;
+                    }
+                    self.scan_net(&s, i, &mut out);
+                }
+                out.next = (at < top).then_some(at);
+            }
+        }
+        s.reply(out);
+    }
+
+    fn scan_net(&mut self, s: &Scan, i: u32, out: &mut ScanReply) {
+        let head = self.tab(s.table).nets.head(i);
+        let net = self.tab(s.table).nets.net(i);
+        let mut v = NetView {
+            shard: self.id as u16,
+            id: i,
+            net,
+            total: 0,
+            routes: Vec::new(),
+        };
+        let mut r = head;
+        while r != NONE {
+            let e = *self.rtes.get(r);
+            if (e.flags & FILTERED != 0) == s.filtered {
+                v.total += 1;
+                let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p);
+                if mine {
+                    out.shown += 1;
+                    if !s.count_only {
+                        let (attrs, nh_group) = self.materialize(e.attr);
+                        v.routes.push(Found {
+                            route: self.route(r, net, attrs),
+                            best: r == head,
+                            mergable: r == head || self.mergable(head, r),
+                            nh_group,
+                        });
+                    }
+                }
+                if s.primary {
+                    break;
+                }
+            }
+            r = e.next;
+        }
+        out.routes += v.total as u64;
+        out.networks += (v.total > 0) as u64;
+        if !v.routes.is_empty() {
+            out.nets.push(v);
+        }
+    }
+
+    // ---- 记账 ----
+
+    fn account(&mut self) {
+        let mut n = self.rtes.bytes() + self.attrs.bytes + self.attrs.table_bytes();
+        n += self.srcs.ents.bytes();
+        for t in self.tables.iter().flatten() {
+            n += t.nets.bytes();
+        }
+        self.mem.store(n);
+        for c in self.chans.iter_mut().flatten() {
+            if c.bytes > c.reported {
+                c.sh.mem.add(c.bytes - c.reported);
+            } else if c.bytes < c.reported {
+                c.sh.mem.sub(c.reported - c.bytes);
+            }
+            c.reported = c.bytes;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rte_is_small() {
+        assert_eq!(std::mem::size_of::<super::Rte>(), 24);
+    }
+}

@@ -2,15 +2,16 @@
 
 路由表:分片、选路、pipe、递归下一跳、ROA、条数上限、查询。
 
-> 状态:接口已定,实现进行中。下面的签名是约定,实现时如有出入会同时改这里。
+> 状态:分片、选路、导入导出、pipe、递归下一跳、ROA、上限、刷新、查询、丢弃都已实现并有测试。
+> 没做完的见文末。
 
 ## 用法
 
 ```rust
 let rib = Rib::new(RibConfig { shards: 0 /* 核数,最多 16 */, pressure, hooks, tuning });
-rib.register_ops(ProtoClass::Bgp, Arc::new(BgpOps));      // 选路规则,每类协议一次
+rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp_types::select::BgpOps)); // 选路规则,每类协议一次
 rib.add_proto(ProtoId(3), "peer1", ProtoClass::Bgp);       // 每个协议实例
-rib.create_table(TableId(0), TableConfig::new("master4", NetType::Ip4));
+rib.create_table(TableId(0), TableConfig::new("master4", NetType::Ip4))?;
 
 let ch = rib.open_channel(ChannelConfig { .. })?;          // 通道:协议 × 表
 let mut imp: Importer = ch.importer();                      // 给收报文的线程,每个线程一个
@@ -57,15 +58,19 @@ rib.iface_event(&ev);                                       // 接口线程把�
 
 ## 查询(`show route`)
 
-`rib.query(Query) -> QueryIter`:逐批向分片取,每批只看几百个前缀,不影响转发;查询条件里的过滤器和
-出方向过滤器都在调用方线程里跑。支持:精确、最长匹配(`for`)、范围内(`in`)、按协议、`primary`、
-`filtered`、`export / preexport / noexport / exported`。
+`rib.query(Query) -> Result<QueryIter, Overloaded>`:迭代器,逐个前缀给出;丢掉就是放弃,分片上不留东西。
+每次只向一个分片要几百个前缀,不影响转发;`where` 过滤器和出方向过滤器都在调用方线程里跑。支持:精确、
+最长匹配(`for`)、范围内(`in`)、按协议、`primary`、`filtered`、`export / preexport / noexport / exported`。
+压力到"高"时拒绝全表遍历。
 
-结果里每条带 `best` 标记,同一前缀的路由按表内次序(最优在前)。前缀之间没有次序(BIRD 是哈希次序)。
+- 每条带 `best`(`*`);同一前缀的路由按表内次序,与 BIRD 的链表次序相同。
+- `bird_order: true` 时前缀之间按 BIRD 的固定哈希升序(`net_hash()`),只对不超过 `BIRD_ORDER_MAX`
+  (16384)个前缀的表有效。哈希相同的两个前缀谁先谁后没有照做(BIRD 是后插入的在前)。
+- `rib.query_count(q) -> Totals { shown, routes, networks }`:没有过滤条件时在分片里数,不搬路由。
+- `rib.lookup(table, ip)`:最长匹配的最优路由。`rib.filter_env()`:表外跑过滤器用。
+- `rib.channel_stats(id)`:字段与 `show protocols all` 一一对应,读原子量;`rib.limit_state(id)`:`[HIT]`。
 
-其他:`rib.lookup(table, ip)` 最长匹配;`rib.roa_check(table, &net, asn)`;
-`rib.channel_stats(id) -> ChannelStats`(字段与 `show protocols all` 一一对应,读原子量,不打扰分片);
-`rib.memory()`。
+上限触发由 `RibHooks::limit_hit` 通知,动作是 `Restart` / `Disable` 时由总装停协议。
 
 ## 过载保护
 
@@ -86,3 +91,18 @@ rib.iface_event(&ev);                                       // 接口线程把�
 | 导出批次 | 每通道每分片 `export_window` 批 | 分片不再取,前缀留在待发集合里合并 |
 | 待发集合 | 每前缀 1 位 + 4 字节 | 天然以前缀数为限 |
 | 加急(下一跳变化、查询) | 与下一跳个数、并发查询数成正比 | 查询每次只有一个未完成请求 |
+
+## 和 BIRD 不一样的地方
+
+- 导出事件会合并,所以对端慢时 `Export updates received` 之类的计数比 BIRD 少。最终状态相同。
+- `show route` 里大表的前缀次序不定。
+- pipe 换过滤器后直接重新过一遍,不用等 `reload`。pipe 通道的 `exp_routes` 不维护(BIRD 也不显示它)。
+- IGP 变化时,同一批变化只重算一次;`deterministic med` 比较旧路由时用的是这一轮开始前的解析结果。
+- 递归下一跳不做整表快照(DESIGN 第 3 节的写法):默认的 `igp table` 往往就是全表。改成各分片只上报覆盖
+  被跟踪地址的前缀,由后台线程算好再广播。
+
+## 没做完的
+
+- `import table` / `export table`(配置里的选项)。
+- flowspec、`aspa_check`、`ip6 sadr`。
+- MPLS:标签能随下一跳带着走,VPN / MPLS 表能存能查;标签分配没有。
