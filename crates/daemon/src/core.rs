@@ -13,6 +13,7 @@ use crate::msg::{BgpNotice, Msg};
 use crate::overload::{Act, Control, Report};
 use crate::proto::*;
 use crate::statics::{Announce, Static};
+use crate::txn::Txn;
 use rbird_bgp::{SessionParams, Shutdown};
 use rbird_conf::diff::{proto_diff, route_same, ProtoDiff};
 use rbird_conf::{Config, ProtoKind, Vrf};
@@ -71,6 +72,7 @@ pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
 pub const T_CLI: TimerId = TimerId(4);
 pub const T_LOAD: TimerId = TimerId(5);
+pub const T_PLAN: TimerId = TimerId(6);
 pub const TOK_SIGNAL: Token = Token(0);
 
 pub struct Daemon {
@@ -111,6 +113,9 @@ pub struct Daemon {
     gr: Gr,
     pressure: Arc<Pressure>,
     pub overload: Control,
+    pub txn: Txn,
+    /// 等试算结果的 `configure plan`。
+    pub planning: Vec<crate::impact::Waiting>,
     /// 最近一次级别变化。
     pub report: Option<Report>,
 }
@@ -137,6 +142,7 @@ pub struct Parts {
     pub cfg: Config,
     pub ifaces: Snapshot,
     pub pressure: Arc<Pressure>,
+    pub txn: Txn,
 }
 
 /// 目前接不上的配置:明确报错,不静默忽略。
@@ -244,6 +250,8 @@ impl Daemon {
             args: p.args,
             overload: Control::new(p.limits.shed),
             report: None,
+            txn: p.txn,
+            planning: Vec::new(),
             r: p.r,
             signals: p.signals,
             rib: p.rib,
@@ -352,7 +360,7 @@ impl Daemon {
         crate::logging::apply(&self.args, c, &self.hostname);
         self.clients.reconcile(&self.r, &c.clis);
         for w in &c.warnings {
-            log!(Warn, "{}:{}:{} {}", w.file, w.line, w.col, w.msg);
+            log!(Warn, "{}:{}:{}: {}", w.file, w.line, w.col, w.msg);
         }
         self.load = BTime::now();
     }
@@ -394,11 +402,38 @@ impl Daemon {
         self.do_commit(c, how)
     }
 
+    /// 登记版本,然后应用。`plan` 是两段式提交的计划编号:存不进去就不应用。
+    /// 其余途径照 BIRD:存不进去只记错误。
+    pub fn apply(
+        &mut self,
+        c: Arc<Config>,
+        how: Reconf,
+        timeout: Option<u32>,
+        origin: &str,
+        plan: Option<u64>,
+    ) -> Result<Outcome, String> {
+        if self.shutting_down {
+            return Ok(Outcome::Shutdown);
+        }
+        if let Err(e) = self.txn.record(&c.sources, origin, timeout.is_none()) {
+            if plan.is_some() {
+                return Err(format!(
+                    "Configuration version cannot be stored, not applied: {e}"
+                ));
+            }
+            log!(Err, "Cannot store configuration version: {e}");
+            self.txn.lost_track();
+        }
+        self.txn.applied(plan);
+        Ok(self.commit(c, how, timeout))
+    }
+
     pub fn confirm(&mut self) -> Outcome {
         if self.r.timers.deadline(T_UNDO).is_none() {
             return Outcome::Nothing;
         }
         self.r.timers.cancel(T_UNDO);
+        self.txn.confirmed();
         Outcome::Confirm
     }
 
@@ -411,6 +446,16 @@ impl Daemon {
         };
         self.undo_available = false;
         self.r.timers.cancel(T_UNDO);
+        // 排着队的还没应用,撤掉它就等于退回正在换上的那份
+        let to = if self.configuring && self.future.is_some() {
+            self.cfg.clone()
+        } else {
+            old.clone()
+        };
+        self.txn.rolled_back(&to.sources, "undo");
+        if let Some(d) = crate::txn::differs(&to) {
+            log!(Warn, "{d}");
+        }
         if self.configuring {
             if self.future.take().is_some() {
                 log!(Info, "Removing queued configuration");
@@ -532,7 +577,10 @@ impl Daemon {
             return false;
         }
         let ndiff = match proto_diff(&p.conf.all, &p.conf, &new.all, new) {
-            ProtoDiff::Restart => return false,
+            ProtoDiff::Restart => {
+                explain_restart(p, new, soft);
+                return false;
+            }
             ProtoDiff::Same => vec![Default::default(); new.channels.len()],
             ProtoDiff::Reconfigure { channels } => channels,
         };
@@ -543,6 +591,7 @@ impl Daemon {
         // 入方向变了却没法请对端重发:不重启新过滤器就不会作用到已有路由。`soft` 除外
         let imports: Vec<_> = ndiff.iter().map(|d| d.reload_in).collect();
         if !soft && needs_restart(&p.chans, &imports) {
+            explain_restart(p, new, soft);
             return false;
         }
         let old = std::mem::replace(&mut p.conf, new.clone());
@@ -618,6 +667,7 @@ impl Daemon {
                 }
             }
         }
+        let is_pipe = matches!(new.kind, ProtoKind::Pipe(_));
         self.submit(id, out);
         for (c, (i, o)) in new.channels.iter().zip(&reload) {
             let up = self.proto(id).is_some_and(|p| {
@@ -626,6 +676,17 @@ impl Daemon {
                     .any(|x| x.id == c.id && x.state == ChannelState::Up)
             });
             if !up || !(*i || *o) {
+                continue;
+            }
+            // pipe 的过滤都在出方向:导入那侧是 sec,导出那侧是 pri
+            if is_pipe {
+                for (on, side) in [(*o, "pri"), (*i, "sec")] {
+                    if on && soft {
+                        log!(Info, "Channel {name}.{side} changed export");
+                    } else if on {
+                        log!(Info, "Reloading channel {name}.{side}");
+                    }
+                }
                 continue;
             }
             if soft {
@@ -1345,11 +1406,15 @@ impl Daemon {
                 Signal::Shutdown => self.shutdown(false),
                 Signal::Dump => log!(Info, "State dump is not supported"),
                 Signal::Reconfigure => {
+                    if self.txn.strict {
+                        log!(Warn, "Reconfiguration requested by SIGHUP refused in strict mode, use `configure plan` and `configure commit`");
+                        continue;
+                    }
                     log!(Info, "Reconfiguration requested by SIGHUP");
                     self.forget_old();
                     match self.read_config(None) {
                         Ok(c) => {
-                            self.commit(c, Reconf::Hard, None);
+                            let _ = self.apply(c, Reconf::Hard, None, "SIGHUP", None);
                         }
                         Err(e) => log!(Err, "{e}"),
                     }
@@ -1361,7 +1426,8 @@ impl Daemon {
     /// `config_free_old`:收到重配置命令、还没读文件时就丢掉旧配置。倒计时随之取消,
     /// 哪怕接下来读到的配置是错的。上一次还没换完时旧配置仍在用,不动它。
     pub fn forget_old(&mut self) {
-        if self.old.is_some() && !self.configuring {
+        // 两段式提交说好了到时会退回,读到一份坏配置不能让它失效
+        if self.old.is_some() && !self.configuring && self.txn.waiting().is_none() {
             self.r.timers.cancel(T_UNDO);
             self.undo_available = false;
             self.old = None;
@@ -1379,6 +1445,12 @@ impl Daemon {
     fn timer(&mut self, t: TimerId) {
         match t {
             T_LOAD => self.overload_step(),
+            T_PLAN => {
+                // 试算早该到期了:不让发命令的人一直等
+                for id in self.planning.iter().map(|w| w.plan).collect::<Vec<_>>() {
+                    self.plan_done(id, None);
+                }
+            }
             T_UNDO => {
                 log!(Info, "Config timeout expired, starting undo");
                 self.clients.undo_notice();
@@ -1469,6 +1541,7 @@ impl Daemon {
             }
             Msg::LimitHit(c, dir, l) => self.limit_hit(c, dir, l),
             Msg::RoaChanged(t) => self.roa_changed(t),
+            Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
             Msg::Pressure(r) => {
                 let level = r.mem.0.max(r.cpu.0);
                 let s = &r.sample;
@@ -1572,7 +1645,14 @@ impl Daemon {
             BgpNotice::Listen(l) => match self.listeners.add(&self.r, id, &l, &self.ifaces) {
                 Ok(early) => self.offer(early),
                 Err((auth, e)) => {
-                    log!(Err, "BGP: Cannot open listening socket: {e}");
+                    let what = match (auth, e.raw_os_error()) {
+                        (true, _) => "TCP_MD5SIG",
+                        (_, Some(19)) => "SO_BINDTODEVICE",
+                        _ => "bind",
+                    };
+                    let name = self.proto(id).map_or("?".into(), |p| p.name.clone());
+                    let e = rbird_sys::process::strerror(&e);
+                    log!(Err, "{name}: Socket error: {what}: {e}");
                     self.bgp.send(id, BgpMsg::ListenFailed(id, auth));
                 }
             },
@@ -1686,6 +1766,43 @@ impl Daemon {
         self.gr
             .active
             .then(|| (self.gr_locks(), left, self.gr.wait))
+    }
+}
+
+/// 因为通道而要重启时,照官方说明是哪个通道(`proto_configure_channel`)。
+fn explain_restart(p: &Proto, new: &Conf, soft: bool) {
+    let old = &p.conf;
+    let other = std::mem::discriminant(&old.kind) != std::mem::discriminant(&new.kind)
+        || old.disabled != new.disabled
+        || old.vrf != new.vrf
+        || (old.router_id.or(old.all.router_id)) != (new.router_id.or(new.all.router_id));
+    // 官方在比较通道之前就返回了
+    if other || matches!(new.kind, ProtoKind::Pipe(_)) {
+        return;
+    }
+    let is_bgp = matches!(p.driver, Driver::Bgp);
+    let state = |id| p.chans.iter().find(|x| x.id == id);
+    for c in &new.channels {
+        let Some(o) = old.channels.iter().find(|o| o.name == c.name) else {
+            log!(Info, "Cannot add channel {}.{}", p.name, c.name);
+            continue;
+        };
+        let d = rbird_conf::diff::channel_diff(&old.all, o, &new.all, c);
+        let x = state(o.id).filter(|x| x.state == ChannelState::Up);
+        if d.restart || !soft && d.reload_in && x.is_some_and(|x| !x.reloadable) {
+            log!(Info, "Cannot reconfigure channel {}.{}", p.name, c.name);
+            if !is_bgp {
+                return;
+            }
+        } else if !soft && x.is_some() && (d.reload_in || d.reload_out) {
+            log!(Info, "Reloading channel {}.{}", p.name, c.name);
+        }
+    }
+    for o in &old.channels {
+        let gone = !new.channels.iter().any(|c| c.name == o.name);
+        if gone && state(o.id).is_some_and(|x| x.state != ChannelState::Down) {
+            log!(Info, "Cannot remove channel {}.{}", p.name, o.name);
+        }
     }
 }
 

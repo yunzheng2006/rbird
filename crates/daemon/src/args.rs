@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-pub const DEFAULT_CONFIG: &str = "/etc/bird/bird.conf";
+pub const DEFAULT_CONFIG: &str = "/etc/bird.conf";
 pub const DEFAULT_SOCKET: &str = "/run/bird/bird.ctl";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ fn help(name: &str) -> String {
         + "\n\
 Options: \n\
 \x20 -c <config-file>     Use given configuration file instead of\n\
-\x20                        /etc/bird/bird.conf\n\
+\x20                      /etc/bird.conf\n\
 \x20 -d                   Enable debug messages and run bird in foreground\n\
 \x20 -D <debug-file>      Log debug messages to given file instead of stderr\n\
 \x20 -f                   Run bird in foreground\n\
@@ -91,7 +91,9 @@ pub fn parse(argv: &[String]) -> Parsed {
         gr_recovery: false,
         limits: None,
     };
-    let bad = |m: String| Parsed::Exit(format!("{name}: {m}\n\n{}", usage(&name)), 1);
+    // getopt 报错用完整的 argv[0]
+    let full = argv.first().cloned().unwrap_or_else(|| name.clone());
+    let bad = |m: String| Parsed::Exit(format!("{full}: {m}\n\n{}", usage(&name)), 1);
     let (mut config_set, mut socket_set) = (false, false);
     let mut it = argv.iter().skip(1);
     while let Some(arg) = it.next() {

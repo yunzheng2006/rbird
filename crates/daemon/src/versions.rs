@@ -4,28 +4,12 @@
 //! 每次写都是"临时文件 → fsync → 改名 → fsync 目录",断电后要么是旧的要么是新的。
 //! 内容可能有会话密码:目录 0700、文件 0600,错误信息里只有编号和原因。
 
+use rbird_conf::Sources;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-/// 一份配置读过的全部内容。
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct Sources {
-    pub main: PathBuf,
-    pub files: Vec<(PathBuf, Arc<[u8]>)>,
-    /// 每个 include 通配展开成了哪些文件。
-    pub globs: Vec<(PathBuf, Vec<PathBuf>)>,
-}
-
-impl std::fmt::Debug for Sources {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let v = self.files.iter().map(|(p, b)| (p, b.len()));
-        f.debug_map().entries(v).finish()
-    }
-}
+use std::path::PathBuf;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Meta {
@@ -37,12 +21,16 @@ pub struct Meta {
     pub digest: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct State {
     /// 最后一个确认过的版本。
     pub confirmed: Option<u64>,
     /// 应用了但没确认的。启动时它还在,就说明上次没等到确认。
     pub pending: Option<u64>,
+    /// 当前版本是退回来的:这是被退掉的那个。磁盘上还是它的内容时,重启后继续用存档。
+    pub rejected: Option<u64>,
+    /// 始终没有确认过的版本。
+    pub unconfirmed: Vec<u64>,
 }
 
 pub struct Store {
@@ -140,18 +128,25 @@ impl Store {
             match k {
                 "confirmed" => s.confirmed = Some(v),
                 "pending" => s.pending = Some(v),
+                "rejected" => s.rejected = Some(v),
+                "unconfirmed" => s.unconfirmed.push(v),
                 _ => return Err(bad("bad state file")),
             }
         }
         Ok(s)
     }
 
-    pub fn set_state(&self, s: State) -> io::Result<()> {
+    pub fn set_state(&self, s: &State) -> io::Result<()> {
         let mut t = String::new();
-        for (k, v) in [("confirmed", s.confirmed), ("pending", s.pending)] {
-            if let Some(v) = v {
-                t += &format!("{k} {v}\n");
-            }
+        let one = [
+            ("confirmed", s.confirmed),
+            ("pending", s.pending),
+            ("rejected", s.rejected),
+        ];
+        let one = one.iter().filter_map(|(k, v)| Some((*k, (*v)?)));
+        let many = s.unconfirmed.iter().map(|v| ("unconfirmed", *v));
+        for (k, v) in one.chain(many) {
+            t += &format!("{k} {v}\n");
         }
         self.write("state", t.as_bytes())?;
         // 清旧的不影响结果,失败了下次再清
@@ -159,11 +154,11 @@ impl Store {
         Ok(())
     }
 
-    fn prune(&self, s: State) -> io::Result<()> {
+    fn prune(&self, s: &State) -> io::Result<()> {
         let v = self.ids()?;
         let old = v.len().saturating_sub(self.keep);
         for id in v.into_iter().take(old) {
-            if s.confirmed != Some(id) && s.pending != Some(id) {
+            if ![s.confirmed, s.pending, s.rejected].contains(&Some(id)) {
                 fs::remove_file(self.dir.join(id.to_string()))?;
             }
         }
@@ -268,14 +263,6 @@ fn decode(id: u64, b: &[u8]) -> Option<(Meta, Sources)> {
     r.0.is_empty().then_some((m, s))
 }
 
-/// 磁盘上的文件是不是还和 `s` 一样。读不到也算变了。通配由调用者重新展开后传进来。
-pub fn unchanged(s: &Sources, glob: impl Fn(&Path) -> Option<Vec<PathBuf>>) -> bool {
-    s.files
-        .iter()
-        .all(|(p, b)| fs::read(p).is_ok_and(|n| n[..] == b[..]))
-        && s.globs.iter().all(|(p, v)| glob(p).as_ref() == Some(v))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,9 +290,9 @@ mod tests {
         let id = s.add(&src("a"), 7, "configure").unwrap();
         let (m, back) = s.load(id).unwrap();
         assert_eq!((back, m.time, &*m.origin), (src("a"), 7, "configure"));
-        s.set_state(State {
+        s.set_state(&State {
             confirmed: Some(id),
-            pending: None,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
@@ -327,8 +314,10 @@ mod tests {
             let st = State {
                 confirmed: Some(first),
                 pending: Some(last),
+                rejected: Some(last - 1),
+                unconfirmed: vec![last - 1, last],
             };
-            s.set_state(st).unwrap();
+            s.set_state(&st).unwrap();
             assert_eq!(s.state().unwrap(), st);
         }
         let ids: Vec<_> = s.list().unwrap().iter().map(|m| m.id).collect();
@@ -362,29 +351,6 @@ mod tests {
         assert_eq!(s.state().unwrap(), State::default());
         fs::write(d.join("state"), "pending x\n").unwrap();
         assert!(s.state().is_err());
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn debug_output_hides_the_content() {
-        assert!(!format!("{:?}", src("secret-password")).contains("secret"));
-    }
-
-    #[test]
-    fn notices_changed_files_and_globs() {
-        let d = dir("same");
-        fs::create_dir_all(&d).unwrap();
-        let f = d.join("a.conf");
-        fs::write(&f, "x").unwrap();
-        let s = Sources {
-            main: f.clone(),
-            files: vec![(f.clone(), b"x".as_slice().into())],
-            globs: vec![(d.join("*.inc"), vec![])],
-        };
-        assert!(unchanged(&s, |_| Some(vec![])));
-        assert!(!unchanged(&s, |_| Some(vec![d.join("n.inc")])));
-        fs::write(&f, "y").unwrap();
-        assert!(!unchanged(&s, |_| Some(vec![])));
         let _ = fs::remove_dir_all(&d);
     }
 }
