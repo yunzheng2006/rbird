@@ -91,6 +91,8 @@ pub enum BgpNotice {
     /// 所有线程都没认领的连接。
     Unclaimed(Incoming),
     GrUnlock(usize),
+    /// 动态邻居来了新的对端:生成一个会话,把连接交给它。
+    Spawn(Box<crate::listen::Arrival>),
 }
 
 /// 路由表的回调 → 主线程的消息。队列满时丢掉可以重来的,其余等一下再放。

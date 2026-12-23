@@ -65,6 +65,8 @@ pub enum BgpMsg {
         /// 已经问过几个线程;问满一圈后再问一圈,这次接受动态邻居。
         asked: usize,
     },
+    /// 生成这个会话的那条连接。
+    Adopt(ProtoId, Box<Arrival>),
     ListenFailed(ProtoId, bool),
     Debug(ProtoId, u32),
     /// 平滑重启恢复结束,放开推迟的导出。
@@ -1158,6 +1160,7 @@ impl Worker {
                 let _ = tx.send(r);
             }
             BgpMsg::Offer { a, asked } => self.offer(a, asked),
+            BgpMsg::Adopt(p, a) => self.accept(p, *a),
             BgpMsg::ListenFailed(p, auth) => self.with(p, |s, now| s.listen_failed(now, auth)),
             BgpMsg::Debug(p, d) => {
                 if let Some(x) = self.sess.get_mut(&p) {
@@ -1207,12 +1210,16 @@ impl Worker {
             let _ = next.try_send(Lane::Data, m);
             return;
         };
-        let Arrival { what, stream, .. } = a;
+        self.accept(p, a);
+    }
+
+    fn accept(&mut self, p: ProtoId, a: Arrival) {
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
-        match x.s.accept(self.now, &what) {
+        match x.s.accept(self.now, &a.what) {
             Accept::Yes(id, o) => {
+                let stream = a.stream;
                 let set = o.min_ttl.map_or(Ok(()), |t| stream.set_min_ttl(t));
                 let r = set
                     .and_then(|()| stream.set_ttl(o.ttl))
@@ -1222,8 +1229,12 @@ impl Worker {
                     self.with(p, |s, now| s.closed(now, id, n));
                 }
             }
-            // 动态邻居还没做:配置阶段已拒绝 `neighbor range`
-            Accept::No | Accept::Spawn(_) => {}
+            Accept::No => {}
+            // 走可以丢的那一档:连接洪水不能挤掉会话状态的通知。丢了对端会重连
+            Accept::Spawn(_) => {
+                let m = Msg::Bgp(p, BgpNotice::Spawn(Box::new(a)));
+                let _ = self.main.try_send(Lane::Data, m);
+            }
         }
         self.settle(p);
     }

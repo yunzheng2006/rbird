@@ -27,6 +27,8 @@ pub struct Limits {
     pub bgp_threads: usize,
     /// 零散更新不超过这么多条时,由会话线程当场改路由表;0 = 总是交给分片线程。
     pub direct: usize,
+    /// 动态邻居最多生成多少个会话。官方不限;地址段里谁都能连进来,不限就能把内存占满。
+    pub dynamic: usize,
     /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
     pub shed: bool,
     /// 写内核路由最多占多少时间(千分之几):这把锁全机共用。
@@ -59,6 +61,7 @@ impl Default for Limits {
             shards: 1,
             bgp_threads: 1,
             direct: 64,
+            dynamic: 1000,
             shed: false,
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
@@ -114,6 +117,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "shards" => l.shards = num(v, 0, 16)?.max(1) as usize,
         "bgp-threads" => l.bgp_threads = num(v, 0, 64)?.max(1) as usize,
         "direct-updates" => l.direct = num(v, 0, 1024)? as usize,
+        "dynamic-neighbors" => l.dynamic = num(v, 0, 8192)? as usize,
         "kernel-share" => l.kernel_share = percent(v)?.max(10),
         "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
         "kernel-lag-warning" => l.kernel_lag = time(v)?,

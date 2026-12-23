@@ -76,13 +76,23 @@ impl Daemon {
         let mut names = Vec::new();
         // 本地路由增减了:它们对宣告的影响不在试算里
         let mut local = false;
+        // 动态邻居生成的会话跟着生成它的协议走
+        let children: Vec<Conf> = self
+            .protos
+            .iter()
+            .filter_map(|p| self.child_conf(new, p))
+            .collect();
+        let news = (0..new.protos.len())
+            .map(|i| Conf::new(new, i))
+            .chain(children)
+            .collect::<Vec<_>>();
         for p in &self.protos {
-            if !new.protos.iter().any(|n| n.name == p.name) {
+            if !news.iter().any(|n| n.name == p.name) {
                 lines.push(format!("{}: removed", p.name));
                 local |= is_local(&p.conf.kind);
             }
         }
-        for (i, n) in new.protos.iter().enumerate() {
+        for n in &news {
             let is_local = is_local(&n.kind);
             let Some(p) = self.protos.iter().find(|p| p.name == n.name) else {
                 lines.push(format!("{}: added", n.name));
@@ -101,6 +111,7 @@ impl Daemon {
             local |= is_local;
             let Some(channels) = diff else {
                 let how = match (p.disabled, n.disabled) {
+                    _ if n.child.is_some() => "removed",
                     (false, true) => "disabled",
                     (true, false) => "enabled",
                     (true, true) => "changed, stays disabled",
@@ -113,8 +124,7 @@ impl Daemon {
             if !matches!(p.driver, Driver::Bgp) {
                 continue;
             }
-            let conf = Conf::new(new, i);
-            for (c, d) in conf.channels.iter().zip(channels) {
+            for (c, d) in n.channels.iter().zip(channels) {
                 let name = format!("{}.{}", n.name, c.name);
                 if d.reload_in {
                     lines.push(format!("{name}: import filter: not counted"));

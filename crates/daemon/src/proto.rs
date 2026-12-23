@@ -2,9 +2,10 @@
 
 use crate::direct::Direct;
 use crate::statics::Static;
-use rbird_conf::{Config, ProtoConfig};
+use rbird_conf::{ChannelConfig, Config, ProtoConfig};
 use rbird_core::*;
 use rbird_rib::Importer;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 /// 一份配置里的某个协议。连同整份配置一起持有,过滤器的编号才有意义。
@@ -12,19 +13,57 @@ use std::sync::Arc;
 pub struct Conf {
     pub all: Arc<Config>,
     at: usize,
+    /// 动态邻居生成的会话。
+    pub child: Option<Arc<Child>>,
+}
+
+pub struct Child {
+    /// 照着哪个协议生成的。
+    pub parent: Arc<str>,
+    pub remote: IpAddr,
+    conf: ProtoConfig,
 }
 impl Conf {
     pub fn new(all: &Arc<Config>, at: usize) -> Self {
         Self {
             all: all.clone(),
             at,
+            child: None,
         }
+    }
+    /// 照 `self` 生成一个会话。通道编号在 `chans` 里按名字找,没有的取 `free` 给的。
+    pub fn spawn(
+        &self,
+        id: ProtoId,
+        name: Arc<str>,
+        remote: IpAddr,
+        chans: &[ChannelConfig],
+        mut free: impl FnMut() -> ChannelId,
+    ) -> Self {
+        let conf = self.spawned(id, name, |n| {
+            let old = chans.iter().find(|c| c.name == n);
+            old.map_or_else(&mut free, |c| c.id)
+        });
+        Self {
+            child: Some(Arc::new(Child {
+                parent: self.name.clone(),
+                remote,
+                conf,
+            })),
+            ..self.clone()
+        }
+    }
+    pub fn remote(&self) -> Option<IpAddr> {
+        self.child.as_ref().map(|c| c.remote)
     }
 }
 impl std::ops::Deref for Conf {
     type Target = ProtoConfig;
     fn deref(&self) -> &ProtoConfig {
-        &self.all.protos[self.at]
+        match &self.child {
+            Some(c) => &c.conf,
+            None => &self.all.protos[self.at],
+        }
     }
 }
 
@@ -97,6 +136,8 @@ pub struct Proto {
     /// OSPF、BFD、RPKI:已经叫它停,还没答复。只叫一次,多叫的那次会多一个答复,被当成新起来的实例停了。
     pub stopping: bool,
     pub logged: &'static str,
+    /// 生成这个会话的那条连接,起来时交给它。
+    pub arrival: Option<Box<crate::listen::Arrival>>,
     /// 会话建立时 `vrf` 设备的编号。
     pub vrf: rbird_bgp::neigh::Vrf,
 }

@@ -155,7 +155,25 @@ pub struct ProtoConfig {
     pub location: (String, u32),
 }
 
+/// 运行中生成的协议(动态邻居)的编号从这里起,协议、通道都是。解析时分配的一律比它小:
+/// 生成之后才应用的配置可能是生成之前解析的,不分开就会撞号。
+pub const SPAWNED_IDS: u32 = 1 << 14;
+
 impl ProtoConfig {
+    /// 照这一份生成一个协议(`proto_clone_config`):只换名字和编号。`chan` 按通道名给编号。
+    pub fn spawned(
+        &self,
+        id: ProtoId,
+        name: Arc<str>,
+        mut chan: impl FnMut(&str) -> ChannelId,
+    ) -> Self {
+        let mut p = self.clone();
+        (p.id, p.name) = (id, name);
+        for c in &mut p.channels {
+            c.id = chan(c.name);
+        }
+        p
+    }
     /// BIRD 里的协议类型名,`show protocols` 的 Proto 列。
     pub fn type_name(&self) -> &'static str {
         self.kind.type_name()
