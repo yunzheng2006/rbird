@@ -1202,9 +1202,8 @@ impl Worker {
             .iter()
             .find(|(p, x)| {
                 let trusted = !x.secured || a.owners.contains(p);
-                let running = matches!(x.s.state(), ProtoState::Start | ProtoState::Up);
                 x.s.matches(&a.what)
-                    .is_some_and(|dynamic| claims(round, dynamic, running, trusted))
+                    .is_some_and(|dynamic| claims(round, dynamic, running(&x.s), trusted))
             })
             .map(|(p, _)| *p);
         let Some(p) = hit else {
@@ -1221,6 +1220,10 @@ impl Worker {
             let _ = next.try_send(Lane::Data, m);
             return;
         };
+        // 在跑却没登记监听口:连接没有验过密钥,而刚生成的会话会先收下备用,所以不能交给它
+        if round == 1 && running(&self.sess[&p].s) {
+            return;
+        }
         self.accept(p, a);
     }
 
@@ -1249,6 +1252,10 @@ impl Worker {
         }
         self.settle(p);
     }
+}
+
+fn running(s: &Session) -> bool {
+    matches!(s.state(), ProtoState::Start | ProtoState::Up)
 }
 
 fn libc_eio() -> i32 {
