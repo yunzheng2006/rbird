@@ -23,6 +23,9 @@ const HOST_WAIT: Duration = Duration::from_millis(500);
 const CACHE: usize = 1024;
 /// 协议给的原件,按地址直接寻址。真实的更新流里相邻两条属性相同的极少,隔几十上百条再来的却很多。
 const RECENT: usize = 256;
+/// 扩展属性超过这么多字节的,上面两处只留最近一份:份数有上限而每份多大由对端说了算,开了扩展
+/// 报文时一份能到 64 KB,全留着一个会话能攒一百多兆。正常的只有一两百字节。
+const BIG: usize = 2048;
 
 type Map<K, V> = HashMap<K, V, ahash::RandomState>;
 
@@ -280,11 +283,15 @@ impl Importer {
         rejected: &mut bool,
     ) -> ItemKind {
         if self.recent.is_empty() {
-            self.recent.resize_with(RECENT, || None);
+            // 最后一格给大的
+            self.recent.resize_with(RECENT + 1, || None);
         }
         // 分配器给的地址低几位没有区别
         let at = Arc::as_ptr(&given) as usize;
-        self.at = (at >> 4 ^ at >> 12) % RECENT;
+        self.at = match given.ext.heap_bytes() > BIG {
+            true => RECENT,
+            false => (at >> 4 ^ at >> 12) % RECENT,
+        };
         let hit = |p: &Prepared| Arc::ptr_eq(&p.given, &given) && p.fresh();
         if !self.recent[self.at].as_ref().is_some_and(hit) {
             self.recent[self.at] = Some(self.prepare(given));
@@ -387,7 +394,9 @@ impl Importer {
                 return x.clone();
             }
         }
-        *s = Some((hash, a.clone()));
+        if a.ext.heap_bytes() <= BIG {
+            *s = Some((hash, a.clone()));
+        }
         a
     }
 
