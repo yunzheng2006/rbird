@@ -322,6 +322,8 @@ impl Opts {
         }
         let mut w = Vec::new();
         let mut large = self.large.clone();
+        // 数据里自带下一跳的(编号 3,4 或 16 字节)照它,用来演反射路由;公开表整理时已去掉这一项
+        let mut own: Option<&[u8]> = None;
         if round != 0 {
             [64511, 0, round].iter().for_each(|x: &u32| large.extend(x.to_be_bytes()));
         }
@@ -342,6 +344,7 @@ impl Opts {
                     put(&mut w, f, c, &p);
                 }
                 (32, _) => large.extend(v),
+                (3, _) => own = Some(v),
                 _ => put(&mut w, f, c, v),
             }
         }
@@ -353,12 +356,12 @@ impl Opts {
         }
         if v6 {
             let mut v = vec![0, 2, 1, 16];
-            v.extend(self.nh6.octets());
+            v.extend(own.unwrap_or(&self.nh6.octets()));
             v.push(0);
             v.extend(n);
             put(&mut w, 0x80, 14, &v);
         } else {
-            put(&mut w, 0x40, 3, &self.nh4.octets());
+            put(&mut w, 0x40, 3, own.unwrap_or(&self.nh4.octets()));
         }
         body.extend([0, 0]);
         body.extend((w.len() as u16).to_be_bytes());

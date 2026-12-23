@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""替换一台之前的整机对照:用那一台的真实配置加全量公开路由表,逐条比官方与 rbird。
+
+  nodediff.py run  <配置目录> <mrt_feed> <数据目录> <程序> <结果目录> [选项]    跑一种程序,存下每一步的全部内容
+  nodediff.py diff <结果目录一> <结果目录二> [--show 条数]                      逐条比,列每一类的条数和差异;有差异返回 1
+
+配置目录与 shape.json 的写法见 shape.py;`UPLINK=` 指定上联接口名。结果目录里有真实配置的内容,不得进仓库。
+
+`run` 的选项:
+  --flap 会话        断开再重连这个对端
+  --edit 文件:正则:替换   重配置那一步改哪里(可多次)
+  --max N           每个会话最多喂几条(试跑用)
+  --filtered        给每个 BGP 通道加 import keep filtered,连被过滤器拒掉的也比
+  --tamper          灌完后多发一条路由。用来证明比较能报警:这一份和另一份比必须有差异
+
+依次停在四处存结果:稳态 steady、对端断开 down、重连 back、改配置重载 reconf。每处存:
+  routes   全部表的全部路由(含落选、写内核失败的标记)和全部属性
+  kernel   内核全部表里由被测写的路由
+  to-*     每个会话的对端此刻实际收着的路由
+  cli      用官方 birdc 执行的查询命令的输出
+"""
+import argparse
+import difflib
+import heapq
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from hashlib import blake2b
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "../harness")]
+import norm  # noqa: E402
+
+STEPS = ("steady", "down", "back", "reconf")
+H = lambda b: blake2b(b, digest_size=8).hexdigest()
+STAMP = re.compile(rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?")
+
+
+def say(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------- 整理成可以归并比较的索引 ----------
+
+def sort(path):
+    subprocess.run(["sort", "-S", "400M", "-T", os.path.dirname(path), "-o", path, path], check=True, env={**os.environ, "LC_ALL": "C"})
+
+
+def index_routes(raw, idx):
+    """raw:`show route table all all` 去掉应答编号的原文。
+
+    每个前缀一行:表|前缀、最优路由的摘要、全部路由按原次序的摘要、不计次序的摘要、条数、在原文里的位置。"""
+    n = 0
+    with open(raw, "rb") as f, open(idx, "wb") as w:
+        table, key, start, pos, parts = b"?", None, 0, 0, []
+
+        def flush():
+            best = H(parts[0]) if parts and b"] *" in parts[0].split(b"\n", 1)[0] else "-"
+            ds = [H(p) for p in parts]
+            w.write(b"%s|%s\t%s\t%s\t%s\t%d\t%d\t%d\n" % (table, key, best.encode(), H("".join(ds).encode()).encode(), H("".join(sorted(ds)).encode()).encode(), len(parts), start, pos - start))
+
+        for ln in f:
+            c = ln[:1]
+            if c == b"\t":
+                parts[-1] += ln
+            elif c == b" ":
+                parts.append(STAMP.sub(b"<t>", ln.strip()) + b"\n")
+                n += 1
+            else:
+                if key:
+                    flush()
+                key = None
+                if ln.startswith(b"Table "):
+                    table = ln.split()[1].rstrip(b":")
+                elif ln.strip():
+                    key, _, rest = ln.partition(b" ")
+                    start, parts = pos, [STAMP.sub(b"<t>", rest.strip()) + b"\n"]
+                    n += 1
+            pos += len(ln)
+        if key:
+            flush()
+    sort(idx)
+    return n
+
+
+def index_lines(raw, idx, key):
+    n = 0
+    with open(raw, "rb") as f, open(idx, "wb") as w:
+        for ln in f:
+            ln = ln.rstrip(b"\n")
+            w.write(key(ln) + b"\t" + ln + b"\n")
+            n += 1
+    sort(idx)
+    return n
+
+
+def kernel_key(ln):
+    """表、前缀、优先级。"""
+    w = ln.split()
+    k = 1 if w[0] in (b"unicast", b"unreachable", b"blackhole", b"prohibit") else 0
+    get = lambda x: w[w.index(x) + 1] if x in w else b"-"
+    v = b"6" if b":" in w[k] or b" via fe80" in ln or b"pref " in ln else b"4"
+    return b"%s|%s|%s %s" % (v, get(b"table"), w[k], get(b"metric"))
+
+
+# ---------- 跑 ----------
+
+def query_raw(sock, cmd, path):
+    """一条命令的应答去掉编号后写进文件,返回应答码。"""
+    import socket
+
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(300)
+    s.connect(sock)
+    f = s.makefile("rb", buffering=1 << 20)
+    f.readline()
+    for c in ("restrict", cmd):
+        s.sendall(c.encode() + b"\n")
+        with open(path, "wb", buffering=1 << 20) as w:
+            while True:
+                ln = f.readline()
+                if not ln:
+                    raise SystemExit("控制口断开,应答不完整")
+                if ln[:1] in b" +":
+                    w.write(ln[1:])
+                elif ln[4:5] == b"-":
+                    w.write(ln[5:])
+                else:
+                    code = int(ln[:4])
+                    break
+    s.close()
+    if code >= 8002:
+        raise SystemExit(f"{cmd}:{ln!r}")
+    return code
+
+
+def commands(c, text, probe):
+    """平台和现场代理用到的查询命令。"""
+    tables = [f"{m[1]}" for m in re.finditer(r"^ipv[46] table (\w+);", text, re.M)]
+    out = ["show status", "show protocols", "show protocols all", "show interfaces", "show interfaces summary", "show bfd sessions",
+           "show ospf neighbors", "show ospf interface", "show ospf topology", "show ospf state", "show ospf lsadb",
+           "show route count", "show route table all count", "show route table all primary count", "show memory", "configure status"]
+    ospf = re.findall(r"^protocol ospf v\d (\w+)", text, re.M)
+    out += [f"show ospf {x} {p}" for p in ospf for x in ("neighbors", "interface", "topology", "state", "lsadb")]
+    out += [f"show route table {t} count" for t in tables]
+    for k in c.bgp:
+        out += [f"show protocols {k}", f"show route protocol {k} count", f"show route primary protocol {k} count", f"show route export {k} count", f"show route noexport {k} count"]
+    out += [f"show route where ({c.asn}, 8, {k}) ~ bgp_large_community count" for k in (1, 2, 3)]
+    for t in tables:
+        v = "4" if re.search(rf"^ipv4 table {t};", text, re.M) else "6"
+        for a in probe[v]:
+            out += [f"show route for {a} table {t}", f"show route for {a} table {t} all", f"show route for {a} table {t} primary"]
+    for p in ospf:
+        out.append(f"show route protocol {p} all")
+    return list(dict.fromkeys(out))
+
+
+def run(a):
+    import shape
+
+    os.makedirs(a.out)
+    tmp = tempfile.mkdtemp(prefix="nd-")
+    feeds, dut = {}, None
+    try:
+        with open(a.conf + "/shape.json") as f:
+            want = json.load(f)
+        c = shape.Conf(a.conf, tmp + "/conf")
+        if set(want) - set(c.bgp):
+            raise SystemExit(f"shape.json 里有配置里没有的会话:{set(want) - set(c.bgp)}")
+        if a.filtered:
+            for p in __import__("glob").glob(tmp + "/conf/sessions/*.conf"):
+                with open(p) as f:
+                    s = f.read()
+                s = re.sub(r"(import (?:filter \w+|all);)", r"\1 import keep filtered;", s)
+                with open(p, "w") as f:
+                    f.write(s)
+        net = shape.Net(c, tmp)
+        roa = shape.Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp") if "protocol rpki" in c.text else None
+        for k, s in c.bgp.items():
+            o = {x: y for x, y in want.get(k, {}).items() if x != "share"}
+            if a.max:
+                o["max"] = min(a.max, o.get("max", a.max))
+            o["keep"] = 1
+            at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
+            nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
+            feeds[k] = shape.Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, *[f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items()])
+        say("会话", len(c.bgp), "OSPF 接口", len(c.ospf), "喂", {k: f.total for k, f in feeds.items() if f.total})
+        log, sock = tmp + "/dut.log", tmp + "/dut.ctl"
+        with open(tmp + "/limits", "w") as f:
+            f.write(f"state-dir = {tmp}/state\n")
+        extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(a.dut) else []
+        dut = shape.spawn([*net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        pid = dut.pid
+        ask = lambda q: shape.ctl(sock, q)
+
+        def alive():
+            if dut.poll() is not None:
+                raise SystemExit(f"被测退出 {dut.returncode}\n" + open(log).read()[-3000:])
+
+        def info(k):
+            m = re.search(rf"^{k} .*", ask("show protocols"), re.M)
+            return m[0].split(None, 6)[-1].strip() if m else ""
+
+        shape.until("控制口", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
+        alive()
+        near = lambda: sum(len(re.findall(r"\bFull/", ask(f"show ospf neighbors {p}"))) for p in re.findall(r"^protocol ospf v\d (\w+)", c.text, re.M))
+        total = sum(len(o) for o in c.ospf.values())
+        try:
+            shape.until("OSPF 邻居全部 Full", lambda: near() == total, 90)
+            shape.until("BGP 全部建立", lambda: all(info(k).startswith("Established") for k in c.bgp), 150)
+        except SystemExit:
+            print(ask("show protocols"), open(log).read()[-3000:])
+            raise
+        shape.quiet(pid, 3)
+        say("会话全部建立")
+
+        flaps = []  # 预定要断的那次之外,途中掉过几次
+
+        def drops():
+            n = {"OSPF": 0, "BFD": 0}
+            for i in net.near:
+                with open(f"{tmp}/{i}.log") as f:
+                    for ln in f:
+                        if m := re.search(r"changed state from (Full|Up) to", ln):
+                            n["OSPF" if m[1] == "Full" else "BFD"] += 1
+            n["BGP"] = len(flaps) + sum(x[0] == "closed" for f in feeds.values() for x in f.lines)
+            return n
+
+        def announce(k):
+            feeds[k].cmd("announce")
+            feeds[k].want("sent", 600)
+            shape.quiet(pid, 2)
+
+        # 逐个灌:同一前缀里落选路由的先后取决于谁先到
+        t0 = time.monotonic()
+        for k, f in feeds.items():
+            if f.total:
+                announce(k)
+        say(f"灌完,用时 {time.monotonic() - t0:.0f} 秒", shape.rss(pid))
+        if a.tamper:
+            feeds[a.flap].cmd("probe 11.7.7.0")
+            feeds[a.flap].want("probe")
+        probe = {"4": ["1.1.1.1", "8.8.8.8", "9.9.9.9", "192.0.2.1"], "6": ["2606:4700:4700::1111", "2001:4860:4860::8888", "2001:db8::1"]}
+        for s in c.bgp.values():
+            probe[str(s["ip"].version)].append(str(s["src"]))
+            probe[str(s["ip"].version)].append(str(s["ip"]))
+        cmds = commands(c, c.text, {v: list(dict.fromkeys(x))[:12] for v, x in probe.items()})
+
+        def snap(step):
+            alive()
+            shape.quiet(pid, 5)
+            use = {**shape.rss(pid), "cpu": round(sum(shape.ran(pid)[0].values()), 1), "drops": drops()}
+            d, t0 = f"{a.out}/{step}", time.monotonic()
+            os.makedirs(d)
+            cli = {}
+            for q in cmds:
+                r = subprocess.run([*net.d.pre, a.birdc, "-r", "-s", sock, *q.split()], capture_output=True, text=True, timeout=200)
+                cli[q] = [r.returncode, r.stdout + r.stderr]
+            with open(d + "/cli.json", "w") as f:
+                json.dump(cli, f, ensure_ascii=False)
+            query_raw(sock, "show route table all all", d + "/routes")
+            if a.filtered:
+                query_raw(sock, "show route table all filtered all", d + "/filtered")
+            with open(d + "/kernel", "wb") as f:
+                for v in "46":
+                    subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
+            for k, f in feeds.items():
+                f.cmd(f"dump {d}/to-{k}")
+                f.want("dumped", 300)
+            alive()
+            down = {k: info(k) for k in c.bgp if not info(k).startswith("Established")}
+            say(f"{step}:已存,{time.monotonic() - t0:.0f} 秒;没建立的会话 {down};OSPF Full {near()}/{total};存之前", json.dumps(use), "存之后", json.dumps({**shape.rss(pid), "drops": drops()}))
+            with open(d + "/state.json", "w") as f:
+                json.dump({"down": down, "full": near(), "want": total, "drops": drops() if step != "down" else None}, f)
+            with open(d + "/use.json", "w") as f:
+                json.dump(use, f)
+
+        snap("steady")
+        if a.flap:
+            # 断开后被测会自己重连;要在断着的时候存一份,先让上联那头不应答它
+            s = c.bgp[a.flap]
+            home, v = net.home[s["ip"]], s["ip"].version
+            rule = f"nft add table inet nd; nft 'add chain inet nd i {{ type filter hook input priority 0; }}'; nft add rule inet nd i ip{'6' if v == 6 else ''} daddr {s['ip']} tcp dport {s['port']} reject with tcp reset"
+            home.sh(rule)
+            feeds[a.flap].cmd("drop")
+            feeds[a.flap].want("dropped")
+            shape.until("会话断开", lambda: not info(a.flap).startswith("Established"), 60)
+            snap("down")
+            gone = sum(x[0] == "closed" for x in feeds[a.flap].lines)
+            flaps.extend([1] * (gone - 1))  # 预定的那一次不算
+            feeds[a.flap].lines.clear()
+            home.sh("nft delete table inet nd")
+            shape.until("会话重新建立", lambda: info(a.flap).startswith("Established"), 400)
+            time.sleep(1)
+            announce(a.flap)
+            if a.tamper:
+                feeds[a.flap].cmd("probe 11.7.7.0")
+                feeds[a.flap].want("probe")
+                feeds[a.flap].cmd("probe 11.7.7.0")
+            snap("back")
+        if a.edit:
+            for e in a.edit:
+                name, rx, to = e.split(":", 2)
+                with open(f"{tmp}/conf/{name}") as f:
+                    s = f.read()
+                s, n = re.subn(rx, to, s)
+                if not n:
+                    raise SystemExit(f"--edit 没有改到任何地方:{e}")
+                with open(f"{tmp}/conf/{name}", "w") as f:
+                    f.write(s)
+            r = ask("configure")
+            say("configure:", r.strip().splitlines()[-1])
+            shape.until("重配置完成", lambda: "in progress" not in ask("configure status").lower(), 300)
+            snap("reconf")
+        with open(log) as f:
+            text = f.read()
+        with open(a.out + "/log", "w") as f:
+            f.write(text)
+    finally:
+        if dut:
+            dut.kill()
+            dut.wait()
+        for f in feeds.values():
+            f.p.kill()
+        __import__("shutil").rmtree(tmp, ignore_errors=True)
+    t0 = time.monotonic()
+    for step in STEPS:
+        d = f"{a.out}/{step}"
+        if os.path.isdir(d):
+            n = index_routes(d + "/routes", d + "/routes.idx")
+            m = index_lines(d + "/kernel", d + "/kernel.idx", kernel_key)
+            if a.filtered:
+                index_routes(d + "/filtered", d + "/filtered.idx")
+            say(f"{step}:路由 {n} 条,内核 {m} 条")
+            if not n or not m:
+                raise SystemExit("一条都没有,不能拿来比")
+    say(f"整理用时 {time.monotonic() - t0:.0f} 秒")
+
+
+# ---------- 比 ----------
+
+def merge(x, y):
+    """两份按首列排好序的文件归并,给出 (键, 左边各行, 右边各行)。"""
+    def rows(p, side):
+        with open(p, "rb") as f:
+            for ln in f:
+                k, _, v = ln.rstrip(b"\n").partition(b"\t")
+                yield k, side, v
+
+    key, got = None, ([], [])
+    for k, side, v in heapq.merge(rows(x, 0), rows(y, 1), key=lambda r: (r[0], r[1])):
+        if k != key:
+            if key is not None:
+                yield key, *got
+            key, got = k, ([], [])
+        got[side].append(v)
+    if key is not None:
+        yield key, *got
+
+
+def cut(path, v):
+    a, n = v.split(b"\t")[-2:]
+    with open(path, "rb") as f:
+        f.seek(int(a))
+        return f.read(int(n)).decode(errors="replace")
+
+
+class Report:
+    def __init__(self, show):
+        self.show, self.bad = show, 0
+
+    def line(self, what, total, kinds, samples):
+        n = sum(kinds.values())
+        self.bad += n
+        print(f"{what}\t共 {total}\t不同 {n}" + (f"\t{json.dumps(kinds, ensure_ascii=False)}" if n else ""))
+        for s in samples[: self.show] if n else []:
+            print("    " + s.replace("\n", "\n    "))
+
+
+def diff_routes(r, what, x, y):
+    """按表分开数。"""
+    tot, kinds, samples = {}, {}, {}
+    for k, p, q in merge(x + ".idx", y + ".idx"):
+        t = k.split(b"|")[0].decode()
+        tot[t] = tot.get(t, 0) + 1
+        if len(p) > 1 or len(q) > 1:
+            kind = "同一前缀出现两次"
+        elif not p or not q:
+            kind = "只有一边有"
+        else:
+            g, h = p[0].split(b"\t"), q[0].split(b"\t")
+            if g[:3] == h[:3]:
+                continue
+            kind = "最优不同" if g[0] != h[0] else "只是先后不同" if g[2] == h[2] else "落选路由不同"
+        d = kinds.setdefault(t, {})
+        d[kind] = d.get(kind, 0) + 1
+        if d[kind] <= r.show:
+            samples.setdefault(t, []).append(f"[{kind}]\n- " + ("没有" if not p else cut(x, p[0]).rstrip()) + "\n+ " + ("没有" if not q else cut(y, q[0]).rstrip()))
+    for t in sorted(tot):
+        r.line(f"{what} 表 {t}(按前缀)", tot[t], kinds.get(t, {}), samples.get(t, [])[: r.show * 3])
+
+
+def diff_lines(r, what, x, y, by=lambda k: ""):
+    tot, kinds, samples = {}, {}, {}
+    for k, p, q in merge(x, y):
+        t = by(k)
+        tot[t] = tot.get(t, 0) + max(len(p), len(q))
+        if sorted(p) == sorted(q):
+            continue
+        d = kinds.setdefault(t, {})
+        kind = "只有官方有" if not q else "只有被测有" if not p else "内容不同"
+        d[kind] = d.get(kind, 0) + 1
+        if len(samples.setdefault(t, [])) < r.show:
+            f = lambda v: b" / ".join(v).decode(errors="replace") or "没有"
+            samples[t].append(f"[{kind}] {k.decode()}\n- {f(p)}\n+ {f(q)}")
+    for t in sorted(tot) or [""]:
+        r.line(what + t, tot.get(t, 0), kinds.get(t, {}), samples.get(t, []))
+
+
+def tidy(q, t):
+    """只抹掉两次运行之间本来就不同的东西。"""
+    t = norm.times(t)
+    if q == "show memory":
+        t = norm.memory(t)
+    if "lsadb" in q:
+        # 序号、老化时间、校验和随收发时刻变
+        t = re.sub(r"^(\s*\S+\s+\S+\s+\S+)\s+[0-9a-f]{8}\s+\d+\s+[0-9a-f]{4}\s*$", r"\1", t, flags=re.M)
+        t = "\n".join(sorted(t.split("\n")))
+    if q.startswith("show bfd"):
+        # 行序取决于哪个邻居先起来;末两列是协商值,接口、状态、间隔都比
+        t = "\n".join(sorted(t.split("\n")))
+    if q.startswith("show route"):
+        t = norm.routes(t)
+    return re.sub(r"[ \t]+$", "", t, flags=re.M)
+
+
+STATS = re.compile(r"\s*(Import|Export) (updates|withdraws):|\s*(Keepalives|KA|Hold timer|Keepalive timer|Send hold)")
+
+
+def diff_cli(r, step, x, y):
+    with open(x) as f, open(y) as g:
+        p, q = json.load(f), json.load(g)
+    kinds, samples, soft, softs = {}, [], 0, []
+    for c in p.keys() | q.keys():
+        if c not in p or c not in q:
+            raise SystemExit(f"两边执行的命令不同:{c}")
+        (ra, ta), (rb, tb) = p[c], q[c]
+        la, lb = tidy(c, ta).split("\n"), tidy(c, tb).split("\n")
+        if ra == rb and la == lb:
+            continue
+        if len(la) == len(lb):  # 行数相同就逐行对,免得错位成一大片
+            dl = [z for u, v in zip(la, lb) if u != v for z in ("-" + u, "+" + v)]
+        else:
+            dl = [z for z in difflib.unified_diff(la, lb, lineterm="", n=0) if z[:3] not in ("---", "+++") and z[:2] != "@@"]
+        # 收发的累计次数取决于两边怎么合并途中的变化,单独列
+        if ra == rb and all(STATS.match(z[1:]) for z in dl):
+            soft += 1
+            softs.append(f"{c}:" + " | ".join(dl[:4]))
+            continue
+        kinds[c] = 1
+        samples.append(f"{c}(返回码 {ra} / {rb},差 {len(dl)} 行)\n" + "\n".join(dl[:14]))
+    n = len(p)
+    r.bad += len(kinds)
+    print(f"{step} birdc 命令\t共 {n} 条\t不同 {len(kinds)}\t只有累计次数不同 {soft}")
+    for s in sorted(samples)[: max(r.show, 25)]:
+        print("    " + s.replace("\n", "\n    "))
+    for s in sorted(softs)[:3]:
+        print("    累计:" + s)
+
+
+def diff(a):
+    r, seen = Report(a.show), 0
+    for step in STEPS:
+        x, y = f"{a.one}/{step}", f"{a.two}/{step}"
+        if os.path.isdir(x) != os.path.isdir(y):
+            raise SystemExit(f"{step} 只有一边有")
+        if not os.path.isdir(x):
+            continue
+        seen += 1
+        print(f"== {step}")
+        diff_routes(r, step, x + "/routes", y + "/routes")
+        if os.path.exists(x + "/filtered"):
+            diff_routes(r, step + " 被拒", x + "/filtered", y + "/filtered")
+        diff_lines(r, f"{step} 内核 ", x + "/kernel.idx", y + "/kernel.idx", lambda k: "v%s 表 %s" % tuple(k.decode().split("|")[:2]))
+        for f in sorted(z for z in os.listdir(x) if z.startswith("to-")):
+            for d in (x, y):
+                index_lines(f"{d}/{f}", f"{d}/{f}.idx", lambda ln: b" ".join(ln.split(b" ", 2)[:2])) if not f.endswith(".idx") else None
+            if not f.endswith(".idx"):
+                diff_lines(r, f"{step} 发给 {f[3:]}", f"{x}/{f}.idx", f"{y}/{f}.idx")
+        with open(x + "/state.json") as f, open(y + "/state.json") as g:
+            p, q = json.load(f), json.load(g)
+        r.line(f"{step} 会话与邻居状态", 1, {"不同": 1} if p != q else {}, [f"- {p}\n+ {q}"])
+        diff_cli(r, step, x + "/cli.json", y + "/cli.json")
+        for d in (x, y):
+            with open(d + "/use.json") as f:
+                print(f"    资源与掉线 {d}: {f.read()}")
+    if not seen:
+        raise SystemExit("没有可比的内容")
+    print(f"合计不同 {r.bad}")
+    sys.exit(bool(r.bad))
+
+
+p = argparse.ArgumentParser()
+s = p.add_subparsers(dest="do", required=True)
+q = s.add_parser("run")
+for k in ("conf", "feed", "data", "dut", "out"):
+    q.add_argument(k)
+q.add_argument("--birdc", default="/usr/local/sbin/birdc")
+q.add_argument("--flap")
+q.add_argument("--edit", action="append", default=[])
+q.add_argument("--max", type=int, default=0)
+q.add_argument("--filtered", action="store_true")
+q.add_argument("--tamper", action="store_true")
+q = s.add_parser("diff")
+q.add_argument("one")
+q.add_argument("two")
+q.add_argument("--show", type=int, default=5)
+a = p.parse_args()
+run(a) if a.do == "run" else diff(a)
