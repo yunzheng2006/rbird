@@ -475,9 +475,8 @@ pub(crate) struct Shard {
     given: Vec<(Option<Given>, u32)>,
     /// 上次记账之后处理了多少条更新;上次记账的时刻。
     unaccounted: usize,
-    /// 正在处理的更新:原来就记在缺着的明细里;这次又没收下。
+    /// 正在处理的更新:原来就记在缺着的明细里。
     again: bool,
-    refused: bool,
     accounted: BTime,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
@@ -542,7 +541,6 @@ impl Shard {
             given: Vec::new(),
             unaccounted: 0,
             again: false,
-            refused: false,
             accounted: BTime(0),
             last_out: NONE,
             next_bulk: None,
@@ -923,14 +921,14 @@ impl Shard {
                     c.epoch = c.epoch.wrapping_add(1);
                     c.begins += 1;
                 }
-                c.missing.resend_begin();
+                c.missing.resend_begin(true);
             }
             ChannelOp::RefreshEnd => {
                 let keep = c.epoch;
                 // 重发了一整遍也没提到的,对端已经没有了
                 self.recount(ch, |m| {
                     m.keep_only(keep);
-                    m.resend_end();
+                    m.resend_end(true);
                 });
                 self.add_job(
                     ch,
@@ -947,8 +945,8 @@ impl Shard {
                     },
                 );
             }
-            ChannelOp::ResendBegin => c.missing.resend_begin(),
-            ChannelOp::ResendEnd => self.recount(ch, Missing::resend_end),
+            ChannelOp::ResendBegin => c.missing.resend_begin(false),
+            ChannelOp::ResendEnd => self.recount(ch, |m| m.resend_end(false)),
             ChannelOp::ModifyStale => self.add_job(ch, JobKind::ModifyStale),
             ChannelOp::Flush => self.flush(ch, None),
         }
@@ -1060,7 +1058,7 @@ impl Shard {
                 l.receive.is_some(),
                 &mut c.count_rx,
                 &c.l.sh.receive,
-                all + c.missing.at_least(),
+                all + c.missing.counted(),
             ),
         ] {
             if on && !*was {
@@ -1314,13 +1312,13 @@ impl Shard {
             return self.put(ch, t, it, seen);
         }
         let key = (it.net, it.src.private);
-        self.refused = false;
-        self.again = self.recount(ch, |m| m.mentioned(&key));
+        let refusing = c.l.sh.intake.get() == Intake::KnownOnly;
+        self.again = self.recount(ch, |m| {
+            m.set_refusing(refusing);
+            m.mentioned(&key)
+        });
         self.put(ch, t, it, seen);
         self.again = false;
-        if !self.refused {
-            self.recount(ch, |m| m.gone(key));
-        }
     }
 
     fn put(&mut self, ch: ChannelId, t: TableId, it: Item, seen: u32) {
@@ -1593,8 +1591,12 @@ impl Shard {
 
     /// 记下一条因内存压力没进表的。
     fn lost(&mut self, ch: ChannelId, net: Net, src: RouteSrc, epoch: u8) {
-        self.refused = true;
-        self.recount(ch, |m| m.lost((net, src.private), epoch));
+        let again = self.again;
+        self.recount(ch, |m| {
+            // 只有停收着才会缺
+            m.set_refusing(true);
+            m.lost((net, src.private), epoch, again);
+        });
     }
 
     /// 同 [`lost`](Self::lost),原来在表里、最后一次出现在 `epoch` 那一轮。
@@ -1621,17 +1623,17 @@ impl Shard {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return R::default();
         };
-        let was = c.missing.at_least();
+        let was = c.missing.counted();
         let r = f(&mut c.missing);
-        let now = c.missing.at_least();
+        let now = c.missing.counted();
         let sh = &c.l.sh;
         if was != now && c.count_rx {
             sh.receive.count.fetch_add(now.wrapping_sub(was), Relaxed);
         }
         let st = &sh.stats[self.id];
         st.missing_routes.store(c.missing.count(), Relaxed);
-        st.missing_partial
-            .store(c.missing.partial().into(), Relaxed);
+        st.missing_partial.store(c.missing.beyond(), Relaxed);
+        st.missing_unsure.store(c.missing.unsure().into(), Relaxed);
         r
     }
 

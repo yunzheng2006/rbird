@@ -596,6 +596,37 @@ fn shed_and_recover() {
     assert_eq!(p.n[B].s.shed(now, 0), Err(ShedRefused::Internal));
 }
 
+/// 不标明起止的对端:还有数据没读、根本没理会请求的,都不能当成重发完了。
+#[test]
+fn resend_end_needs_real_silence() {
+    let mut p = pair(|c| c.enable_enhanced_refresh = false);
+    sync(&mut p, A, 50, true);
+    p.run(1);
+    let end = |p: &Pair| p.n[B].ops.contains(&ChannelOp::ResendEnd);
+    // 请求之后一条都没来
+    let now = p.now;
+    assert_eq!(p.n[B].s.shed(now, 0), Ok(()));
+    assert!(p.n[B].s.recover(now, 0));
+    p.drain(B);
+    p.run(60);
+    assert_eq!((p.n[B].recovered, end(&p)), (1, false));
+    // 重发了一半,我们停读:对端的数据还压着
+    let now = p.now;
+    assert_eq!(p.n[B].s.shed(now, 0), Ok(()));
+    assert!(p.n[B].s.recover(now, 0));
+    p.drain(B);
+    p.run(1);
+    sync(&mut p, A, 20, false);
+    p.run(1);
+    p.no_read[B] = true;
+    sync(&mut p, A, 50, false);
+    p.run(60);
+    assert_eq!((p.n[B].recovered, end(&p)), (1, false), "还有数据没读");
+    p.no_read[B] = false;
+    p.run(40);
+    assert_eq!((p.n[B].recovered, end(&p)), (2, true));
+}
+
 /// 对端收得慢:照 `room` 说的给,但按整批给、每次都会多出一截(路由表就是这样)。
 /// 一条都不该丢,更不该整张表重发。
 #[test]

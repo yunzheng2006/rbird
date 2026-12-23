@@ -1,10 +1,13 @@
 //! 因内存压力没进表的路由(拒收、丢弃)记到什么程度。
 //!
 //! 前 `cap` 条逐条记:缺几条数得准,对端撤销、重发时划掉。再多就不逐条记了,否则对端不停宣告新前缀,
-//! 这份记录自己就把内存吃光。超出的只留两个固定大小的去重计数,用来估一个**不会偏多**的条数:
-//! 接收上限靠它照样能触发,又不会因为对端反复更新同一批前缀而误触发。
+//! 这份记录自己就把内存吃光。超出的只用一个固定大小的去重计数,记"拒收以来没收下过多少条不同的"。
 //!
-//! 超出过就一直算"明细不全",直到对端完整重发一遍、这一遍里没有再漏记的。
+//! 这个估数**只增不减**:收下、撤销都不减,因为不知道那条在不在里面。减了的话,夹带不相干的更新和撤销,
+//! 或者把同一批撤了再宣告,就能一直把它压在接收上限以下。同一条反复来只算一次。
+//!
+//! 超出过就一直算"明细不全",直到对端完整重发一遍、这一遍里没有再漏记的。对端不标明重发到哪里为止时
+//! 只算"已重发,未确认",直到会话重建或者有一遍标明了起止的。
 
 use ahash::AHashMap;
 use rbird_core::Net;
@@ -54,33 +57,26 @@ impl Distinct {
     }
 }
 
-/// 没有逐条记的那些:没收下过哪些,其中哪些后来又收下、撤销了。
-#[derive(Clone)]
-struct Tally {
-    lost: Distinct,
-    gone: Distinct,
+struct Over {
+    /// 这次拒收以来没有逐条记的。
+    all: Distinct,
+    /// 其中对端正在从头重发的这一遍里的。重发完只剩它们还缺着。
+    round: Option<Distinct>,
+    /// `all` 的条数,让出十二分之一(约五倍标准差),不会偏多。
+    count: u32,
 }
 
-impl Tally {
+impl Over {
     fn new() -> Self {
         Self {
-            lost: Distinct::new(),
-            gone: Distinct::new(),
+            all: Distinct::new(),
+            round: None,
+            count: 0,
         }
     }
-    /// 至少还缺几条。两边各让出十二分之一(约五倍标准差),宁可少算。
-    /// 同一条缺了、补上、又缺,也只会少算。
-    fn at_least(&self) -> u32 {
-        let n = self.lost.count() * (11.0 / 12.0) - self.gone.count() * (13.0 / 12.0);
-        n.max(0.0) as u32
+    fn recount(&mut self) {
+        self.count = (self.all.count() * (11.0 / 12.0)) as u32;
     }
-}
-
-struct Over {
-    all: Tally,
-    /// 对端正在从头重发:这一遍里又漏记的。重发完只剩它们还缺着。
-    round: Option<Tally>,
-    count: u32,
 }
 
 /// 一个通道在一个分片里缺着的路由。
@@ -88,6 +84,12 @@ pub(crate) struct Missing {
     /// 最后一次见到它是哪一轮。
     known: AHashMap<Key, u8>,
     over: Option<Box<Over>>,
+    /// 正在拒收。放开以后收下的都进了表,估数不能再算进接收上限,否则同一条数了两次。
+    refusing: bool,
+    /// 重发过了,但对端没有标明到哪里为止:不能肯定补齐了。
+    unsure: bool,
+    /// 标明了起止的重发正在进行。
+    marked: bool,
     cap: usize,
 }
 
@@ -96,54 +98,67 @@ impl Missing {
         Self {
             known: AHashMap::new(),
             over: None,
+            refusing: false,
+            unsure: false,
+            marked: false,
             cap,
         }
     }
-    /// 缺几条;明细不全时是"至少几条"。不是 0 就一定缺着,反过来也成立。
+    /// 肯定缺着的条数。明细不全时至少是 1:不是 0 就是不完整。
     pub fn count(&self) -> u32 {
-        self.at_least().max(self.partial().into())
+        (self.known.len() as u32).max(self.over.is_some().into())
     }
-    /// 肯定缺着的条数,接收上限数这个。
-    pub fn at_least(&self) -> u32 {
-        self.known.len() as u32 + self.over.as_ref().map_or(0, |o| o.count)
+    /// 明细不全时,另外大约还有多少条(至少是 1);0 表示明细是全的。
+    pub fn beyond(&self) -> u32 {
+        self.over.as_ref().map_or(0, |o| o.count.max(1))
     }
-    /// 明细不全。
-    pub fn partial(&self) -> bool {
-        self.over.is_some()
+    /// 接收上限要加上的条数。
+    pub fn counted(&self) -> u32 {
+        let over = self.over.as_ref().filter(|_| self.refusing);
+        self.known.len() as u32 + over.map_or(0, |o| o.count)
+    }
+    /// 按条数已经不缺,但没有得到确认。
+    pub fn unsure(&self) -> bool {
+        self.unsure && self.over.is_none()
     }
     pub fn bytes(&self) -> usize {
         let slot = std::mem::size_of::<(Key, u8)>() + 1;
-        let tally = 2 * (REGS + std::mem::size_of::<Distinct>());
+        let one = REGS + std::mem::size_of::<Distinct>();
         self.known.capacity() * slot * 8 / 7
             + self
                 .over
                 .as_ref()
-                .map_or(0, |o| tally * (1 + usize::from(o.round.is_some())))
+                .map_or(0, |o| one * (1 + usize::from(o.round.is_some())))
     }
 
-    /// 没收下,或者收下过又丢了。
-    pub fn lost(&mut self, k: Key, epoch: u8) {
+    /// 现在是不是在拒收。放开过又停收的,估数从头数:其中多少已经补上了不知道。
+    pub fn set_refusing(&mut self, on: bool) {
+        if on && !self.refusing {
+            if let Some(o) = &mut self.over {
+                o.all = Distinct::new();
+                o.count = 0;
+            }
+        }
+        self.refusing = on;
+    }
+
+    /// 没收下,或者收下过又丢了。`again`:刚从明细里划掉的,放回去。
+    pub fn lost(&mut self, k: Key, epoch: u8, again: bool) {
         if let Some(e) = self.known.get_mut(&k) {
             *e = epoch;
             return;
         }
-        if self.over.is_none() && self.known.len() < self.cap {
+        if again || self.over.is_none() && self.known.len() < self.cap {
             self.known.insert(k, epoch);
             return;
         }
         let h = self.known.hasher().hash_one(k);
-        let o = self.over.get_or_insert_with(|| {
-            Box::new(Over {
-                all: Tally::new(),
-                round: None,
-                count: 0,
-            })
-        });
-        o.all.lost.add(h);
+        let o = self.over.get_or_insert_with(|| Box::new(Over::new()));
+        o.all.add(h);
         if let Some(r) = &mut o.round {
-            r.lost.add(h);
+            r.add(h);
         }
-        o.count = o.all.at_least();
+        o.recount();
     }
 
     /// 对端又提到它了,先从明细里划掉;本来在明细里返回真。
@@ -161,34 +176,28 @@ impl Missing {
         }
     }
 
-    /// 明细不全时:这条收下了,或者对端撤销了。
-    pub fn gone(&mut self, k: Key) {
-        let h = self.known.hasher().hash_one(k);
+    /// 对端要从头重发了。上一遍没完又来一次的,从这一次算起。`marked`:对端自己标明了起止。
+    pub fn resend_begin(&mut self, marked: bool) {
+        self.marked = marked;
         if let Some(o) = &mut self.over {
-            o.all.gone.add(h);
-            if let Some(r) = &mut o.round {
-                r.gone.add(h);
-            }
-            o.count = o.all.at_least();
-        }
-    }
-
-    /// 对端要从头重发了。
-    pub fn resend_begin(&mut self) {
-        if let Some(o) = &mut self.over {
-            o.round = Some(Tally::new());
+            o.round = Some(Distinct::new());
         }
     }
     /// 从头重发完了。没有开头的结尾不算:之前漏记的不知道补上没有。
-    pub fn resend_end(&mut self) {
+    pub fn resend_end(&mut self, marked: bool) {
+        let marked = std::mem::take(&mut self.marked) && marked;
+        self.unsure &= !marked;
         let Some(o) = &mut self.over else {
             return;
         };
         match o.round.take() {
-            Some(r) if r.lost.is_empty() => self.over = None,
+            Some(r) if r.is_empty() => {
+                self.over = None;
+                self.unsure = !marked;
+            }
             Some(r) => {
-                o.count = r.at_least();
                 o.all = r;
+                o.recount();
             }
             None => {}
         }
@@ -202,7 +211,10 @@ impl Missing {
         self.release();
     }
     pub fn clear(&mut self) {
-        *self = Self::new(self.cap);
+        *self = Self {
+            refusing: self.refusing,
+            ..Self::new(self.cap)
+        };
     }
 }
 
@@ -215,20 +227,19 @@ mod tests {
         (Net::Ip4(Prefix4::masked(k.into(), 32).unwrap()), 0)
     }
 
-    /// 估出来的条数从不超过真的,也不会少太多;反复更新、反复撤销都不会虚高。
+    /// 估出来的条数从不超过真的,也不会少太多;反复更新不会虚高。
     #[test]
     fn estimate_never_exceeds_the_truth() {
         for n in [1, 50, 3000, 9000, 11_000, 13_000, 20_000, 300_000] {
             for _ in 0..20 {
                 // 每次的散列种子不同
                 let mut m = Missing::new(0);
+                m.set_refusing(true);
                 for _ in 0..2 {
-                    (0..n).for_each(|k| m.lost(key(k), 0));
+                    (0..n).for_each(|k| m.lost(key(k), 0, false));
                 }
-                assert!(m.count() <= n, "{} > {n}", m.count());
-                assert!(m.count() >= n * 4 / 5 || n == 1, "{} << {n}", m.count());
-                (0..n / 2).for_each(|k| m.gone(key(k)));
-                assert!(m.count() <= (n - n / 2).max(1), "{} {n}", m.count());
+                assert!(m.counted() <= n, "{} > {n}", m.counted());
+                assert!(m.counted() >= n * 4 / 5 || n == 1, "{} << {n}", m.counted());
             }
         }
     }
@@ -236,48 +247,84 @@ mod tests {
     #[test]
     fn only_a_clean_resend_ends_it() {
         let mut m = Missing::new(2);
-        (0..2).for_each(|k| m.lost(key(k), 0));
-        assert!(!m.partial() && m.count() == 2, "刚好到上限还是准的");
-        m.lost(key(1), 0);
-        assert!(!m.partial(), "已经记着的不占新名额");
-        m.lost(key(2), 0);
-        assert!(m.partial());
-        // 明细里的、超出的都撤回了,仍不知道是不是全了
-        (0..3).for_each(|k| {
-            if !m.mentioned(&key(k)) {
-                m.gone(key(k));
-            }
-        });
-        assert!(m.partial() && m.count() == 1);
+        (0..2).for_each(|k| m.lost(key(k), 0, false));
+        assert_eq!((m.count(), m.beyond()), (2, 0), "刚好到上限还是准的");
+        m.lost(key(1), 0, false);
+        assert_eq!(m.beyond(), 0, "已经记着的不占新名额");
+        m.lost(key(2), 0, false);
+        assert!(m.beyond() > 0);
+        // 明细里的撤回再来,仍在明细里
+        assert!(m.mentioned(&key(0)));
+        m.lost(key(0), 0, true);
+        assert_eq!(m.count(), 2);
+        // 明细里的都撤回了,仍不知道是不是全了
+        (0..2).for_each(|k| assert!(m.mentioned(&key(k))));
+        assert!(m.count() == 1 && m.beyond() > 0);
         // 没有开头的结尾
-        m.resend_end();
-        assert!(m.partial());
+        m.resend_end(true);
+        assert!(m.beyond() > 0);
         // 重发途中又漏了一条
-        m.resend_begin();
-        m.lost(key(9), 1);
-        m.resend_end();
-        assert!(m.partial());
-        m.resend_begin();
-        m.resend_end();
-        assert!(!m.partial() && m.count() == 0);
+        m.resend_begin(true);
+        m.lost(key(9), 1, false);
+        m.resend_end(true);
+        assert!(m.beyond() > 0);
+        // 取回途中又停收,之后重新取:只看后一遍
+        m.resend_begin(true);
+        m.lost(key(8), 1, false);
+        m.resend_begin(true);
+        m.resend_end(true);
+        assert_eq!((m.count(), m.beyond(), m.unsure()), (0, 0, false));
+    }
+
+    /// 对端不标明起止的,收完也只算未确认;有一遍标明了起止的才算数。
+    #[test]
+    fn unmarked_resend_stays_unconfirmed() {
+        let mut m = Missing::new(1);
+        (0..2).for_each(|k| m.lost(key(k), 0, false));
+        m.resend_begin(false);
+        assert!(m.mentioned(&key(0)));
+        m.resend_end(false);
+        assert_eq!((m.count(), m.beyond(), m.unsure()), (0, 0, true));
+        // 没有开头的结尾、又一遍不标明的,都不算
+        m.resend_end(true);
+        m.resend_begin(false);
+        m.resend_end(false);
+        assert!(m.unsure());
+        m.resend_begin(true);
+        m.resend_end(true);
+        assert!(!m.unsure());
+    }
+
+    /// 放开以后估数不算进上限;又停收时从头数。
+    #[test]
+    fn estimate_counts_only_while_refusing() {
+        let mut m = Missing::new(0);
+        m.set_refusing(true);
+        (0..1000).for_each(|k| m.lost(key(k), 0, false));
+        assert!(m.counted() > 800);
+        m.set_refusing(false);
+        assert_eq!(m.counted(), 0);
+        m.set_refusing(true);
+        assert!(m.counted() == 0 && m.beyond() > 0);
     }
 
     /// 明细清空过一次,超出的那些再来一遍也不能重复计数。
     #[test]
     fn hashes_stay_the_same_when_the_list_empties() {
         let mut m = Missing::new(1);
-        m.lost(key(0), 0);
-        (1..5000).for_each(|k| m.lost(key(k), 0));
+        m.set_refusing(true);
+        m.lost(key(0), 0, false);
+        (1..5000).for_each(|k| m.lost(key(k), 0, false));
         assert!(m.mentioned(&key(0)));
-        (1..5000).for_each(|k| m.lost(key(k), 0));
-        assert!(m.count() < 5000, "{}", m.count());
+        (1..5000).for_each(|k| m.lost(key(k), 0, false));
+        assert!(m.counted() < 5000, "{}", m.counted());
     }
 
     #[test]
     fn size_is_bounded() {
         let mut m = Missing::new(3584);
-        (0..200_000).for_each(|k| m.lost(key(k), 0));
-        m.resend_begin();
+        (0..200_000).for_each(|k| m.lost(key(k), 0, false));
+        m.resend_begin(true);
         assert!(m.bytes() < 256 << 10, "{}", m.bytes());
     }
 }
