@@ -66,22 +66,19 @@ struct Sim {
 
 fn flags(lo: bool) -> IfaceFlags {
     IfaceFlags {
+        up: true,
         admin_up: true,
         link_up: true,
         loopback: lo,
         broadcast: !lo,
         multicast: !lo,
         multiaccess: true,
+        ..Default::default()
     }
 }
 
 fn addr(a: IpAddr, plen: u8) -> IfaceAddr {
-    IfaceAddr {
-        ip: a,
-        plen,
-        peer: None,
-        secondary: false,
-    }
+    IfaceAddr::new(a, plen, None)
 }
 
 fn base(v2: bool, id: u32) -> OspfConfig {
@@ -153,8 +150,8 @@ impl Sim {
                     name: name.to_string(),
                     mtu: 1500,
                     flags: flags(false),
-                    master: IfIndex(0),
                     addrs: Self::link_ip(self.v2, *link, h),
+                    ..Default::default()
                 },
             })
             .collect();
@@ -163,11 +160,11 @@ impl Sim {
             name: "lo".into(),
             mtu: 65536,
             flags: flags(true),
-            master: IfIndex(0),
             addrs: vec![addr(
                 net_addr(&Self::loopback(self.v2, h)),
                 if self.v2 { 32 } else { 128 },
             )],
+            ..Default::default()
         };
         p.handle(self.now, Input::Iface(IfaceEvent::Update(Arc::new(lo))));
         for x in &ports {

@@ -14,6 +14,7 @@ fn iface_event(ix: u32, name: &str, a: &str) -> IfaceEvent {
         name: name.into(),
         mtu: 1500,
         flags: IfaceFlags {
+            up: true,
             admin_up: true,
             link_up: true,
             broadcast: true,

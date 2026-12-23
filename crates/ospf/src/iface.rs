@@ -10,7 +10,7 @@ use rbird_bfd::auth::max_mac_len;
 use rbird_bfd::ifs::*;
 use rbird_bfd::util::Level;
 use rbird_core::time::BTime;
-use rbird_core::{IfIndex, Iface, IfaceAddr, IfaceEvent, Net, RouterId};
+use rbird_core::{IfIndex, Iface, IfaceAddr, IfaceEvent, RouterId};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -408,13 +408,7 @@ impl Ospf {
         o.flood_queue.reserve(o.queue_size());
         if matches!(kind, IfaceKind::Broadcast | IfaceKind::Ptp) && !stub {
             if o.cf.real_broadcast {
-                o.all_routers = match a.prefix() {
-                    Net::Ip4(p) => {
-                        let m = u32::MAX.checked_shr(p.plen() as u32).unwrap_or(0);
-                        Some(IpAddr::V4((p.bits() | m).into()))
-                    }
-                    _ => None,
-                };
+                o.all_routers = a.brd;
             } else if v2 {
                 o.all_routers = Some(Ipv4Addr::new(224, 0, 0, 5).into());
                 o.des_routers = Some(Ipv4Addr::new(224, 0, 0, 6).into());
@@ -687,12 +681,7 @@ impl Ospf {
     // ---- 重配置 ----
 
     pub(crate) fn reconfigure_ifaces(&mut self, now: BTime) {
-        let all: Vec<Arc<Iface>> = self
-            .ifs
-            .iter()
-            .filter(|i| i.flags.admin_up)
-            .cloned()
-            .collect();
+        let all: Vec<Arc<Iface>> = self.ifs.iter().filter(|i| i.flags.up).cloned().collect();
         for i in all {
             for a in i
                 .addrs

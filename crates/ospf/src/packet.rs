@@ -88,7 +88,7 @@ fn mac3(p: &auth::Password, alg: Alg, src: IpAddr, pkt: &mut [u8], at: usize) ->
     for (i, b) in pkt[at..].iter_mut().enumerate() {
         *b = if i < 16 { a[i] } else { HMAC_MAGIC[i % 4] };
     }
-    let mut key = p.password.clone();
+    let mut key = p.password.expose().to_vec();
     key.extend_from_slice(&[0, 1]);
     let mut m = [0; MAX_MAC];
     alg.compute(&key, pkt, &mut m);
@@ -163,7 +163,7 @@ impl Ospf {
                         b.resize(len + n, 0);
                         fill_auth2(p, alg, &mut b[len..]);
                         let mut m = [0; MAX_MAC];
-                        alg.compute(&p.password, &b, &mut m);
+                        alg.compute(p.password.expose(), &b, &mut m);
                         b[len..].copy_from_slice(&m[..n]);
                     } else {
                         missing = true;
@@ -1712,7 +1712,7 @@ fn auth2(
             got[..n].copy_from_slice(&b[plen..plen + n]);
             fill_auth2(p, alg, &mut b[plen..plen + n]);
             let mut m = [0; MAX_MAC];
-            alg.compute(&p.password, &b[..plen + n], &mut m);
+            alg.compute(p.password.expose(), &b[..plen + n], &mut m);
             if !mac_eq(&m[..n], &got[..n]) {
                 return Err(why("wrong authentication code", id));
             }

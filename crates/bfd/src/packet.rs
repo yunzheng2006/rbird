@@ -158,8 +158,8 @@ pub(crate) fn sign(p: &mut Packet, cf: &IfaceOptions, csn: &mut Csn, now: i64, w
         pass.strncpy(&mut p.buf[o + 8..o + 8 + h]);
         8 + h
     } else {
-        let n = pass.password.len().min(16);
-        p.buf[o + 3..o + 3 + n].copy_from_slice(&pass.password[..n]);
+        let n = pass.password.expose().len().min(16);
+        p.buf[o + 3..o + 3 + n].copy_from_slice(&pass.password.expose()[..n]);
         3 + n
     };
     p.buf[o + 1] = alen as u8;
@@ -238,8 +238,8 @@ pub(crate) fn verify(
         let id = b[o + 2] as u32;
         let pass = auth::find_by_id(&cf.passwords, wall, id)
             .ok_or(Plain("no suitable password found", id))?;
-        let n = pass.password.len().min(16);
-        if alen != 3 + n || !mac_eq(&b[o + 3..o + 3 + n], &pass.password[..n]) {
+        let n = pass.password.expose().len().min(16);
+        if alen != 3 + n || !mac_eq(&b[o + 3..o + 3 + n], &pass.password.expose()[..n]) {
             return Err(Plain("wrong password", id));
         }
     }
