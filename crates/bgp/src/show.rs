@@ -225,6 +225,10 @@ pub fn show_attr(e: &ExtAttr<'_>, out: &mut dyn FnMut(u16, &str)) -> bool {
         None => format!("BGP.{id:02x}: "),
     };
     match (e.value, id) {
+        (AttrRef::Clist(l), attr::MPLS_LABEL_STACK) => {
+            let l: Vec<_> = l.iter().map(u32::to_string).collect();
+            head += &l.join("/");
+        }
         (AttrRef::Clist(l), attr::CLUSTER_LIST) => {
             let size = LINE - head.len();
             let (s, more) =

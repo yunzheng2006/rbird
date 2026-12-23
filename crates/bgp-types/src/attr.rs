@@ -33,6 +33,8 @@ pub const AS4_AGGREGATOR: u8 = 18;
 pub const AIGP: u8 = 26;
 pub const LARGE_COMMUNITY: u8 = 32;
 pub const OTC: u8 = 35;
+/// 只在本机用:标签写在前缀里,不作为属性发送(BIRD 的 `BA_MPLS_LABEL_STACK`)。
+pub const MPLS_LABEL_STACK: u8 = 0xfe;
 
 /// 线路上的标志位。
 pub const OPTIONAL: u8 = 0x80;
@@ -65,6 +67,7 @@ pub const fn known(id: u8) -> Option<(&'static str, u8)> {
         AIGP => ("aigp", O),
         LARGE_COMMUNITY => ("large_community", OT),
         OTC => ("otc", OT),
+        MPLS_LABEL_STACK => ("mpls_label_stack", 0),
         _ => return None,
     })
 }

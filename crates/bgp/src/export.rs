@@ -5,6 +5,7 @@ use crate::aspath;
 use crate::attrs::*;
 use crate::community as com;
 use crate::config::*;
+use crate::labeled::{Shape, IMPLICIT_NULL};
 use rbird_bgp_types::attr::{self, *};
 use rbird_core::*;
 use smallvec::SmallVec;
@@ -215,8 +216,27 @@ pub fn update_attrs(
 
     let nh = next_hop(x, cc, ch, r, a0, src)?;
     let local_nh = matches!(nh, NextHopChoice::Local(_));
+    let mpls = Shape::of(ch.af).is_some_and(|s| s.mpls);
     if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
         ed.set(NEXT_HOP, Edit::NextHop(n));
+        // 标签跟着下一跳走:指向网关就用那条路上的,指向自己就用本机分配的
+        if mpls {
+            let l = match &r.dest {
+                Dest::Unicast(n) if !local_nh => n[0].labels.iter().map(|l| l.0).collect(),
+                _ => vec![],
+            };
+            let own = || r.get_u32(AttrCode::MPLS_LABEL).unwrap_or(IMPLICIT_NULL.0);
+            let l = match l.is_empty() {
+                true if local_nh => vec![own()],
+                true => vec![IMPLICIT_NULL.0],
+                false => l,
+            };
+            ed.set(MPLS_LABEL_STACK, Edit::Clist(l));
+        } else if a0.has(MPLS_LABEL_STACK) {
+            ed.set(MPLS_LABEL_STACK, Edit::Drop);
+        }
+    } else if mpls && !a0.has(MPLS_LABEL_STACK) {
+        return Err("Missing MPLS stack".into());
     }
 
     if interior && !a0.has(LOCAL_PREF) {
@@ -299,6 +319,7 @@ pub fn update_attrs(
     let _ = out.finish();
     let mut w = Normalize {
         cf,
+        mpls,
         aigp: cc.aigp == Some(true),
         from_bgp: src.is_some(),
         out,
@@ -486,6 +507,7 @@ fn is_peer(x: &ExportCtx, nh: Nh) -> bool {
 /// 逐个属性的检查、排序和取舍(`bgp_export_attrs`)。
 struct Normalize<'c> {
     cf: &'c BgpConfig,
+    mpls: bool,
     aigp: bool,
     from_bgp: bool,
     out: &'c mut ExtBuilder,
@@ -519,6 +541,18 @@ impl Normalize<'_> {
             (_, LOCAL_PREF) if !interior && !self.cf.allow_local_pref => {}
             (_, ORIGINATOR_ID | CLUSTER_LIST) if !internal => {}
             (_, AIGP) if !self.aigp => {}
+            (AttrRef::Clist(l), MPLS_LABEL_STACK) => {
+                if !self.mpls {
+                    return Err("Unexpected MPLS stack".into());
+                }
+                if l.is_empty() {
+                    return Err("Malformed MPLS stack - empty".into());
+                }
+                if let Some(l) = l.iter().find(|l| **l > 0xf_ffff) {
+                    return Err(format!("Malformed MPLS stack - invalid label ({l})"));
+                }
+                put(AttrRef::Clist(l));
+            }
             (AttrRef::Clist([]) | AttrRef::Lclist([]), _) => {}
             (AttrRef::Clist(l), COMMUNITY) if !l.is_sorted() => {
                 let mut v = l.to_vec();

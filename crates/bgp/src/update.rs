@@ -185,10 +185,12 @@ impl<'a> Decoder<'_, 'a, '_> {
         }
         // 下一跳一起放进去,免得之后为它整块重建。两处都带前缀时(几乎没有)由会话分别改
         let nh = match self.u.mp_reach {
-            Some((_, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => nh,
-            _ => self.u.ip_next_hop,
+            Some((af, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => {
+                crate::labeled::decode_next_hop(af, nh)
+            }
+            _ => decode_next_hop(self.u.ip_next_hop),
         };
-        if let Some(nh) = decode_next_hop(nh) {
+        if let Some(nh) = nh {
             let to = &mut self.s.to;
             to.push(code(NEXT_HOP), flags(NEXT_HOP, 0), nh.into());
         }
@@ -438,6 +440,7 @@ impl<'a> Decoder<'_, 'a, '_> {
                 push(AttrRef::Lclist(words.as_chunks::<3>().0))
             }
             OTC => push(AttrRef::U32(u32_attr("OTC", d)?)),
+            MPLS_LABEL_STACK => Err(Discard("Discarding received attribute #0".into())),
             _ => Ok(()),
         }
     }
@@ -630,6 +633,11 @@ pub fn put_attrs(
                         continue;
                     }
                 }
+            }
+            // 写在前缀里,不是线路上的属性
+            (_, MPLS_LABEL_STACK) => {
+                o.truncate(head);
+                continue;
             }
             (AttrRef::U32(v), ORIGIN) => o.push(v as u8),
             (AttrRef::U32(v) | AttrRef::Bitfield(v) | AttrRef::RouterId(RouterId(v)), _) => {

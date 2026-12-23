@@ -106,6 +106,8 @@ impl IpRange {
 #[derive(Clone, PartialEq, Debug)]
 pub struct BgpConfig {
     pub local_as: u32,
+    /// 有 `mpls` 通道时它的 `label policy`(数值同 BIRD 的 `MPLS_POLICY_*`),没有是 `None`。
+    pub mpls_policy: Option<u32>,
     /// 0 表示没写(配合 `external` 时接受任意外部 AS)。
     pub remote_as: u32,
     pub local_ip: Option<IpAddr>,
@@ -196,6 +198,7 @@ impl Default for BgpConfig {
     fn default() -> Self {
         BgpConfig {
             local_as: 0,
+            mpls_policy: None,
             remote_as: 0,
             local_ip: None,
             remote_ip: None,
@@ -746,7 +749,12 @@ pub(crate) mod tests {
         c.channels[0].af = Af::VPN4_MPLS;
         assert_eq!(
             c.finalize(&T).unwrap_err(),
-            "BGP channel vpn4-mpls is not supported"
+            "Incompatible channel table type"
+        );
+        c.channels[0].af = Af::new(1, 129);
+        assert_eq!(
+            c.finalize(&T).unwrap_err(),
+            "BGP channel ? is not supported"
         );
         let mut c = base(64496, 64497);
         c.password = Some(Secret::new("xyz"));
