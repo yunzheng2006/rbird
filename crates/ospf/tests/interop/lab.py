@@ -13,6 +13,8 @@ guard.isolate()  # 下面直接在当前命名空间里建网卡:先换进新的
 
 IGPD = os.environ.get("IGPD", "igpd")
 BIRD = os.environ.get("BIRD", "bird")
+# 完整的守护进程(节点种类 "full"),命令行与控制口同 bird
+RBIRD = os.environ.get("RBIRD", "rbird")
 DIR = tempfile.mkdtemp(prefix="igp-lab-")
 atexit.register(shutil.rmtree, DIR, ignore_errors=True)
 
@@ -62,6 +64,8 @@ class Node:
             if os.path.exists(f):
                 os.unlink(f)
         c = [BIRD, "-f", "-c", f"{self.d}/conf", "-s", self.sock, "-P", f"{self.d}/pid"]
+        if self.kind == "full":
+            c[0] = RBIRD
         if self.kind == "rbird":
             c = [IGPD, f"{self.d}/conf", self.sock]
         log = open(f"{self.d}/log", "a")
@@ -88,9 +92,9 @@ class Node:
         open(f"{self.d}/conf", "w").write(conf)
         return self.cmd("configure")
 
-    def cmd(self, c):
+    def cmd(self, c, timeout=10):
         s = socket.socket(socket.AF_UNIX)
-        s.settimeout(10)
+        s.settimeout(timeout)
         s.connect(self.sock)
         out = b""
         if self.kind == "rbird":

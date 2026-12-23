@@ -6,18 +6,7 @@
 """
 import re, sys, time
 from lab import *
-
-BURN = "while True: pass"
-EAT = """
-import sys, time
-b = bytearray(int(sys.argv[1]) << 20)
-while True:
-    for i in range(0, len(b), 4096):
-        b[i] = (b[i] + 1) & 255
-        # 换页走宿主机的磁盘,限在每秒 25 MiB 以内
-        if i & 0xff000 == 0:
-            time.sleep(0.04)
-"""
+from pressure_util import BURN, EAT, cg
 
 CONF = """router id 10.255.0.%d;
 log stderr all;
@@ -26,14 +15,6 @@ protocol bfd b1 { debug { events }; interface "l*" { interval %d ms; multiplier 
 protocol ospf v2 o2 { debug { events }; ipv4 { import all; export none; }; area 0 { %s interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
 protocol ospf v3 o3 { debug { events }; ipv6 { import all; export none; }; area 0 { interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
 """
-
-
-def cg(f):
-    p = "/sys/fs/cgroup" + open("/proc/self/cgroup").read().split(":")[-1].strip() + "/" + f
-    try:
-        return open(p).read().strip()
-    except OSError as e:
-        return str(e)
 
 
 def vmstat():
