@@ -456,7 +456,11 @@ impl BfdThread {
                             let t = wall(i.since);
                             let name = i.iface.and_then(|x| self.names.get(&x));
                             let name = name.map_or("?", |n| n);
-                            let l = if all { i.detail(name, &t) } else { vec![i.line(name, &t)] };
+                            let l = if all {
+                                i.detail(name, &t)
+                            } else {
+                                vec![i.line(name, &t)]
+                            };
                             s = s + &l.join("\n") + "\n";
                         }
                         let _ = tx.send(s);

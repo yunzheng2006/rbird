@@ -1079,16 +1079,20 @@ fn fast_spf_reacts_sooner() {
         s.now.0 - t.0
     };
     // 一直抖动时调度次数要被加倍的间隔压住:20 秒里每 50 毫秒变一次
-    let mut s = pair(true, IfaceKind::Ptp, |c| c.fast_spf = Some(FastSpf::default()));
+    let mut s = pair(true, IfaceKind::Ptp, |c| {
+        c.fast_spf = Some(FastSpf::default())
+    });
     s.run(30);
     let before = s.n[1].p.stats().spf_runs;
     for i in 0..400 {
-        s.reconfigure(0, |c| c.areas[0].stubnets = vec![Stubnet {
-            prefix: net("203.0.113.0/24"),
-            cost: 1 + i,
-            hidden: false,
-            summary: false,
-        }]);
+        s.reconfigure(0, |c| {
+            c.areas[0].stubnets = vec![Stubnet {
+                prefix: net("203.0.113.0/24"),
+                cost: 1 + i,
+                hidden: false,
+                summary: false,
+            }]
+        });
         let e = s.now.0 + 50_000;
         s.run(0);
         s.now = BTime(e);
