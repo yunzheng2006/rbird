@@ -248,27 +248,79 @@ fn passive_side_waits() {
     assert!(p.sent[0].is_empty() && p.sent[1].is_empty());
 }
 
+/// 内核不会替 UDP 拦 TTL,只有这里一道检查:TTL 不是 255 的单跳报文不得影响会话。
 #[test]
-fn wrong_ttl_rejected() {
+fn single_hop_needs_ttl_255() {
     let mut p = Pair::new(opts());
-    let pkt = packet::encode(&Ctl {
+    p.run(5_000 * MS);
+    let (loc, rem) = (p.info(0).loc_id, p.info(0).rem_id);
+    let down = packet::encode(&Ctl {
+        state: State::Down as u8,
+        mult: 3,
+        snd_id: rem,
+        rcv_id: loc,
+        ..Default::default()
+    });
+    let before = p.info(0);
+    p.now.0 += 5 * MS;
+    let left = p.info(0).detect_left;
+    let mut r = Rx {
+        multihop: false,
+        iface: IfIndex(1),
+        src: ip(A[1]),
+        ttl: None,
+        data: down.bytes(),
+    };
+    for ttl in [Some(254), Some(1), None] {
+        r.ttl = ttl;
+        p.n[0].rx(p.now, r);
+        assert_eq!(p.info(0).state, State::Up);
+        assert_eq!(p.info(0).detect_left, left, "检测计时不得被推后");
+        assert_eq!(p.info(0).since, before.since);
+    }
+    assert_eq!(p.n[0].stats().rx_bad, 3);
+    // 同一个报文 TTL 对了就生效
+    r.ttl = Some(255);
+    p.n[0].rx(p.now, r);
+    assert_eq!(p.info(0).state, State::Down);
+}
+
+#[test]
+fn multihop_ignores_ttl() {
+    let mut b = node(opts(), 1, A[0]);
+    b.command(
+        BTime(0),
+        Command::Request {
+            id: ReqId(1),
+            addr: ip("203.0.113.9"),
+            local: ip(A[0]),
+            iface: None,
+            opts: RequestOptions::default(),
+        },
+    );
+    let d = Ctl {
         state: 1,
         mult: 3,
         snd_id: 9,
+        min_rx: 1,
         ..Default::default()
-    });
-    for ttl in [Some(254), None] {
-        let r = Rx {
-            multihop: false,
-            iface: IfIndex(1),
-            src: ip(A[1]),
-            ttl,
-            data: pkt.bytes(),
-        };
-        p.n[0].rx(BTime(0), r);
+    };
+    let pkt = packet::encode(&d);
+    for ttl in [Some(3), None] {
+        b.rx(
+            BTime(1),
+            Rx {
+                multihop: true,
+                iface: IfIndex(1),
+                src: ip("203.0.113.9"),
+                ttl,
+                data: pkt.bytes(),
+            },
+        );
     }
-    assert_eq!(p.n[0].stats().rx_bad, 2);
-    assert_eq!(p.info(0).state, State::Down);
+    let s = b.sessions(&SessionQuery::default(), BTime(1)).remove(0);
+    assert_eq!(s.state, State::Init);
+    assert_eq!(b.stats().rx_bad, 0);
 }
 
 #[test]
