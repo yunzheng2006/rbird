@@ -6,6 +6,7 @@ use crate::bfdd::{BfdHub, BfdRequest, BfdSub, IgpNotice};
 use crate::bgp::{BgpMsg, Pool};
 use crate::clients::Clients;
 use crate::direct::{Change, Direct};
+use crate::hits::Hits;
 use crate::ifmon::IfMsg;
 use crate::krt::{KrtMsg, KrtPolicy, Start};
 use crate::learn::Learn;
@@ -126,8 +127,8 @@ pub struct Daemon {
     /// 内核表所挂路由表 → 同步状态,`show route` 的 ` !` 用。
     pub sync: HashMap<TableId, (ProtoId, Arc<SyncStatus>)>,
     slots: Vec<bool>,
-    /// 等着停或重启的协议:限额触发后不能在回调里直接停。
-    limit_down: Vec<(ProtoId, Down)>,
+    /// 碰到路由条数上限、等着停或重启的协议。不能在回调里直接停。
+    pub hits: Hits,
     /// 状态变化引出的后续动作,逐个处理,避免递归。
     todo: VecDeque<ProtoId>,
     /// 刚起来的 direct,等 `todo` 做完再报。
@@ -352,7 +353,7 @@ impl Daemon {
             seen_ifaces: p.ifaces,
             sync: HashMap::new(),
             slots: vec![false; crate::krt::MAX_KRT],
-            limit_down: Vec::new(),
+            hits: Hits::default(),
             todo: VecDeque::new(),
             late: Vec::new(),
             running: Default::default(),
@@ -670,6 +671,7 @@ impl Daemon {
 
     /// 停下来换成 `new`;`None` 是删除。
     fn replace(&mut self, id: ProtoId, new: Option<Conf>, why: Down) {
+        self.hits.void(id);
         if let Some(p) = self.proto(id) {
             p.reconfiguring = Some(new);
             p.down = Some(why);
@@ -1167,6 +1169,7 @@ impl Daemon {
                     degraded: false,
                     rate_only: false,
                     hit: [false; 3],
+                    early: [false; 3],
                 })
                 .collect(),
             driver,
@@ -1255,6 +1258,7 @@ impl Daemon {
                 match new {
                     None => {
                         self.rib.remove_proto(id);
+                        self.hits.forget(id);
                         self.protos.remove(at);
                         return;
                     }
@@ -1304,6 +1308,10 @@ impl Daemon {
             p.active = true;
         }
         self.log_state(id);
+        if let Some(why) = self.hits.state(BTime::now(), id, s) {
+            self.limit_off(id, why);
+        }
+        self.hits_timer();
         if s == ProtoState::Down {
             self.rethink(id);
         }
@@ -1311,6 +1319,7 @@ impl Daemon {
 
     fn start(&mut self, id: ProtoId) {
         self.changed += 1;
+        self.hits.begin(id);
         let rid = self.router_id;
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
             return;
@@ -1998,14 +2007,8 @@ impl Daemon {
                 self.undo();
             }
             T_LIMIT => {
-                for (id, why) in std::mem::take(&mut self.limit_down) {
-                    let restart = matches!(
-                        why,
-                        Down::RxLimit { restart: true }
-                            | Down::InLimit { restart: true }
-                            | Down::OutLimit { restart: true }
-                    );
-                    if restart {
+                for (id, why) in self.hits.take(BTime::now()) {
+                    if crate::hits::restarts(&why) {
                         self.restart(id, why);
                     } else if let Some(p) = self.proto(id) {
                         p.disabled = true;
@@ -2013,6 +2016,7 @@ impl Daemon {
                         self.rethink(id);
                     }
                 }
+                self.hits_timer();
             }
             T_GR => self.gr_done(),
             _ => {}
@@ -2173,6 +2177,7 @@ impl Daemon {
                         // 出过错又没被停用的会话会自己再起来
                         for c in &mut p.chans {
                             c.gr_lock = false;
+                            c.early = [false; 3];
                             c.state = match c.open {
                                 true => ChannelState::Flushing,
                                 false => ChannelState::Down,
@@ -2193,7 +2198,8 @@ impl Daemon {
                         // 会话重新建立,对端会从头发一遍
                         c.degraded = o.limited;
                         c.rate_only = false;
-                        c.hit = [false; 3];
+                        // 上次的清掉;这次的可能比"通道开了"先到
+                        c.hit = std::mem::take(&mut c.early);
                         opened.push((c.id, o.limited));
                     }
                 }
@@ -2269,7 +2275,7 @@ impl Daemon {
         let Some((p, _)) = self.find_channel(c) else {
             return;
         };
-        let (id, up) = (p.id, p.state == ProtoState::Up);
+        let (id, state) = (p.id, p.state);
         let act = l.action.as_str();
         log!(
             Warn,
@@ -2286,8 +2292,9 @@ impl Daemon {
                 LimitDir::Export => 2,
             };
             x.hit[i] = true;
+            x.early[i] |= x.state != ChannelState::Up;
         }
-        if !up || !(restart || l.action == LimitAction::Disable) {
+        if !(restart || l.action == LimitAction::Disable) {
             return;
         }
         let why = match dir {
@@ -2295,9 +2302,31 @@ impl Daemon {
             LimitDir::Import => Down::InLimit { restart },
             LimitDir::Export => Down::OutLimit { restart },
         };
-        self.limit_down.push((id, why));
-        // 与 BIRD 相同:重启缓 250 毫秒,停用马上做
-        self.after(T_LIMIT, if restart { 250_000 } else { 0 });
+        if let Some(why) = self.hits.hit(BTime::now(), id, state, why) {
+            self.limit_off(id, why);
+        }
+        self.hits_timer();
+    }
+
+    /// 灌超了又自己断开的:停用,不让它自动重连再灌一遍。
+    fn limit_off(&mut self, id: ProtoId, why: Down) {
+        let Some(p) = self.proto(id).filter(|p| !p.disabled) else {
+            return;
+        };
+        p.disabled = true;
+        p.down = Some(why);
+        let name = p.name.clone();
+        log!(
+            Warn,
+            "{name}: Disabled because of a route limit, although the session has already ended"
+        );
+        self.rethink(id);
+    }
+
+    fn hits_timer(&mut self) {
+        if let Some(t) = self.hits.next() {
+            self.r.timers.set(T_LIMIT, t);
+        }
     }
 
     /// 过滤器用到 ROA 表、要求自动重载,而通道做不到时提醒一句(`channel_roa_subscribe_filter`)。
@@ -2336,7 +2365,9 @@ impl Daemon {
 
     /// ROA 表变了:用到它的通道重新来一遍。
     fn roa_changed(&mut self, t: TableId) {
-        for id in self.ids(|p| p.state == ProtoState::Up) {
+        // 还没听说起来的也要:会话可能已经建立、按旧的 ROA 判过一批了,漏掉就再也不会重判。真没
+        // 建立的,那边会忽略
+        for id in self.ids(|p| matches!(p.state, ProtoState::Start | ProtoState::Up)) {
             let Some(p) = self.proto(id) else { continue };
             let conf = p.conf.clone();
             let is_bgp = matches!(p.driver, Driver::Bgp);
@@ -2538,6 +2569,7 @@ mod tests {
             degraded: false,
             rate_only: false,
             hit: [false; 3],
+            early: [false; 3],
         };
         let up = ChannelState::Up;
         assert!(needs_restart(

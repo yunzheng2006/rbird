@@ -13,6 +13,7 @@ mod core;
 mod crash;
 mod dev;
 mod direct;
+mod hits;
 mod ifmon;
 mod impact;
 mod krt;

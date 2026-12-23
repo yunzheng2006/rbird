@@ -20,7 +20,7 @@
 | 方面 | 要求 |
 |---|---|
 | 配置 | 接受 BIRD 2.17.5 的语法。用不到的协议和选项报"不支持"并指出行号,**不得静默忽略** |
-| 控制口 | 官方 2.17.5 的 `birdc` 能直接连;应答编号、列宽、字样逐字一致。唯一主动断开客户端的情形:查询名额占满、有人排队时,断开收得最慢的那个(BIRD 从不断),见 `docs/modules/daemon.md` |
+| 控制口 | 官方 2.17.5 的 `birdc` 能直接连;应答编号、列宽、字样逐字一致。唯一主动断开客户端的情形:查询名额占满、有人排队时,断开收得最慢的那个(BIRD 从不断),见 `docs/modules/daemon.md`。路由条数上限的停用动作比 BIRD 严:会话已经自己断了也停用,并多写一条警告(BIRD 有时会漏掉、之后自动重连) |
 | 生命周期 | `-c -s -P -p -f -d -R -u -g`;`configure [soft] ["文件"] [timeout N]`、`configure check / confirm / undo / status`;`enable / disable / restart / reload [in|out]` |
 | 重配置 | 只重启真正变了的协议;过滤器变了只重载路由 |
 | 内核路由 | 写 `proto bird`(12);metric、多表、`krt_prefsrc`、`onlink`、多下一跳的语义不变;只删自己写的 |

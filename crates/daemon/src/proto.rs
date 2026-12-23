@@ -44,6 +44,8 @@ pub struct Chan {
     pub rate_only: bool,
     /// 上限到过没有(接收、导入、导出)。通道关了还留着给 `show protocols all` 看。
     pub hit: [bool; 3],
+    /// 其中通道还没报开就先到的。
+    pub early: [bool; 3],
 }
 
 pub enum Driver {

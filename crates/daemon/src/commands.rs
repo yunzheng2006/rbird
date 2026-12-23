@@ -1471,6 +1471,8 @@ impl Daemon {
             return o.more(8, format!("{n}: already disabled"));
         }
         log!(Info, "Disabling protocol {n}");
+        self.hits.void(id);
+        let Some(p) = self.proto(id) else { return };
         p.disabled = true;
         p.down = Some(Down::CmdDisable);
         p.message = msg.filter(|m| !m.is_empty());
@@ -1485,6 +1487,8 @@ impl Daemon {
             return o.more(10, format!("{n}: already enabled"));
         }
         log!(Info, "Enabling protocol {n}");
+        self.hits.void(id);
+        let Some(p) = self.proto(id) else { return };
         p.disabled = false;
         p.message = msg.filter(|m| !m.is_empty());
         self.rethink(id);
@@ -1498,6 +1502,8 @@ impl Daemon {
             return o.more(8, format!("{n}: already disabled"));
         }
         log!(Info, "Restarting protocol {n}");
+        self.hits.void(id);
+        let Some(p) = self.proto(id) else { return };
         p.message = msg.filter(|m| !m.is_empty());
         self.restart(id, Down::CmdRestart);
         o.more(12, format!("{n}: restarted"));
