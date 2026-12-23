@@ -220,6 +220,9 @@ struct Chan {
     /// 取回到什么时候算完;不支持增强刷新时随更新往后推,但不超过 `recover_by`。
     recover: Timer,
     recover_by: BTime,
+    /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
+    /// 结果还取决于会话和配置,这些一变就要清掉。
+    memo: Option<(Arc<RouteAttrs>, ExtAttrs)>,
 }
 
 impl Chan {
@@ -250,6 +253,7 @@ impl Chan {
             intake: Intake::Full,
             recover: None,
             recover_by: BTime(0),
+            memo: None,
         }
     }
     fn wants(&self) -> bool {
@@ -257,6 +261,7 @@ impl Chan {
     }
     fn reset_tx(&mut self) {
         self.q.clear();
+        self.memo = None;
         self.want_refresh = false;
         self.want_begin = false;
         self.want_update = false;
@@ -1528,6 +1533,7 @@ impl Session {
                 .map(|a| a.ip);
         }
         self.chans[i].has_next_hop = a.is_some();
+        self.chans[i].memo = None;
         let Some(mut addr) = a else {
             self.log(LogClass::Warn, "Missing next hop address");
             self.chans[i].next_hop = Nh {
@@ -2194,6 +2200,9 @@ impl Session {
         let id = c.path.filter(|_| k.add_path_tx).map_or(0, |s| s.global);
         let mut why = None;
         let attrs = c.new.as_ref().and_then(|r| {
+            if let Some((_, out)) = k.memo.as_ref().filter(|m| *m.0 == *r.attrs) {
+                return Some(out.clone());
+            }
             let xc = ExportChan {
                 af: cc.af,
                 ext_next_hop: k.ext_next_hop,
@@ -2215,7 +2224,13 @@ impl Session {
                 format_args!("Invalid route {} withdrawn", c.net),
             );
         }
-        self.chans[ch].q.push(c.net, id, attrs);
+        let k = &mut self.chans[ch];
+        if let (Some(r), Some(a)) = (&c.new, &attrs) {
+            if !k.memo.as_ref().is_some_and(|m| m.1.ptr_eq(a)) {
+                k.memo = Some((r.attrs.clone(), a.clone()));
+            }
+        }
+        k.q.push(c.net, id, attrs);
         self.want_update(ch);
     }
 
@@ -2660,6 +2675,7 @@ impl Session {
             }
         }
         self.cf = new;
+        self.chans.iter_mut().for_each(|c| c.memo = None);
         if self.start_state > Start::Prepare {
             self.update_bfd();
         }

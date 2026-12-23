@@ -148,22 +148,12 @@ pub fn update_attrs(
     out: &mut ExtBuilder,
 ) -> Result<ExtAttrs, String> {
     let a0 = &r.ext;
-    let mut ed = Edits::default();
     let internal = cf.is_internal();
     let interior = cf.is_interior();
 
-    if !a0.has(ORIGIN) {
-        let v = if src.is_some() { ORIGIN_INCOMPLETE } else { 0 };
-        ed.set(ORIGIN, Edit::U32(v));
-    }
-
     let mut path = Cow::Borrowed(a0.path().unwrap_or(&[]));
-    if internal || cf.rs_client {
-        // 联盟段在这里不剥:BIRD 算了但没写回,见 docs/modules/bgp.md
-        if a0.path().is_none() {
-            ed.set(AS_PATH, Edit::Path(Cow::Borrowed(&[])));
-        }
-    } else {
+    let external = !internal && !cf.rs_client;
+    if external {
         if (cf.confederation == 0 || !interior) && aspath::contains_confed(&path) {
             path = aspath::strip_confed(&path).into();
         }
@@ -173,7 +163,22 @@ pub fn update_attrs(
             aspath::SEQUENCE
         };
         path = aspath::prepend_kind(&path, kind, x.public_as).into();
-        ed.set(AS_PATH, Edit::Path(path.clone()));
+    }
+    let path: &[u8] = &path;
+    let mut ed = Edits::default();
+
+    if !a0.has(ORIGIN) {
+        let v = if src.is_some() { ORIGIN_INCOMPLETE } else { 0 };
+        ed.set(ORIGIN, Edit::U32(v));
+    }
+
+    if !external {
+        // 联盟段在这里不剥:BIRD 算了但没写回,见 docs/modules/bgp.md
+        if a0.path().is_none() {
+            ed.set(AS_PATH, Edit::Path(Cow::Borrowed(&[])));
+        }
+    } else {
+        ed.set(AS_PATH, Edit::Path(path.into()));
         // 别人给的 MED 不往外传,出方向过滤器刚设的除外
         let fresh = |e: ExtAttr<'_>| e.flags.contains(AttrFlags::FRESH);
         if !interior && !cf.allow_med && !a0.find(MED).is_some_and(fresh) {
@@ -230,9 +235,9 @@ pub fn update_attrs(
     }
 
     if !x.as4 {
-        if aspath::contains_as4(&path) {
-            ed.set(AS_PATH, Edit::Path(aspath::to_old(&path).into()));
-            ed.set(AS4_PATH, Edit::Path(aspath::strip_confed(&path).into()));
+        if aspath::contains_as4(path) {
+            ed.set(AS_PATH, Edit::Path(aspath::to_old(path).into()));
+            ed.set(AS4_PATH, Edit::Path(aspath::strip_confed(path).into()));
         }
         let agg = a0.find(AGGREGATOR).and_then(|e| match e.value {
             AttrRef::Opaque(g) if g.len() == 8 && g[..2] != [0, 0] => Some((e.flags, g)),

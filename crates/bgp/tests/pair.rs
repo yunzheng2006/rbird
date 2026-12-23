@@ -345,6 +345,41 @@ fn reconfigure_kinds() {
     assert_eq!(go(&|c| c.channels[0].add_path = 3), Reconfigure::Restart);
 }
 
+/// 相邻路由属性相同时沿用上一条改好的结果;配置变了就不能再沿用。
+#[test]
+fn repeated_attributes_follow_the_config() {
+    let mut p = pair(|_| {});
+    let mut r = static_route();
+    let keep = AttrRef::NextHop(ip("192.0.2.9"), None);
+    r.ext.put(AttrCode::BGP_NEXT_HOP, AttrFlags(0x40), keep);
+    let nh = |p: &Pair, n: &str| {
+        let r = &p.n[B].rib[&(n.into(), 0)];
+        r.ext.next_hop().unwrap().addr
+    };
+    let mut other = r.clone();
+    other.ext.put_bgp(attr::COMMUNITY, AttrRef::Clist(&[7]));
+    p.announce(A, 0, "198.51.100.0/26", Some(r.clone()), 0);
+    p.announce(A, 0, "198.51.100.64/26", Some(r.clone()), 0);
+    p.announce(A, 0, "198.51.100.128/26", Some(other), 0);
+    p.announce(A, 0, "198.51.100.192/26", Some(r.clone()), 0);
+    p.run(1);
+    for (n, c) in [("0", 0), ("64", 0), ("128", 1), ("192", 0)] {
+        let n = format!("198.51.100.{n}/26");
+        assert_eq!(nh(&p, &n), ip("192.0.2.1"));
+        let l = p.n[B].rib[&(n, 0)].ext.clist(attr::COMMUNITY);
+        assert_eq!(l.map_or(0, |l| l.len()), c);
+    }
+    let mut c = (**p.n[A].s.config()).clone();
+    c.channels[0].next_hop_keep = Some(NhMode::All);
+    let now = p.now;
+    p.n[A]
+        .s
+        .reconfigure(now, c.into(), RouterId(0x0a000001), "");
+    p.announce(A, 0, "198.51.100.0/26", Some(r), 0);
+    p.run(1);
+    assert_eq!(nh(&p, "198.51.100.0/26"), ip("192.0.2.9"));
+}
+
 #[test]
 fn neighbor_and_bfd_loss() {
     let mut p = pair(|c| c.bfd = Some(BfdMode::Down));

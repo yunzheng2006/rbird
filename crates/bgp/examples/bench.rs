@@ -1,5 +1,6 @@
 //! 编解码与收发路径的微基准:`cargo run --release --example bench`。
 //! 数据是造的:20 万条前缀,3 万种属性,长度接近真实全表的平均值。
+//! 两种次序:相邻路由的属性互不相关;相邻 5 条内容相同但各是一份新的(出方向过滤器改过就是这样)。
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -33,6 +34,14 @@ fn attrs(i: u32, r: &mut util::Rng) -> Arc<RouteAttrs> {
     Arc::new(a)
 }
 
+/// 内容相同、内存不同的一份。
+fn fresh(a: &RouteAttrs) -> Arc<RouteAttrs> {
+    let mut n = a.clone();
+    let o = a.ext.entry(attr::code(attr::ORIGIN)).unwrap();
+    n.ext.put(o.code, o.flags, o.value);
+    Arc::new(n)
+}
+
 fn rate(what: &str, t: Instant, n: u32, bytes: usize) {
     let s = t.elapsed().as_secs_f64();
     println!(
@@ -44,8 +53,9 @@ fn rate(what: &str, t: Instant, n: u32, bytes: usize) {
 }
 
 fn main() {
-    for ext in [false, true] {
-        println!("最大报文 {}:", if ext { 65535 } else { 4096 });
+    for (ext, run) in [(false, 1), (false, 5), (true, 1)] {
+        let max = if ext { 65535 } else { 4096 };
+        println!("最大报文 {max},相邻 {run} 条属性相同:");
         let mk = |h| {
             let mut c = config(h, [64496, 65551]);
             c.enable_extended_messages = ext;
@@ -54,6 +64,7 @@ fn main() {
         let mut p = Pair::establish(mk(A), mk(B));
         let mut r = util::Rng::new(1);
         let sets: Vec<_> = (0..SETS).map(|i| attrs(i, &mut r)).collect();
+        let mut set = 0;
         let changes: Vec<RouteChange> = (0..ROUTES)
             .map(|i| {
                 let net = Net::Ip4(Prefix4::masked((0x0a000000 + (i << 6)).into(), 26).unwrap());
@@ -62,12 +73,18 @@ fn main() {
                     private: 0,
                     global: 1,
                 };
-                let set = r.below(SETS as u64) as usize;
+                if i % run == 0 {
+                    set = r.below(SETS as u64) as usize;
+                }
                 let new = Route {
                     net,
                     src,
                     sender: ChannelId(0),
-                    attrs: sets[set].clone(),
+                    attrs: if run == 1 {
+                        sets[set].clone()
+                    } else {
+                        fresh(&sets[set])
+                    },
                     lastmod: p.now,
                     filtered: false,
                 };

@@ -50,6 +50,8 @@ pub struct Queue {
     bk_index: HashTable<u32>,
     first: u32,
     last: u32,
+    /// 上一次放进的桶。相邻的路由常是同一份属性,比指针就能认出来,不用再算哈希。
+    recent: u32,
     attr_bytes: usize,
     reach: usize,
     unreach: usize,
@@ -99,6 +101,7 @@ impl Queue {
             bk_index: HashTable::new(),
             first: NIL,
             last: NIL,
+            recent: WITHDRAW,
             attr_bytes: 0,
             attr_cap: ATTR_CAP,
             reach: 0,
@@ -181,11 +184,17 @@ impl Queue {
 
     /// 属性相同的桶;没有就新建。属性总量超限时返回 `None`。
     fn bucket(&mut self, attrs: ExtAttrs) -> Option<u32> {
+        // 桶释放后属性是空的,不会误认;空属性自己不走这条路
+        let r = self.recent;
+        if r != WITHDRAW && attrs.heap_bytes() != 0 && self.bk[r as usize].attrs.ptr_eq(&attrs) {
+            return Some(r);
+        }
         let h = hash(&attrs);
         let bk = &self.bk;
         let same = |i: &u32| bk[*i as usize].hash == h && bk[*i as usize].attrs == attrs;
-        if let Some(i) = self.bk_index.find(h, same) {
-            return Some(*i);
+        if let Some(&i) = self.bk_index.find(h, same) {
+            self.recent = i;
+            return Some(i);
         }
         let bytes = attrs.heap_bytes();
         if self.attr_bytes + bytes > self.attr_cap {
@@ -206,6 +215,7 @@ impl Queue {
         let bk = &self.bk;
         self.bk_index.insert_unique(h, i, |i| bk[*i as usize].hash);
         self.enqueue(i);
+        self.recent = i;
         Some(i)
     }
     fn free_bucket(&mut self, i: u32) {
