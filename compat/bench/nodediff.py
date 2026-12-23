@@ -287,7 +287,11 @@ def swap(a):
             note(f"{tag} 控制口可用")
             shape.until("OSPF", lambda: sum(len(re.findall(r"\bFull/", ask(f"show ospf neighbors {p}"))) for p in re.findall(r"^protocol ospf v\d (\w+)", c.text, re.M)) == need, 120)
             note(f"{tag} OSPF 全部 Full")
-            shape.until("BGP", lambda: all(re.search(rf"^{k} .*Established", ask("show protocols"), re.M) for k in c.bgp), 300)
+            try:
+                shape.until("BGP", lambda: all(re.search(rf"^{k} .*Established", ask("show protocols"), re.M) for k in c.bgp), 300)
+            except SystemExit:
+                print("\n".join(x for x in ask("show protocols").splitlines() if " BGP " in x and "Established" not in x), flush=True)
+                raise
             note(f"{tag} BGP 全部建立")
             shape.quiet(d.pid, 8)
             note(f"{tag} 停稳(含判定用的 8 秒)")
@@ -368,8 +372,12 @@ def swap(a):
         for f in feeds.values():
             f.p.kill()
         if box:
-            time.sleep(0.5)
-            os.rmdir(cg)
+            for _ in range(50):
+                try:
+                    os.rmdir(cg)
+                    break
+                except OSError:  # 进程刚死,还没从里面出来
+                    time.sleep(0.2)
         __import__("shutil").rmtree(tmp, ignore_errors=True)
 
 
