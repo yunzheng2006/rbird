@@ -18,6 +18,7 @@ use rbird_sys::iface::Snapshot;
 use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::Sender;
@@ -145,6 +146,24 @@ const TX_CHUNK: usize = 64 * 1024;
 
 pub struct Pool {
     pub workers: Vec<Mailbox<BgpMsg>>,
+    placed: RefCell<Placement>,
+}
+
+/// 哪个会话在哪个线程。按协议编号取余会让两路全表凑巧挤在同一个线程,别的线程却空着。
+#[derive(Default)]
+struct Placement(HashMap<ProtoId, usize>);
+
+impl Placement {
+    /// 放到会话最少的线程;已经放过的不动。
+    fn add(&mut self, p: ProtoId, threads: usize) -> usize {
+        if let Some(i) = self.0.get(&p) {
+            return *i;
+        }
+        let load = |i: &usize| self.0.values().filter(|x| *x == i).count();
+        let i = (0..threads).min_by_key(load).unwrap_or(0);
+        self.0.insert(p, i);
+        i
+    }
 }
 
 impl Pool {
@@ -187,14 +206,19 @@ impl Pool {
             let class = rbird_sys::thread::Class::Worker;
             rbird_sys::thread::spawn(&format!("bgp-{me}"), class, policy, warn, move || w.run())?;
         }
-        Ok(Self { workers })
-    }
-    pub fn of(&self, p: ProtoId) -> &Mailbox<BgpMsg> {
-        &self.workers[p.index() % self.workers.len()]
+        Ok(Self {
+            workers,
+            placed: RefCell::default(),
+        })
     }
     /// 主线程专用:会话线程从不等主线程,可以等它腾出队列。
     pub fn send(&self, p: ProtoId, m: BgpMsg) {
-        if self.of(p).send_wait(Lane::Control, m).is_err() {
+        let mut placed = self.placed.borrow_mut();
+        let i = placed.add(p, self.workers.len());
+        if matches!(m, BgpMsg::Remove(_)) {
+            placed.0.remove(&p);
+        }
+        if self.workers[i].send_wait(Lane::Control, m).is_err() {
             log!(Bug, "BGP worker is gone");
         }
     }
@@ -916,11 +940,6 @@ impl Worker {
                     x.templates = channels;
                 }
                 self.with(proto, |s, now| s.start(now, ifs, gr_recovery));
-                // 同一对端的会话互斥由主线程管,轮到了回 `Acquired`
-                if let Some(x) = self.sess.get(&proto) {
-                    let key = x.s.lock_key();
-                    self.notify(proto, BgpNotice::Lock(key));
-                }
             }
             BgpMsg::Acquired(p) => {
                 self.with(p, |s, now| s.acquired(now));
@@ -1108,4 +1127,20 @@ impl Worker {
 
 fn libc_eio() -> i32 {
     5
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_spread_over_threads() {
+        let mut x = Placement::default();
+        // 编号除以 2 同余的也要分开
+        let v = [2, 4, 6, 8].map(|i| x.add(ProtoId(i), 2));
+        assert_eq!(v, [0, 1, 0, 1]);
+        assert_eq!(x.add(ProtoId(4), 2), 1);
+        x.0.remove(&ProtoId(4));
+        assert_eq!(x.add(ProtoId(10), 2), 1);
+    }
 }

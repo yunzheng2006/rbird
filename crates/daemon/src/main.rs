@@ -16,6 +16,7 @@ mod direct;
 mod ifmon;
 mod impact;
 mod krt;
+mod learn;
 mod limits;
 mod listen;
 mod locks;
@@ -232,6 +233,22 @@ fn assemble(
     clients: clients::Clients,
     conservative: bool,
 ) -> std::io::Result<Daemon> {
+    // 转后台之后才锁(子进程不继承),起线程之前锁(之后的分配都算上)
+    let lock = match limits.lock_memory {
+        limits::LockMemory::Off => false,
+        limits::LockMemory::Critical => true,
+        limits::LockMemory::All => match rbird_sys::thread::lock_all() {
+            Ok(()) => false,
+            Err(e) => {
+                let e = rbird_sys::process::strerror(&e);
+                log!(
+                    Warn,
+                    "Cannot lock all memory: {e}, locking critical threads only"
+                );
+                true
+            }
+        },
+    };
     // 信号要在起线程之前屏蔽,新线程继承
     let signals = rbird_sys::signal::Signals::new()?;
     r.register(&signals, core::TOK_SIGNAL, Interest::READ)?;
@@ -258,8 +275,12 @@ fn assemble(
             auto
         }
     };
+    let memory = rbird_sys::pressure::Sampler::new(limits.memory, 1000)
+        .sample(rbird_core::BTime::now(), 0)
+        .limit;
+    let threads = limits::auto_threads(cores, memory);
     let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
-    rc.shards = pick(limits.shards, cores.min(16));
+    rc.shards = pick(limits.shards, threads);
     let pressure: Arc<Pressure> = rc.pressure.clone();
     let rib = Arc::new(Rib::new(rc));
     rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp::types::select::BgpOps));
@@ -271,8 +292,7 @@ fn assemble(
     let policy = limits.sched;
     let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
     let krt = krt::spawn(mb.clone(), limits.kernel_share, limits.kernel_batch, policy)?;
-    let n = pick(limits.bgp_threads, cores.div_ceil(2).min(16));
-    let lock = limits.lock_memory != limits::LockMemory::Off;
+    let n = pick(limits.bgp_threads, threads);
     let hub = Arc::default();
     bfdd::spawn(mb.clone(), policy, &hub, lock)?;
     let ospf = ospfd::spawn(mb.clone(), rib.clone(), hub.clone(), policy, lock)?;

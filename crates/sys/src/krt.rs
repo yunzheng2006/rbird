@@ -899,6 +899,13 @@ impl KernelIo for NetlinkIo {
     }
 }
 
+/// 收内核路由变化通知的套接字。
+pub fn watch_socket() -> io::Result<Socket> {
+    let s = Socket::open((libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32)?;
+    s.set_rcvbuf(4 << 20)?;
+    Ok(s)
+}
+
 /// 扫描线程用:把一张内核表读出来,分批交给 `f`。阻塞。
 /// 返回假表示扫描途中表有变动、内核标了"可能不全",这一轮不能用来补缺。
 pub fn scan(

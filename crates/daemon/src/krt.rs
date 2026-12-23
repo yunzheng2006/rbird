@@ -1,16 +1,23 @@
 //! 内核写入线程:收各内核协议的导出事件,批量写内核,定期对账。
 //! 扫描在另一个线程上读,读完一批送回来。
 
+use crate::learn::{Change, Learn, ScanMsg};
 use crate::msg::Msg;
 use rbird_core::*;
-use rbird_rib::{ExportPolicy, Exporter, PreExport};
+use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
 use rbird_sys::krt::{
-    scan, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step, SyncStatus, Syncer,
+    scan, watch_socket, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step, SyncStatus,
+    Syncer,
 };
 use rbird_sys::log::RateLimit;
-use rbird_sys::nl::route::{KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX};
-use rbird_sys::nl::{Socket, RX_BUF};
-use rbird_sys::{log, log_rl, Event, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId};
+use rbird_sys::nl::route::{
+    parse_route, KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX, RTPROT_BIRD,
+};
+use rbird_sys::nl::{Msgs, Socket, RX_BUF};
+use rbird_sys::sock::AddrFamily;
+use rbird_sys::{
+    log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Token,
+};
 use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::Sender;
@@ -31,8 +38,18 @@ pub enum KrtMsg {
     Debug(ProtoId, u32),
     /// 出方向过滤器换了,重新下发。
     Refeed(ProtoId),
+    /// `learn`:入方向过滤器换了,重新扫描并全部重报。
+    Relearn(ProtoId),
+    /// `learn`:有接口关了。内核清走它的路由时不一定通知,马上扫一遍。
+    IfaceDown,
+    /// `learn`:通道的 preference 换了。
+    Preference(ProtoId, u16),
     Scanned(ScanRequest, Vec<KRoute>),
     ScanDone(ScanRequest, io::Result<bool>),
+    /// 内核通知的变化,别的程序写的。
+    Changed(Vec<KRoute>),
+    /// 内核丢了通知。
+    Lost,
 }
 
 pub struct Start {
@@ -46,6 +63,7 @@ pub struct Start {
     pub slot: u32,
     pub debug: u32,
     pub exporter: Exporter,
+    pub learn: Option<(Learn, Importer)>,
     /// 表已被别的协议占用时返回它的编号。
     pub reply: Sender<Result<Arc<SyncStatus>, ProtoId>>,
 }
@@ -70,13 +88,43 @@ struct Proto {
     slot: u32,
     debug: u32,
     exporter: Exporter,
+    cfg: KrtConfig,
+    learn: Option<Learning>,
+    /// 扫描途中又要扫:扫完马上再来一遍。
+    again: bool,
+}
+
+impl Proto {
+    fn packets(&self) -> bool {
+        self.debug & rbird_conf::debug::PACKETS != 0
+    }
+}
+
+struct Learning {
+    known: Learn,
+    importer: Importer,
+    src: RouteSrc,
+}
+
+impl Learning {
+    fn submit(&mut self, v: Vec<Change>) {
+        for (net, attrs) in v {
+            self.importer.update(RouteUpdate {
+                net,
+                src: self.src,
+                attrs,
+            });
+        }
+        // 送不完的留在句柄里,分片有空位时唤醒标志会叫
+        self.importer.flush();
+    }
 }
 
 struct Worker {
     r: Reactor<KrtMsg>,
     main: Mailbox<Msg>,
     s: Syncer<NetlinkIo>,
-    scanner: Mailbox<ScanRequest>,
+    scanner: Mailbox<ScanMsg>,
     protos: HashMap<ProtoId, Proto>,
     slots: HashMap<u32, ProtoId>,
     /// 相同属性只转换一次:全表的路由常常只有几百种内核属性。
@@ -108,7 +156,7 @@ pub fn spawn(
         preallocate: false,
     })?;
     let (sr, scanner) = Reactor::new(ReactorSize {
-        queue: MAX_KRT,
+        queue: 2 * MAX_KRT,
         ..Default::default()
     })?;
     let sock = Socket::open(0)?;
@@ -139,8 +187,45 @@ pub fn spawn(
     Ok(mb)
 }
 
-fn scan_loop(mut r: Reactor<ScanRequest>, sock: Socket, back: Mailbox<KrtMsg>) {
+/// 收内核通知的套接字。
+const T_WATCH: Token = Token(0);
+/// 一次事件最多收多少个数据报。
+const WATCH_TURN: usize = 64;
+
+fn watch(r: &Reactor<ScanMsg>) -> io::Result<Socket> {
+    let s = watch_socket()?;
+    r.register(&s, T_WATCH, Interest::READ)?;
+    Ok(s)
+}
+
+/// 收一轮通知。返回假:写入线程没了。
+fn watched(s: &Socket, buf: &mut [u8], back: &Mailbox<KrtMsg>) -> bool {
+    let mut v = Vec::new();
+    let mut lost = false;
+    for _ in 0..WATCH_TURN {
+        match s.recv(buf, false) {
+            // 自己写的也会听到,不是新消息
+            Ok(n) => v.extend(
+                Msgs(buf.get(..n).unwrap_or(&[]))
+                    .filter_map(|m| parse_route(&m))
+                    .filter(|r| r.protocol != RTPROT_BIRD),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.raw_os_error() == Some(ENOBUFS) => lost = true,
+            Err(e) => {
+                log!(Err, "Netlink recvmsg: {e}");
+                break;
+            }
+        }
+    }
+    let send = |m| !matches!(back.send_wait(Lane::Data, m), Err(SendError::Closed(_)));
+    (v.is_empty() || send(KrtMsg::Changed(v))) && (!lost || send(KrtMsg::Lost))
+}
+
+/// 扫描和通知放在同一个线程里收,先后才对得上:扫描途中发生的变化,通知一定排在扫描结果后面处理。
+fn scan_loop(mut r: Reactor<ScanMsg>, sock: Socket, back: Mailbox<KrtMsg>) {
     let mut buf = vec![0; RX_BUF];
+    let mut watching: Option<Socket> = None;
     let mut seq = 0u32;
     let mut ev = Vec::new();
     loop {
@@ -149,7 +234,35 @@ fn scan_loop(mut r: Reactor<ScanRequest>, sock: Socket, back: Mailbox<KrtMsg>) {
             return;
         }
         for e in ev.drain(..) {
-            let Event::Msg(q) = e else { continue };
+            let q = match e {
+                Event::Msg(ScanMsg::Scan(q)) => q,
+                Event::Msg(ScanMsg::Watch(on)) => {
+                    if !on {
+                        // 关掉描述符就不再收了
+                        watching = None;
+                    } else if watching.is_none() {
+                        match watch(&r) {
+                            Ok(s) => watching = Some(s),
+                            Err(e) => {
+                                log!(
+                                    Err,
+                                    "KRT: Unable to watch kernel routes: {e}, scanning only"
+                                )
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Event::Io { token: T_WATCH, .. } => {
+                    if let Some(s) = &watching {
+                        if !watched(s, &mut buf, &back) {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             seq = seq.wrapping_add(1);
             // 写入线程从不等扫描线程,所以这里可以等它腾出队列
             let done = scan(&sock, &q, seq, &mut buf, 256, |v| {
@@ -196,10 +309,12 @@ fn kid(p: ProtoId) -> KrtId {
     KrtId(p.0)
 }
 
+const ENOBUFS: i32 = 105;
+
 /// 过一会儿再试可能就成的错误。
 fn transient(e: i32) -> bool {
-    // EAGAIN、ENOMEM、EBUSY、ENOBUFS
-    matches!(e, 11 | 12 | 16 | 105)
+    // EAGAIN、ENOMEM、EBUSY
+    matches!(e, 11 | 12 | 16 | ENOBUFS)
 }
 
 impl Worker {
@@ -340,9 +455,23 @@ impl Worker {
                         slot: s.slot,
                         debug: s.debug,
                         exporter: s.exporter,
+                        cfg: s.cfg,
+                        learn: s.learn.map(|(known, mut importer)| {
+                            let mb = self.r.mailbox();
+                            let slot = s.slot;
+                            importer.set_waker(Arc::new(move || mb.set_flag(slot)));
+                            let src = importer.source(0);
+                            Learning {
+                                known,
+                                importer,
+                                src,
+                            }
+                        }),
+                        again: false,
                     };
                     p.exporter.start();
                     self.protos.insert(s.proto, p);
+                    self.watch();
                     self.export(s.proto);
                 }
             }
@@ -357,8 +486,15 @@ impl Worker {
                 if let Some(mut p) = self.protos.remove(&proto) {
                     p.exporter.stop();
                     self.slots.remove(&p.slot);
+                    let learn = p.learn.take();
                     // 先释放导出端,主线程随后才能关通道
                     drop(p);
+                    if let Some(mut l) = learn {
+                        // 学来的从表里清掉;清完由路由表报告,主线程那时才关通道
+                        l.importer.op(ChannelOp::Flush);
+                        l.importer.flush_wait();
+                    }
+                    self.watch();
                     self.r.timers.cancel(TimerId(proto.0.into()));
                     self.cache.clear();
                     self.waiting.retain(|p| *p != proto);
@@ -380,9 +516,20 @@ impl Worker {
                 self.export(p);
             }
             KrtMsg::Scanned(q, v) => {
+                let p = self.protos.get_mut(&ProtoId(q.id.0));
+                let (name, trace, mut learn) = match p {
+                    Some(p) => (p.name.clone(), p.packets(), p.learn.as_mut()),
+                    None => ("".into(), false, None),
+                };
                 for r in v {
-                    // `learn` 还没做:别人写的路由只看不管
-                    self.s.scanned(&q, r);
+                    let Some(r) = self.s.scanned(&q, r) else {
+                        continue;
+                    };
+                    let Some(l) = &mut learn else { continue };
+                    let what = l.known.scanned(&r);
+                    if trace {
+                        log!(Trace, "{name}: {}: {what}", r.net);
+                    }
                 }
             }
             KrtMsg::ScanDone(q, r) => {
@@ -398,7 +545,16 @@ impl Worker {
                     self.failures = 0;
                 }
                 let p = ProtoId(q.id.0);
-                if let Some(x) = self.protos.get(&p) {
+                if let Some(x) = self.protos.get_mut(&p) {
+                    if let Some(l) = x.learn.as_mut().filter(|_| complete) {
+                        let mut out = Vec::new();
+                        l.known.end(&mut out);
+                        l.submit(out);
+                    }
+                    if std::mem::take(&mut x.again) {
+                        self.r.timers.set(TimerId(p.0.into()), BTime::now());
+                        return;
+                    }
                     // 没扫完整的一秒后重来,不等下个周期
                     let next = if complete { x.scan_time.into() } else { 1 };
                     if next > 0 {
@@ -407,19 +563,94 @@ impl Worker {
                     }
                 }
             }
+            KrtMsg::Changed(v) => {
+                let tables: HashMap<_, _> = self
+                    .protos
+                    .iter()
+                    .filter(|(_, p)| p.learn.is_some())
+                    .map(|(id, p)| ((p.cfg.af, p.cfg.table), *id))
+                    .collect();
+                let mut out: HashMap<ProtoId, Vec<Change>> = HashMap::new();
+                for r in v {
+                    let af = match r.net {
+                        Net::Ip4(_) => AddrFamily::V4,
+                        _ => AddrFamily::V6,
+                    };
+                    let Some(id) = tables.get(&(af, r.table)) else {
+                        continue;
+                    };
+                    let Some(p) = self.protos.get_mut(id) else {
+                        continue;
+                    };
+                    let trace = p.packets();
+                    let Some(l) = &mut p.learn else { continue };
+                    let what = l.known.changed(&r, out.entry(*id).or_default());
+                    if trace {
+                        log!(Trace, "{}: {}: {what}", p.name, r.net);
+                    }
+                }
+                for (id, v) in out {
+                    if let Some(l) = self.protos.get_mut(&id).and_then(|p| p.learn.as_mut()) {
+                        l.submit(v);
+                    }
+                }
+            }
+            KrtMsg::Lost => {
+                static RL: RateLimit = RateLimit::new();
+                log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
+                // 通知还在涌来时别一遍遍地扫
+                self.rescan_learning(1_000_000);
+            }
+            KrtMsg::IfaceDown => self.rescan_learning(0),
+            KrtMsg::Relearn(p) => {
+                if let Some(l) = self.protos.get_mut(&p).and_then(|p| p.learn.as_mut()) {
+                    l.importer.reset_limits();
+                    l.known.reload = true;
+                    self.start_scan(p);
+                }
+            }
+            KrtMsg::Preference(p, v) => {
+                if let Some(l) = self.protos.get_mut(&p).and_then(|p| p.learn.as_mut()) {
+                    l.known.preference = v;
+                }
+            }
+        }
+    }
+
+    /// 有没有要学的变了:叫扫描线程开始或停止收通知。
+    fn watch(&self) {
+        let on = self.protos.values().any(|p| p.learn.is_some());
+        // 不能等扫描线程:它可能正等着本线程腾队列
+        let _ = self.scanner.try_send(Lane::Control, ScanMsg::Watch(on));
+    }
+
+    fn rescan_learning(&mut self, after: i64) {
+        let at = BTime(BTime::now().0 + after);
+        for (id, _) in self.protos.iter().filter(|(_, p)| p.learn.is_some()) {
+            self.r.timers.set(TimerId(id.0.into()), at);
         }
     }
 
     fn start_scan(&mut self, p: ProtoId) {
         if self.protos.contains_key(&p) {
             match self.s.begin_scan(kid(p)) {
-                // 每个协议同时只有一个扫描,队列按协议数留够了
-                Some(q) => drop(self.scanner.try_send(Lane::Control, q)),
+                Some(q) => {
+                    let l = self.protos.get_mut(&p).and_then(|p| p.learn.as_mut());
+                    if let Some(l) = l {
+                        l.known.begin();
+                    }
+                    // 每个协议同时只有一个扫描,队列按协议数留够了
+                    let _ = self.scanner.try_send(Lane::Control, ScanMsg::Scan(q));
+                }
                 None if self.s.busy() => {
                     let at = BTime(BTime::now().0 + 200_000);
                     self.r.timers.set(TimerId(p.0.into()), at);
                 }
-                None => {}
+                None => {
+                    if let Some(p) = self.protos.get_mut(&p) {
+                        p.again = true;
+                    }
+                }
             }
         }
     }
@@ -438,6 +669,9 @@ impl Worker {
         let Some(p) = self.protos.get_mut(&id) else {
             return;
         };
+        if let Some(l) = &mut p.learn {
+            l.importer.flush();
+        }
         let mut ev = Vec::new();
         let more = p.exporter.poll(512, &mut ev);
         let mut ready = false;

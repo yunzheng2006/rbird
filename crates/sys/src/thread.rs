@@ -149,15 +149,45 @@ pub fn lock_slice<T>(s: &[T]) -> io::Result<()> {
     cvt(unsafe { libc::mlock(s.as_ptr().cast(), std::mem::size_of_val(s)) }).map(drop)
 }
 
-/// 整个进程都锁住。全表时占用可观,默认不用。
+/// 整个进程都锁住,用到哪页锁哪页:只预留没用到的不填实,否则小内存的机器光线程栈就能撑爆。
+/// 全表时占用可观,默认不用。锁住的内存分配器也还不回去。
+///
+/// 可锁的量有上限时不锁,返回错误:锁上之后一超限,申请内存就会失败,进程跟着退出。
 pub fn lock_all() -> io::Result<()> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    if !has_cap(&status, CAP_IPC_LOCK) {
+        // SAFETY: 全零是合法的 `rlimit`,由内核填写。
+        let r = unsafe {
+            let mut r: libc::rlimit = std::mem::zeroed();
+            cvt(libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut r))?;
+            r
+        };
+        if r.rlim_cur != libc::RLIM_INFINITY {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+    }
+    let how = libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT;
     // SAFETY: 不涉及内存访问。
-    cvt(unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) }).map(drop)
+    cvt(unsafe { libc::mlockall(how) }).map(drop)
+}
+
+const CAP_IPC_LOCK: u32 = 14;
+
+fn has_cap(status: &str, cap: u32) -> bool {
+    let v = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+    v.and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .is_some_and(|v| v & 1 << cap != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_effective_capabilities() {
+        let s = "CapPrm:\t000001ffffffffff\nCapEff:\t0000000000004000\n";
+        assert!(has_cap(s, CAP_IPC_LOCK) && !has_cap(s, 12) && !has_cap("", 14));
+    }
 
     #[test]
     fn workers_leave_a_core_free() {

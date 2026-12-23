@@ -8,8 +8,10 @@ use crate::clients::Clients;
 use crate::direct::{Change, Direct};
 use crate::ifmon::IfMsg;
 use crate::krt::{KrtMsg, KrtPolicy, Start};
+use crate::learn::Learn;
 use crate::limits::Limits;
 use crate::listen::Listeners;
+use crate::locks::lock_key;
 use crate::msg::{BgpNotice, Msg};
 use crate::ospfd::OspfMsg;
 use crate::overload::{Act, Control, Report};
@@ -19,7 +21,7 @@ use crate::statics::{Announce, Static};
 use crate::txn::Txn;
 use rbird_bgp::{SessionParams, Shutdown};
 use rbird_conf::diff::{proto_diff, route_same, ProtoDiff};
-use rbird_conf::{Config, ProtoKind, Vrf};
+use rbird_conf::{Config, KrtLearn, ProtoKind, Vrf};
 use rbird_core::*;
 use rbird_rib::{FilterSpec, Limit, LimitAction, LimitDir, Limits as RibLimits, Rib};
 use rbird_sys::iface::{IfaceNotice, Preferred, Snapshot};
@@ -169,6 +171,11 @@ pub struct Parts {
 }
 
 /// 目前接不上的配置:明确报错,不静默忽略。
+/// 内核协议带 `learn`:有自己学来的路由。
+fn learns(p: &Proto) -> bool {
+    matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.learn != KrtLearn::None)
+}
+
 pub fn check_supported(c: &Config) -> Result<(), String> {
     for p in &c.protos {
         let bad = |what: &str| Err(format!("{}:{}:1 {what}", p.location.0, p.location.1));
@@ -182,9 +189,6 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
                 if let Err(e) = crate::rpkid::config(p, k).check() {
                     return bad(&e);
                 }
-            }
-            ProtoKind::Kernel(k) if k.learn != rbird_conf::KrtLearn::None => {
-                return bad("Learning of kernel routes is not supported yet")
             }
             ProtoKind::Bgp(b) => {
                 if b.remote_range.is_some() {
@@ -706,6 +710,11 @@ impl Daemon {
                         let (a, b) = direct_prefs(new);
                         d.set_preference(a, b);
                     }
+                    (Driver::Kernel(_), ProtoKind::Kernel(_)) => {
+                        let v = new.main_channel().map_or(10, |c| c.preference);
+                        let m = KrtMsg::Preference(id, v);
+                        let _ = self.krt.send_wait(Lane::Control, m);
+                    }
                     (Driver::Device, ProtoKind::Device(k)) => {
                         let _ = self.ifmon.send_wait(Lane::Control, device_msg(k));
                     }
@@ -859,8 +868,13 @@ impl Daemon {
                 out = s.reload(&ifaces, &up);
             }
             Driver::Direct(d) if any_in => out = d.reload().into_iter().map(plain).collect(),
-            Driver::Kernel(_) if any_out => {
-                let _ = self.krt.send_wait(Lane::Control, KrtMsg::Refeed(id));
+            Driver::Kernel(_) => {
+                if any_out {
+                    let _ = self.krt.send_wait(Lane::Control, KrtMsg::Refeed(id));
+                }
+                if any_in {
+                    let _ = self.krt.send_wait(Lane::Control, KrtMsg::Relearn(id));
+                }
             }
             _ => {}
         }
@@ -1055,7 +1069,11 @@ impl Daemon {
                     // 别的协议没有 `reload_routes`
                     reloadable: matches!(
                         driver,
-                        Driver::Static(_) | Driver::Pipe | Driver::Bgp | Driver::Ospf
+                        Driver::Static(_)
+                            | Driver::Pipe
+                            | Driver::Bgp
+                            | Driver::Ospf
+                            | Driver::Kernel(_)
                     ),
                     degraded: false,
                     rate_only: false,
@@ -1237,7 +1255,7 @@ impl Daemon {
                 }
                 Err(e) => log!(Err, "{name}: Cannot start pipe: {e}"),
             },
-            ProtoKind::Bgp(_) => {
+            ProtoKind::Bgp(b) => {
                 let channels = conf
                     .channels
                     .iter()
@@ -1262,6 +1280,14 @@ impl Daemon {
                         gr_recovery,
                     },
                 );
+                // 在这里排队而不是等会话线程来要:先来后到按配置的次序,不看哪个线程快
+                let held = match crate::bgpconf::convert(&conf.all, &conf, b) {
+                    Ok(c) => self.locks.acquire(id, lock_key(&c, vrf)),
+                    Err(_) => true,
+                };
+                if held {
+                    self.bgp.send(id, BgpMsg::Acquired(id));
+                }
             }
             ProtoKind::Ospf(_) => {
                 self.waiting(id);
@@ -1435,6 +1461,13 @@ impl Daemon {
         };
         let mb = self.krt.clone();
         let exporter = ch.exporter(Arc::new(move || mb.set_flag(slot as u32)));
+        let learn = match k.learn {
+            KrtLearn::None => None,
+            l => {
+                let known = Learn::new(l == KrtLearn::All, c.preference);
+                Some((known, ch.importer()))
+            }
+        };
         let (tx, rx) = channel();
         let af = if c.net_type == NetType::Ip4 {
             AddrFamily::V4
@@ -1453,6 +1486,7 @@ impl Daemon {
             slot: slot as u32,
             debug: conf.debug,
             exporter,
+            learn,
             reply: tx,
         }));
         let _ = self.krt.send_wait(Lane::Control, m);
@@ -1687,7 +1721,12 @@ impl Daemon {
                     .collect()
             }
         };
+        let up = |v: &Snapshot, i| v.iter().any(|x| x.index == i && x.flags.up);
+        let down = self.ifaces.iter().any(|i| i.flags.up && !up(&s, i.index));
         self.ifaces = s.clone();
+        if down && self.protos.iter().any(learns) {
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::IfaceDown);
+        }
         for e in &ev {
             self.rib.iface_event(e);
         }
@@ -1888,13 +1927,15 @@ impl Daemon {
                     if let Driver::Kernel(s) = &mut p.driver {
                         free = s.take();
                     }
-                    for c in &mut p.chans {
-                        c.state = ChannelState::Down;
-                    }
+                    let learn = learns(p);
                     let ids: Vec<_> = p.chans.iter().map(|c| c.id).collect();
-                    for c in ids {
-                        let _ = self.rib.close_channel(c);
+                    if !learn {
+                        for c in ids {
+                            let _ = self.rib.close_channel(c);
+                        }
                     }
+                    // 学来的路由要等路由表报告清完
+                    self.igp_flushing(id);
                 }
                 if let Some(s) = free.and_then(|s| self.slots.get_mut(s as usize)) {
                     *s = false;
@@ -1954,11 +1995,6 @@ impl Daemon {
 
     fn bgp_notice(&mut self, id: ProtoId, n: BgpNotice) {
         match n {
-            BgpNotice::Lock(k) => {
-                if self.locks.acquire(id, k) {
-                    self.bgp.send(id, BgpMsg::Acquired(id));
-                }
-            }
             BgpNotice::State(s) => {
                 if s == ProtoState::Start {
                     // 对端平滑重启:路由留着,通道退回 start(`proto_pause_channels`)

@@ -41,8 +41,18 @@ pub fn monitor(
         let mut s = Sampler::new(memory, share);
         let (mut mem, mut cpu) = (Hysteresis::default(), Hysteresis::default());
         let mut unsent = false;
+        let mut trim = Trim::default();
         while !main.is_closed() {
             std::thread::sleep(PERIOD);
+            if trim.due(p.accounts().iter().map(|a| a.1).sum()) {
+                let t = BTime::now();
+                rbird_sys::process::trim_heap();
+                let ms = (BTime::now().0 - t.0) / 1000;
+                if ms > 100 {
+                    // 期间要分配内存的线程都可能被挡住
+                    log!(Warn, "Returning unused memory took {ms} ms");
+                }
+            }
             let now = BTime::now();
             let queues = gauges.iter().map(|g| g.take_delay(now)).max();
             let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
@@ -65,6 +75,26 @@ pub fn monitor(
         }
     })
     .map(drop)
+}
+
+/// 什么时候该把空闲内存还给系统:路由表比最高时少了一截,而且已经不再往下掉。
+#[derive(Default)]
+struct Trim {
+    top: usize,
+    last: usize,
+}
+
+impl Trim {
+    fn due(&mut self, used: usize) -> bool {
+        let settled = used >= self.last;
+        self.last = used;
+        self.top = self.top.max(used);
+        let yes = settled && self.top - used > (self.top / 8).max(8 << 20);
+        if yes {
+            self.top = used;
+        }
+        yes
+    }
 }
 
 /// 连续丢弃之间、逐个恢复之间至少隔多久。
@@ -215,6 +245,21 @@ mod tests {
     const S: i64 = 1_000_000;
     fn ids(v: &[u16]) -> Vec<ChannelId> {
         v.iter().map(|i| ChannelId(*i as _)).collect()
+    }
+
+    #[test]
+    fn trims_once_after_a_big_drop() {
+        const M: usize = 1 << 20;
+        let mut t = Trim::default();
+        let mut run = |v: &[usize]| v.iter().map(|x| t.due(x * M)).collect::<Vec<_>>();
+        // 涨的时候、还在掉的时候都不动,掉稳了归还一次
+        assert_eq!(
+            run(&[0, 100, 400, 300, 200, 200, 200]),
+            [false, false, false, false, false, true, false]
+        );
+        // 小的起伏不管
+        assert_eq!(run(&[190, 190, 195]), [false; 3]);
+        assert_eq!(run(&[0, 0, 0]), [false, true, false]);
     }
 
     #[test]

@@ -19,6 +19,15 @@ pub struct Waiting {
     names: Vec<(ChannelId, String)>,
 }
 
+/// 自己往路由表里放路由的协议。
+fn is_local(k: &ProtoKind) -> bool {
+    match k {
+        ProtoKind::Bgp(_) | ProtoKind::Device(_) => false,
+        ProtoKind::Kernel(k) => k.learn != rbird_conf::KrtLearn::None,
+        _ => true,
+    }
+}
+
 impl Waiting {
     /// 补上试算结果。`None`:等不到结果。
     pub fn finish(self, r: Option<Vec<TrialResult>>) -> Vec<String> {
@@ -70,14 +79,11 @@ impl Daemon {
         for p in &self.protos {
             if !new.protos.iter().any(|n| n.name == p.name) {
                 lines.push(format!("{}: removed", p.name));
-                local |= !matches!(p.driver, Driver::Bgp | Driver::Device | Driver::Kernel(_));
+                local |= is_local(&p.conf.kind);
             }
         }
         for (i, n) in new.protos.iter().enumerate() {
-            let is_local = !matches!(
-                n.kind,
-                ProtoKind::Bgp(_) | ProtoKind::Device(_) | ProtoKind::Kernel(_)
-            );
+            let is_local = is_local(&n.kind);
             let Some(p) = self.protos.iter().find(|p| p.name == n.name) else {
                 lines.push(format!("{}: added", n.name));
                 local |= is_local;

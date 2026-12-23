@@ -6,6 +6,16 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 
+/// 让分配器把整页空着的内存还给系统。会依次锁住每个分配区,耗时随堆的大小涨
+/// (几百 MB 时几十毫秒),只在大批释放之后调,不要在有时限的线程里调。
+pub fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: 不涉及内存参数,分配器自己加锁。
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// `get_uid`:数字直接用,否则查系统。
 pub fn uid_of(name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {

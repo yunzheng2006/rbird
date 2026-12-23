@@ -1,6 +1,7 @@
 //! 同一个对端同时只能有一个 BGP 会话在跑(`nest/locks.c`)。后来的等着,前一个停下才轮到它,先来先得。
 
-use rbird_bgp::config::IpRange;
+use rbird_bgp::config::{BgpConfig, IpRange};
+use rbird_bgp::neigh::Vrf;
 use rbird_core::{IfIndex, ProtoId};
 use std::net::IpAddr;
 
@@ -12,6 +13,25 @@ pub type Key = (
     Option<String>,
     IfIndex,
 );
+
+/// 会话的键(`bgp_start`)。写了接口就不看 VRF。
+pub fn lock_key(c: &BgpConfig, vrf: Vrf) -> Key {
+    let host = |a: IpAddr| IpRange {
+        addr: a,
+        len: if a.is_ipv4() { 32 } else { 128 },
+    };
+    let vrf = match c.iface {
+        Some(_) => IfIndex(0),
+        None => vrf.map(Option::unwrap_or_default).unwrap_or_default(),
+    };
+    (
+        c.remote_ip.map(host).or(c.remote_range),
+        c.local_ip,
+        c.remote_port,
+        c.iface.clone(),
+        vrf,
+    )
+}
 
 struct Lock {
     who: ProtoId,

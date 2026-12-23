@@ -26,6 +26,12 @@ fn p6(s: &str, l: u8) -> Net {
     Net::Ip6(Prefix6::new(s.parse().unwrap(), l).unwrap())
 }
 
+/// 不看 `/sys/class/net`:只换网络命名空间时那里还是原来的网卡。
+fn ifindex(name: &str) -> u32 {
+    let o = ip(&format!("-o link show {name}"));
+    o.split(':').next().unwrap().trim().parse().unwrap()
+}
+
 /// 只许在实验虚拟机里、独立的网络命名空间里跑:下面会改写路由和网卡。
 fn guard() {
     let ns = |p: &str| std::fs::read_link(format!("/proc/{p}/ns/net")).ok();
@@ -82,11 +88,7 @@ fn real_kernel_round_trip() {
     ip("link set d0 up");
     ip("addr add 192.0.2.1/24 dev d0");
     ip("addr add 2001:db8::1/64 dev d0 nodad");
-    let ifi: u32 = std::fs::read_to_string("/sys/class/net/d0/ifindex")
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let ifi: u32 = ifindex("d0");
     let ifi = IfIndex(ifi);
     let hop = |gw: &str| NextHop::new(Some(gw.parse().unwrap()), ifi);
     let via = |gw: &str| Dest::via(gw.parse().unwrap(), ifi);
@@ -224,11 +226,7 @@ fn real_kernel_write_failures() {
     ip("link add d1 type dummy");
     ip("link set d1 up");
     ip("addr add 192.0.2.129/25 dev d1");
-    let ifi: u32 = std::fs::read_to_string("/sys/class/net/d1/ifindex")
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let ifi: u32 = ifindex("d1");
     let to = |gw: &str| {
         let d = Dest::via(gw.parse().unwrap(), IfIndex(ifi));
         Arc::new(KAttrs::new(d, 32))
