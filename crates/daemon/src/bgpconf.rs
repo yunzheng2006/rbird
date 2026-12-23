@@ -41,6 +41,8 @@ pub fn convert(
     f: &c::BgpConfig,
 ) -> Result<b::BgpConfig, String> {
     let mut o = b::BgpConfig {
+        // mpls 通道还没接进来
+        mpls_policy: None,
         local_as: f.local_as,
         remote_as: f.remote_as,
         local_ip: f.local_ip,

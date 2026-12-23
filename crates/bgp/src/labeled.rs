@@ -4,10 +4,11 @@
 //! 标签(每个 24 位)和 RD(64 位)。接受什么、用哪个错误子码,照 `proto/bgp/packets.c`。
 
 use crate::af::Af;
-use crate::attrs::Nh;
+use crate::attrs::{BgpExt, Nh};
 use crate::config::LlnhFormat;
 use crate::update;
-use rbird_core::{Label, Net, NetType, Prefix4, Prefix6, Rd};
+use rbird_bgp_types::attr::MPLS_LABEL_STACK;
+use rbird_core::{ExtAttrs, Label, Net, NetType, Prefix4, Prefix6, Rd};
 use smallvec::SmallVec;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -30,6 +31,10 @@ pub struct Shape {
 impl Shape {
     /// 普通单播、不认识的地址族返回 `None`。
     pub fn of(af: Af) -> Option<Self> {
+        // 单播和组播每条报文都会问到这里,先挡掉
+        if matches!(af.safi(), 1 | 2) {
+            return None;
+        }
         let d = af.desc()?;
         let vpn = matches!(d.net, NetType::Vpn4 | NetType::Vpn6);
         (d.mpls || vpn).then_some(Self {
@@ -168,6 +173,20 @@ impl Shape {
         }
         o.extend_from_slice(&addr[..(net.plen() as usize).div_ceil(8)]);
         true
+    }
+}
+
+/// 属性里的标签栈(`BA_MPLS_LABEL_STACK`)。
+pub fn labels_of(a: &ExtAttrs) -> Labels {
+    let l = a.clist(MPLS_LABEL_STACK).unwrap_or(&[]);
+    l.iter().map(|l| Label(*l)).collect()
+}
+
+/// 按地址族解析 `MP_REACH` 里的下一跳。
+pub fn decode_next_hop(af: Af, d: &[u8]) -> Option<Nh> {
+    match Shape::of(af) {
+        Some(s) if s.vpn => decode_vpn_next_hop(d),
+        _ => update::decode_next_hop(d),
     }
 }
 

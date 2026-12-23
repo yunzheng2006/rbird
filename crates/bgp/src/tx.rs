@@ -15,11 +15,12 @@
 use crate::af::Af;
 use crate::attrs::Nh;
 use crate::config::LlnhFormat;
+use crate::labeled::{labels_of, put_vpn_next_hop, Shape};
 use crate::update::*;
 use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
 use rbird_bgp_types::util::hash;
-use rbird_core::{ExtAttrs, Net};
+use rbird_core::{ExtAttrs, Label, Net};
 use std::cell::RefCell;
 
 const NIL: u32 = u32::MAX;
@@ -67,6 +68,8 @@ pub struct Queue {
 #[derive(Clone, Copy, Debug)]
 pub struct Write {
     pub af: Af,
+    /// `Shape::of(af)`:带标签单播和 VPN 才有。
+    pub shape: Option<Shape>,
     pub as4: bool,
     pub add_path: bool,
     pub ext_next_hop: bool,
@@ -339,7 +342,18 @@ impl Queue {
         }
     }
 
-    fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize) {
+    fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize, labels: &[Label]) {
+        if let Some(s) = w.shape {
+            while o.len() + s.max_len(labels.len()) <= end {
+                let Some((net, id)) = self.pop(bucket) else {
+                    break;
+                };
+                // 放不下的在入队之前就挡掉了
+                let ok = s.put(o, w.add_path.then_some(id), labels, &net);
+                debug_assert!(ok, "{net}");
+            }
+            return;
+        }
         while o.len() + NLRI_MAX <= end {
             let Some((net, id)) = self.pop(bucket) else {
                 break;
@@ -363,13 +377,13 @@ impl Queue {
                 if mp {
                     o.extend_from_slice(&[0, 0, 0, 0, OPTIONAL | EXT_LEN, MP_UNREACH, 0, 0]);
                     w.af.put3(o);
-                    self.put_nlris(o, WITHDRAW, w, end);
+                    self.put_nlris(o, WITHDRAW, w, end, &[]);
                     let n = o.len() - start;
                     set16(o, start + 2, n - 4);
                     set16(o, start + 6, n - 8);
                 } else {
                     o.extend_from_slice(&[0, 0]);
-                    self.put_nlris(o, WITHDRAW, w, end - 2);
+                    self.put_nlris(o, WITHDRAW, w, end - 2, &[]);
                     let n = o.len() - start - 2;
                     set16(o, start, n);
                     o.extend_from_slice(&[0, 0]);
@@ -393,11 +407,15 @@ impl Queue {
                     let lp = o.len();
                     o.push(0);
                     if let Some(nh) = nh {
-                        put_next_hop(o, w.af.is_ipv4(), nh, w.llnh);
+                        match w.shape {
+                            Some(s) if s.vpn => put_vpn_next_hop(o, s.v4, nh, w.llnh),
+                            _ => put_next_hop(o, w.af.is_ipv4(), nh, w.llnh),
+                        }
                     }
                     o[lp] = (o.len() - lp - 1) as u8;
                     o.push(0);
-                    self.put_nlris(o, b, w, end - ab.len());
+                    let labels = w.shape.map(|_| labels_of(&attrs)).unwrap_or_default();
+                    self.put_nlris(o, b, w, end - ab.len(), &labels);
                     let n = o.len() - start - 8;
                     set16(o, start + 6, n);
                     o.extend_from_slice(&ab);
@@ -421,7 +439,7 @@ impl Queue {
             let n = o.len() - start - 4;
             set16(o, start + 2, n);
             if !mp {
-                self.put_nlris(o, b, w, end);
+                self.put_nlris(o, b, w, end, &[]);
             }
             if self.bk[b as usize].head == NIL {
                 self.free_bucket(b);
@@ -467,6 +485,7 @@ mod tests {
     }
     const W: Write = Write {
         af: Af::IPV4,
+        shape: None,
         as4: true,
         add_path: false,
         ext_next_hop: false,

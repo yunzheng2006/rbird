@@ -12,10 +12,16 @@ use std::sync::Arc;
 pub struct T;
 impl TableInfo for T {
     fn net_type(&self, t: TableId) -> Option<NetType> {
-        [None, Some(NetType::Ip4), Some(NetType::Ip6)]
-            .get(t.index())
-            .copied()
-            .flatten()
+        [
+            None,
+            Some(NetType::Ip4),
+            Some(NetType::Ip6),
+            Some(NetType::Vpn4),
+            Some(NetType::Vpn6),
+        ]
+        .get(t.index())
+        .copied()
+        .flatten()
     }
     fn sorted(&self, _: TableId) -> bool {
         false
@@ -42,7 +48,9 @@ pub fn net(s: &str) -> Net {
 }
 
 pub fn channel(af: Af) -> BgpChannelConfig {
-    let mut c = BgpChannelConfig::new(af, TableId(if af.is_ipv4() { 1 } else { 2 }));
+    let vpn = 2 * (af.safi() == 128) as u32;
+    let t = if af.is_ipv4() { 1 } else { 2 };
+    let mut c = BgpChannelConfig::new(af, TableId(t + vpn));
     c.import_set = true;
     c.export_set = true;
     c
@@ -374,7 +382,17 @@ impl Pair {
 
     /// 从 `h` 发布一条(当作来自静态协议)。
     pub fn announce(&mut self, h: usize, ch: usize, n: &str, r: Option<RouteAttrs>, path: u32) {
-        let c = self.change(h, ch, n, r, path);
+        self.announce_net(h, ch, net(n), r, path);
+    }
+    pub fn announce_net(
+        &mut self,
+        h: usize,
+        ch: usize,
+        net: Net,
+        r: Option<RouteAttrs>,
+        path: u32,
+    ) {
+        let c = self.change_net(h, ch, net, r, path);
         self.n[h].s.announce(ch, &c);
         self.drain(h);
     }
@@ -387,12 +405,21 @@ impl Pair {
         r: Option<RouteAttrs>,
         path: u32,
     ) -> RouteChange {
+        self.change_net(h, ch, net(n), r, path)
+    }
+    fn change_net(
+        &self,
+        h: usize,
+        ch: usize,
+        net: Net,
+        r: Option<RouteAttrs>,
+        path: u32,
+    ) -> RouteChange {
         let src = RouteSrc {
             proto: ProtoId(99),
             private: path,
             global: path + 1,
         };
-        let net = net(n);
         let new = r.map(|a| Route {
             net,
             src,

@@ -1,5 +1,4 @@
-//! 地址族。IPv4 / IPv6 单播已实现;组播、带标签单播和 VPN 的编号、名字在这里占位,
-//! 编解码到 MPLS 阶段再做,见 [`AfDesc::supported`]。
+//! 地址族。
 
 use rbird_core::NetType;
 
@@ -81,10 +80,10 @@ const fn d(af: Af, net: NetType, name: &'static str, mpls: bool, supported: bool
 static TABLE: [AfDesc; 8] = [
     d(Af::IPV4, NetType::Ip4, "ipv4", false, true),
     d(Af::IPV4_MC, NetType::Ip4, "ipv4-mc", false, true),
-    d(Af::IPV4_MPLS, NetType::Ip4, "ipv4-mpls", true, false),
+    d(Af::IPV4_MPLS, NetType::Ip4, "ipv4-mpls", true, true),
     d(Af::IPV6, NetType::Ip6, "ipv6", false, true),
     d(Af::IPV6_MC, NetType::Ip6, "ipv6-mc", false, true),
-    d(Af::IPV6_MPLS, NetType::Ip6, "ipv6-mpls", true, false),
-    d(Af::VPN4_MPLS, NetType::Vpn4, "vpn4-mpls", true, false),
-    d(Af::VPN6_MPLS, NetType::Vpn6, "vpn6-mpls", true, false),
+    d(Af::IPV6_MPLS, NetType::Ip6, "ipv6-mpls", true, true),
+    d(Af::VPN4_MPLS, NetType::Vpn4, "vpn4-mpls", true, true),
+    d(Af::VPN6_MPLS, NetType::Vpn6, "vpn6-mpls", true, true),
 ];

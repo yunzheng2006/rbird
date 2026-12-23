@@ -7,6 +7,7 @@ use crate::api::*;
 use crate::attrs::*;
 use crate::config::*;
 use crate::export::{self, never, preexport, ExportChan, ExportCtx};
+use crate::labeled::{self, Labels, Shape, IMPLICIT_NULL};
 use crate::msg::{self, Caps, GRF_FORWARDING, GRF_RESTART};
 use crate::neigh::{self, Ifaces};
 use crate::tx::{Queue, Write};
@@ -274,6 +275,9 @@ impl Chan {
         self.feed_again = false;
     }
 }
+
+/// 下一跳上最多挂几个标签(`MPLS_MAX_LABEL_STACK`)。
+const MAX_STACK: usize = 8;
 
 const OUT: usize = 0;
 const IN: usize = 1;
@@ -1986,9 +1990,9 @@ impl Session {
                     self.check_seen(c, b, af, &a);
                 }
                 if !x.unreach.is_empty() {
-                    self.nlri(crate::af::Af::IPV4, x.unreach, None, false)?;
+                    self.nlri(crate::af::Af::IPV4, x.unreach, None, false, false)?;
                 }
-                return self.nlri(af, x.nlri, Some(a), false);
+                return self.nlri(af, x.nlri, Some(a), false, true);
             }
         }
         let (u, quiet) = self.decode(c, b);
@@ -2042,10 +2046,10 @@ impl Session {
         }
         use crate::af::Af;
         if !u.ip_unreach.is_empty() {
-            self.nlri(Af::IPV4, u.ip_unreach, None, false)?;
+            self.nlri(Af::IPV4, u.ip_unreach, None, false, false)?;
         }
         if let Some((af, d)) = u.mp_unreach.filter(|x| !x.1.is_empty()) {
-            self.nlri(af, d, None, false)?;
+            self.nlri(af, d, None, false, false)?;
         }
         let mut werr = u.err_withdraw;
         if !u.ip_reach.is_empty() {
@@ -2096,7 +2100,7 @@ impl Session {
                 self.seen.put(af, a.clone());
             }
         }
-        self.nlri(af, d, a, *werr)
+        self.nlri(af, d, a, *werr, true)
     }
 
     /// 组成交给路由表的属性(`decode_next_hop` 与 `bgp_finish_attrs`)。
@@ -2111,7 +2115,7 @@ impl Session {
     ) -> Result<Option<RouteAttrs>, u8> {
         let cf = self.cf.clone();
         let cc = &cf.channels[i];
-        let nh = update::decode_next_hop(nh).ok_or(9u8)?;
+        let nh = labeled::decode_next_hop(cc.af, nh).ok_or(9u8)?;
         let mut ok = true;
         let mut bad = |me: &mut Self, s: String| {
             me.report(LogClass::Remote, s);
@@ -2149,6 +2153,9 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+        if let (true, Some(p)) = (Shape::of(cc.af).is_some_and(|s| s.mpls), cf.mpls_policy) {
+            a.put(AttrCode::MPLS_POLICY, AttrFlags::NONE, AttrRef::U32(p));
         }
         Ok(ok.then_some(a))
     }
@@ -2215,6 +2222,7 @@ impl Session {
         mut d: &[u8],
         attrs: Option<Arc<RouteAttrs>>,
         report: bool,
+        reach: bool,
     ) -> Result<(), u8> {
         let Some(i) = self.channel(af) else {
             self.bad_af(af);
@@ -2224,6 +2232,9 @@ impl Session {
         let add_path = ch.add_path_rx;
         if ch.intake == Intake::Recovering && !self.enhanced_refresh {
             ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE).min(ch.recover_by));
+        }
+        if let Some(s) = Shape::of(af) {
+            return self.labeled_nlri(i, s, d, attrs, report, reach);
         }
         let min = if af.is_ipv4() { 4 } else { 5 };
         let mut nets = Vec::with_capacity(d.len() / min + 1);
@@ -2253,6 +2264,84 @@ impl Session {
             }));
         }
         r
+    }
+
+    /// 带标签单播和 VPN 的前缀:标签写在每条前缀里,所以相邻、标签相同的才共用一份属性。
+    fn labeled_nlri(
+        &mut self,
+        i: usize,
+        s: Shape,
+        mut d: &[u8],
+        attrs: Option<Arc<RouteAttrs>>,
+        report: bool,
+        reach: bool,
+    ) -> Result<(), u8> {
+        let add_path = self.chans[i].add_path_rx;
+        let (mut labels, mut last) = (Labels::new(), Labels::new());
+        let mut nets: Vec<(Net, u32)> = vec![];
+        let mut now: Option<Arc<RouteAttrs>> = None;
+        let mut r = Ok(());
+        let send = |me: &mut Self, nets: &mut Vec<_>, attrs: &Option<Arc<RouteAttrs>>| {
+            if !nets.is_empty() {
+                me.out.push_back(Output::Routes(RouteBatch {
+                    channel: i,
+                    attrs: attrs.clone(),
+                    nets: std::mem::take(nets),
+                }));
+            }
+        };
+        while !d.is_empty() {
+            let (id, net) = match s.next(&mut d, add_path, reach, &mut labels) {
+                Ok(x) => x,
+                Err(e) => {
+                    r = Err(e);
+                    break;
+                }
+            };
+            if report {
+                self.report(
+                    LogClass::Remote,
+                    format_args!("Invalid route {net} withdrawn"),
+                );
+            }
+            if let (Some(a), true) = (&attrs, now.is_none() || labels != last) {
+                send(self, &mut nets, &now);
+                now = Some(if s.mpls {
+                    self.with_labels(a, &labels)
+                } else {
+                    a.clone()
+                });
+                last.clone_from(&labels);
+            }
+            nets.push((net, id));
+        }
+        send(self, &mut nets, &now);
+        r
+    }
+
+    /// 把前缀里的标签放进属性和下一跳(`bgp_apply_mpls_labels`)。
+    fn with_labels(&mut self, a: &RouteAttrs, l: &[Label]) -> Arc<RouteAttrs> {
+        let mut a = a.clone();
+        let all: Vec<u32> = l.iter().map(|l| l.0).collect();
+        a.ext.put_bgp(attr::MPLS_LABEL_STACK, AttrRef::Clist(&all));
+        // 只有一个隐式空标签等于没有标签
+        let l = if l == [IMPLICIT_NULL] { &[] } else { l };
+        if l.len() > MAX_STACK {
+            // 字面如此:BIRD 的格式串写错了,打不出个数
+            self.report(LogClass::Remote, "Too many MPLS labels ($u)");
+            (a.dest, a.recursive) = (Dest::Unreachable, None);
+        } else if let Some(r) = &a.recursive {
+            if !l.is_empty() {
+                let mut r = Recursive::clone(r);
+                r.labels = l.into();
+                a.recursive = Some(Arc::new(r));
+            }
+        } else if let Dest::Unicast(n) = &mut a.dest {
+            for n in n {
+                n.labels = l.into();
+            }
+        }
+        Arc::new(a)
     }
 
     // ── 发 ────────────────────────────────────────────────
@@ -2298,6 +2387,15 @@ impl Session {
                 }
             }
         });
+        let (mut attrs, shape) = (attrs, Shape::of(cc.af));
+        if let (Some(s), Some(a)) = (shape.filter(|s| s.mpls), &attrs) {
+            // 长度字节只有一个,标签多了放不下;和前缀长度有关,所以不能在改属性时查
+            let n = labeled::labels_of(a).len();
+            if !s.fits(n, &c.net) {
+                why = Some(format!("Malformed MPLS stack - too many labels ({n})"));
+                attrs = None;
+            }
+        }
         if let Some(e) = why {
             self.report(LogClass::Error, e);
             self.report(
@@ -2570,6 +2668,7 @@ impl Session {
         }
         let w = Write {
             af: cc.af,
+            shape: Shape::of(cc.af),
             as4: self.conns[c].as4,
             add_path: k.add_path_tx,
             ext_next_hop: k.ext_next_hop,
