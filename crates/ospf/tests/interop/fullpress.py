@@ -154,13 +154,15 @@ def main():
         got = lambda: feeds[2].count()[:2] == [n4, n6] and (not krt or kernel(a.ns.pid) == [n4, n6])
 
         def phase(name, f):
-            base, f0, since = drops(a, b), faults(pid), time.time()
+            base, f0, since, st = drops(a, b), faults(pid), time.time(), steal()
             t = time.monotonic()
             r = f()
             d = [y - x for x, y in zip(base, drops(a, b))]
             x = {k: v - f0.get(k, 0) for k, v in sorted(faults(pid).items())}
             took = time.monotonic() - t - (2 if name.startswith("切换") else 0)
             print(f"  {name}:{took:.1f} 秒,掉线 (BFD, OSPF) {d},{late(sn, since)}")
+            s1, s2 = (q - p for p, q in zip(st, steal()))
+            print(f"    被宿主抢走的 CPU {100 * s1 / max(s2, 1):.2f}%")
             print(f"    要读盘的缺页 { {k: v for k, v in x.items() if v} },内存 {mem(pid)}")
             return d, r
 
@@ -267,6 +269,12 @@ def quiet(pid, still=2, limit=300):
             c, last = n, time.monotonic()
         elif n - c <= 3 and time.monotonic() - last > 1:
             c = n
+
+
+def steal():
+    """(被宿主抢走的, 全部) CPU 时间,全机合计。抢走的多,延迟数据就不可信。"""
+    x = [int(v) for v in open("/proc/stat").readline().split()[1:9]]
+    return x[7], sum(x)
 
 
 def drops(*ns):
