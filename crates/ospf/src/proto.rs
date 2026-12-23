@@ -423,9 +423,9 @@ impl Ospf {
         if self.down {
             return;
         }
-        self.arm_fast(now);
         // 计时器可能让别的计时器立即到点,所以要重复;次数有限,防止意外的死循环占住线程
         for _ in 0..8 {
+            self.arm_fast(now);
             let mut due = Vec::new();
             self.timers(|at, k| {
                 if at <= now {

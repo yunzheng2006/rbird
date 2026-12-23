@@ -153,7 +153,7 @@ fn comes_up_and_detects_loss_in_time() {
         let s = p.info(i);
         assert_eq!((s.state, s.remote_state), (State::Up, State::Up));
         assert_eq!((s.interval, s.timeout), (50 * MS, 150 * MS));
-        assert_eq!(s.iface.as_deref(), Some("eth0"));
+        assert_eq!(s.iface, Some(IfIndex(1)));
     }
     p.events.clear();
     p.sent = [vec![], vec![]];
@@ -429,8 +429,8 @@ fn show_layout() {
     p.run(5_000 * MS);
     let s = p.info(0);
     assert_eq!(
-        s.line("12:00:00.000"),
+        s.line("eth0", "12:00:00.000"),
         "192.0.2.2                 eth0       Up         12:00:00.000    0.050    0.150"
     );
-    assert_eq!(s.detail("x").last().map(String::as_str), Some(""));
+    assert_eq!(s.detail("eth0", "x").last().map(String::as_str), Some(""));
 }

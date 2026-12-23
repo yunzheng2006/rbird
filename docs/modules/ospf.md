@@ -1,26 +1,138 @@
 # rbird-ospf
 
-OSPFv2 与 OSPFv3。行为对照 bird 2.17.5 的 `proto/ospf/`。
+OSPFv2(RFC 2328)与 OSPFv3(RFC 5340),同一套代码。行为对照 bird 2.17.5 的 `proto/ospf/`,多数函数能在 bird 里找到同名的一个。
 
-> 接口已定,实现进行中。
+## 做了什么
+
+- 接口类型 ptp、broadcast(含 DR/BDR 选举、`real broadcast`)、nbma、ptmp、stub;自动判断类型。
+- 普通区、stub、NSSA(含 7 类转 5 类、`translator`、`default nssa`)、`networks` / `external` 汇总、`stubnet`。
+- 区内、区间、E1/E2、ECMP、`merge external`、`rfc1583compat`、`stub router`、`vpn pe`。
+- 认证:v2 的 none / simple / cryptographic(MD5、SHA、HMAC、Blake2),v3 的 RFC 7166 尾部。`ttl security`。
+- RFC 5838(v3 承载 IPv4)、实例号、VRF、BFD、`link lsa suppression`、`ptp netmask/address`。
+- 帮助邻居优雅重启(bird 缺省就开)。
+- 重配置原地生效,判断要不要重启的条件与 bird 相同。
 
 ## 用法
 
-一个 `protocol ospf` 对应一个 `Ospf`。库不碰套接字、不读时钟、不加锁。
+一个 `protocol ospf` 对应一个 `Ospf`,独占一个线程。库不碰套接字、不读时钟、不加锁。
+完整的接线例子:`examples/igpd.rs`。配置用 `from_conf::config()` 换算。
 
 ```text
 循环:
   1. epoll_wait,超时取 next_deadline()
   2. 取命令 / 接口事件 / 引入的路由 / 算好的 SPF → handle()
-  3. 读套接字,每轮最多 32 个报文              → rx()
+  3. 读套接字,每轮每个套接字最多 32 个报文      → rx()
   4. poll(now)
   5. pop_output() 直到没有;next_route() 取要写进路由表的变化,队列满就先停,下轮再取
 ```
 
-- `Output::Open` → 开原始套接字(协议号 89)→ `Input::SocketReady`。成功前接口停在 Down。bird 的对象锁(同一接口、同一实例号只能有一个 OSPF 使用)由开套接字的一方负责:占用期间先不答复。
-- `Output::RunSpf(job)`:交给**另一个线程**执行 `job.run()`,再用 `Input::SpfDone(job)` 送回。这样 SPF 再久也不耽误 hello 和确认。同一时刻最多一个任务;任务对象来回复用,缓冲不重新分配。
-- `next_route()` 是"拉"的:每次给出一个有变化的前缀的**当前**结果,`None` 为撤销。同一前缀在取走之前变几次只给最后一次,所以对方慢时不会积压。
-- `Input::Export`:只送过了出方向过滤器、且不是本实例产生的路由;`accepts_export()` 为假(主区是 stub)时不要送。完整下发前后送 `FeedBegin`、`FeedEnd`(所有分片都完成之后)。
-- `reconfigure()` 返回 `false` 表示要重启实例。
-- `shutdown()` 会给邻居发空的 hello,让对方立刻知道;发完再关套接字。
-- `OspfRouteOps` 注册给路由表选路;`route_info()` 给控制口排 `show route`。
+- `Output::Open(SocketSpec)` → 开原始套接字(协议号 89)→ `Input::SocketReady`。成功前接口停在 Down;失败则改为 stub。bird 的对象锁(同一接口、同一实例号只能有一个 OSPF 使用)由开套接字的一方负责:占用期间先不答复。
+- 接收缓冲用 64 KiB;套接字 `SO_RCVBUF` 建议 1 MiB。`rx buffer` 选项只影响能发多大的单条 LSA。
+- `Rx.data` 不含 IP 头。`want_ttl` 时必须给出 TTL,**内核不替原始套接字拦 TTL**,由这里检查并记 `wrong TTL`。
+- `Output::RunSpf(job)`:交给**另一个线程**执行 `job.run()`,再用 `Input::SpfDone(job)` 送回。同一时刻最多一个;任务对象来回复用。
+- `next_route()` 是"拉"的:每次给出一个有变化的前缀的**当前**结果,`None` 为撤销。取走之前变几次只给最后一次,对方慢时不积压。`OspfRoute::to_attrs()` 换成路由属性。
+- `Input::Export`:只送过了出方向过滤器、且不是本实例产生的路由;`accepts_export()` 为假(主区是 stub)时不要送。完整下发前后送 `FeedBegin`、`FeedEnd`,中间没再出现的外部路由在结束时撤掉。
+- `reconfigure()` 返回 `false` 表示要重启实例。`shutdown()` 给邻居发空的 hello,让对方立刻知道;剩下的输出要取完。
+- 发完的缓冲用 `recycle()` 还回来。
+- `OspfRouteOps` 注册给路由表选路;`route_info()` 给控制口排 `show route`;`status()` 是 `show protocols` 的说明栏。
+- 墙上时间:启动和校时后调 `set_wall_base()`(口令有效期、v2 认证序号)。
+
+## 查看
+
+`w(应答编号, 一行)`,不含结束行;实例没起来时由控制口输出 `<编号>-<实例名>: is not up`。
+
+| 命令 | 函数 | 编号 |
+|---|---|---|
+| `show ospf [实例]` | `show` | 1014 |
+| `show ospf neighbors [实例] ["接口"]` | `show_neighbors`(数据:`neighbors`) | 1013 |
+| `show ospf interface [实例] ["接口"]` | `show_interface` | 1015 |
+| `show ospf topology [all]` | `show_topology` | 1016 |
+| `show ospf state [all]` | `show_state` | 1016 |
+| `show ospf lsadb …` | `show_lsadb`(数据:`lsadb`) | 1017 |
+
+bird 的排版(`→` 代表制表符):
+
+```text
+ospf1:
+Router ID   →Pri→     State     →DTime→Interface  Router IP
+10.255.0.2  →  1→Full/PtP  →38.104→l1         10.0.1.2
+```
+
+```text
+ospf1:
+Interface l1 (10.0.1.0/24)
+→Type: ptp
+→Area: 0.0.0.0 (0)
+→State: PtP
+→Priority: 1
+→Cost: 10
+→ECMP weight: 1
+→Hello timer: 10
+→Wait timer: 40
+→Dead timer: 40
+→Retransmit timer: 5
+```
+
+```text
+
+area 0.0.0.0
+
+→router 10.255.0.1
+→→distance 0
+→→router 10.255.0.2 metric 10
+
+→router 10.255.0.2
+→→distance 10
+→→router 10.255.0.1 metric 10
+```
+
+v3 的接口行是 `Interface l1 (IID 0)`,点对点地址是 `Interface l1 (peer 10.0.1.2)`。
+
+## tick 与快速调度
+
+与 bird 相同:每 `tick` 秒(缺省 1)调度一次,依次更新本机 LSA、老化与刷新、路由计算。拓扑变化要等到下一次调度。
+
+`OspfConfig::fast_spf`(**缺省关**,bird 没有)打开后,变化在 `initial`(20 ms)后就处理;连续变化时两次处理的间隔从 `hold`(200 ms)起加倍到 `max`(5 s),安静 `max` 之后复位。区别只在本机多快反应:
+报文内容、协议规定的最短间隔(同一 LSA 5 秒内不重发)都不变,可以和 bird 混用。它不是 BIRD 配置语法的一部分,放在 `rbird.limits` 或命令行里。代价是链路反复抖动时计算次数更多,靠加倍的间隔封顶。
+
+## 线程、调度与内存(给系统负责人)
+
+- **协议线程**:每个实例一个,`SCHED_FIFO` 优先级 40(比 BFD 低),拿不到时 nice -10。收发 hello、确认、泛洪都在这里,不做路由计算。
+- **计算线程**:普通优先级,可以与别的实例共用;多核时不要和协议线程绑在同一个核。它被饿住只会让新路由来得晚,邻居不掉(有测试:压住 60 秒)。
+- 协议线程里最长的一步是落实计算结果,随路由条数增长;`Stats::hello_late` 常开,能看到实际迟了多久。
+- 栈 256 KiB,先碰一遍再锁。堆:建议进程启用 `mlockall(MCL_CURRENT)`,并对这两类线程用到的预留区 `mlock`;缺省上限下 LSA 库约 1 MiB 起,随 LSA 增长。需要 `CAP_IPC_LOCK` 或足够的 `RLIMIT_MEMLOCK`。
+- 与 bird 不同的一点:邻居失联只看 `dead`,报文积压在套接字里时先收再判,所以循环里必须先读套接字再 `poll()`。
+
+### 内存与上限(`Limits`)
+
+| 项 | 缺省 | 满了怎么办 |
+|---|---|---|
+| `lsas`、`lsa_bytes` | 10 万条、64 MiB | 不收新的:**照常确认**(免得对方一直重传),邻居关系照常建立;记日志、计入 `lsa_refused`。对方最迟 30 分钟刷新一次,有空位时自动补上 |
+| `external_percent` | 80 | 外部 LSA 只能占上面两项的 80%,其余留给拓扑 LSA,所以外部路由泛滥时骨干拓扑仍然完整 |
+| 引入的外部路由 | 同上 | 不宣告新的,已宣告的不动 |
+| `neighbors` | 1024 | 忽略新邻居并记日志 |
+| 重传表、泛洪队列 | 不超过库的大小 | 泛洪队列满了先发一半;一次重传有上限 |
+| 请求表 | 外部 `lsas` 条、全部 2 倍 | 多出的不去要 |
+| 延迟确认 | 1024 | 立即发出 |
+
+- 启动时预留:LSA 数组(`reserve_lsas`,4096 条)、报文缓冲、计算任务(用过一次后保留)。运行中的分配都是小块(单条 LSA 正文、索引节点),超出预留时数组才会扩一次。
+- hello 路径复用缓冲,但还有几次很小的临时分配,没做到 BFD 那样完全不分配。
+
+## 与 bird 不同
+
+- 路由计算在快照上进行,结果晚一点落实;计算途中的变化在下一轮处理。
+- `show ospf lsadb` 的次序是严格的升序;bird 的比较函数用减法,编号差很大时次序会乱。
+- 掩码不合法的网段:bird 会当成长度 255 的前缀继续走一段,这里直接按"前缀不合法"跳过。
+- `FeedEnd` 撤掉的外部路由同时清掉"正在引入"的标记(bird 没清,会挡住同网段的 NSSA 转换)。
+- 上限与限速(见上)。
+
+## 没做
+
+- 虚链路(`virtual link`)。别的路由器之间的虚链路能正确处理(传输区规则已实现)。
+- 本机的优雅重启(`graceful restart yes`):缺省的 `aware` 已支持。
+  以上两项配置了会报错,不会静默忽略。
+
+## 测试
+
+- `cargo test -p rbird-ospf`:解析器随机测试;进程内模拟(`src/sim.rs`):多台路由器、虚拟时钟,随机拓扑与独立写的最短路模型比对,断链、改开销、重启、丢包乱序、序号回绕、四小时不泄漏、随机报文、计算线程被饿、库满。每一步都从头核对引用计数。
+- `tests/interop/`:与官方 bird 互通(要独立网络命名空间)。`run.py` 同一拓扑先全用 bird、再混着跑,逐项比较路由与 `show` 输出;`bfd.py` 量断线检测时间;`soak.py` 长跑;`pressure.py` 过载。

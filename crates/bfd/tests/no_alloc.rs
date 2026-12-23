@@ -1,4 +1,5 @@
-//! 会话稳定后,收包、发包、计时不得分配堆内存:内存紧张时分配可能卡很久。
+//! 会话稳定后,收包、发包、计时、查看都不得分配或释放堆内存:内存紧张时分配可能卡很久,
+//! 分配器内部的锁也可能要等别的线程。断线与重新建立的过程同样如此。
 
 use rbird_bfd::*;
 use rbird_core::time::BTime;
@@ -10,13 +11,14 @@ use std::sync::Arc;
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 
-// 测试专用的计数分配器,原样转给系统分配器
+// 只在本测试里用的计数分配器:参数原样转给系统分配器,约束由它保证
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         unsafe { System.dealloc(p, l) }
     }
 }
@@ -48,7 +50,7 @@ fn steady_state_does_not_allocate() {
         );
     }
     let mut now = BTime(0);
-    let mut step = |n: &mut [Bfd; 2]| {
+    let mut step = |n: &mut [Bfd; 2], cut: bool| {
         now = n
             .iter()
             .filter_map(Bfd::next_deadline)
@@ -58,7 +60,7 @@ fn steady_state_does_not_allocate() {
         for i in 0..2 {
             n[i].poll(now);
             while let Some(o) = n[i].pop_output() {
-                if let Output::Send { pkt, .. } = o {
+                if let (Output::Send { pkt, .. }, false) = (o, cut) {
                     let r = Rx {
                         multihop: false,
                         iface: IfIndex(1),
@@ -72,12 +74,26 @@ fn steady_state_does_not_allocate() {
         }
     };
     for _ in 0..1000 {
-        step(&mut n);
+        step(&mut n, false);
     }
+    let q = SessionQuery::default();
+    let mut list = Vec::with_capacity(8);
     let before = ALLOCS.load(Ordering::Relaxed);
     for _ in 0..10_000 {
-        step(&mut n);
+        step(&mut n, false);
     }
+    n[0].sessions_into(&q, BTime(0), &mut list);
+    assert_eq!(list[0].state, State::Up);
+    for _ in 0..20 {
+        step(&mut n, true);
+    }
+    n[0].sessions_into(&q, BTime(0), &mut list);
+    assert_eq!(list[0].state, State::Down);
+    for _ in 0..100 {
+        step(&mut n, false);
+    }
+    n[0].sessions_into(&q, BTime(0), &mut list);
+    assert_eq!(list[0].state, State::Up);
     assert_eq!(ALLOCS.load(Ordering::Relaxed) - before, 0);
     assert!(n[0].stats().tx > 5000);
 }

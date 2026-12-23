@@ -454,7 +454,9 @@ impl BfdThread {
                         }
                         for i in self.b.sessions(&Default::default(), now) {
                             let t = wall(i.since);
-                            let l = if all { i.detail(&t) } else { vec![i.line(&t)] };
+                            let name = i.iface.and_then(|x| self.names.get(&x));
+                            let name = name.map_or("?", |n| n);
+                            let l = if all { i.detail(name, &t) } else { vec![i.line(name, &t)] };
                             s = s + &l.join("\n") + "\n";
                         }
                         let _ = tx.send(s);

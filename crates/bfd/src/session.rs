@@ -1070,17 +1070,29 @@ impl Bfd {
 
     // ---- 查看 ----
 
-    /// `show bfd sessions` 的数据。次序与 bird 一样按会话编号的高 8 位;编号是随机的,次序没有含义。
+    /// `show bfd sessions` 的数据,写进调用方给的数组(先清空)。
+    ///
+    /// 数组由查询方按 [`Bfd::session_count`] 的量级预先分配好、随请求带来,再随回应带走:
+    /// 这样 BFD 线程里既不分配也不释放,不会因为分配器内部的锁等别的线程。
+    /// 次序与 bird 一样按会话编号的高 8 位;编号是随机的,次序没有含义。
+    pub fn sessions_into(&self, q: &SessionQuery, now: BTime, out: &mut Vec<SessionInfo>) {
+        out.clear();
+        for (i, s) in self.sessions.iter().enumerate() {
+            if let Some(s) = s.as_ref().filter(|s| q.matches(s.addr, s.ifindex)) {
+                out.push(self.info(i as u32, s, now));
+            }
+        }
+        out.sort_unstable_by_key(|s| (s.loc_id >> 24, s.loc_id));
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// 同上,自己分配数组;不要在 BFD 线程里用。
     pub fn sessions(&self, q: &SessionQuery, now: BTime) -> Vec<SessionInfo> {
-        let mut v: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((i as u32, s.as_ref()?)))
-            .filter(|(_, s)| q.matches(s.addr, s.ifindex))
-            .map(|(slot, s)| self.info(slot, s, now))
-            .collect();
-        v.sort_by_key(|s| s.loc_id >> 24);
+        let mut v = Vec::new();
+        self.sessions_into(q, now, &mut v);
         v
     }
 
@@ -1088,7 +1100,7 @@ impl Bfd {
         let left = |t| self.timers.get(t).map(|w| (w.0 - now.0).max(0));
         SessionInfo {
             addr: s.addr,
-            iface: s.ifindex.map(|i| self.ifs.name(i).to_string()),
+            iface: s.ifindex,
             state: s.loc_state,
             remote_state: s.rem_state,
             since: s.since,
@@ -1141,11 +1153,11 @@ impl SessionQuery {
 }
 
 /// 一条会话。时间单位微秒。
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SessionInfo {
     pub addr: IpAddr,
-    /// `None` 为多跳。
-    pub iface: Option<String>,
+    /// `None` 为多跳。名字由查询方查。
+    pub iface: Option<IfIndex>,
     pub state: State,
     pub remote_state: State,
     pub since: BTime,
@@ -1174,12 +1186,13 @@ pub const TABLE_HEADER: &str =
     "IP address                Interface  State      Since         Interval  Timeout";
 
 impl SessionInfo {
-    /// `show bfd sessions` 的一行。`since` 由调用方按 `timeformat protocol` 排好。
-    pub fn line(&self, since: &str) -> String {
+    /// `show bfd sessions` 的一行。`iface` 是接口名(多跳时不看);
+    /// `since` 由调用方按 `timeformat protocol` 排好。
+    pub fn line(&self, iface: &str, since: &str) -> String {
         format!(
             "{:<25} {:<10} {:<10} {:<12}  {}  {}",
             self.addr.to_string(),
-            self.iface.as_deref().unwrap_or("---"),
+            self.iface.map_or("---", |_| iface),
             self.state.as_str(),
             since,
             fmt_time(self.interval, 7),
@@ -1188,12 +1201,12 @@ impl SessionInfo {
     }
 
     /// `show bfd sessions all` 的若干行,末尾有一个空行。
-    pub fn detail(&self, since: &str) -> Vec<String> {
+    pub fn detail(&self, iface: &str, since: &str) -> Vec<String> {
         let mut v = Vec::new();
         let mut a = |k: &str, x: String| v.push(format!("  {k:<21} {x}"));
         let t = |us: u32| fmt_time(us as i64, 0);
         a("Address:", self.addr.to_string());
-        a("Interface:", self.iface.clone().unwrap_or("---".into()));
+        a("Interface:", self.iface.map_or("---", |_| iface).into());
         let kind = if self.iface.is_some() {
             "Direct"
         } else {
