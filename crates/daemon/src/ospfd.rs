@@ -125,6 +125,12 @@ impl ExportPolicy for NotOwn {
             PreExport::Process
         }
     }
+    fn never(&self, src: ProtoId, _: Option<&PeerRef>) -> bool {
+        src == self.0
+    }
+    fn origin_only(&self) -> bool {
+        true
+    }
 }
 
 struct Inst {

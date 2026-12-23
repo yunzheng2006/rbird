@@ -23,12 +23,19 @@ fn optimized_code_behaves_the_same() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(150);
     let mut r = Rng::new(11);
-    let (mut done, mut routes, mut shared) = (0, 0, 0);
+    let (mut done, mut routes, mut shared, mut sure) = (0, 0, 0, 0);
     while done < count {
-        let text = format!(
-            "{HEAD}protocol static {{ ipv4 {{ import {}; }}; }}",
-            random_filter(&mut r)
-        );
+        let mut one = random_filter(&mut r);
+        // 有些只管 BGP 以外的,查"凭来源就必拒"判得对不对
+        let body = one
+            .strip_prefix("filter {")
+            .and_then(|x| x.strip_suffix('}'));
+        if let (0, Some(b)) = (r.below(4), body) {
+            let c =
+                ["= RTS_DEVICE", "!= RTS_BGP", "~ [RTS_STATIC, RTS_DEVICE]"][r.below(3) as usize];
+            one = format!("filter {{ if source {c} then {{ {b} }} reject; }}");
+        }
+        let text = format!("{HEAD}protocol static {{ ipv4 {{ import {one}; }}; }}");
         // 拼出来不合语法的跳过,但两种解析的结论要一样
         let fast = rbird_conf::parse_text("t.conf", text.as_str(), None);
         let slow = rbird_conf::testing::parse_plain("t.conf", &text);
@@ -44,6 +51,8 @@ fn optimized_code_behaves_the_same() {
         let p = pool(&text);
         let [f, s] =
             [&fast, &slow].map(|c| rbird_filter::compile(c, c.protos[1].channels[0].in_filter));
+        let never = f.rejects_source(RtsSource::Bgp);
+        sure += never as u32;
         for _ in 0..40 {
             let bgp = r.below(5) > 0;
             let base = attrs(&mut r, &p, bgp);
@@ -86,6 +95,9 @@ fn optimized_code_behaves_the_same() {
                     a.attrs,
                     b.attrs
                 );
+                if never && base.source == RtsSource::Bgp {
+                    assert_eq!(x, (Verdict::Reject, String::new()), "说了必拒:\n{text}");
+                }
                 routes += 1;
                 let changed = !Arc::ptr_eq(&a.attrs, &base);
                 shared += (changed && last.is_some_and(|l| Arc::ptr_eq(&l, &a.attrs))) as u32;
@@ -94,6 +106,7 @@ fn optimized_code_behaves_the_same() {
         }
     }
     println!("{done} 个过滤器,{routes} 条路由,{shared} 条沿用了改过的属性");
+    assert!(sure > 5, "凭来源必拒的太少,等于没测:{sure}");
     // 太少说明沿用根本没发生,等于没测
     assert!(shared > routes / 50, "{shared}");
 }

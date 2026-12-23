@@ -47,6 +47,14 @@ impl FilterSpec {
             Self::Filter(f) => f.name(),
         }
     }
+    /// 见 [`RouteFilter::rejects_source`]。
+    pub fn rejects_source(&self, s: RtsSource) -> bool {
+        match self {
+            Self::Accept => false,
+            Self::Reject => true,
+            Self::Filter(f) => f.rejects_source(s),
+        }
+    }
     pub fn same(&self, o: &Self) -> bool {
         match (self, o) {
             (Self::Accept, Self::Accept) | (Self::Reject, Self::Reject) => true,
@@ -92,12 +100,21 @@ pub trait ExportPolicy: Send + Sync {
     fn never(&self, _src: ProtoId, _peer: Option<&PeerRef>) -> bool {
         false
     }
+    /// 真:`never` 为假的,[`preexport`](Self::preexport) 必定返回 `Process`,也就是只看来历。
+    /// 这样的通道,过滤器凭来源就必拒的路由也由路由表线程就地计数,不把协议线程叫醒。
+    fn origin_only(&self) -> bool {
+        false
+    }
 }
 
 /// 没有特别规则的协议用它。
 #[derive(Debug)]
 pub struct NoPolicy;
-impl ExportPolicy for NoPolicy {}
+impl ExportPolicy for NoPolicy {
+    fn origin_only(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LimitAction {
