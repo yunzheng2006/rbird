@@ -65,7 +65,8 @@ impl OpsTable {
 /// add-path 的对端可以不断换 path id,不清理会一直涨。
 #[derive(Default)]
 pub(crate) struct Sources {
-    map: Mutex<HashMap<(ProtoId, u32), SrcInfo>>,
+    /// (登记表, 到多少个时清理)
+    map: Mutex<(HashMap<(ProtoId, u32), SrcInfo>, usize)>,
     next: AtomicU32,
     gen: AtomicU32,
 }
@@ -85,14 +86,16 @@ impl Sources {
         self.gen.load(Acquire)
     }
     pub fn get(&self, proto: ProtoId, private: u32) -> RouteSrc {
-        let mut g = lock(&self.map);
+        let mut guard = lock(&self.map);
+        let (g, limit) = &mut *guard;
         let now = Instant::now();
-        if g.len() >= IDLE_SOURCES && g.len().is_power_of_two() {
+        if g.len() >= (*limit).max(IDLE_SOURCES) {
             let n = g.len();
             g.retain(|_, s| s.refs > 0 || now - s.used < SOURCE_TTL);
             if g.len() < n {
                 self.gen.fetch_add(1, Release);
             }
+            *limit = g.len() * 2;
         }
         let e = g.entry((proto, private)).or_insert_with(|| SrcInfo {
             src: RouteSrc {
@@ -108,12 +111,12 @@ impl Sources {
         e.src
     }
     pub fn hold(&self, s: RouteSrc) {
-        if let Some(e) = lock(&self.map).get_mut(&(s.proto, s.private)) {
+        if let Some(e) = lock(&self.map).0.get_mut(&(s.proto, s.private)) {
             e.refs += 1;
         }
     }
     pub fn release(&self, s: RouteSrc) {
-        if let Some(e) = lock(&self.map).get_mut(&(s.proto, s.private)) {
+        if let Some(e) = lock(&self.map).0.get_mut(&(s.proto, s.private)) {
             e.refs = e.refs.saturating_sub(1);
             e.used = Instant::now();
         }
@@ -138,7 +141,7 @@ pub(crate) struct Inner {
     chans: RwLock<Vec<Option<Arc<ChannelShared>>>>,
     tables: RwLock<Vec<Option<Arc<TableConfig>>>>,
     protos: RwLock<Vec<Option<ProtoInfo>>>,
-    defaults: RwLock<HashMap<TableId, HashMap<usize, Vec<ChannelId>>>>,
+    defaults: RwLock<HashMap<TableId, Vec<ChannelId>>>,
     pipes: RwLock<HashMap<ProtoId, PipeConfig>>,
     gen: AtomicU32,
     /// 导出订阅编号:闲置的、下一个。
@@ -184,14 +187,17 @@ impl Inner {
         self.gen.fetch_add(1, Relaxed).wrapping_add(1)
     }
     pub fn set_default_senders(&self, t: TableId, v: Vec<ChannelId>) {
-        // 一张表只有一条 0.0.0.0/0(或 ::/0),归一个分片;键留着分片号以防混用
-        write(&self.defaults).entry(t).or_default().insert(0, v);
+        // 一张表只有一条 0.0.0.0/0(或 ::/0),归一个分片,不会互相覆盖
+        write(&self.defaults).insert(t, v);
     }
     /// 这张表的默认路由有没有不是 `ch` 送来的。
     pub fn default_elsewhere(&self, t: TableId, ch: ChannelId) -> bool {
         read(&self.defaults)
             .get(&t)
-            .is_some_and(|m| m.values().flatten().any(|c| *c != ch))
+            .is_some_and(|v| v.iter().any(|c| *c != ch))
+    }
+    pub fn table(&self, id: TableId) -> Option<Arc<TableConfig>> {
+        read(&self.tables).get(id.index())?.clone()
     }
     /// 表里有多少个前缀。
     pub fn table_len(&self, t: TableId) -> u64 {
@@ -402,7 +408,7 @@ impl Rib {
         put(&mut g, id.index(), None);
         if let Some((t, sub)) = write(&self.inner.roa).remove(&id) {
             t.closed.store(true, Relaxed);
-            self.inner.control(|| Msg::SubStop(sub));
+            self.inner.control(|| Msg::SubStop(sub, None));
             lock(&self.inner.subs).0.push(sub);
         }
         write(&self.inner.defaults).remove(&id);
@@ -411,7 +417,7 @@ impl Rib {
     }
 
     pub fn table(&self, id: TableId) -> Option<Arc<TableConfig>> {
-        read(&self.inner.tables).get(id.index())?.clone()
+        self.inner.table(id)
     }
 
     // ---- 通道 ----
@@ -451,7 +457,7 @@ impl Rib {
     /// 关通道。要先 `ChannelOp::Flush` 并等到 [`RibHooks::flushed`],否则路由会留在表里。
     pub fn close_channel(&self, id: ChannelId) -> Result<(), RibError> {
         let c = put(&mut write(&self.inner.chans), id.index(), None).ok_or(RibError::NoChannel)?;
-        self.inner.control(|| Msg::SubStop(c.sub));
+        self.inner.control(|| Msg::SubStop(c.sub, None));
         self.inner.control(|| Msg::DelChannel(id));
         lock(&self.inner.subs).0.push(c.sub);
         Ok(())

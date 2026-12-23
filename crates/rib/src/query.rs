@@ -50,7 +50,7 @@ pub struct Query {
     /// `where` / `filter`。
     pub filter: Option<Arc<dyn RouteFilter>>,
     pub router_id: RouterId,
-    /// 前缀之间按 BIRD 的次序(固定哈希升序)给出。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
+    /// 前缀之间按 BIRD 的次序给出:固定哈希升序;`in` 查询在有 `trie` 的表里按前缀次序。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
     /// 有效;更大的表次序不定——要先收齐再排,太占内存。
     pub bird_order: bool,
 }
@@ -164,6 +164,8 @@ pub struct QueryIter {
     totals: Totals,
     done: bool,
     sort: bool,
+    /// `show route in` 在有 `trie` 的表里按前缀次序走。
+    by_prefix: bool,
 }
 
 /// BIRD 的 `net_hash()`(`lib/net.h`)。只用来排输出次序,不用来建表。
@@ -206,8 +208,13 @@ impl QueryIter {
         let sort = q.bird_order
             && matches!(q.pick, Pick::Within(_))
             && rib.table_len(q.table) <= BIRD_ORDER_MAX;
+        let by_prefix =
+            matches!(q.pick, Pick::Within(Some(_))) && rib
+                .table(q.table)
+                .is_some_and(|t| t.trie && matches!(t.net_type, NetType::Ip4 | NetType::Ip6));
         Self {
             sort,
+            by_prefix,
             env: RibEnv::new(rib.clone()),
             // 指定了通道而通道不在,就什么也不显示
             done: q.export.is_some() && export.is_none(),
@@ -437,9 +444,12 @@ impl Iterator for QueryIter {
                 while !self.done {
                     self.fetch();
                 }
-                self.ready
-                    .make_contiguous()
-                    .sort_by_cached_key(|n| bird_hash(&n.net));
+                let nets = self.ready.make_contiguous();
+                if self.by_prefix {
+                    nets.sort_by_key(|n| n.net);
+                } else {
+                    nets.sort_by_cached_key(|n| bird_hash(&n.net));
+                }
             }
         }
     }

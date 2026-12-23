@@ -11,6 +11,8 @@ pub struct TableConfig {
     pub net_type: NetType,
     /// 同一前缀的路由全部按优劣排好(配置里的 `sorted`)。`ExportMode::Accepted` 要求它。
     pub sorted: bool,
+    /// 配置里的 `trie`(BIRD 默认关)。这里不建前缀树,只影响 `show route in` 的输出次序。
+    pub trie: bool,
     /// ROA 表变化后,安静多久才通知(`min settle time`),以及最多拖多久(`max settle time`)。
     pub min_settle: BTime,
     pub max_settle: BTime,
@@ -22,6 +24,7 @@ impl TableConfig {
             name: name.into(),
             net_type,
             sorted: false,
+            trie: false,
             min_settle: BTime::from_secs(1),
             max_settle: BTime::from_secs(20),
         }

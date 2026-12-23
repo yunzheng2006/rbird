@@ -97,7 +97,8 @@ pub(crate) enum Msg {
         gen: u32,
         feed: u32,
     },
-    SubStop(u32),
+    /// 停一个订阅。带代号的只停那一代:编号会重复使用,迟到的停止不能误停后来的。
+    SubStop(u32, Option<u32>),
     Resend {
         sub: u32,
         net: Net,
@@ -160,9 +161,15 @@ struct Table {
     default: u32,
 }
 
-struct Chan {
+/// 每个分片自己的一份句柄:每条更新都要临时持有它,直接复制全局的 `Arc` 会让各分片争抢
+/// 同一个引用计数。
+struct Local {
     sh: Arc<ChannelShared>,
-    cfg: Arc<ChannelConfig>,
+    cfg: ChannelConfig,
+}
+
+struct Chan {
+    l: Arc<Local>,
     table: TableId,
     epoch: u8,
     /// 上限需要跨分片计数时为真(本分片的条数已计入)。
@@ -437,8 +444,10 @@ impl Shard {
                     table: cfg.table,
                     count_imp: cfg.limits.import.is_some(),
                     count_rx: cfg.limits.receive.is_some(),
-                    cfg,
-                    sh,
+                    l: Arc::new(Local {
+                        cfg: (*cfg).clone(),
+                        sh,
+                    }),
                     epoch: 0,
                     bytes: 0,
                     reported: 0,
@@ -448,8 +457,8 @@ impl Shard {
             Msg::Refresh(ch) => self.refresh_cfg(ch),
             Msg::DelChannel(ch) => {
                 if let Some(c) = slot(&mut self.chans, ch.index()).take() {
-                    c.sh.mem.sub(c.reported);
-                    c.sh.stats[self.id].reset();
+                    c.l.sh.mem.sub(c.reported);
+                    c.l.sh.stats[self.id].reset();
                 }
             }
             Msg::AddPipe(a, b) => {
@@ -488,7 +497,12 @@ impl Shard {
                 gen,
                 feed,
             } => self.sub_start(q, table, mode, gen, feed),
-            Msg::SubStop(id) => self.sub_stop(id),
+            Msg::SubStop(id, gen) => {
+                let cur = self.subs.get(id as usize).and_then(Option::as_ref);
+                if gen.is_none() || cur.map(|s| s.gen) == gen {
+                    self.sub_stop(id);
+                }
+            }
             Msg::Resend { sub, net } => {
                 let Some(t) = self
                     .subs
@@ -627,13 +641,16 @@ impl Shard {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return;
         };
-        c.cfg = c.sh.cfg();
-        let (l, st) = (&c.cfg.limits, &c.sh.stats[id]);
+        c.l = Arc::new(Local {
+            cfg: (*c.l.sh.cfg()).clone(),
+            sh: c.l.sh.clone(),
+        });
+        let (l, st) = (&c.l.cfg.limits, &c.l.sh.stats[id]);
         let imp = st.imp_routes.load(Relaxed);
         let all = imp + st.filt_routes.load(Relaxed);
         for (on, was, cell, n) in [
-            (l.import.is_some(), &mut c.count_imp, &c.sh.import, imp),
-            (l.receive.is_some(), &mut c.count_rx, &c.sh.receive, all),
+            (l.import.is_some(), &mut c.count_imp, &c.l.sh.import, imp),
+            (l.receive.is_some(), &mut c.count_rx, &c.l.sh.receive, all),
         ] {
             if on && !*was {
                 cell.count.fetch_add(n, Relaxed);
@@ -669,7 +686,7 @@ impl Shard {
     #[inline]
     fn stat(&self, ch: ChannelId, f: impl FnOnce(&StatCell)) {
         if let Some(Some(c)) = self.chans.get(ch.index()) {
-            f(&c.sh.stats[self.id]);
+            f(&c.l.sh.stats[self.id]);
         }
     }
     #[inline]
@@ -837,13 +854,13 @@ impl Shard {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
         };
-        if c.sh.intake.get() == Intake::KnownOnly
+        if c.l.sh.intake.get() == Intake::KnownOnly
             && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
         {
             self.stat(ch, |s| inc(&s.shed_routes));
             return;
         }
-        let proto = c.sh.proto;
+        let proto = c.l.sh.proto;
         let Some(net) = found.or_else(|| self.tab_mut(t).nets.get_or_insert(&it.net)) else {
             // 前缀类型和表不符
             self.stat(ch, |s| inc(&s.imp_updates_invalid));
@@ -1023,7 +1040,8 @@ impl Shard {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
         };
-        let (sh, cfg) = (c.sh.clone(), c.cfg.clone());
+        let l = c.l.clone();
+        let (sh, cfg) = (&l.sh, &l.cfg);
         let (count_imp, count_rx) = (c.count_imp, c.count_rx);
         let st = &sh.stats[self.id];
         let old_best = self.tab(t).nets.head(net);
@@ -1050,7 +1068,7 @@ impl Shard {
                     self.rtes.get_mut(o).epoch = b.epoch;
                     if b.flags & FILTERED == 0 {
                         inc(&st.imp_updates_ignored);
-                        self.trace(&cfg, new, net, t, "ignored");
+                        self.trace(cfg, new, net, t, "ignored");
                     }
                     self.free_rte(new);
                     return;
@@ -1083,7 +1101,7 @@ impl Shard {
                         sh.receive.count.fetch_sub(1, Relaxed);
                         inc(&st.imp_updates_ignored);
                         if cfg.trace_filters {
-                            self.trace_always(&cfg, new, net, t, "ignored [limit]");
+                            self.trace_always(cfg, new, net, t, "ignored [limit]");
                         }
                         self.free_rte(new);
                         return;
@@ -1102,7 +1120,7 @@ impl Shard {
                         sh.import.count.fetch_sub(1, Relaxed);
                         inc(&st.imp_updates_ignored);
                         if cfg.trace_filters {
-                            self.trace_always(&cfg, new, net, t, "ignored [limit]");
+                            self.trace_always(cfg, new, net, t, "ignored [limit]");
                         }
                         // 当作被过滤的处理
                         if cfg.keep_filtered {
@@ -1189,7 +1207,7 @@ impl Shard {
         if cfg.trace_routes {
             if new_ok {
                 let m = if new == best { "added [best]" } else { "added" };
-                self.trace_always(&cfg, new, net, t, m);
+                self.trace_always(cfg, new, net, t, m);
             } else if old_ok {
                 let m = if old != old_best {
                     "removed"
@@ -1198,7 +1216,7 @@ impl Shard {
                 } else {
                     "removed [sole]"
                 };
-                self.trace_always(&cfg, old, net, t, m);
+                self.trace_always(cfg, old, net, t, m);
             }
         }
         self.announce(t, net, Some((new, old)), Some((best, old_best)), false);
@@ -1356,7 +1374,8 @@ impl Shard {
         let (Some(Some(fc)), Some(dst)) = (self.chans.get(from.index()), self.table_of(to)) else {
             return;
         };
-        let (fsh, fcfg) = (fc.sh.clone(), fc.cfg.clone());
+        let l = fc.l.clone();
+        let (fsh, fcfg) = (&l.sh, &l.cfg);
         let st = &fsh.stats[self.id];
         inc(if new != NONE {
             &st.exp_updates_received
@@ -1376,7 +1395,7 @@ impl Shard {
                         .trace(from, true, "rejected by protocol", &n, s);
                 }
             } else {
-                pass = self.pipe_filter(&fcfg, new, n);
+                pass = self.pipe_filter(fcfg, new, n);
                 if pass.is_none() {
                     inc(&st.exp_updates_filtered);
                     if fcfg.trace_filters {
@@ -1888,7 +1907,7 @@ impl Shard {
                 Job::Purge { keep, .. } => {
                     self.purge_net(ch, t, n, *keep);
                     if let Some(Some(c)) = self.chans.get(ch.index()) {
-                        let s = &c.sh.stats[self.id];
+                        let s = &c.l.sh.stats[self.id];
                         // 它一条都没有了,不用再找
                         if s.imp_routes.load(Relaxed) + s.filt_routes.load(Relaxed) == 0 {
                             over = true;
@@ -1976,7 +1995,7 @@ impl Shard {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
         };
-        let (cur, class) = (c.epoch, c.sh.class);
+        let (cur, class) = (c.epoch, c.l.sh.class);
         let v = self.of_channel(ch, t, net, |e| e.epoch != cur && e.flags & FILTERED == 0);
         let ops = self.ops.clone();
         let Some(f) = ops.get(class) else {
@@ -2138,9 +2157,9 @@ impl Shard {
         self.mem.store(n);
         for c in self.chans.iter_mut().flatten() {
             if c.bytes > c.reported {
-                c.sh.mem.add(c.bytes - c.reported);
+                c.l.sh.mem.add(c.bytes - c.reported);
             } else if c.bytes < c.reported {
-                c.sh.mem.sub(c.reported - c.bytes);
+                c.l.sh.mem.sub(c.reported - c.bytes);
             }
             c.reported = c.bytes;
         }

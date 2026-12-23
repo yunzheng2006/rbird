@@ -234,7 +234,7 @@ fn concurrent_writers() {
             let g = &mut Rng(w as u64 + 99);
             let mut mine: BTreeMap<Net, u16> = BTreeMap::new();
             let src = im.source(0);
-            let mut put = |im: &mut Importer, mine: &mut BTreeMap<Net, u16>, n, p: Option<u16>| {
+            let put = |im: &mut Importer, mine: &mut BTreeMap<Net, u16>, n, p: Option<u16>| {
                 match p {
                     Some(p) => mine.insert(n, p),
                     None => mine.remove(&n),

@@ -321,11 +321,12 @@ impl Exporter {
             return;
         }
         self.running = false;
+        let old = self.gen;
         self.gen = self.rib.next_gen();
         self.begin = None;
         self.feed_left = 0;
         for s in &self.rib.shards {
-            s.push_control(Msg::SubStop(self.ch.sub));
+            s.push_control(Msg::SubStop(self.ch.sub, Some(old)));
         }
         while self.q.pop().is_some() {}
         let mut g = lock(&self.sent);

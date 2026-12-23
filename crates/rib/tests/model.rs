@@ -79,7 +79,7 @@ fn better(n: &R, o: Option<&R>) -> bool {
 }
 
 fn pipe_export(a: &mut RouteAttrs) -> bool {
-    if a.preference % 5 == 0 {
+    if a.preference.is_multiple_of(5) {
         return false;
     }
     a.preference += 1;
@@ -391,7 +391,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         rib.add_proto(ProtoId(id), &format!("p{id}"), *c);
         let t = if id == 5 { T1 } else { T0 };
         let mut cfg = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv4", t);
-        cfg.keep_filtered = id % 2 == 0;
+        cfg.keep_filtered = id.is_multiple_of(2);
         cfg.in_filter = filter("import", |_, r| {
             let mut a = (*r.attrs).clone();
             let ok = import_rule(&mut a);
@@ -474,10 +474,8 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 if let Some(mut a) = a {
                     let ok = import_rule(&mut a);
                     a.ext.normalize();
+                    // 编号为偶数的通道保留被过滤的
                     if ok || k % 2 == 1 {
-                        if !ok {
-                            // 过滤器拒绝时,留下的是改动之前的
-                        }
                         r = Some(R {
                             src,
                             sender: ch,
