@@ -317,6 +317,35 @@ mod tests {
         t.main.clear();
         assert!(!mb.take(&mut t, 100, true));
     }
+
+    /// 被拒过的登记了等待,之后哪怕又送成功了,也要等到那次叫醒。
+    ///
+    /// 会话线程的重放先看是不是堵着,后面又会送别的;送成功就取消登记的话,重放再也没人叫。
+    #[test]
+    fn a_later_success_does_not_cancel_the_wake() {
+        let mb = Mailbox::<u8, u8>::new(4);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let w: Waker = {
+            let n = woken.clone();
+            Arc::new(move || {
+                n.fetch_add(1, SeqCst);
+            })
+        };
+        let mut t = Taken::default();
+        for k in 0..4 {
+            assert!(mb.try_push(1, k, None).is_ok());
+        }
+        assert!(mb.try_push(2, 9u8, Some((1, &w))).is_err());
+        // 只腾出一点,还没到叫醒的界线;这时又送成功一条小的
+        mb.take(&mut t, 1, true);
+        assert!(mb.try_push(1, 5u8, Some((1, &w))).is_ok());
+        assert_eq!(woken.load(SeqCst), 0);
+        mb.take(&mut t, 100, true);
+        assert_eq!(woken.load(SeqCst), 1);
+        assert_eq!(t.main, [0, 1, 2, 3, 5]);
+        mb.take(&mut t, 100, false);
+        assert_eq!(woken.load(SeqCst), 1, "只叫一次");
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -384,6 +413,45 @@ mod loom_tests {
             }
             assert_eq!(m, [1, 2]);
             t.join().unwrap();
+        });
+    }
+
+    /// 被拒、登记了等待,之后不管哪一步又送成功,都恰好被叫醒一次。
+    #[test]
+    fn a_later_success_does_not_cancel_the_wake() {
+        use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        loom::model(|| {
+            let mb = loom::sync::Arc::new(Mailbox::<u8, u8>::new(2));
+            let woken = loom::sync::Arc::new(AtomicUsize::new(0));
+            assert!(mb.try_push(1, 1u8, None).is_ok());
+            assert!(mb.try_push(1, 2u8, None).is_ok());
+            let (p, n) = (mb.clone(), woken.clone());
+            let t = loom::thread::spawn(move || {
+                let w: Waker = Arc::new(move || {
+                    n.fetch_add(1, SeqCst);
+                });
+                let refused = p.try_push(2, 3u8, Some((1, &w))).is_err();
+                // 腾出位置没有都有可能:送成功了也不取消上面的登记
+                let _ = p.try_push(1, 4u8, Some((1, &w)));
+                refused
+            });
+            let mut m = vec![];
+            for _ in 0..2 {
+                let mut t = Taken::default();
+                mb.take(&mut t, 1, false);
+                m.extend(t.main);
+            }
+            let refused = t.join().unwrap();
+            // 取空:登记过的到这时一定都叫到了
+            while mb.load() > 0 {
+                let mut t = Taken::default();
+                mb.take(&mut t, 9, false);
+                m.extend(t.main);
+            }
+            let n = woken.load(SeqCst);
+            // 第二次投递也可能被拒、另登记一次
+            assert!(if refused { n >= 1 } else { n <= 1 }, "{refused} {n}");
+            assert_eq!(m[..2], [1, 2]);
         });
     }
 }
