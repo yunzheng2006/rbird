@@ -125,7 +125,7 @@ def run(t):
     # 最后那条没有路径,检查时出错,进不了表
     d.wait_route("198.51.100.128/25")
     d.wait_route("198.18.2.0/26")
-    t.rec("出错的没进表", d("show route where net ~ [ 198.18.0.0/16+ ]").raw)
+    t.times("出错的没进表", d("show route where net ~ [ 198.18.0.0/16+ ]").raw)
     skip = ("Started", "Reconfig", "Chosen", "Enabling", "Restarting")
     body = [l.split(" ", 2)[2] for l in d.log().splitlines() if not any(s in l for s in skip)]
     t.rec("日志", "\n".join(body))
