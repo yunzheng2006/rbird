@@ -9,6 +9,7 @@ use crate::shard::Urgent;
 use crate::sync::lock;
 use rbird_core::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -67,6 +68,8 @@ pub struct Query {
     /// 前缀之间按 BIRD 的次序给出:固定哈希升序;`in` 查询在有 `trie` 的表里按前缀次序。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
     /// 有效;更大的表次序不定——要先收齐再排,太占内存。
     pub bird_order: bool,
+    /// 置位就停:下一批(最多 256 个前缀)之前看一眼,当作遍历结束。给别的线程中途取消用。
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// 见 [`Query::bird_order`]。
@@ -85,6 +88,7 @@ impl Query {
             filter: None,
             router_id: RouterId(0),
             bird_order: false,
+            cancel: None,
         }
     }
 }
@@ -315,7 +319,17 @@ impl QueryIter {
         self.done = !matches!(pick, Pick::Within(_)) || self.shard >= self.rib.shards.len();
     }
 
+    fn cancelled(&self) -> bool {
+        let c = self.q.cancel.as_ref();
+        c.is_some_and(|c| c.load(Relaxed))
+    }
+
     fn fetch(&mut self) {
+        if self.cancelled() {
+            self.done = true;
+            self.ready.clear();
+            return;
+        }
         if let Store::Export(c) = self.q.store {
             return self.fetch_exported(c);
         }
@@ -387,7 +401,7 @@ impl QueryIter {
             t.routes += r.routes;
             t.networks += r.networks;
             match r.next {
-                Some(at) if self.request(r.shard, at, tx.clone(), true) => {}
+                Some(at) if !self.cancelled() && self.request(r.shard, at, tx.clone(), true) => {}
                 _ => left -= 1,
             }
         }

@@ -1340,6 +1340,66 @@ fn add_path_counters_follow_events() {
     step(1, true, [5, 3, 2, 2, 1]);
 }
 
+/// 查询可以放到别的线程里跑,中途能取消;期间表照常增删,连表都可以删掉。
+#[test]
+fn queries_run_elsewhere_and_can_be_cancelled() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (rib, _) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = chan(&rib, 1, T0, |_| {});
+    let mut i = c.importer();
+    for k in 0..20_000u32 {
+        let net = Net::Ip4(Prefix4::masked((0xf000_0000 | k << 8).into(), 24).unwrap());
+        let src = i.source(0);
+        i.update(RouteUpdate {
+            net,
+            src,
+            attrs: Some(Arc::new(attrs(1, "198.51.100.1"))),
+        });
+    }
+    i.flush_wait();
+    rib.settle();
+    let stop = Arc::new(AtomicBool::new(false));
+    // 一条都不符合:不取消就要翻完整张表
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s2, n) = (stop.clone(), seen.clone());
+    let q = Query {
+        filter: match filter("none", move |_, _| {
+            if n.fetch_add(1, Relaxed) == 1000 {
+                s2.store(true, Relaxed);
+            }
+            false
+        }) {
+            FilterSpec::Filter(f) => Some(f),
+            _ => None,
+        },
+        cancel: Some(stop.clone()),
+        ..Query::all(T0)
+    };
+    let mut it = rib.query(q.clone()).unwrap();
+    let t = std::thread::spawn(move || it.next().is_none());
+    assert!(t.join().unwrap());
+    assert!((1000..2000).contains(&seen.load(Relaxed)), "{seen:?}");
+    assert_eq!(rib.query_count(q).shown, 0);
+    // 已经置位的,不带过滤器的计数也不走完
+    let plain = Query {
+        cancel: Some(stop),
+        ..Query::all(T0)
+    };
+    assert!(rib.query_count(plain).routes < 20_000);
+    // 查到一半把通道和表都删了:照常结束
+    let mut it = rib.query(Query::all(T0)).unwrap();
+    assert!(it.next().is_some());
+    i.op(ChannelOp::Flush);
+    i.flush_wait();
+    rib.settle();
+    drop(i);
+    rib.close_channel(ChannelId(1)).unwrap();
+    rib.delete_table(T0).unwrap();
+    let left = std::thread::spawn(move || it.count());
+    assert!(left.join().unwrap() < 20_000);
+}
+
 /// 两条 pipe 连着同样两张表,路由先在:与 BIRD 2.17.5 一样报一次环、两边各报一次冲突。
 #[test]
 fn parallel_pipes_report_like_bird() {
