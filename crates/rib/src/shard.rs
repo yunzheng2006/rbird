@@ -21,7 +21,7 @@ use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -145,32 +145,108 @@ pub(crate) enum Msg {
     Ops(Arc<OpsTable>),
 }
 
-const FILTERED: u8 = 1;
+const FILTERED: u32 = 1;
 
-/// 存着的一条路由,24 字节。
+/// 存着的一条路由,16 字节。后 8 个字节从高到低:来源编号 18 位、更新时刻 36 位、
+/// 刷新轮次 8 位、协议标志 1 位、被过滤 1 位。
+///
+/// 来源编号放不下的存 [`WIDE`],真编号在分片的旁路表里:add-path 的路径编号由对端定,可以很多,
+/// 但不能因此少收路由,更不能挤占别的对端。
+///
+/// 时刻只供显示,以毫秒计(BIRD 显示的默认格式也只到毫秒),约 2.2 年绕回一次。后台每隔半年走一遍,
+/// 超过约 1.1 年的钉成 [`OLD`],显示为"至少这么久",所以绕回之前一定处理过。
 #[derive(Clone, Copy)]
 struct Rte {
     attr: u32,
-    src: u32,
     next: u32,
-    time_lo: u32,
-    time_hi: u16,
+    bits: [u32; 2],
+}
+const TIME: u32 = 36;
+/// 来源编号放不下。
+const WIDE: u32 = (1 << 18) - 1;
+/// 时刻的特殊值:很久以前。
+const OLD: u64 = (1 << TIME) - 1;
+/// 钉成 `OLD` 的年龄(毫秒),以及隔多久走一遍。
+const AGED: i64 = 1 << (TIME - 1);
+const PIN_EVERY: i64 = 1 << (TIME - 2);
+impl Rte {
+    fn new(attr: u32, src: u32, now: BTime, epoch: u8, filtered: bool) -> Self {
+        // 正好等于 `OLD` 的那一毫秒往前挪一点
+        let ms = ((now.0 / 1000) as u64 & ((1 << TIME) - 1)).min(OLD - 1);
+        let mut e = Self {
+            attr,
+            next: NONE,
+            bits: [0; 2],
+        };
+        e.set((src.min(WIDE) as u64) << 46 | ms << 10 | (epoch as u64) << 2 | filtered as u64);
+        e
+    }
+    #[inline(always)]
+    fn raw(&self) -> u64 {
+        (self.bits[0] as u64) << 32 | self.bits[1] as u64
+    }
+    #[inline(always)]
+    fn set(&mut self, v: u64) {
+        self.bits = [(v >> 32) as u32, v as u32];
+    }
+    /// 可能是 [`WIDE`];真编号用 [`Shard::src_id`] 取。
+    #[inline(always)]
+    fn src(&self) -> u32 {
+        self.bits[0] >> 14
+    }
     /// 最近一次出现在第几轮刷新里。
-    epoch: u8,
-    flags: u8,
-    pflags: u8,
+    fn epoch(&self) -> u8 {
+        (self.bits[1] >> 2) as u8
+    }
+    fn set_epoch(&mut self, v: u8) {
+        self.bits[1] = self.bits[1] & !0x3fc | (v as u32) << 2;
+    }
+    #[inline(always)]
+    fn filtered(&self) -> bool {
+        self.bits[1] & FILTERED != 0
+    }
+    fn set_filtered(&mut self) {
+        self.bits[1] |= FILTERED;
+    }
+    /// 选路用的标志(`REF_*` 一类),归协议所有,目前只有一位。
+    fn pflags(&self) -> u8 {
+        (self.bits[1] >> 1 & 1) as u8
+    }
+    fn set_pflags(&mut self, v: u8) {
+        debug_assert!(v < 2);
+        self.bits[1] = self.bits[1] & !2 | (v as u32 & 1) << 1;
+    }
+    fn changed(&self, now: BTime) -> BTime {
+        let now = now.0 / 1000;
+        let t = self.raw() >> 10 & ((1 << TIME) - 1);
+        BTime(
+            1000 * match t {
+                OLD => now - AGED,
+                t => now - ((now - t as i64) & ((1 << TIME) - 1)),
+            },
+        )
+    }
+    /// 太久没变的钉住,免得绕回之后显示成新的。
+    fn pin(&mut self, now: BTime) {
+        if (now.0 - self.changed(now).0) / 1000 > AGED {
+            self.set(self.raw() & !(((1 << TIME) - 1) << 10) | OLD << 10);
+        }
+    }
+}
+type Wide = HashMap<u32, u32, ahash::RandomState>;
+#[inline(always)]
+fn src_id(wide: &Wide, r: u32, e: &Rte) -> u32 {
+    match e.src() {
+        WIDE => wide.get(&r).copied().unwrap_or(WIDE),
+        s => s,
+    }
 }
 impl Default for Rte {
     fn default() -> Self {
         Self {
             attr: NONE,
-            src: NONE,
             next: NONE,
-            time_lo: 0,
-            time_hi: 0,
-            epoch: 0,
-            flags: 0,
-            pflags: 0,
+            bits: [0; 2],
         }
     }
 }
@@ -246,8 +322,9 @@ struct Sub {
     /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
     popped: [u64; 2],
     marks: VecDeque<Mark>,
-    /// 上次把积着的都发完的时刻:之后才改过的路由是对方没见过的。
-    clean: BTime,
+    /// 待发的前缀里哪几个来源的路由改过。只有逐条导出的(`Any`)用:同前缀里没改过的要跟着重过
+    /// 一遍过滤器,但不再计数。
+    news: HashMap<u32, News, ahash::RandomState>,
     /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
     gone: u32,
     /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
@@ -316,6 +393,29 @@ impl Sub {
     }
 }
 
+/// 一个前缀里改过的来源。编号由对端定,可以换个不停,所以有上限:超过就当作都改过,只会多数几次。
+#[derive(Default)]
+struct News {
+    srcs: SmallVec<[RouteSrc; 2]>,
+    all: bool,
+}
+const MAX_NEWS: usize = 16;
+impl News {
+    fn add(&mut self, s: RouteSrc) {
+        if self.all || self.srcs.contains(&s) {
+            return;
+        }
+        if self.srcs.len() == MAX_NEWS {
+            self.srcs = SmallVec::new();
+            self.all = true;
+            return;
+        }
+        self.srcs.push(s);
+    }
+    fn has(&self, s: &RouteSrc) -> bool {
+        self.all || self.srcs.contains(s)
+    }
+}
 struct Gate {
     ch: Arc<ChannelShared>,
     policy: Arc<dyn ExportPolicy>,
@@ -469,6 +569,11 @@ pub(crate) struct Shard {
     subs: Vec<Option<Box<Sub>>>,
     ready: VecDeque<u32>,
     rtes: Slab<Rte>,
+    /// 来源编号放不进条目的路由 → 真编号。
+    wide: Wide,
+    /// 下次什么时候去钉太久没变的时刻;正在走时是走到哪。
+    pin_next: BTime,
+    pinning: Option<u32>,
     attrs: AttrTab,
     srcs: SrcTab,
     hosts: Vec<HostSlot>,
@@ -540,6 +645,9 @@ impl Shard {
             subs: Vec::new(),
             ready: VecDeque::new(),
             rtes: Slab::default(),
+            wide: HashMap::default(),
+            pin_next: BTime(BTime::now().0 + PIN_EVERY * 1000),
+            pinning: None,
             attrs: AttrTab::default(),
             srcs: SrcTab::new(seeds),
             hosts: Vec::new(),
@@ -611,6 +719,20 @@ impl Shard {
             }
         }
         self.cause.clear();
+        if self.now >= self.pin_next {
+            self.pin_next = BTime(self.now.0 + PIN_EVERY * 1000);
+            self.pinning = Some(0);
+        }
+        if let Some(at) = self.pinning {
+            left += 1;
+            let end = (at + quantum as u32).min(self.rtes.top());
+            for r in at..end {
+                if self.rtes.present(r) && !self.rtes.get(r).dead() {
+                    self.rtes.get_mut(r).pin(self.now);
+                }
+            }
+            self.pinning = (end < self.rtes.top()).then_some(end);
+        }
         // 要把所有的表和通道看一遍;零散更新时每一步只有几条,不值得步步都算
         self.unaccounted += work;
         if left > 0 || self.unaccounted >= ACCOUNT || self.now.0 - self.accounted.0 > 100_000 {
@@ -1119,11 +1241,16 @@ impl Shard {
     }
     #[inline]
     fn valid(&self, r: u32) -> bool {
-        r != NONE && self.rtes.get(r).flags & FILTERED == 0
+        r != NONE && !self.rtes.get(r).filtered()
+    }
+    /// 来源编号。
+    #[inline(always)]
+    fn src_id(&self, r: u32, e: &Rte) -> u32 {
+        src_id(&self.wide, r, e)
     }
     #[inline(always)]
     fn src(&self, r: u32) -> &SrcEnt {
-        self.srcs.ents.get(self.rtes.get(r).src)
+        self.srcs.ents.get(self.src_id(r, self.rtes.get(r)))
     }
 
     fn view(&self, r: u32) -> RouteView<'_> {
@@ -1139,11 +1266,11 @@ impl Shard {
             None => (&attrs.dest, attrs.igp_metric),
         };
         RouteView {
-            src: self.srcs.ents.get(e.src).src,
+            src: self.src(r).src,
             attrs,
             dest,
             igp_metric,
-            pflags: e.pflags,
+            pflags: e.pflags(),
         }
     }
     #[inline]
@@ -1178,7 +1305,7 @@ impl Shard {
             };
             Brief {
                 rank: a.rank,
-                pflags: e.pflags,
+                pflags: e.pflags(),
                 unreachable: *dest == Dest::Unreachable,
             }
         };
@@ -1310,7 +1437,7 @@ impl Shard {
         }
         drop(views);
         for (r, p) in out {
-            self.rtes.get_mut(r).pflags = p;
+            self.rtes.get_mut(r).set_pflags(p);
         }
         force
     }
@@ -1436,7 +1563,7 @@ impl Shard {
             RawPart::Replay(a) => {
                 // 陈旧的不重放:要么马上被清掉,要么对端会重发,那时自然过新的过滤器
                 return old != NONE
-                    && self.rtes.get(old).epoch == epoch
+                    && self.rtes.get(old).epoch() == epoch
                     && Arc::ptr_eq(self.attrs.arc(self.rtes.get(old).attr), a);
             }
             RawPart::None => {
@@ -1464,10 +1591,13 @@ impl Shard {
                 self.given_rte(ch, *at, src, false)
             }
         };
+        if new == NONE && old == NONE {
+            return false; // 放不下,当作没有
+        }
         if new != NONE && old != NONE && self.rtes.get(old).attr == self.rtes.get(new).attr {
             self.free_rte(new);
-            let stale = self.rtes.get(old).epoch != epoch;
-            self.rtes.get_mut(old).epoch = epoch;
+            let stale = self.rtes.get(old).epoch() != epoch;
+            self.rtes.get_mut(old).set_epoch(epoch);
             if !stale {
                 inc(&st.imp_updates_ignored);
             }
@@ -1553,7 +1683,7 @@ impl Shard {
         let (mut prev, mut r) = (NONE, raw.nets.head(n));
         while r != NONE {
             let e = *self.rtes.get(r);
-            if want(self.srcs.ents.get(e.src).src, &e) {
+            if want(self.srcs.ents.get(src_id(&self.wide, r, &e)).src, &e) {
                 gone.push(r);
                 if prev == NONE {
                     raw.nets.set_head(n, e.next);
@@ -1671,7 +1801,7 @@ impl Shard {
         let k = self.purge_raw_net(ch, n, |s, e| {
             let go = !keep.contains(&s);
             if go {
-                gone.push((s, e.epoch));
+                gone.push((s, e.epoch()));
             }
             go
         });
@@ -1748,25 +1878,26 @@ impl Shard {
             }
             _ => 0,
         };
-        self.rtes.insert(Rte {
-            attr,
-            src: s,
-            next: NONE,
-            time_lo: self.now.0 as u32,
-            time_hi: (self.now.0 >> 32) as u16,
-            epoch,
-            flags: if filtered { FILTERED } else { 0 },
-            pflags: 0,
-        })
+        let r = self
+            .rtes
+            .insert(Rte::new(attr, s, self.now, epoch, filtered));
+        if s >= WIDE {
+            self.wide.insert(r, s);
+        }
+        r
     }
 
     fn free_rte(&mut self, r: u32) {
+        let id = self.src_id(r, self.rtes.get(r));
         let e = self.rtes.remove(r);
-        if let Some(s) = self.srcs.release(e.src) {
+        if id >= WIDE {
+            self.wide.remove(&r);
+        }
+        if let Some(s) = self.srcs.release(id) {
             self.rib.sources.release(s.src);
             self.sub_bytes(s.sender, std::mem::size_of::<Rte>());
         } else {
-            let ch = self.srcs.ents.get(e.src).sender;
+            let ch = self.srcs.ents.get(id).sender;
             self.sub_bytes(ch, std::mem::size_of::<Rte>());
         }
         self.free_attr(e.attr);
@@ -1886,10 +2017,13 @@ impl Shard {
             }
             if new != NONE {
                 let (a, b) = (*self.rtes.get(o), *self.rtes.get(new));
-                if a.attr == b.attr && a.src == b.src && a.flags == b.flags {
+                if a.attr == b.attr
+                    && self.src_id(o, &a) == self.src_id(new, &b)
+                    && a.filtered() == b.filtered()
+                {
                     // 没变:只记下"这一轮又出现过"
-                    self.rtes.get_mut(o).epoch = b.epoch;
-                    if b.flags & FILTERED == 0 {
+                    self.rtes.get_mut(o).set_epoch(b.epoch());
+                    if !b.filtered() {
                         inc(&st.imp_updates_ignored);
                         self.trace(cfg, new, net, t, "ignored");
                     }
@@ -1948,7 +2082,7 @@ impl Shard {
                         }
                         // 当作被过滤的处理
                         if cfg.keep_filtered {
-                            self.rtes.get_mut(new).flags |= FILTERED;
+                            self.rtes.get_mut(new).set_filtered();
                         } else {
                             if count_rx {
                                 sh.receive.count.fetch_sub(1, Relaxed);
@@ -2119,15 +2253,17 @@ impl Shard {
         let me = self.id;
         let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);
         let from = |r: u32| {
-            let e = self.rtes.get(r);
-            let s = self.srcs.ents.get(e.src);
+            let id = src_id(&self.wide, r, self.rtes.get(r));
+            self.srcs.ents.get(id)
+        };
+        let origin = (nb != NONE && best_moved).then(|| {
+            let s = from(nb);
             Origin {
                 src: s.src.proto,
                 peer: s.peer.as_ref(),
-                attr: e.attr,
+                attr: self.rtes.get(nb).attr,
             }
-        };
-        let origin = (nb != NONE && best_moved).then(|| from(nb));
+        });
         let attrs = &self.attrs;
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every) {
@@ -2141,7 +2277,19 @@ impl Shard {
                         best_moved && !s.skip(me, net, blocked, false)
                     }
                     ExportMode::Any => {
-                        s.gone += gone as u32;
+                        if gone {
+                            s.gone += 1;
+                            // 来了又走的不留
+                            if let Some(v) = s.news.get_mut(&net) {
+                                let was = from(old).src;
+                                v.srcs.retain(|x| *x != was);
+                                if v.srcs.is_empty() && !v.all {
+                                    s.news.remove(&net);
+                                }
+                            }
+                        } else if one_moved && new != NONE {
+                            s.news.entry(net).or_default().add(from(new).src);
+                        }
                         one_moved || best_moved
                     }
                     ExportMode::Accepted => one_moved || best_moved,
@@ -2390,14 +2538,14 @@ impl Shard {
 
     fn route(&self, r: u32, net: Net, attrs: Arc<RouteAttrs>) -> Route {
         let e = self.rtes.get(r);
-        let s = self.srcs.ents.get(e.src);
+        let s = self.src(r);
         Route {
             net,
             src: s.src,
             sender: s.sender,
             attrs,
-            lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
-            filtered: e.flags & FILTERED != 0,
+            lastmod: e.changed(self.now),
+            filtered: e.filtered(),
         }
     }
 
@@ -2461,7 +2609,7 @@ impl Shard {
             changed: VecDeque::new(),
             popped: [0; 2],
             marks: VecDeque::new(),
-            clean: BTime(-1),
+            news: HashMap::default(),
             gone: 0,
             first: VecDeque::new(),
             feed: Some((feed, 0)),
@@ -2699,9 +2847,6 @@ impl Shard {
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
         s.q.set_waiting(self.id, s.first.len() + s.changed.len() + feed);
-        if s.first.is_empty() && s.changed.is_empty() && s.feed.is_none() {
-            s.clean = self.now;
-        }
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
             s.q.push(self.id, b);
@@ -2719,6 +2864,10 @@ impl Shard {
     ) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
+        let news = match s.mode {
+            ExportMode::Any => s.news.remove(&net).unwrap_or_default(),
+            _ => News::default(),
+        };
         let mut r = match blocked {
             Pass::Unknown => head,
             _ => NONE,
@@ -2739,10 +2888,7 @@ impl Shard {
             };
             if take {
                 let mut o = self.route_out(r, attrs);
-                let host = self.attrs.ents.get(self.rtes.get(r).attr).host as usize;
-                // 下一跳的解析结果变了也算这条路由变了,虽然它的修改时间不动
-                let moved = self.hosts.get(host).is_some_and(|h| h.moved > s.clean);
-                o.fresh = feed || o.lastmod > s.clean || moved;
+                o.fresh = feed || news.has(&o.src);
                 routes.push(o);
             }
             r = self.rtes.get(r).next;
@@ -2771,12 +2917,12 @@ impl Shard {
             self.last_out = attr;
         }
         let e = self.rtes.get(r);
-        let s = self.srcs.ents.get(e.src);
+        let s = self.src(r);
         RouteOut {
             at: attrs.len() as u32 - 1,
             src: s.src,
             sender: s.sender,
-            lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
+            lastmod: e.changed(self.now),
             fresh: true,
         }
     }
@@ -2910,7 +3056,6 @@ impl Shard {
             let h = self.attrs.ents.get(self.rtes.get(r).attr).host;
             if h != NONE && self.hosts[h as usize].active {
                 hit.push(r);
-                self.hosts[h as usize].moved = self.now;
             }
             r = self.rtes.get(r).next;
         }
@@ -3016,7 +3161,7 @@ impl Shard {
             JobKind::PurgeRaw { keep, .. } => {
                 let cur = self.chans[j.ch.index()].as_ref().map_or(0, |c| c.epoch);
                 let max_age = cur.wrapping_sub(*keep);
-                self.purge_raw_net(j.ch, n, |_, e| cur.wrapping_sub(e.epoch) > max_age);
+                self.purge_raw_net(j.ch, n, |_, e| cur.wrapping_sub(e.epoch()) > max_age);
             }
             JobKind::ShedRaw => self.shed_raw_net(j.ch, t, n),
             JobKind::ModifyStale => self.stale_net(j.ch, t, n),
@@ -3075,7 +3220,7 @@ impl Shard {
         let mut r = self.tab(t).nets.head(net);
         while r != NONE {
             let e = self.rtes.get(r);
-            if self.srcs.ents.get(e.src).sender == ch && want(e) {
+            if self.src(r).sender == ch && want(e) {
                 v.push(r);
             }
             r = e.next;
@@ -3090,7 +3235,7 @@ impl Shard {
         let cur = c.epoch;
         // 按"距现在几轮"比:清理途中又开始新一轮也不会错
         let max_age = cur.wrapping_sub(keep);
-        let v = self.of_channel(ch, t, net, |e| cur.wrapping_sub(e.epoch) > max_age);
+        let v = self.of_channel(ch, t, net, |e| cur.wrapping_sub(e.epoch()) > max_age);
         for r in &v {
             let src = self.src(*r).src;
             self.recalc(ch, t, net, NONE, src);
@@ -3105,7 +3250,7 @@ impl Shard {
             return;
         };
         let (cur, class) = (c.epoch, c.l.sh.class);
-        let v = self.of_channel(ch, t, net, |e| e.epoch != cur && e.flags & FILTERED == 0);
+        let v = self.of_channel(ch, t, net, |e| e.epoch() != cur && !e.filtered());
         let ops = self.ops.clone();
         let Some(f) = ops.get(class) else {
             return;
@@ -3128,7 +3273,9 @@ impl Shard {
                     let attr = self.keep(ch, class, Given { attrs, hash, host });
                     let new = self.add_rte(ch, attr, src, false);
                     // 仍然是陈旧的
-                    self.rtes.get_mut(new).epoch = e.epoch;
+                    if new != NONE {
+                        self.rtes.get_mut(new).set_epoch(e.epoch());
+                    }
                     self.recalc(ch, t, net, new, from);
                 }
             }
@@ -3153,7 +3300,7 @@ impl Shard {
             if other || !self.valid(r) {
                 let src = self.src(r).src;
                 let n = self.tab(t).nets.net(net);
-                let e = self.rtes.get(r).epoch;
+                let e = self.rtes.get(r).epoch();
                 self.dropped(ch, n, src, e);
                 self.recalc(ch, t, net, NONE, src);
                 self.drop_raw(ch, &n, src);
@@ -3248,7 +3395,7 @@ impl Shard {
         let mut r = head;
         while r != NONE {
             let e = *self.rtes.get(r);
-            if (e.flags & FILTERED != 0) == s.filtered {
+            if e.filtered() == s.filtered {
                 v.total += 1;
                 let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p);
                 if mine {
@@ -3262,7 +3409,7 @@ impl Shard {
                         v.routes.push(Found {
                             route: self.route(r, net, attrs),
                             best: r == head,
-                            pflags: e.pflags,
+                            pflags: e.pflags(),
                             mergable: r == head || self.mergable(head, r),
                             nh_group,
                         });
@@ -3301,6 +3448,9 @@ impl Shard {
             }
             c.reported = c.bytes;
         }
+        for s in self.subs.iter().flatten() {
+            n += s.news.capacity() * (std::mem::size_of::<(u32, News)>() + 1);
+        }
         self.mem.store(n);
     }
 }
@@ -3332,7 +3482,46 @@ mod tests {
 
     #[test]
     fn rte_is_small() {
-        assert_eq!(std::mem::size_of::<Rte>(), 24);
+        assert_eq!(std::mem::size_of::<Rte>(), 16);
+    }
+
+    /// 压在一起的几项互不串位;时刻到毫秒,绕回之后仍按不晚于现在的那个还原。
+    #[test]
+    fn entry_fields_are_independent() {
+        let year = 365 * 86_400_000_000i64;
+        for (src, now, epoch) in [
+            (0, 0, 0),
+            (WIDE, 1_234_567_891, 255),
+            (77, 3 * year + 5_432_100, 128),
+            (1, (1i64 << TIME) * 1000 - 1000, 1),
+        ] {
+            for filtered in [false, true] {
+                let at = BTime(now);
+                let mut e = Rte::new(9, src, at, epoch, filtered);
+                let ms = BTime((now / 1000 - (now / 1000 == OLD as i64) as i64) * 1000);
+                for later in [1000, year, 2 * year] {
+                    assert_eq!(e.changed(BTime(now + later)), ms, "{now} {later}");
+                }
+                e.set_pflags(1);
+                assert_eq!((e.src(), e.epoch(), e.filtered()), (src, epoch, filtered));
+                e.set_epoch(!epoch);
+                e.set_filtered();
+                assert_eq!((e.src(), e.epoch(), e.pflags()), (src, !epoch, 1));
+                e.set_pflags(0);
+                assert_eq!((e.pflags(), e.filtered(), e.attr), (0, true, 9));
+                assert_eq!(e.changed(BTime(now + 1000)), ms);
+                // 一年之内不动,之后钉住:怎么看都是"至少这么久"
+                e.pin(BTime(now + year));
+                assert_eq!(e.changed(BTime(now + year)), ms);
+                let late = BTime(now + year * 3 / 2);
+                e.pin(late);
+                for k in 0..5 {
+                    let t = BTime(late.0 + k * year);
+                    assert_eq!((t.0 - e.changed(t).0) / 1000, AGED, "{k}");
+                }
+                assert_eq!((e.src(), e.filtered(), e.attr), (src, true, 9));
+            }
+        }
     }
 
     struct Quiet;
@@ -3767,6 +3956,29 @@ mod tests {
                 check_index(&s);
             }
         }
+    }
+
+    /// 到时候会自己走一遍,把太久没变的钉住;年轻的不动,别的字段也不动。
+    #[test]
+    fn old_routes_are_pinned_in_background() {
+        let mut s = single(3);
+        (0..20).for_each(|k| put(&mut s, k));
+        let old = BTime(s.now.0 - (AGED + 86_400_000) * 1000);
+        for r in 0..10 {
+            let e = *s.rtes.get(r);
+            let mut aged = Rte::new(e.attr, e.src(), old, e.epoch(), e.filtered());
+            aged.next = e.next;
+            *s.rtes.get_mut(r) = aged;
+        }
+        s.pin_next = BTime(0);
+        while s.step(&mut Taken::default()) != Next::Idle {}
+        assert!(s.pinning.is_none() && s.pin_next > s.now);
+        let later = BTime(s.now.0 + 5 * AGED / 4 * 1000);
+        for r in 0..20 {
+            let age = (later.0 - s.rtes.get(r).changed(later).0) / 1000;
+            assert_eq!(age == AGED, r < 10, "{r} {age}");
+        }
+        assert_eq!(s.tab(T).nets.len(), 20);
     }
 
     /// 对端反复触发刷新、LLGR:后台工作不堆积;轮次绕过 8 位也不误删,最后该删的都删掉。
