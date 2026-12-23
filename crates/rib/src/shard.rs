@@ -19,6 +19,7 @@ use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering::*;
@@ -119,6 +120,8 @@ pub(crate) enum Msg {
         mode: ExportMode,
         gen: u32,
         feed: u32,
+        /// 哪个通道的;不是通道的为 `None`。
+        ch: Option<ChannelId>,
     },
     /// 停一个订阅。带代号的只停那一代:编号会重复使用,迟到的停止不能误停后来的。
     SubStop(u32, Option<u32>),
@@ -236,6 +239,11 @@ struct Sub {
     feed: Option<(u32, u32)>,
     stalled: bool,
     queued: bool,
+    ch: Option<ChannelId>,
+    /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
+    sent: PagedBits,
+    /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
+    never: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
 }
 
 /// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
@@ -656,7 +664,14 @@ impl Shard {
                 mode,
                 gen,
                 feed,
-            } => self.sub_start(q, table, mode, gen, feed),
+                ch,
+            } => {
+                let sub = q.id;
+                self.sub_start(q, table, mode, gen, feed);
+                if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
+                    s.ch = ch;
+                }
+            }
             Msg::SubStop(id, gen) => {
                 let cur = self.subs.get(id as usize).and_then(Option::as_ref);
                 if gen.is_none() || cur.map(|s| s.gen) == gen {
@@ -884,6 +899,10 @@ impl Shard {
             cfg: (*c.l.sh.cfg()).clone(),
             sh: c.l.sh.clone(),
         });
+        // 换了配置,答案可能不同
+        if let Some(Some(s)) = self.subs.get_mut(c.l.sh.sub as usize) {
+            *s.never.get_mut() = None;
+        }
         let (l, st) = (&c.l.cfg.limits, &c.l.sh.stats[id]);
         let imp = st.imp_routes.load(Relaxed);
         let all = match &c.raw {
@@ -1785,7 +1804,7 @@ impl Shard {
                         || self.mergable(ob, old)
                 }
             };
-            if hit {
+            if hit && !self.skip(s, net, false) {
                 self.mark(id, t, net);
             }
             if new == NONE && old != NONE {
@@ -2109,6 +2128,9 @@ impl Shard {
             feed: Some((feed, 0)),
             stalled: false,
             queued: true,
+            ch: None,
+            sent: PagedBits::default(),
+            never: RefCell::default(),
         }));
         self.ready.push_back(id);
         self.tab_mut(t).subs.push(id);
@@ -2156,6 +2178,54 @@ impl Shard {
         if fresh {
             self.tab_mut(t).nets.add_ref(net);
         }
+    }
+
+    /// 最优路由只凭来历就必定被对方的协议检查挡下。
+    fn blocked(&self, s: &Sub, head: u32) -> bool {
+        let Some(Some(c)) = s.ch.and_then(|c| self.chans.get(c.index())) else {
+            return false;
+        };
+        // 要写跟踪的照常送过去,那边才有完整的路由可写
+        if s.mode != ExportMode::Optimal || c.l.cfg.trace_filters || !self.valid(head) {
+            return false;
+        }
+        let src = self.src(head).src.proto;
+        let a = self.attrs.ents.get(self.rtes.get(head).attr);
+        let peer = a.arc.as_ref().and_then(|a| a.bgp.as_ref());
+        let mut memo = s.never.borrow_mut();
+        match &*memo {
+            Some((p, q, v)) if *p == src && q.as_ref() == peer => *v,
+            _ => {
+                let v = c.l.cfg.policy.never(src, peer);
+                *memo = Some((src, peer.cloned(), v));
+                v
+            }
+        }
+    }
+
+    /// 不用告诉它:没送过,现在也送不出去,只计数;或者首次下发还没走到这里,轮到时自然会送,
+    /// 现在再送就重复了(BIRD 是先下发完才收下一条更新)。`feeding`:正是下发走到了这里。
+    fn skip(&self, s: &Sub, net: u32, feeding: bool) -> bool {
+        let Some(Some(c)) = s.ch.and_then(|c| self.chans.get(c.index())) else {
+            return false;
+        };
+        if s.mode != ExportMode::Optimal || s.sent.test(net) || s.pending.test(net) {
+            return false;
+        }
+        if !feeding && s.feed.is_some_and(|f| net >= f.1) {
+            return true;
+        }
+        let head = self.tab(s.table).nets.head(net);
+        let st = &c.l.sh.stats[self.id];
+        if !self.valid(head) {
+            inc(&st.exp_withdraws_received);
+        } else if self.blocked(s, head) {
+            inc(&st.exp_updates_received);
+            inc(&st.exp_updates_rejected);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
@@ -2222,8 +2292,10 @@ impl Shard {
             s.popped[other as usize] += 1;
             s.pending_first.clear(n);
             if s.pending.clear(n) {
-                let it = self.snapshot(s, n, false);
-                b.items.push(it);
+                if !self.skip(s, n, false) {
+                    let it = self.snapshot(s, n, false);
+                    b.items.push(it);
+                }
                 self.tab_mut(s.table).nets.drop_ref(n);
                 self.reap(s.table, n);
             }
@@ -2260,10 +2332,12 @@ impl Shard {
                 at += 1;
                 let nets = &self.tab(s.table).nets;
                 if nets.live(n) && self.valid(nets.head(n)) {
-                    let it = self.snapshot(s, n, true);
-                    b.items.push(it);
                     if s.pending.clear(n) {
                         self.tab_mut(s.table).nets.drop_ref(n);
+                    }
+                    if !self.skip(s, n, true) {
+                        let it = self.snapshot(s, n, true);
+                        b.items.push(it);
                     }
                 }
             }
@@ -2293,10 +2367,11 @@ impl Shard {
         !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
     }
 
-    fn snapshot(&mut self, s: &Sub, net: u32, feed: bool) -> NetState {
+    fn snapshot(&mut self, s: &mut Sub, net: u32, feed: bool) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
-        let mut r = head;
+        let blocked = self.blocked(s, head);
+        let mut r = if blocked { NONE } else { head };
         // 不排序的表里,被过滤的可能夹在中间:跳过,不能停
         while r != NONE {
             let take = match s.mode {
@@ -2317,11 +2392,19 @@ impl Shard {
             }
             r = self.rtes.get(r).next;
         }
+        if s.mode == ExportMode::Optimal {
+            if routes.is_empty() {
+                s.sent.clear(net);
+            } else {
+                s.sent.set(net);
+            }
+        }
         NetState {
             id: net,
             net: self.tab(s.table).nets.net(net),
             routes,
             feed,
+            blocked,
         }
     }
 

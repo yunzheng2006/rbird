@@ -85,6 +85,13 @@ pub trait ExportPolicy: Send + Sync {
     fn preexport(&self, _route: &Route) -> PreExport {
         PreExport::Process
     }
+    /// 只凭来历就能断定 [`preexport`](Self::preexport) 必定返回 `Reject` 的:本协议自己送来的、
+    /// iBGP 不转给 iBGP 的。为真时路由表线程就地计数,不拼属性、不往外送;原来宣告过的照样撤销。
+    ///
+    /// 答案只能由参数和这份配置决定,而且宁可答假:答假只是慢一点,答错会少宣告路由。
+    fn never(&self, _src: ProtoId, _peer: Option<&PeerRef>) -> bool {
+        false
+    }
 }
 
 /// 没有特别规则的协议用它。

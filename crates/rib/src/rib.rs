@@ -435,6 +435,7 @@ impl Rib {
                 mode: ExportMode::Optimal,
                 gen,
                 feed: 1,
+                ch: None,
             });
             self.inner.aux.push_urgent(AuxMsg::Roa);
         }

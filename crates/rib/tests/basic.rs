@@ -1358,6 +1358,121 @@ fn add_path_counters_follow_events() {
     assert_eq!([a, b, c], [9, 4, 5]);
 }
 
+/// 必定被协议检查挡下的不往外送,但计数、撤销、查询都和送过去再挡一样。
+#[test]
+fn early_rejects_look_the_same() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    // 只收协议 1 的;`early` 为真时让路由表先挡
+    struct Only {
+        early: bool,
+        open: AtomicBool,
+        asked: AtomicUsize,
+    }
+    impl ExportPolicy for Only {
+        fn preexport(&self, r: &Route) -> PreExport {
+            self.asked.fetch_add(1, Relaxed);
+            match r.src.proto == ProtoId(1) || self.open.load(Relaxed) {
+                true => PreExport::Process,
+                false => PreExport::Reject,
+            }
+        }
+        fn never(&self, src: ProtoId, _: Option<&PeerRef>) -> bool {
+            self.early && src != ProtoId(1) && !self.open.load(Relaxed)
+        }
+    }
+    let run = |early: bool| {
+        let (rib, _) = rib(1, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        let mut im: Vec<_> = (1..=2)
+            .map(|k| chan(&rib, k, T0, |_| {}).importer())
+            .collect();
+        let pol = |open| {
+            Arc::new(Only {
+                early,
+                open: AtomicBool::new(open),
+                asked: AtomicUsize::new(0),
+            })
+        };
+        let p = pol(false);
+        let mut cfg = None;
+        let ch = chan(&rib, 9, T0, |c| {
+            c.policy = p.clone();
+            c.out_filter = FilterSpec::Accept;
+            cfg = Some(c.clone());
+        });
+        let mut e = ch.exporter(no_waker());
+        // 首次下发时已经在表里的
+        for k in 1..=2 {
+            let n = format!("10.0.{k}.0/24");
+            send(&mut im[k - 1], &n, Some(attrs(100, "198.51.100.1")));
+        }
+        e.start();
+        let mut peer = Peer::default();
+        let mut log = Vec::new();
+        let mut look = |e: &mut Exporter, what: &str| {
+            peer.apply(collect(&rib, e));
+            let s = rib.channel_stats(ChannelId(9)).unwrap();
+            let q = |v| {
+                rib.query(Query {
+                    export: Some((ChannelId(9), v)),
+                    ..Query::all(T0)
+                })
+                .unwrap()
+                .map(|n| n.net.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+            };
+            log.push(format!(
+                "{what}: {:?} 收{} 拒{} 滤{} 撤{} 撤成{} 现{} | {:?} {:?} {:?}",
+                peer.have
+                    .keys()
+                    .map(|n| n.0.to_string())
+                    .collect::<Vec<_>>(),
+                s.exp_updates_received,
+                s.exp_updates_rejected,
+                s.exp_updates_filtered,
+                s.exp_withdraws_received,
+                s.exp_withdraws_accepted,
+                s.exp_routes,
+                q(ExportView::Exported),
+                q(ExportView::Export),
+                q(ExportView::NoExport),
+            ));
+        };
+        look(&mut e, "下发");
+        let x = "10.0.9.0/24";
+        send(&mut im[0], x, Some(attrs(100, "198.51.100.1")));
+        look(&mut e, "能发的来了");
+        send(&mut im[1], x, Some(attrs(200, "198.51.100.1")));
+        look(&mut e, "最优换成不能发的,要撤销");
+        send(&mut im[1], x, Some(attrs(300, "198.51.100.1")));
+        look(&mut e, "不能发的又变了");
+        send(&mut im[1], x, None);
+        look(&mut e, "不能发的没了,换回来");
+        send(&mut im[0], x, None);
+        look(&mut e, "都没了");
+        send(&mut im[1], "10.0.2.0/24", None);
+        look(&mut e, "没发过的没了");
+        send(&mut im[1], "10.0.2.0/24", Some(attrs(1, "198.51.100.1")));
+        look(&mut e, "没发过的又来了");
+        let asked = p.asked.load(Relaxed);
+        // 换配置放开,重新下发
+        let mut c = cfg.unwrap();
+        c.policy = pol(true);
+        rib.reconfigure_channel(c.clone()).unwrap();
+        e.refeed();
+        look(&mut e, "放开之后重新下发");
+        c.policy = p.clone();
+        rib.reconfigure_channel(c).unwrap();
+        e.refeed();
+        look(&mut e, "又收紧,要撤销");
+        (log, asked)
+    };
+    let (slow, n) = run(false);
+    let (fast, m) = run(true);
+    assert_eq!(slow, fast);
+    assert!(m < n, "没有省下来:{m} {n}");
+}
+
 /// 查询可以放到别的线程里跑,中途能取消;期间表照常增删,连表都可以删掉。
 #[test]
 fn queries_run_elsewhere_and_can_be_cancelled() {

@@ -34,6 +34,8 @@ pub(crate) struct NetState {
     pub routes: SmallVec<[RouteOut; 1]>,
     /// 来自完整下发:内容没变也要重发。
     pub feed: bool,
+    /// 最优路由必定过不了协议检查(见 [`ExportPolicy::never`]),没带来;宣告过的要撤销。
+    pub blocked: bool,
 }
 
 pub(crate) struct Batch {
@@ -444,6 +446,7 @@ impl Exporter {
                     mode: self.cfg.mode,
                     gen: self.gen,
                     feed: self.feed,
+                    ch: Some(self.ch.id),
                 },
                 waves: self.rib.clock.now(),
             });
@@ -598,6 +601,11 @@ impl Exporter {
                 let had = g.bits[shard].test(n.id);
                 let mut nh = None;
                 let new = match n.routes.first() {
+                    None if n.blocked => {
+                        inc(&st.exp_updates_received);
+                        inc(&st.exp_updates_rejected);
+                        None
+                    }
                     None => {
                         inc(&st.exp_withdraws_received);
                         None
