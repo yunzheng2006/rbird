@@ -103,6 +103,10 @@ def once(o, limit):
                     use = {" ".join(x[2:]): round(float(x[0]) / {"kB": 1e3, "B": 1e6}.get(x[1], 1), 1) for x in use}
                     series.append((round(time.monotonic() - t1, 1), round(int(g.get("memory.current")) / 1e6, 1), round(d.rss_kb() / 1e3, 1), {k: v for k, v in use.items() if v >= 1}))
                     time.sleep(1)
+                # 分片那项记账一秒里涨得最多的一次:索引整张翻倍时约 2.5 MB,平时每秒零点几
+                shard = [(x[0], sum(v for k, v in x[3].items() if k.startswith("rib shard"))) for x in series]
+                info["分片记账最大一跳(MB, 第几秒)"] = max(((round(b[1] - a[1], 1), b[0]) for a, b in zip(shard, shard[1:])), default=(0, 0))
+                info["分片记账头尾 MB"] = [shard[0][1], shard[-1][1]]
                 keep, top = [], 0
                 for x in series:
                     # 太长就只留每 10 秒一行和涨了 1 MB 以上的
@@ -167,6 +171,7 @@ def main():
     ap.add_argument("--rest", type=int, default=12, help="收齐后停多少秒算稳定")
     ap.add_argument("--churn", type=int, default=20)
     ap.add_argument("--swaps", type=int, default=0, help="限内存那遍一直改到换掉这么多份属性,最多 10 分钟")
+    ap.add_argument("--jump", action="store_true", help="必须看到索引翻倍的那一跳,否则等于没测到")
     ap.add_argument("--watch", type=int, default=30, help="改动之后再看多少秒")
     ap.add_argument("--impl", choices=("rbird", "bird"), default="rbird")
     ap.add_argument("--json")
@@ -184,6 +189,8 @@ def main():
     ok["实测倍数不超过留的 16 倍"] = free["每收 1 字节多占"] <= 16
     if o.swaps:
         ok["换够了份数"] = got.get("换掉的属性份数", 0) >= o.swaps
+    if o.jump:
+        ok["索引确实翻倍了"] = got.get("分片记账最大一跳(MB, 第几秒)", (0, 0))[0] >= 2
     ok["100 秒内收齐"] = bool(got["收齐秒数"]) and got["收齐秒数"] <= 100
     ok["逐条与不限时相同"] = free["摘要"] == got.get("摘要")
     print("贴着危急", json.dumps({k: v for k, v in got.items() if k != "摘要"}, ensure_ascii=False))
