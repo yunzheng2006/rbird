@@ -6,6 +6,7 @@
 
 use crate::attrs::AttrCode;
 use crate::ids::RouterId;
+use smallvec::SmallVec;
 use std::cell::Cell;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -341,6 +342,15 @@ fn push_item(out: &mut Vec<u32>, code: AttrCode, flags: AttrFlags, v: AttrRef<'_
     }
 }
 
+/// 过滤器赋值后的标志,规则见 [`ExtAttrs::set`]。`prev` 是原来那一项的,含已删除的记号。
+fn set_flags(flags: AttrFlags, prev: Option<AttrFlags>) -> AttrFlags {
+    let f = flags.without(AttrFlags::ORIGINATED).with(AttrFlags::FRESH);
+    match prev {
+        Some(p) if !p.contains(AttrFlags::ORIGINATED) => f,
+        _ => f.with(AttrFlags::ORIGINATED),
+    }
+}
+
 impl ExtAttrs {
     fn words(&self) -> &[u32] {
         self.0.as_deref().unwrap_or(&[])
@@ -431,15 +441,44 @@ impl ExtAttrs {
     /// - 总是置 `FRESH`,赋相同的值也算。
     pub fn set(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
         self.replace(code, |out, prev| {
-            let orig = match prev {
-                Some(p) => p.contains(AttrFlags::ORIGINATED),
-                None => true,
-            };
-            let mut f = flags.without(AttrFlags::ORIGINATED).with(AttrFlags::FRESH);
-            if orig {
-                f = f.with(AttrFlags::ORIGINATED);
+            push_item(out, code, set_flags(flags, prev), v)
+        })
+    }
+
+    /// 一次应用一组改动,只分配一次:`Some` 同 [`set`](Self::set),`None` 同
+    /// [`unset`](Self::unset)(标志不看)。编号要互不相同,次序随意;结果与逐个调用按位相同。
+    pub fn edit(&self, edits: &[(AttrCode, AttrFlags, Option<AttrRef<'_>>)]) -> Self {
+        let mut ord: SmallVec<[&(AttrCode, AttrFlags, Option<AttrRef<'_>>); 12]> =
+            edits.iter().collect();
+        ord.sort_unstable_by_key(|e| e.0);
+        debug_assert!(ord.is_sorted_by(|a, b| a.0 < b.0), "编号重复");
+        let w = self.words();
+        let mut raw = self.raw().peekable();
+        Self::build(w.len() + 16 * edits.len(), |out| {
+            // 原块里抄到哪了;没改的整段抄
+            let (mut done, mut at) = (0, 0);
+            for (code, flags, v) in ord {
+                while let Some(r) = raw.next_if(|r| r.code < code.0) {
+                    at = r.end;
+                }
+                let prev = raw.next_if(|r| r.code == code.0);
+                let end = prev.map_or(at, |r| r.end);
+                match (v, prev) {
+                    (None, None) => continue,
+                    (None, Some(r)) if r.kind == K_UNSET => {
+                        at = end;
+                        continue;
+                    }
+                    _ => out.extend_from_slice(&w[done..at]),
+                }
+                let old = prev.map(|r| r.flags);
+                match v {
+                    Some(v) => push_item(out, *code, set_flags(*flags, old), *v),
+                    None => push_header(out, *code, old.unwrap_or_default(), K_UNSET, 0),
+                }
+                (done, at) = (end, end);
             }
-            push_item(out, code, f, v);
+            out.extend_from_slice(&w[done..]);
         })
     }
 
@@ -620,6 +659,63 @@ mod tests {
         e.normalize();
         e.set(C, OT, v.as_ref());
         assert!(e.entry(C).unwrap().flags.contains(AttrFlags::ORIGINATED));
+    }
+
+    /// 随机的底子(含删除记号)和随机的一组改动,与逐个 `set` / `unset` 按位相同。
+    #[test]
+    fn edit_equals_one_by_one() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let words: Vec<u32> = (0..40).collect();
+        let (mut changed, mut markers) = (0, 0);
+        for _ in 0..50_000 {
+            let value = |k: u64, n: usize| match k {
+                0 => AttrRef::U32(n as u32),
+                1 => AttrRef::Clist(&words[..n]),
+                2 => AttrRef::AsPath(&bytemuck::cast_slice(&words)[..n * 3]),
+                _ => AttrRef::Lclist(words[..n * 3].as_chunks::<3>().0),
+            };
+            let mut base = ExtAttrs::default();
+            for _ in 0..rnd(10) {
+                let c = AttrCode(rnd(8) as u16);
+                let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);
+                let v = value(rnd(4), rnd(9) as usize);
+                match rnd(4) {
+                    0 => base.unset(c),
+                    1 => base.set(c, f, v),
+                    _ => base.put(c, f, v),
+                }
+            }
+            markers += base.raw().any(|r| r.kind == K_UNSET) as u32;
+            let mut edits: Vec<(AttrCode, AttrFlags, Option<AttrRef<'_>>)> = vec![];
+            for _ in 0..rnd(7) {
+                let c = AttrCode(rnd(8) as u16);
+                if edits.iter().all(|e| e.0 != c) {
+                    let v = value(rnd(4), rnd(9) as usize);
+                    let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);
+                    edits.push((c, f, (rnd(3) > 0).then_some(v)));
+                }
+            }
+            let mut want = base.clone();
+            for (c, f, v) in &edits {
+                match v {
+                    Some(v) => want.set(*c, *f, *v),
+                    None => want.unset(*c),
+                }
+            }
+            changed += (want != base) as u32;
+            assert_eq!(
+                base.edit(&edits).words(),
+                want.words(),
+                "{base:?} {edits:?}"
+            );
+        }
+        assert!(changed > 5_000 && markers > 5_000, "{changed} {markers}");
     }
 
     #[test]
