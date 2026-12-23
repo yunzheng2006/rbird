@@ -24,6 +24,8 @@ pub enum Msg {
     /// 内核协议已经停下(该清的清了)。
     KrtStopped(ProtoId),
     Bgp(ProtoId, BgpNotice),
+    #[allow(dead_code)]
+    Igp(ProtoId, crate::bfdd::IgpNotice),
     Pressure(crate::overload::Report),
     /// 第几次改动之前送进路由表的都处理完了。
     Settled(u64),

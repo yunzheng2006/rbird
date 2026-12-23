@@ -2,6 +2,8 @@
 //! 控制口 → 降权 → 读配置 → 转后台 → 之后才起线程。
 
 mod args;
+#[allow(dead_code)] // 主线程接上之前没人用
+mod bfdd;
 mod bgp;
 mod bgpconf;
 mod clients;
@@ -17,6 +19,8 @@ mod listen;
 mod locks;
 mod logging;
 mod msg;
+#[allow(dead_code)]
+mod ospfd;
 mod overload;
 mod proto;
 mod route;

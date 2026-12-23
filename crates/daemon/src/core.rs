@@ -1632,6 +1632,7 @@ impl Daemon {
                 }
             }
             Msg::Echo(class, text) => self.clients.echo(class, &text),
+            Msg::Igp(..) => {}
             Msg::Bgp(id, n) => self.bgp_notice(id, n),
         }
     }
