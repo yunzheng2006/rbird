@@ -83,7 +83,6 @@ pub enum ChannelOp {
 对端平滑重启回来时 add-path 可能与上次不同,通道却是留着接着用的,所以导出方式要能换。
 
 - 已解决(路由表):导出停着时可以换 `mode`,重新开始时先取最新参数;正在导出时换仍返回 `Mismatch`。
-- 未解决(daemon,只影响显示):对端不再支持的地址族,BIRD 的通道停在 `START`(平滑重启时退到这里,
-  之后不再起来),我们显示 `DOWN`;路由都已清掉。
+- 已解决(daemon):对端不再支持的地址族,通道停在 `START`,与 BIRD 相同。
 
-用例:`compat/run.py crates/bgp/tests/interop/gr_change.py`,现在只差上面这处显示。
+用例:`compat/run.py crates/bgp/tests/interop/gr_change.py`,与官方 bird 全部一致。
