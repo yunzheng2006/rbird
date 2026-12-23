@@ -475,7 +475,8 @@ impl Default for Limits {
             lsas: 100_000,
             lsa_bytes: 64 << 20,
             external_percent: 80,
-            reserve_lsas: 4096,
+            // 等于 lsas:运行中不再扩数组。没用到的部分只占地址空间
+            reserve_lsas: 100_000,
             neighbors: 1024,
         }
     }

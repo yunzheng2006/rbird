@@ -193,6 +193,10 @@ impl Ospf {
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
+    /// 迟到统计重新开始记;别的计数不动。
+    pub fn reset_late(&mut self) {
+        self.stats.hello_late = Lateness::default();
+    }
     pub(crate) fn v2(&self) -> bool {
         self.cf.is_v2()
     }
