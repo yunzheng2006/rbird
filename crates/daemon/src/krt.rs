@@ -3,7 +3,7 @@
 
 use crate::learn::{Change, Learn, ScanMsg};
 use crate::msg::Msg;
-use crate::settled::Progress;
+use crate::settled::{Backlog, Progress};
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
 use rbird_sys::krt::{
@@ -55,8 +55,8 @@ pub enum KrtMsg {
     Lost,
     /// 学来的都送进路由表之后答复。
     Learned(Sender<()>),
-    /// 各协议还欠多少,马上答。
-    Progress(Sender<Vec<(ProtoId, Progress)>>),
+    /// 各协议还欠多少,带着编号马上答。
+    Progress(u64),
     /// 现在排在导出队列里的都写完、有了结果之后答复。
     Sync(Sender<Vec<(ProtoId, Progress)>>),
 }
@@ -104,6 +104,8 @@ struct Proto {
     /// 扫描途中又要扫:扫完马上再来一遍。
     again: bool,
     gr_wait: bool,
+    /// 导出队列里还没取完的:标记,和放标记的时刻。
+    oldest: Option<(u64, BTime)>,
 }
 
 impl Proto {
@@ -154,6 +156,9 @@ struct Worker {
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
     learned: Vec<Sender<()>>,
     syncing: Vec<Syncing>,
+    backlog: Arc<Backlog>,
+    /// 清空、补缺这样的大活从什么时候起没做完。
+    busy_since: Option<BTime>,
 }
 
 /// 节流计时器;其余编号是协议号。
@@ -167,6 +172,7 @@ pub fn spawn(
     share: u32,
     batch: i64,
     policy: rbird_sys::thread::SchedPolicy,
+    backlog: Arc<Backlog>,
 ) -> io::Result<Mailbox<KrtMsg>> {
     use rbird_sys::thread::{spawn, Class};
     let warn = |w: &str| log!(Warn, "{w}");
@@ -203,6 +209,8 @@ pub fn spawn(
         cache: HashMap::new(),
         learned: Vec::new(),
         syncing: Vec::new(),
+        backlog,
+        busy_since: None,
     };
     w.s.set_batch_time(batch);
     spawn("krt", Class::Worker, policy, warn, move || w.run())?;
@@ -347,6 +355,7 @@ impl Worker {
                 log!(Err, "KRT: {e}");
                 return;
             }
+            self.backlog.begin(BTime::now());
             for e in ev.drain(..) {
                 match e {
                     Event::Msg(m) => self.msg(m),
@@ -376,7 +385,34 @@ impl Worker {
             self.work();
             self.report();
             self.answer();
+            self.track();
         }
+    }
+
+    /// 记下落后多少、多久。平常每轮都取空,不用放标记。
+    fn track(&mut self) {
+        let now = BTime::now();
+        let mut pending = self.s.left();
+        let mut since = None::<BTime>;
+        for p in self.protos.values_mut() {
+            let n = p.exporter.pending();
+            pending += n;
+            if p.oldest.is_some_and(|(m, _)| p.exporter.passed(m)) {
+                p.oldest = None;
+            }
+            if n > 0 && p.oldest.is_none() {
+                p.oldest = Some((p.exporter.mark(), now));
+            }
+            if let Some((_, t)) = p.oldest {
+                since = Some(since.map_or(t, |s| s.min(t)));
+            }
+        }
+        self.busy_since = match self.s.busy() {
+            true => self.busy_since.or(Some(now)),
+            false => None,
+        };
+        let since = [since, self.busy_since].into_iter().flatten().min();
+        self.backlog.end(since, pending);
     }
 
     /// 答复等着的人。每轮之后看一眼:平常没人等,不花时间。
@@ -424,7 +460,19 @@ impl Worker {
         let one = |(id, p): (&ProtoId, &Proto)| {
             let (pending, failed) = self.s.unsynced(kid(*id));
             let pending = pending + p.exporter.pending();
-            (*id, Progress { pending, failed })
+            let oldest = match pending {
+                0 => 0,
+                _ => {
+                    let t = p.oldest.map(|o| o.1).into_iter().chain(self.busy_since);
+                    t.min().map_or(0, |t| BTime::now().0 - t.0)
+                }
+            };
+            let v = Progress {
+                pending,
+                failed,
+                oldest,
+            };
+            (*id, v)
         };
         self.protos.iter().map(one).collect()
     }
@@ -547,6 +595,7 @@ impl Worker {
                         }),
                         again: false,
                         gr_wait: s.gr_wait,
+                        oldest: None,
                     };
                     if !p.gr_wait {
                         p.exporter.start();
@@ -690,8 +739,9 @@ impl Worker {
                 }
             }
             KrtMsg::Learned(tx) => self.learned.push(tx),
-            KrtMsg::Progress(tx) => {
-                let _ = tx.send(self.progress());
+            KrtMsg::Progress(n) => {
+                let m = Msg::KernelProgress(n, self.progress());
+                let _ = self.main.try_send(Lane::Control, m);
             }
             KrtMsg::Sync(reply) => {
                 let mark = |(id, p): (&ProtoId, &mut Proto)| (*id, p.exporter.mark());
