@@ -378,10 +378,25 @@ impl ExtAttrs {
         }
         r
     }
+    /// 选路每比一次要查十来个属性,所以只看各项的头,找到了才解。
     fn find(&self, code: AttrCode) -> Option<Raw<'_>> {
-        self.raw()
-            .take_while(|r| r.code <= code.0)
-            .find(|r| r.code == code.0)
+        let words = self.words();
+        let mut pos = 0;
+        while let Some([h0, h1]) = words.get(pos..).and_then(|w| w.first_chunk()) {
+            if h0 >> 16 >= code.0 as u32 {
+                return RawIter { words, pos }.next().filter(|r| r.code == code.0);
+            }
+            pos += 2 + ((h1 & 0xff_ffff) as usize).div_ceil(4);
+        }
+        None
+    }
+    /// 整数类的值;类型不是整数也为 `None`。
+    pub fn get_u32(&self, code: AttrCode) -> Option<u32> {
+        let r = self.find(code)?;
+        if r.kind == K_U32 {
+            return r.words.first().copied();
+        }
+        r.decode()?.value.as_u32()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -389,6 +404,28 @@ impl ExtAttrs {
     }
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
         self.entry(code).map(|e| e.value)
+    }
+    /// 一次走完取好几项,比逐个 [`get`](Self::get) 省得多。`codes` 按编号升序,不重复。
+    pub fn get_many<const N: usize>(&self, codes: [AttrCode; N]) -> [Option<AttrRef<'_>>; N] {
+        debug_assert!(codes.windows(2).all(|w| w[0].0 < w[1].0));
+        let words = self.words();
+        let mut out = [None; N];
+        let (mut pos, mut k) = (0, 0);
+        while let Some([h0, h1]) = words.get(pos..).and_then(|w| w.first_chunk()) {
+            let code = h0 >> 16;
+            while k < N && (codes[k].0 as u32) < code {
+                k += 1;
+            }
+            if k == N {
+                break;
+            }
+            if codes[k].0 as u32 == code {
+                let r = RawIter { words, pos }.next().and_then(|r| r.decode());
+                out[k] = r.map(|e| e.value);
+            }
+            pos += 2 + ((h1 & 0xff_ffff) as usize).div_ceil(4);
+        }
+        out
     }
     pub fn entry(&self, code: AttrCode) -> Option<ExtAttr<'_>> {
         self.find(code).and_then(|r| r.decode())
@@ -584,6 +621,37 @@ mod tests {
             AttrRef::AsPath(&[2, 1, 0, 0, 0xfb, 0xf0]),
         );
         b.finish()
+    }
+
+    /// 几种取法结果一致:逐个取、一次取好几项、只取整数、整个走一遍。
+    #[test]
+    fn lookups_agree() {
+        let codes = [1u16, 2, 3, 4, 5, 8, 16, 32, 0x100, 0x203].map(AttrCode);
+        for mask in 0u32..1 << codes.len() {
+            let mut e = ExtAttrs::default();
+            for (i, c) in codes.iter().enumerate().filter(|x| mask >> x.0 & 1 == 1) {
+                let long = [7u8; 13];
+                let v = match i % 4 {
+                    0 => AttrRef::U32(i as u32),
+                    1 => AttrRef::Opaque(&long[..i]),
+                    2 => AttrRef::RouterId(RouterId(i as u32)),
+                    _ => AttrRef::Bitfield(9),
+                };
+                e.put(*c, AttrFlags::NONE, v);
+            }
+            if mask % 3 == 0 {
+                e.unset(codes[(mask % 10) as usize]);
+            }
+            let slow = |c: AttrCode| e.iter().find(|x| x.code == c).map(|x| x.value);
+            let many = e.get_many(codes);
+            for (i, c) in codes.iter().enumerate() {
+                assert_eq!(many[i], slow(*c));
+                assert_eq!(e.get(*c), slow(*c));
+                assert_eq!(e.get_u32(*c), slow(*c).and_then(|v| v.as_u32()));
+            }
+            let some = e.get_many([codes[2], codes[7]]);
+            assert_eq!(some, [slow(codes[2]), slow(codes[7])]);
+        }
     }
 
     #[test]

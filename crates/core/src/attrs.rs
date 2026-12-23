@@ -214,7 +214,7 @@ impl RouteAttrs {
     }
     /// 32 位整数属性;没有或类型不符时返回 `None`。
     pub fn get_u32(&self, code: AttrCode) -> Option<u32> {
-        self.ext.get(code).and_then(|v| v.as_u32())
+        self.ext.get_u32(code)
     }
     /// 连同标志位。
     pub fn entry(&self, code: AttrCode) -> Option<ExtAttr<'_>> {
