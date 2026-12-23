@@ -22,9 +22,10 @@ def rbird_path():
     if p:
         return p
     d = os.environ.get("CARGO_TARGET_DIR", "target")
-    for kind in ("release", "debug"):
-        if os.path.exists(f"{d}/{kind}/rbird"):
-            return f"{d}/{kind}/rbird"
+    # 取较新的那个:只编译了调试版时,目录里可能留着很旧的正式版
+    have = [p for k in ("release", "debug") if os.path.exists(p := f"{d}/{k}/rbird")]
+    if have:
+        return max(have, key=os.path.getmtime)
     raise SystemExit("找不到 rbird,先编译或设置 RBIRD=")
 
 
@@ -212,6 +213,9 @@ class Daemon:
             os.makedirs(os.path.dirname(f"{self.dir}/{f}"), exist_ok=True)
             self.write(text, f)
         self.write(conf)
+        if impl == "rbird" and "rbird.limits" not in files:
+            # 默认的存档目录在 /var/lib 下,沙箱里写不了
+            self.write(f"state-dir = {self.dir}/state\n", "rbird.limits")
         self.spawned = None
 
     def write(self, text, name="bird.conf"):
