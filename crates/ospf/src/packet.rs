@@ -1587,6 +1587,13 @@ impl Ospf {
         let Some(n) = self.neighs.get_mut(&id) else {
             return;
         };
+        if let (false, true, Some(t)) = (direct, n.ack_delay.is_empty(), n.ackd_at) {
+            let rxmt = self.ifaces.get(&n.iface).map_or(5, |i| i.cf.retransmit);
+            let every = rxmt as i64 * SEC / 2;
+            if t <= now && every > 0 {
+                n.ackd_at = Some(BTime(t.0 + ((now.0 - t.0) / every + 1) * every));
+            }
+        }
         let q = if direct {
             &mut n.ack_direct
         } else {

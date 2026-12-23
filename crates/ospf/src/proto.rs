@@ -424,7 +424,8 @@ impl Ospf {
         for (id, n) in &self.neighs {
             t(n.inactivity_at, Timer::Inactivity(*id));
             t(n.gr_at, Timer::Gr(*id));
-            t(n.ackd_at, Timer::AckDelay(*id));
+            let ackd = n.ackd_at.filter(|_| !n.ack_delay.is_empty());
+            t(ackd, Timer::AckDelay(*id));
             t(n.dbdes_at, Timer::Dbdes(*id));
             t(n.lsrq_at, Timer::Lsrq(*id));
             t(n.lsrt_at, Timer::Lsrt(*id));
@@ -502,7 +503,9 @@ impl Ospf {
                 }
             }
             Timer::Disp => {
-                self.disp_at = Self::again(at, now, self.cf.tick as i64 * SEC);
+                // 落在整拍上:v2、v3 各一个实例时一起醒
+                let every = (self.cf.tick as i64 * SEC).max(1);
+                self.disp_at = Some(BTime((now.0 / every + 1) * every));
                 self.dispatch(now);
             }
             Timer::Fast => {

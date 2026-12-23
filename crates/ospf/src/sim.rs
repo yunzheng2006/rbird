@@ -1530,3 +1530,38 @@ fn repeated_stalls_do_not_keep_a_dead_neighbor() {
     }
     assert!(s.n[0].p.neighs.is_empty());
 }
+
+/// 没有攒着延迟确认时不为它醒;攒了的仍在一拍(重传间隔的一半)之内发出,对方不用重传。
+#[test]
+fn idle_neighbors_do_not_wake_us_and_acks_still_go_out() {
+    for v2 in [true, false] {
+        let mut s = steady_pair(v2, 10, 40);
+        let (end, mut n) = (s.now.0 + 100 * S, 0);
+        while let Some(t) = s.n[0].p.next_deadline().filter(|t| t.0 < end) {
+            s.run_ms((t.0 - s.now.0) / 1000 + 1);
+            n += 1;
+        }
+        // 每秒一次的检查和每 10 秒一次的 hello;原来每 2.5 秒还要多醒一次
+        assert!((95..=112).contains(&n), "{n}");
+        let (net, r) = match v2 {
+            true => ("203.0.113.0/24", ExportRoute::default()),
+            false => ("2001:db8:113::/48", ExportRoute::default()),
+        };
+        for _ in 0..5 {
+            s.export(1, net, Some(r));
+            let owed = |s: &Sim| -> usize {
+                let e = s.n[1].p.db.iter();
+                e.map(|(_, e)| e.ret_count as usize).sum()
+            };
+            let mut late = 0;
+            for _ in 0..27 {
+                s.run_ms(100);
+                late += (owed(&s) > 0) as usize;
+            }
+            assert!(late > 0, "确认没有攒着,没测到");
+            assert_eq!(owed(&s), 0, "一拍过了还没收到确认");
+            s.export(1, net, None);
+            s.run_ms(7_300);
+        }
+    }
+}

@@ -263,7 +263,12 @@ pub struct Bfd {
     recheck_at: Option<BTime>,
     /// Up 会话里最短的检测时间;可能偏短,不会偏长。醒晚了不到这么久的,一个会话都不用看。
     min_detect: i64,
+    /// 醒着时顺手提前发的:离到点最多还差间隔的几分之一。0 为不提前。
+    early: i64,
 }
+
+/// 见 [`Bfd::early`]:间隔的 5%。放宽会省更多醒来,但会话会慢慢并到同一拍上一起发。
+const EARLY: i64 = 20;
 
 fn tx_timer(slot: u32) -> u32 {
     slot * 2
@@ -311,6 +316,7 @@ impl Bfd {
             stats: Stats::default(),
             recheck_at: None,
             min_detect: i64::MAX,
+            early: EARLY,
             cf,
         };
         b.start_neighbors(now);
@@ -471,7 +477,32 @@ impl Bfd {
             }
             self.recheck_expired(now);
         }
+        self.send_early(now);
         true
+    }
+
+    /// 反正已经醒了:把马上要到点的也发掉,省得再单独醒一次。
+    ///
+    /// 到点时刻仍是随机抽的,这里只提前一点点;离上次发出不足间隔的 75% 的不动(RFC 5880 第 6.8.7 节)。
+    /// 只看最早到点的那些,遇到不能提前的就停。
+    fn send_early(&mut self, now: BTime) {
+        while let Some((when, id)) = self.timers.first() {
+            let Some(s) = self.sessions[(id / 2) as usize].as_mut() else {
+                return;
+            };
+            let most = (s.tx_interval() as i64).checked_div(self.early);
+            if id % 2 == 1
+                || most.is_none_or(|m| when.0 - now.0 > m)
+                || s.last_tx.is_none_or(|l| now.0 - l.0 < s.tx_recur)
+            {
+                return;
+            }
+            let next = now.0 + s.tx_recur.max(1);
+            s.last_tx = Some(now);
+            let next = next + self.rng.below(s.tx_rand.saturating_add(1)) as i64;
+            self.timers.set(id, BTime(next));
+            self.send(id / 2, false, now);
+        }
     }
 
     pub fn command(&mut self, now: BTime, c: Command) {

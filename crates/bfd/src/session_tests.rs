@@ -818,3 +818,123 @@ fn sends_go_out_but_timeouts_wait_for_the_sockets() {
         (1, State::Down, 1)
     );
 }
+
+/// 一台对 12 台,各跑 `secs` 秒:中间那台醒了几次、每条会话相邻两次发出隔多久、每一刻同时发了几条。
+fn hub(early: i64, secs: i64) -> (usize, Vec<i64>, Vec<usize>) {
+    const N: usize = 12;
+    let o = IfaceOptions {
+        min_rx: 1_000_000,
+        min_tx: 1_000_000,
+        ..opts()
+    };
+    let addr = |i: usize| format!("192.0.2.{}", 10 + i);
+    let mut n: Vec<Bfd> = (0..=N)
+        .map(|i| {
+            let mut c = BfdConfig::new("bfd1");
+            c.ifaces.push((IfacePattern::name("*"), o.clone()));
+            let l = Limits {
+                sessions: 16,
+                requests: 16,
+            };
+            let mut b = Bfd::new(Arc::new(c), l, 100 + i as u64, BTime(0));
+            b.early = early;
+            b.command(BTime(0), Command::Iface(iface_event(1, "eth0", &addr(i))));
+            b
+        })
+        .collect();
+    let mut ask = |a: usize, b: usize, at: i64| {
+        n[a].command(
+            BTime(at),
+            Command::Request {
+                id: ReqId(b as u64 + 1),
+                addr: ip(&addr(b)),
+                local: ip(&addr(a)),
+                iface: Some(IfIndex(1)),
+                opts: RequestOptions::default(),
+            },
+        );
+    };
+    for i in 1..=N {
+        ask(0, i, 0);
+        ask(i, 0, 0);
+    }
+    // 在路上的:(到达时刻, 发的, 收的, 内容)。各条链路快慢不同
+    let mut wire: Vec<(i64, usize, usize, Vec<u8>)> = vec![];
+    let (mut now, warm) = (0, 20_000_000);
+    let (mut wakes, mut gaps, mut same) = (0, vec![], vec![]);
+    let mut last = [0i64; N + 1];
+    while now < warm + secs * 1_000_000 {
+        for (i, b) in n.iter_mut().enumerate() {
+            let mut k = 0;
+            while let Some(o) = b.pop_output() {
+                let Output::Send { pkt, dst, .. } = o else {
+                    continue;
+                };
+                let to = (0..=N).find(|j| ip(&addr(*j)) == dst).unwrap();
+                let lag = 1_000 + 1_700 * (i + to) as i64;
+                wire.push((now + lag, i, to, pkt.bytes().to_vec()));
+                k += 1;
+                if i == 0 {
+                    if now > warm {
+                        gaps.push(now - last[to]);
+                    }
+                    last[to] = now;
+                }
+            }
+            if i == 0 && k > 0 && now > warm {
+                same.push(k);
+            }
+        }
+        let due = n.iter().filter_map(|b| b.next_deadline()).map(|t| t.0);
+        now = due.chain(wire.iter().map(|w| w.0)).min().unwrap().max(now);
+        let mut woke = [false; N + 1];
+        while let Some(p) = wire.iter().position(|w| w.0 <= now) {
+            let (_, from, to, data) = wire.swap_remove(p);
+            woke[to] = true;
+            let src = ip(&addr(from));
+            let r = Rx {
+                multihop: false,
+                iface: IfIndex(1),
+                src,
+                ttl: Some(255),
+                data: &data,
+            };
+            n[to].rx(BTime(now), r);
+        }
+        for (b, w) in n.iter_mut().zip(&mut woke) {
+            *w |= b.next_deadline().is_some_and(|t| t.0 <= now);
+            if *w {
+                b.poll(BTime(now));
+            }
+        }
+        wakes += (woke[0] && now > warm) as usize;
+    }
+    assert!(n[0]
+        .sessions
+        .iter()
+        .flatten()
+        .all(|s| s.loc_state == State::Up));
+    (wakes, gaps, same)
+}
+
+/// 顺手提前发:少醒,间隔仍在 75% 到 90% 之间,也不会让会话慢慢并到同一拍上。
+#[test]
+fn sending_a_little_early_saves_wakeups_without_falling_into_step() {
+    // 一刻发出一半以上会话的,占全部发出的几成
+    let step = |same: &[usize]| {
+        let all: usize = same.iter().sum();
+        let big: usize = same.iter().filter(|k| **k >= 6).sum();
+        100 * big / all
+    };
+    let (before, gaps, same) = hub(0, 600);
+    assert!(gaps.iter().all(|g| (750_000..=900_000).contains(g)));
+    assert_eq!(step(&same), 0);
+    let (after, gaps, same) = hub(EARLY, 600);
+    println!("醒 {before} -> {after} 次");
+    assert!(after * 100 < before * 80, "{before} -> {after}");
+    assert!(gaps.iter().all(|g| (750_000..=900_000).contains(g)));
+    assert!(step(&same) < 5, "{}%", step(&same));
+    // 反证:过了 75% 就一起发的话,这里看得出来
+    let (_, _, same) = hub(1, 600);
+    assert!(step(&same) > 80, "{}%", step(&same));
+}

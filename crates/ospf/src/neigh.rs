@@ -95,6 +95,7 @@ pub(crate) struct Neigh {
     pub dbdes_at: Option<BTime>,
     pub lsrq_at: Option<BTime>,
     pub lsrt_at: Option<BTime>,
+    /// 延迟确认的节拍。没有攒着的就不算计时器,免得每个邻居每 2.5 秒白醒一次;攒了第一条时再推到下一拍。
     pub ackd_at: Option<BTime>,
     pub gr_at: Option<BTime>,
     pub gr_active: bool,
