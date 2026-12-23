@@ -210,10 +210,11 @@ impl RouteAttrs {
             ext: ExtAttrs::default(),
         }
     }
-    /// 复制一份,换上下一跳的解析结果。比先整份复制再改省掉一次下一跳表的复制。
-    pub fn resolved(&self, dest: Dest, igp_metric: u32) -> Self {
+    /// 复制一份,换上下一跳的解析结果,路由自带的标签接在后面(`rta_apply_hostentry()`)。
+    /// 比先整份复制再改省掉一次下一跳表的复制。
+    pub fn resolved(&self, dest: &Dest, igp_metric: u32) -> Self {
         Self {
-            dest,
+            dest: dest.labelled(self.own_labels()),
             igp_metric,
             from: self.from,
             preference: self.preference,
@@ -223,6 +224,10 @@ impl RouteAttrs {
             bgp: self.bgp.clone(),
             ext: self.ext.clone(),
         }
+    }
+    /// 递归路由自带的标签;解析结果是按地址共用的,不含它。
+    pub fn own_labels(&self) -> &[Label] {
+        self.recursive.as_ref().map_or(&[], |r| &r.labels)
     }
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
         self.ext.get(code)
