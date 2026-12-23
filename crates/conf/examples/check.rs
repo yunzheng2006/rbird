@@ -28,6 +28,9 @@ fn main() {
         match rbird_conf::parse(&f) {
             Ok(c) => {
                 let t = t.elapsed();
+                if let Ok(name) = std::env::var("LIST") {
+                    println!("{}", c.program.listing(&name));
+                }
                 worst(&c);
                 println!(
                     "{f}: 可以,{} 个协议,{} 张表,{} 个过滤器,{} 条警告,{:?}",

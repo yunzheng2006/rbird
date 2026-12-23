@@ -39,12 +39,16 @@ pub(super) enum Op {
     EaMatch(Ea, u32),
     /// `属性.add(栈顶)`、`delete`、`filter`:就地改。
     EaEdit(BinOp, Ea),
+    /// `属性.add(…)` 连着几次、加的都是常量:常量是合起来的列表。
+    EaAdd(Ea, u32),
     Lc,
     PathMask(u32),
     /// 栈顶为假就跳走并留下它,否则弹掉(`&&`);`OrJump` 相反。
     AndJump(u32),
     OrJump(u32),
     Jump(u32),
+    /// 弹出布尔值,真去前一个,假去后一个。只由 [`super::opt`] 生成,栈顶一定是布尔值。
+    Br(u32, u32),
     /// 弹出布尔值,为假时跳。
     JumpIfNot(u32),
     SaGet(Sa),
@@ -133,6 +137,8 @@ pub struct Unit {
     pub(super) slots: u32,
     /// 内联进来的函数。比较两份配置时要像调用一样按名字和内容比。
     pub(super) inlined: Box<[u32]>,
+    /// 只给 IPv4、只给 IPv6 路由用的版本(类型判断都已算掉)。常量表的前半段与本体相同。
+    pub(super) by_kind: [Option<Box<Unit>>; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +241,28 @@ impl Program {
         }
     }
 
+    /// 列出一个过滤器的字节码,调优时看。
+    #[doc(hidden)]
+    pub fn listing(&self, name: &str) -> String {
+        let Some(u) = self.units.iter().find(|u| u.name.as_deref() == Some(name)) else {
+            return String::new();
+        };
+        let mut s = format!("{} 个槽\n", u.slots);
+        for (i, op) in u.code.iter().enumerate() {
+            s += &format!("{i:4} 行{:<4} {op:?}\n", u.lines[i]);
+        }
+        for (i, c) in u.cases.iter().enumerate() {
+            s += &format!("case {i}: {c:?}\n");
+        }
+        for v in u.by_kind.iter().flatten() {
+            s += "-- 单一地址族\n";
+            for (i, op) in v.code.iter().enumerate() {
+                s += &format!("{i:4} 行{:<4} {op:?}\n", v.lines[i]);
+            }
+        }
+        s
+    }
+
     /// 一条路由最多要算多少工作量(见 `exec::MAX_STEPS`),每个列表都按占满 `n` 字节的
     /// 报文估。只会偏高:所有分支都当作会走到,类型不明的操作数都当作最长的列表。
     /// 有循环、递归时给不出,返回 `None`。用来核对执行上限不会误伤正在用的配置。
@@ -295,6 +323,11 @@ impl Program {
                 Op::Bin(BinOp::PathPrepend) => n / 4 / super::exec::COPY_DISCOUNT as u64,
                 Op::Un(UnOp::Format) => n / 4 * super::exec::FORMAT_COST as u64,
                 Op::EaEdit(..) => n / 4,
+                Op::EaAdd(_, i) => match &u.consts[*i as usize] {
+                    Value::Lclist(m) => n / 12 * m.len() as u64,
+                    Value::Clist(m) => n / 4 * m.len() as u64,
+                    _ => n / 4,
+                },
                 Op::Bin(_) | Op::Un(_) | Op::RoaImplicit(_) | Op::Aspa(_) => n / 4,
                 _ => 0,
             };
@@ -379,6 +412,7 @@ impl Unit {
             masks: g.masks.into(),
             slots,
             inlined: Box::default(),
+            by_kind: [None, None],
         }
     }
     /// 编译单个表达式,结果留在栈上返回。

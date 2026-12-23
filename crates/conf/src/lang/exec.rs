@@ -6,7 +6,7 @@
 use super::env::{LogClass, Sink};
 use super::inst::{BinOp, Ea, EaKind, Inst, Sa, UnOp};
 use super::memo::{self, Query, Trace};
-use super::net::{from_v6, opt_ip, to_v6, FNet};
+use super::net::{from_v6, opt_ip, to_v6, FNet, NetKind};
 use super::ops::{self, MAX_LIST};
 use super::program::{build_mask, Op, Program, Unit};
 use super::value::{FType, Value, R};
@@ -128,6 +128,16 @@ pub(super) fn run_once(
     let mut st = State::new(host, Some((route, &net)));
     st.at = f.unit;
     st.trace = Some(Trace::new());
+    // 有只管这个地址族的版本就用它;用了哪一份取决于前缀,要记下
+    let special = match net.kind() {
+        NetKind::Ip4 => unit.by_kind[0].as_deref(),
+        NetKind::Ip6 => unit.by_kind[1].as_deref(),
+        _ => None,
+    };
+    let unit = special.unwrap_or(unit);
+    if special.is_some() {
+        st.asked(Query::Kind(net.kind()));
+    }
     let stack = STACK.take();
     let (end, stack) = st.go_with(unit, stack);
     let verdict = match end {
@@ -221,6 +231,19 @@ impl Slot<'_> {
             Slot::Lclist(l) => Value::Lclist(R::S(l)),
         })
     }
+}
+
+/// 条件的结果:后面紧跟着分支就直接去,不进栈。
+macro_rules! test {
+    ($me:expr, $u:expr, $pc:expr, $s:expr, $v:expr) => {{
+        let v: bool = $v;
+        if let Some(Op::Br(a, b)) = $u.code.get(*$pc) {
+            $me.steps += 1;
+            *$pc = if v { *a } else { *b } as usize;
+        } else {
+            $s.push(Value::Bool(v));
+        }
+    }};
 }
 
 macro_rules! pop {
@@ -335,18 +358,18 @@ impl<'a> State<'a> {
                 Op::EqC(i) => {
                     let v = pop!(s);
                     self.charge(weight(&v))?;
-                    s.push(Value::Bool(v.same(&u.consts[i as usize])));
+                    test!(self, u, pc, s, v.same(&u.consts[i as usize]));
                 }
                 Op::NeqC(i) => {
                     let v = pop!(s);
                     self.charge(weight(&v))?;
-                    s.push(Value::Bool(!v.same(&u.consts[i as usize])));
+                    test!(self, u, pc, s, !v.same(&u.consts[i as usize]));
                 }
                 Op::MatchC(i) => {
                     let (v, c) = (pop!(s), &u.consts[i as usize]);
                     self.charge(work(&v, c))?;
                     match v.in_range(c) {
-                        Some(r) => s.push(Value::Bool(r)),
+                        Some(r) => test!(self, u, pc, s, r),
                         None => return Err("~ applied on unknown type pair".into()),
                     }
                 }
@@ -354,7 +377,7 @@ impl<'a> State<'a> {
                     let (v, c) = (pop!(s), &u.consts[i as usize]);
                     self.charge(work(c, &v))?;
                     match c.in_range(&v) {
-                        Some(r) => s.push(Value::Bool(r)),
+                        Some(r) => test!(self, u, pc, s, r),
                         None => return Err("~ applied on unknown type pair".into()),
                     }
                 }
@@ -365,13 +388,13 @@ impl<'a> State<'a> {
                     };
                     let yes = t.matches(n);
                     self.asked(Query::In(self.at, i, yes));
-                    s.push(Value::Bool(yes));
+                    test!(self, u, pc, s, yes);
                 }
                 Op::NetEq(i) => {
                     let (_, n) = self.rte()?;
                     let yes = Value::Net(R::S(n)).same(&u.consts[i as usize]);
                     self.asked(Query::Eq(self.at, i, yes));
-                    s.push(Value::Bool(yes));
+                    test!(self, u, pc, s, yes);
                 }
                 Op::NetKind => {
                     let k = self.rte()?.1.kind();
@@ -386,7 +409,7 @@ impl<'a> State<'a> {
                 Op::LenCmp(c, k) => {
                     let yes = c.test(self.rte()?.1.plen(), k);
                     self.asked(Query::Cmp(c, k, yes));
-                    s.push(Value::Bool(yes));
+                    test!(self, u, pc, s, yes);
                 }
                 Op::EaIn(e, i) => {
                     let c = &u.consts[i as usize];
@@ -395,7 +418,7 @@ impl<'a> State<'a> {
                         if let Some(l) = self.lclist(&e)? {
                             let (n, r) = (l.len(), l.contains(x));
                             self.charge(n)?;
-                            s.push(Value::Bool(r));
+                            test!(self, u, pc, s, r);
                             continue;
                         }
                     }
@@ -403,7 +426,7 @@ impl<'a> State<'a> {
                     let (n, r) = (work(c, &v), c.in_range(&v));
                     self.charge(n)?;
                     match r {
-                        Some(r) => s.push(Value::Bool(r)),
+                        Some(r) => test!(self, u, pc, s, r),
                         None => return Err("~ applied on unknown type pair".into()),
                     }
                 }
@@ -413,7 +436,7 @@ impl<'a> State<'a> {
                     let (n, r) = (work(&v, c), v.in_range(c));
                     self.charge(n)?;
                     match r {
-                        Some(r) => s.push(Value::Bool(r)),
+                        Some(r) => test!(self, u, pc, s, r),
                         None => return Err("~ applied on unknown type pair".into()),
                     }
                 }
@@ -450,6 +473,11 @@ impl<'a> State<'a> {
                     }
                 }
                 Op::Jump(t) => *pc = t as usize,
+                Op::Br(a, b) => match pop!(s) {
+                    Value::Bool(v) => *pc = if v { a } else { b } as usize,
+                    v => return type_err("CONDITION", "bool", &v),
+                },
+                Op::EaAdd(e, i) => self.ea_add(e, &u.consts[i as usize])?,
                 Op::JumpIfNot(t) => match pop!(s) {
                     Value::Bool(true) => {}
                     Value::Bool(false) => *pc = t as usize,
@@ -906,6 +934,47 @@ impl<'a> State<'a> {
             None => self.eas.push((e, v)),
         }
     }
+    /// 依次加入 `all` 里的每一个,已经有的跳过。与逐个 `add` 结果相同。
+    fn ea_add(&mut self, e: Ea, all: &'a Value<'static>) -> Result<(), String> {
+        fn more<T: Copy + PartialEq, A: smallvec::Array<Item = T>>(l: &mut SmallVec<A>, m: &[T]) {
+            for x in m {
+                if !l.contains(x) {
+                    l.push(*x);
+                }
+            }
+        }
+        // 先保证是摊开的。加第一个用一般的办法:原来就有它时不会摊开,那就都用一般的办法
+        let n = match all {
+            Value::Lclist(m) => m.len(),
+            Value::Clist(m) => m.len(),
+            _ => 0,
+        };
+        for i in 0..n {
+            let one = match all {
+                Value::Lclist(m) => Value::Lc(m[i]),
+                Value::Clist(m) => Value::Pair(m[i]),
+                _ => break,
+            };
+            let slot = self.eas.iter_mut().find(|x| x.0.code == e.code);
+            let len = match (slot.map(|x| &mut x.1), all) {
+                (Some(Slot::Lclist(l)), Value::Lclist(m)) if l.len() < MAX_LIST / 32 => {
+                    more(l, &m[i..]);
+                    l.len()
+                }
+                (Some(Slot::Clist(l)), Value::Clist(m)) if l.len() < MAX_LIST / 32 => {
+                    more(l, &m[i..]);
+                    l.len()
+                }
+                _ => {
+                    self.ea_edit(BinOp::ListAdd, e, &one)?;
+                    continue;
+                }
+            };
+            return self.charge(len * (n - i));
+        }
+        Ok(())
+    }
+
     /// 大团体列表的当前内容。`None`:没有这个属性,或者存成了别的样子。
     #[inline]
     fn lclist(&self, e: &Ea) -> Result<Option<&[[u32; 3]]>, String> {

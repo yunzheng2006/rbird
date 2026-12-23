@@ -19,3 +19,8 @@ pub struct TestData {
 pub fn parse_lenient(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
     parser::parse_file(path.as_ref(), None, true)
 }
+
+/// 不整理字节码(不内联、不分地址族)。与正常解析的结果对照用。
+pub fn parse_plain(name: &str, text: &str) -> Result<Config, ConfigError> {
+    parser::parse_plain(name, text)
+}

@@ -133,6 +133,8 @@ pub(crate) struct Parser<'c> {
     prev: Option<&'c Config>,
     /// 放行路由表不支持的类型,只给测试用。
     lenient: bool,
+    /// 解析完不整理字节码,只给测试用。
+    plain: bool,
     cfg: Config,
     /// 每张表的真实类型(测试时可能是 core 没有的)。
     kinds: HashMap<TableId, NetKind>,
@@ -263,6 +265,16 @@ pub fn parse_text(
     run(name, text, files, prev, lenient)
 }
 
+pub fn parse_plain(name: &str, text: &str) -> PResult<Config> {
+    let files = Files::disk(Path::new(name));
+    big_stack(|| {
+        let mut p = Parser::new(name, text.as_bytes().into(), files, None, false);
+        p.plain = true;
+        p.config()
+    })
+    .unwrap_or_else(|e| Err(plain_err(e.to_string())))
+}
+
 fn run(
     name: &str,
     text: Arc<[u8]>,
@@ -297,6 +309,7 @@ impl<'c> Parser<'c> {
             depth: 0,
             prev,
             lenient,
+            plain: false,
             cfg: empty_config(name),
             kinds: HashMap::new(),
             def_tables: HashMap::new(),
@@ -642,7 +655,9 @@ impl<'c> Parser<'c> {
                 _ => None,
             };
         }
-        self.prog.optimize();
+        if !self.plain {
+            self.prog.optimize();
+        }
         self.cfg.program = Arc::new(std::mem::take(&mut self.prog));
     }
 }

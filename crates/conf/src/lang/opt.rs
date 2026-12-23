@@ -1,4 +1,4 @@
-//! 解析完之后对字节码的整理:小函数内联,常量参数顺势算掉。
+//! 解析完之后对字节码的整理:小函数内联,常量参数顺势算掉,跳转直达,每个地址族各编一份。
 //!
 //! 真实配置里满是 `function tagged(int n) -> bool { return (X, 1, n) ~ bgp_large_community; }`
 //! 这样的一行函数,每条路由要调几十次。内联后省掉调用,参数是常量时整段只剩一条指令。
@@ -7,9 +7,10 @@
 //! 重配置比较仍按被调函数的名字和内容来(`Unit::inlined`)。唯一的差别是执行的指令变少。
 
 use super::inst::{BinOp, UnOp};
+use super::net::NetKind;
 use super::ops;
 use super::program::{CaseTable, Op, Program, Unit};
-use super::value::Value;
+use super::value::{FType, Value, R};
 use std::sync::Arc;
 
 /// 被内联的函数最多多少条指令,调用者最多长到多少条。
@@ -28,6 +29,26 @@ pub(super) fn run(p: &mut Program) {
             p.units[i] = Arc::new(e.finish(&p.units[i]));
         }
     }
+    for f in &p.filters {
+        let u = &mut p.units[f.unit as usize];
+        if !u.code.contains(&Op::NetKind) || u.by_kind[0].is_some() {
+            continue;
+        }
+        let special = [NetKind::Ip4, NetKind::Ip6].map(|k| {
+            let mut e = Edit::new(u);
+            let c = e.konst(&Value::Enum(FType::EnumNetType, k as u32));
+            for op in &mut e.code {
+                if *op == Op::NetKind {
+                    *op = Op::Const(c);
+                }
+            }
+            e.fold();
+            Some(Box::new(e.finish(u)))
+        });
+        let mut new = Edit::new(u).finish(u);
+        new.by_kind = special;
+        *u = Arc::new(new);
+    }
 }
 
 struct Edit {
@@ -41,11 +62,32 @@ struct Edit {
 }
 
 /// 跳转目标。
-fn target(op: &mut Op) -> Option<&mut u32> {
-    match op {
-        Op::AndJump(t) | Op::OrJump(t) | Op::Jump(t) | Op::JumpIfNot(t) => Some(t),
-        _ => None,
-    }
+fn targets(op: &mut Op) -> impl Iterator<Item = &mut u32> {
+    let (a, b) = match op {
+        Op::AndJump(t) | Op::OrJump(t) | Op::Jump(t) | Op::JumpIfNot(t) => (Some(t), None),
+        Op::Br(a, b) => (Some(a), Some(b)),
+        _ => (None, None),
+    };
+    a.into_iter().chain(b)
+}
+/// 结果一定是布尔值的指令。
+fn makes_bool(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::EqC(_)
+            | Op::NeqC(_)
+            | Op::MatchC(_)
+            | Op::InC(_)
+            | Op::NetIn(_)
+            | Op::NetEq(_)
+            | Op::LenCmp(..)
+            | Op::EaIn(..)
+            | Op::EaMatch(..)
+            | Op::Un(UnOp::Not | UnOp::Defined | UnOp::IsV4)
+            | Op::Bin(
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Match | BinOp::NotMatch
+            )
+    )
 }
 
 impl Edit {
@@ -72,6 +114,7 @@ impl Edit {
             masks: self.masks.into(),
             slots: self.slots,
             inlined: self.inlined.into(),
+            by_kind: [None, None],
         }
     }
     fn konst(&mut self, v: &Value<'static>) -> u32 {
@@ -120,7 +163,7 @@ impl Edit {
             let ok = callee.filter(|(_, u)| self.fits(u) && grown + u.code.len() <= MAX_CODE);
             let Some((f, u)) = ok else {
                 let mut op = *op;
-                if target(&mut op).is_some() {
+                if targets(&mut op).next().is_some() {
                     own_jumps.push(code.len());
                 }
                 code.push(op);
@@ -168,6 +211,8 @@ impl Edit {
                     Op::NetEq(i) => Op::NetEq(c(i)),
                     Op::EaIn(e, i) => Op::EaIn(e, c(i)),
                     Op::EaMatch(e, i) => Op::EaMatch(e, c(i)),
+                    Op::EaAdd(e, i) => Op::EaAdd(e, c(i)),
+                    Op::Br(a, b) => Op::Br(start + a, start + b),
                     Op::PathMask(i) => Op::PathMask(masks + i),
                     Op::Case(i) => Op::Case(cases + i),
                     Op::AndJump(t) => Op::AndJump(start + t),
@@ -183,7 +228,7 @@ impl Edit {
         }
         moved.push(code.len() as u32);
         for j in own_jumps {
-            if let Some(t) = target(&mut code[j]) {
+            for t in targets(&mut code[j]) {
                 *t = moved[*t as usize];
             }
         }
@@ -218,7 +263,7 @@ impl Edit {
         let n = self.code.len();
         let mut entry = vec![false; n + 1];
         for op in &mut self.code {
-            if let Some(t) = target(op) {
+            for t in targets(op) {
                 entry[*t as usize] = true;
             }
         }
@@ -255,10 +300,106 @@ impl Edit {
         if !changed {
             changed = self.peephole(&entry, &mut dead);
         }
+        if !changed {
+            changed = self.straighten(&entry) | self.unreachable(&mut dead);
+        }
         if changed {
             self.sweep(&dead);
         }
         changed
+    }
+
+    /// 栈顶是布尔值 `v`、执行到第 `at` 条时,接下来只是一串测试的话,最终会去哪里(值已用掉)。
+    fn resolve(&self, mut at: usize, mut v: bool) -> Option<u32> {
+        // 往回跳的只有循环,测试串不会绕圈;上限只是保险
+        for _ in 0..self.code.len() {
+            match *self.code.get(at)? {
+                Op::Jump(t) => at = t as usize,
+                Op::OrJump(t) if v => at = t as usize,
+                Op::AndJump(t) if !v => at = t as usize,
+                Op::OrJump(_) | Op::AndJump(_) => return Some(at as u32 + 1),
+                Op::JumpIfNot(t) => return Some(if v { at as u32 + 1 } else { t }),
+                Op::Br(a, b) => return Some(if v { a } else { b }),
+                Op::Un(UnOp::Not) => {
+                    v = !v;
+                    at += 1;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// 让跳转直达最终的去处。
+    fn straighten(&mut self, entry: &[bool]) -> bool {
+        let mut changed = false;
+        for i in 0..self.code.len() {
+            let old = self.code[i];
+            // 前一条的结果一定是布尔值,而且没有别的路能走到这里
+            let known = i > 0 && !entry[i] && makes_bool(&self.code[i - 1]);
+            let next = i as u32 + 1;
+            let new = match old {
+                Op::Const(c) => match self.consts[c as usize] {
+                    Value::Bool(v) => self.resolve(i + 1, v).map(Op::Jump),
+                    _ => None,
+                },
+                Op::Jump(t) => match self.code.get(t as usize) {
+                    Some(Op::Jump(u)) if *u != t && t != i as u32 => Some(Op::Jump(*u)),
+                    Some(Op::Die(v)) => Some(Op::Die(*v)),
+                    _ if known => {
+                        let go = |v| self.resolve(t as usize, v);
+                        go(true).zip(go(false)).map(|(a, b)| Op::Br(a, b))
+                    }
+                    _ => None,
+                },
+                Op::OrJump(t) if known => self.resolve(t as usize, true).map(|a| Op::Br(a, next)),
+                Op::AndJump(t) if known => self.resolve(t as usize, false).map(|b| Op::Br(next, b)),
+                Op::JumpIfNot(t) if known => Some(Op::Br(next, t)),
+                Op::Br(a, b) => {
+                    let end = |t: u32| match self.code.get(t as usize) {
+                        Some(Op::Jump(u)) => *u,
+                        _ => t,
+                    };
+                    Some(Op::Br(end(a), end(b)))
+                }
+                _ => None,
+            };
+            if let Some(new) = new.filter(|n| *n != old) {
+                self.code[i] = new;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 标出走不到的指令。
+    fn unreachable(&self, dead: &mut [bool]) -> bool {
+        let n = self.code.len();
+        let mut seen = vec![false; n];
+        let mut todo = vec![0];
+        while let Some(i) = todo.pop() {
+            if i >= n || std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let mut op = self.code[i];
+            todo.extend(targets(&mut op).map(|t| *t as usize));
+            match op {
+                Op::Jump(_) | Op::Br(..) | Op::Die(_) | Op::Return => {}
+                Op::Case(c) => {
+                    let t = &self.cases[c as usize];
+                    todo.extend(t.target.iter().chain([&t.other]).map(|t| *t as usize));
+                }
+                // 有元素时跳过下一条
+                Op::ForNext(_) => todo.extend([i + 1, i + 2]),
+                _ => todo.push(i + 1),
+            }
+        }
+        let mut any = false;
+        for (d, s) in dead.iter_mut().zip(&seen) {
+            any |= !s;
+            *d |= !s;
+        }
+        any
     }
 
     /// 相邻几条都是常量运算的算掉。中间有别的入口的不动。
@@ -292,6 +433,31 @@ impl Edit {
                     // 会出错的留到执行时再出错
                     let v = ops::bin(op, &val(a), &val(b)).ok();
                     v.map(|v| (Op::Const(self.konst(&v.into_owned())), 3))
+                }
+                (Some(Op::Const(a)), Some(Op::Case(c)), ..) if free(2) => {
+                    let t = &self.cases[c as usize];
+                    let to = t.set.find(&val(a)).map_or(t.other, |k| t.target[k]);
+                    Some((Op::Jump(to), 2))
+                }
+                (Some(Op::Const(a)), Some(Op::EaEdit(BinOp::ListAdd, e)), ..) if free(2) => {
+                    let list = match (val(a), e.ty) {
+                        (Value::Lc(x), FType::Lclist) => Some(Value::Lclist(R::O([x].into()))),
+                        (Value::Pair(x), FType::Clist) => Some(Value::Clist(R::O([x].into()))),
+                        _ => None,
+                    };
+                    list.map(|l| (Op::EaAdd(e, self.konst(&l)), 2))
+                }
+                (Some(Op::EaAdd(e, a)), Some(Op::EaAdd(f, b)), ..) if e == f && free(2) => {
+                    let list = match (val(a), val(b)) {
+                        (Value::Lclist(x), Value::Lclist(y)) if x.len() + y.len() < 256 => {
+                            Some(Value::Lclist(R::O([&x[..], &y[..]].concat().into())))
+                        }
+                        (Value::Clist(x), Value::Clist(y)) if x.len() + y.len() < 256 => {
+                            Some(Value::Clist(R::O([&x[..], &y[..]].concat().into())))
+                        }
+                        _ => None,
+                    };
+                    list.map(|l| (Op::EaAdd(e, self.konst(&l)), 2))
                 }
                 (Some(Op::Const(a)), Some(Op::EqC(b)), ..) if free(2) => {
                     let v = Value::Bool(val(a).same(&val(b)));
@@ -351,7 +517,7 @@ impl Edit {
         let mut keep = dead.iter().map(|d| !d);
         self.lines.retain(|_| keep.next().unwrap_or(true));
         for op in &mut self.code {
-            if let Some(t) = target(op) {
+            for t in targets(op) {
                 *t = to[*t as usize];
             }
         }

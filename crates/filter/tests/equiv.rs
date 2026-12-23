@@ -1,0 +1,99 @@
+//! 整理过的字节码加上结果沿用,与老老实实逐条执行,结果必须一样。
+//!
+//! 过滤器和路由都是随机拼的,种子固定;`RBIRD_EQUIV=个数` 多试一些过滤器。
+
+mod gen;
+use gen::*;
+
+use rbird_bgp_types::util::Rng;
+use rbird_conf::lang::env::LogClass;
+use rbird_core::*;
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+
+static LOG: Mutex<String> = Mutex::new(String::new());
+
+#[test]
+fn optimized_code_behaves_the_same() {
+    rbird_filter::set_logger(|c, m| {
+        let _ = writeln!(LOG.lock().unwrap(), "{} {m}", c == LogClass::Err);
+    });
+    let count: usize = std::env::var("RBIRD_EQUIV")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    let mut r = Rng::new(11);
+    let (mut done, mut routes, mut shared) = (0, 0, 0);
+    while done < count {
+        let text = format!(
+            "{HEAD}protocol static {{ ipv4 {{ import {}; }}; }}",
+            random_filter(&mut r)
+        );
+        // 拼出来不合语法的跳过,但两种解析的结论要一样
+        let fast = rbird_conf::parse_text("t.conf", text.as_str(), None);
+        let slow = rbird_conf::testing::parse_plain("t.conf", &text);
+        let (fast, slow) = match (fast, slow) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b);
+                continue;
+            }
+            _ => panic!("一边接受一边拒绝:\n{text}"),
+        };
+        done += 1;
+        let p = pool(&text);
+        let [f, s] =
+            [&fast, &slow].map(|c| rbird_filter::compile(c, c.protos[1].channels[0].in_filter));
+        for _ in 0..40 {
+            let bgp = r.below(5) > 0;
+            let base = attrs(&mut r, &p, bgp);
+            let v6 = r.below(4) == 0;
+            let env = Env { salt: r.below(2) };
+            let mut last: Option<Arc<RouteAttrs>> = None;
+            for _ in 0..5 {
+                let mut a = Route {
+                    net: net(&mut r, &p, v6),
+                    src: RouteSrc {
+                        proto: ProtoId(r.below(3) as u32),
+                        private: 0,
+                        global: 1,
+                    },
+                    sender: ChannelId(1),
+                    attrs: base.clone(),
+                    lastmod: BTime::default(),
+                    filtered: false,
+                };
+                // 每条一份新的属性,沿用不了
+                let mut b = Route {
+                    attrs: Arc::new(RouteAttrs::clone(&base)),
+                    ..a.clone()
+                };
+                let ctx = FilterCtx {
+                    proto: ProtoId(1),
+                    router_id: RouterId(1),
+                    silent: false,
+                    env: &env,
+                };
+                let go = |f: &Arc<dyn RouteFilter>, x: &mut Route| {
+                    let v = f.run(&ctx, x);
+                    (v, std::mem::take(&mut *LOG.lock().unwrap()))
+                };
+                let (x, y) = (go(&f, &mut a), go(&s, &mut b));
+                assert!(
+                    x == y && a.attrs == b.attrs,
+                    "{} 原来 {base:?}\n整理后 {x:?} {:?}\n逐条做 {y:?} {:?}\n{text}",
+                    a.net,
+                    a.attrs,
+                    b.attrs
+                );
+                routes += 1;
+                let changed = !Arc::ptr_eq(&a.attrs, &base);
+                shared += (changed && last.is_some_and(|l| Arc::ptr_eq(&l, &a.attrs))) as u32;
+                last = Some(a.attrs);
+            }
+        }
+    }
+    println!("{done} 个过滤器,{routes} 条路由,{shared} 条沿用了改过的属性");
+    // 太少说明沿用根本没发生,等于没测
+    assert!(shared > routes / 50, "{shared}");
+}

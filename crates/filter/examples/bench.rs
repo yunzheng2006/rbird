@@ -232,8 +232,8 @@ fn real(path: &str, only: Option<&str>) {
         Ok(c) => c,
         Err(e) => panic!("{e}"),
     };
-    let group = std::env::var("GROUP").ok().and_then(|g| g.parse().ok());
-    let raw = table(300_000, group.unwrap_or(6));
+    let num = |k: &str| std::env::var(k).ok().and_then(|g| g.parse().ok());
+    let raw = table(num("N").unwrap_or(300_000), num("GROUP").unwrap_or(6));
     let ctx = FilterCtx {
         proto: ProtoId(1),
         router_id: RouterId(1),
@@ -260,6 +260,11 @@ fn real(path: &str, only: Option<&str>) {
             }
             tagged.push(r);
         }
+    }
+    let one = "protocol device {}\nprotocol static { ipv4 { import where net.len < 40; }; }";
+    if let Ok(c) = rbird_conf::parse_text("t.conf", one, None) {
+        let f = rbird_filter::compile(&c, c.protos[1].channels[0].in_filter);
+        bench("(只看长度,底数)", &*f, &raw, 1);
     }
     for p in list
         .iter()
