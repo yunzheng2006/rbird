@@ -76,7 +76,6 @@ def run(t):
         pid = d.pid()
         assert ("rbird.limits" not in d.log()) or "unknown" not in d.log(), d.log()
         ns = lambda n: ["nsenter", "-t", str(n.p.pid), "-n"]
-        mon = subprocess.Popen([*ns(a), "ip", "-ts", "monitor", "route"], stdout=subprocess.PIPE, text=True)
         t0 = time.monotonic()
         f = subprocess.Popen([*ns(b), "python3", "-c", FEED, str(N), str(RATE), str(SECS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert f.stdout.readline() == "fed\n"
@@ -84,6 +83,10 @@ def run(t):
         lab.wait_until("灌完", lambda: count() == N, 60, 0.1)
         load = time.monotonic() - t0
         time.sleep(3)
+        # 灌完才开始听:灌表时通知太多,缓冲溢出它就退出了
+        out = open(f"{a.dir}/mon", "w+")
+        mon = subprocess.Popen([*ns(a), "ip", "-ts", "-4", "-rcvbuf", str(64 << 20), "monitor", "route"], stdout=out, text=True)
+        time.sleep(0.5)
         tid = next(x for x in os.listdir(f"/proc/{pid}/task") if open(f"/proc/{pid}/task/{x}/comm").read() == "krt\n")
         wakes = lambda: int(next(x for x in open(f"/proc/{pid}/task/{tid}/status") if x.startswith("voluntary")).split()[1])
         w, c = wakes(), time.monotonic()
@@ -93,10 +96,13 @@ def run(t):
         per_min = (wakes() - w) * 60 / (time.monotonic() - c)
         marks = json.loads(f.stdout.readline())
         time.sleep(1)
+        assert mon.poll() is None, "ip monitor 自己退出了"
         mon.terminate()
+        mon.wait()
+        out.seek(0)
         # [年-月-日T时:分:秒.微秒] [Deleted ]前缀 …
         seen = []
-        for x in mon.stdout.read().split("\n"):
+        for x in out.read().split("\n"):
             w2 = x.split("] ", 1)
             if len(w2) == 2 and "table 3100" in x:
                 h = time.strptime(w2[0][1:].split(".")[0], "%Y-%m-%dT%H:%M:%S")
