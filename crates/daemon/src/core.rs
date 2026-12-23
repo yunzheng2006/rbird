@@ -1346,6 +1346,7 @@ impl Daemon {
                 Signal::Dump => log!(Info, "State dump is not supported"),
                 Signal::Reconfigure => {
                     log!(Info, "Reconfiguration requested by SIGHUP");
+                    self.forget_old();
                     match self.read_config(None) {
                         Ok(c) => {
                             self.commit(c, Reconf::Hard, None);
@@ -1354,6 +1355,16 @@ impl Daemon {
                     }
                 }
             }
+        }
+    }
+
+    /// `config_free_old`:收到重配置命令、还没读文件时就丢掉旧配置。倒计时随之取消,
+    /// 哪怕接下来读到的配置是错的。上一次还没换完时旧配置仍在用,不动它。
+    pub fn forget_old(&mut self) {
+        if self.old.is_some() && !self.configuring {
+            self.r.timers.cancel(T_UNDO);
+            self.undo_available = false;
+            self.old = None;
         }
     }
 

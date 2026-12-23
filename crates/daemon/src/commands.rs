@@ -226,6 +226,7 @@ impl Daemon {
                 file,
                 timeout,
             } => {
+                self.forget_old();
                 let Some(new) = self.load(file.as_deref(), o) else {
                     return;
                 };
