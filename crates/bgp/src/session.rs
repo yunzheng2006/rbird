@@ -26,6 +26,8 @@ pub const DEFAULT_TX_CAP: usize = 200_000;
 pub const DEFAULT_LOG_RATE: u32 = 20;
 /// 取回路由时,对端不支持增强刷新就靠"多久没有新更新"判断收完了。
 const RECOVER_IDLE: i64 = 15 * SEC;
+/// 取回最多等多久。全表对端几乎一直有更新,只看空闲会没完没了,后面排队的会话全被卡住。
+const RECOVER_MAX: i64 = 600 * SEC;
 
 /// 建会话时定下、与配置无关的参数。
 #[derive(Clone, Debug)]
@@ -213,7 +215,9 @@ struct Chan {
     /// 这期间又有人要:结束后再来一遍。对端狂发刷新请求时最多多下发一遍。
     feed_again: bool,
     intake: Intake,
+    /// 取回到什么时候算完;不支持增强刷新时随更新往后推,但不超过 `recover_by`。
     recover: Timer,
+    recover_by: BTime,
 }
 
 impl Chan {
@@ -242,6 +246,7 @@ impl Chan {
             feed_again: false,
             intake: Intake::Full,
             recover: None,
+            recover_by: BTime(0),
         }
     }
     fn wants(&self) -> bool {
@@ -579,6 +584,12 @@ impl Session {
         self.set_state(ProtoState::Start);
     }
 
+    /// 本机平滑重启的恢复期结束(`graceful_restart_done`),要对每个会话都调。
+    /// 不调的话,以后重连时 OPEN 里仍会说自己正在重启。
+    pub fn gr_recovery_done(&mut self) {
+        self.gr_recovery = false;
+    }
+
     /// 同一个键的会话同时只能有一个在跑(BIRD 的 object lock)。
     /// 依次是对端(或地址段)、本地地址、端口、接口、是否动态。
     #[allow(clippy::type_complexity)]
@@ -852,8 +863,12 @@ impl Session {
         self.peer = None;
         self.xctx = None;
         self.start_state = Start::Prepare;
-        for c in &mut self.chans {
-            *c = Chan::new(self.p.tx_cap);
+        for i in 0..self.chans.len() {
+            let old = std::mem::replace(&mut self.chans[i], Chan::new(self.p.tx_cap));
+            if old.intake != Intake::Full {
+                // 会话没了,收到的路由也全清了,谈不上缺口;等着的人不用再等
+                self.out.push_back(Output::Recovered(i));
+            }
         }
         self.trace(D_EVENTS, "Down");
         self.set_state(ProtoState::Down);
@@ -2116,8 +2131,8 @@ impl Session {
         };
         let ch = &mut self.chans[i];
         let add_path = ch.add_path_rx;
-        if ch.intake == Intake::Recovering {
-            ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE));
+        if ch.intake == Intake::Recovering && !self.enhanced_refresh {
+            ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE).min(ch.recover_by));
         }
         let min = if af.is_ipv4() { 4 } else { 5 };
         let mut nets = Vec::with_capacity(d.len() / min + 1);
@@ -2523,20 +2538,29 @@ impl Session {
         }
         Ok(())
     }
-    /// 把丢掉的取回来。取完输出 `Recovered`,之后才轮到下一个会话。
-    pub fn recover(&mut self, now: BTime, ch: usize) {
+    /// 把丢掉的取回来。返回真:之后一定会有一次 `Recovered`,等到它再轮到下一个会话。
+    /// 返回假:这个通道没有缺口,不用等。
+    ///
+    /// 支持增强刷新的以 EoRR 为准;不支持的,15 秒没有更新就算收完。两种都最多等 10 分钟。
+    /// 期间会话断开或重连也算补齐,因为新会话本来就发全量。
+    pub fn recover(&mut self, now: BTime, ch: usize) -> bool {
         self.now = now;
-        if !self.chans.get(ch).is_some_and(|c| c.intake == Intake::Shed) {
-            return;
+        match self.chans.get(ch).map(|c| c.intake) {
+            None | Some(Intake::Full) => return false,
+            Some(Intake::Recovering) => return true,
+            Some(Intake::Shed) => {}
         }
-        self.log(LogClass::Info, "Overload over, requesting routes again");
+        // 正在等对端平滑重启时发不出请求:保持原状,重连或放弃时会给出 `Recovered`
         if self.request_refresh(now, ch) {
-            self.chans[ch].intake = Intake::Recovering;
-            self.chans[ch].recover = Some(BTime(now.0 + 2 * RECOVER_IDLE));
-        } else {
-            // 会话此刻不在:重连后对端本来就会发全量
-            self.recovered(ch);
+            self.log(LogClass::Info, "Overload over, requesting routes again");
+            let by = BTime(now.0 + RECOVER_MAX);
+            let idle = BTime(now.0 + 2 * RECOVER_IDLE);
+            let k = &mut self.chans[ch];
+            k.intake = Intake::Recovering;
+            k.recover_by = by;
+            k.recover = Some(if self.enhanced_refresh { by } else { idle });
         }
+        true
     }
     fn recovered(&mut self, ch: usize) {
         self.chans[ch].intake = Intake::Full;

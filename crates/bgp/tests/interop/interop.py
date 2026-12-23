@@ -66,6 +66,8 @@ def bird_session(me, peer, o):
         elif k == 'role': l.append(f'  local role {v};')
         elif k == 'gr': l.append('  graceful restart on;')
         elif k == 'llgr': l.append('  long lived graceful restart on;')
+        elif k == 'gr_time': l.append(f'  graceful restart time {v};')
+        elif k == 'llgr_time': l.append(f'  long lived stale time {v};')
     for af in o.get('af', ['ipv4']):
         l.append(f'  {af} {{ import all; export {o.get("export", "all")};')
         for k, v in o.items():
@@ -348,6 +350,58 @@ def graceful():
     finally: finish(procs, u)
 
 
+def own_restart():
+    """本程序平滑重启:官方 bird(D)要一直留着我们的路由,收到 End-of-RIB 后去掉少了的。"""
+    os_, od = dict(E1, gr=1), dict(E2, gr=1)
+    procs, u = pair_up(os_, od, static({}, 300))
+    count = lambda: len(pick(parse_birdc(birdc('d', 'show route all')), 'u'))
+    try:
+        ok = wait(lambda: have(u, 300)); time.sleep(1)
+        full = count()
+        u.p.kill(); u.p.wait()
+        time.sleep(1)
+        # 趁我们不在,S 少了 100 条
+        t = open(f'{TMP}/s.conf').read().split('\n')
+        rt = [i for i, l in enumerate(t) if l.startswith('  route ')]
+        open(f'{TMP}/s.conf', 'w').write('\n'.join(l for i, l in enumerate(t) if i not in rt[200:]))
+        birdc('s', 'configure'); time.sleep(.5)
+        u = Relay([('s', os_), ('d', od)], 'recovering=1')
+        seen = []
+        end = time.time() + 12
+        while time.time() < end:
+            seen.append(count())
+            if have(u, 200) and seen[-1] < full: break
+            time.sleep(.1)
+        time.sleep(1)
+        d = parse_birdc(birdc('d', 'show route all'))
+        a, b = pick(d, 'r'), as_r(pick(d, 'u'))
+        log = re.findall(r'u: (Neighbor graceful restart \w+)', open(f'{TMP}/d.log').read())
+        print(f'  D 上来自我们的路由:重启前 {full},期间最少 {min(seen)},之后 {len(b)};D 的日志 {log}')
+        return compare('重启后 D 看到的', a, b) and ok and min(seen) >= len(b) and log[-1].endswith('done') \
+            and 'recovery done' in open(f'{TMP}/u.log').read()
+    finally: finish(procs, u)
+
+
+def llgr():
+    """S 一直不回来:先进长期平滑重启(打 LLGR_STALE、优先级降到最低),再过期清掉。"""
+    os_ = dict(E1, gr=1, llgr=1, gr_time=4, llgr_time=10)
+    # 数据里不能有原本就带 LLGR_STALE 的路由:官方 bird 碰到会卡住,见 docs/modules/bgp.md
+    procs, u = pair_up(os_, E2, static({}, 300).replace('65535,6)', '65535,60)'))
+    try:
+        ok = wait(lambda: have(u, 300))
+        procs['s'].kill(); procs['s'].wait(); time.sleep(7)
+        rb, ub = pick(parse_birdc(birdc('r', 'show route all')), 's'), pick(u.dump(), 's')
+        ok &= compare('变陈旧后', rb, ub)
+        stale = sum('(65535,6)' in str(v) for v in ub.values())
+        print(f'  带 LLGR_STALE 的 {stale} 条')
+        d = parse_birdc(birdc('d', 'show route all'))
+        ok &= compare('变陈旧后 D 看到的', pick(d, 'r'), as_r(pick(d, 'u')))
+        gone = wait(lambda: have(u, 0), 15)
+        print('  过期后两边都清空:', gone)
+        return ok and stale == len(ub) and gone
+    finally: finish(procs, u)
+
+
 def malformed():
     """同样的坏报文喂给官方 bird 和本程序:日志、留下的路由、回的 NOTIFICATION 都要一样。"""
     procs = {n: node(n, s) for n, s in (('r', [('s', dict(E1, af=['ipv4', 'ipv6'], export='none'))]), )}
@@ -387,7 +441,7 @@ def rmt(n):
     return re.findall(r'<(?:RMT|Remote)> (.*)', t)
 
 
-EXTRA = {'refresh': refresh, 'graceful': graceful, 'malformed': malformed}
+EXTRA = {'refresh': refresh, 'graceful': graceful, 'own-restart': own_restart, 'llgr': llgr, 'malformed': malformed}
 
 
 def diag():
