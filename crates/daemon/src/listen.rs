@@ -108,16 +108,15 @@ fn md5(l: &ListenSpec, ifs: &[Arc<Iface>]) -> Option<Md5Key> {
 /// 会话在第几轮能不能认领从某个监听口来的连接。`dynamic`:地址段的原协议;`trusted`:没有密码,
 /// 或者在这个监听口上登记过。
 ///
-/// 三轮:写明对端、在跑的;写明对端、停着的;地址段。停着的认领了就拒绝,连接不会落到地址段上,
-/// 否则停用一个写明的会话,地址段马上替它另生成一个。
+/// 三轮:写明对端、收得了的;写明对端、第一轮没认的(停着,或者还没登记监听口:在等邻居、等锁);地址段。
+/// 第二轮认领了也不收,连接到此为止。否则停用一个写明的会话,地址段马上替它另生成一个。
 ///
 /// 密钥只装在会话自己登记的监听口上。没有登记的那些口(比如别的会话 `strict bind` 的具体地址)
 /// 不替它验证,从那里来的连接等于没有密码,有密码的会话不能认。没密码的照 BIRD:都可以认。
-/// 停着的会话已经退掉了登记,而它反正不收,所以不看这一条。
 pub fn claims(round: usize, dynamic: bool, running: bool, trusted: bool) -> bool {
     match round {
         0 => !dynamic && running && trusted,
-        1 => !dynamic && !running,
+        1 => !dynamic,
         _ => dynamic && (trusted || !running),
     }
 }
@@ -314,8 +313,9 @@ mod tests {
     fn stopped_session_keeps_its_peer_from_the_range() {
         let rounds =
             |dynamic, running, trusted| [0, 1, 2].map(|r| claims(r, dynamic, running, trusted));
-        assert_eq!(rounds(false, true, true), [true, false, false]);
-        // 停着的:没有登记也认领,但排在在跑的后面、地址段前面
+        assert!(rounds(false, true, true)[0]);
+        // 停着的、在跑却没登记监听口的:没有登记也认领,但排在收得了的后面、地址段前面
+        assert_eq!(rounds(false, true, false), [false, true, false]);
         assert_eq!(rounds(false, false, false), [false, true, false]);
         assert_eq!(rounds(false, false, true), [false, true, false]);
         assert_eq!(rounds(true, true, true), [false, false, true]);
