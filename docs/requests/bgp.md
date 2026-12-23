@@ -85,4 +85,4 @@ pub enum ChannelOp {
 - 已解决(路由表):导出停着时可以换 `mode`,重新开始时先取最新参数;正在导出时换仍返回 `Mismatch`。
 - 已解决(daemon):对端不再支持的地址族,通道停在 `START`,与 BIRD 相同。
 
-用例:`compat/run.py crates/bgp/tests/interop/gr_change.py`,与官方 bird 全部一致。
+用例:`compat/run.py crates/bgp/tests/interop/gr_change.case.py`,与官方 bird 全部一致。

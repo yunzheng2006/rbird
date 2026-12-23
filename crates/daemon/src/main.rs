@@ -3,6 +3,8 @@
 
 mod args;
 mod bfdd;
+#[cfg(test)]
+mod bfdd_alloc;
 mod bgp;
 mod bgpconf;
 mod clients;

@@ -12,6 +12,7 @@ pub fn mix(x: u64) -> u64 {
     x ^ x >> 31
 }
 /// 第 `peer` 个来源(0..3)带不带第 `g` 组前缀:分别约 100%、60%、40%。
+#[allow(dead_code)] // 两个例子共用本文件,喂路由的那个用不到
 pub fn has(peer: u32, g: u64) -> bool {
     mix(g ^ 77) % 10 < [10, 6, 4][peer as usize]
 }
@@ -53,7 +54,10 @@ pub fn attrs(peer: u32, k: u64, v6: bool, via: Option<&Arc<Recursive>>) -> Arc<R
 }
 
 /// 前缀各不相同,取自保留段(240/4、fd00::/8),不对应任何真实网络。
+/// 地址顺序打乱(每 2^20 个一段内一一对应)。按地址从小到大撤,正好撞上内核删 IPv4 路由
+/// 最慢的情形:每删一条都要扫过前面已经空了的一大段;真实的表不会这么整齐。
 pub fn prefix4(i: u64) -> Net {
+    let i = i & !0xf_ffff | i.wrapping_mul(0x9_e375) & 0xf_ffff;
     let l = 24 + [0, 0, 0, 0, 0, 0, 1, 2][(mix(i) % 8) as usize];
     let a = (0xf000_0000 | (i as u32) << 8).into();
     Net::Ip4(Prefix4::masked(a, l).unwrap())

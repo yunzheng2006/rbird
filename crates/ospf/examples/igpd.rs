@@ -402,7 +402,7 @@ impl BfdThread {
                 bfd::Output::Send { sock, dst, pkt } => {
                     if let Some((k, s)) = self.tx.get(&sock) {
                         let ix = s.iface.unwrap_or_default();
-                        let _ = k.send_to(pkt.bytes(), dst, s.dport, None, ix);
+                        let _ = k.send_to(pkt.bytes(), dst, s.dport, Some(s.local), ix);
                     }
                 }
                 bfd::Output::Notify(e) => {
@@ -600,6 +600,14 @@ fn main() {
     let seed = wall_base() as u64;
     let warn: fn(&str) = |m| log(Level::Warn, m);
     let policy = SchedPolicy::default();
+    // 过载测试用:NORT 全部用普通优先级,LOCKALL 把整个进程锁在内存里
+    let critical = match std::env::var_os("NORT") {
+        Some(_) => Class::Normal,
+        None => Class::Critical,
+    };
+    if std::env::var_os("LOCKALL").is_some() {
+        rbird_sys::thread::lock_all().expect("锁内存");
+    }
 
     let (spf_tx, spf_rx) = channel::<(u64, Box<SpfJob>)>();
     let mut boxes = vec![];
@@ -634,7 +642,7 @@ fn main() {
     })
     .expect("线程");
     for t in threads {
-        spawn("ospf", Class::Critical, policy, warn, move || t.run()).expect("线程");
+        spawn("ospf", critical, policy, warn, move || t.run()).expect("线程");
     }
     if let Some(b) = c.bfd {
         let open = |a, port| {
@@ -659,7 +667,7 @@ fn main() {
             names: BTreeMap::new(),
             ospf: boxes.iter().map(|b| b.1.clone()).collect(),
         };
-        spawn("bfd", Class::Critical, policy, warn, move || t.run()).expect("线程");
+        spawn("bfd", critical, policy, warn, move || t.run()).expect("线程");
     }
     let m = Main {
         conf: a[1].clone(),

@@ -650,8 +650,9 @@ impl Worker {
                 }
                 Output::Send { sock, dst, pkt } => x.tx.get(&sock).and_then(|(k, s)| {
                     let ix = s.iface.unwrap_or_default();
-                    // 发不出去就当丢包,对方会按超时处理
-                    k.send_to(pkt.bytes(), dst, s.dport, None, ix)
+                    // 发不出去就当丢包,对方会按超时处理。源地址要写明:只给出接口时,
+                    // 内核会忽略 bind 的地址,改用接口的主地址
+                    k.send_to(pkt.bytes(), dst, s.dport, Some(s.local), ix)
                         .err()
                         .filter(|e| e.kind() != io::ErrorKind::WouldBlock)
                 }),

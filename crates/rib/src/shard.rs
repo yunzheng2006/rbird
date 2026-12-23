@@ -307,7 +307,7 @@ pub(crate) struct Shard {
     /// 正在因下一跳变化重算,引起的导出要优先(经 pipe 传到别的表也算)。
     in_nhu: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
-    mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
+    mats: Vec<Option<Mat>>,
     next_bulk: Option<Instant>,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
@@ -316,6 +316,17 @@ pub(crate) struct Shard {
     barriers: Vec<std::sync::mpsc::Sender<()>>,
     /// 因下一跳变化重算过多少个前缀,测试用来确认只碰了相关的。
     pub recomputed: u64,
+}
+
+/// `materialize` 的缓存项。
+#[derive(Clone)]
+struct Mat {
+    /// 原件。留着它,地址就不会被别的属性复用,比地址就够了。
+    base: Arc<RouteAttrs>,
+    /// 同一份原件可以配不同的下一跳。
+    host: u32,
+    version: u32,
+    full: Arc<RouteAttrs>,
 }
 
 fn slot<T>(v: &mut Vec<Option<T>>, i: usize) -> &mut Option<T> {
@@ -1936,19 +1947,9 @@ impl Shard {
             self.mats.resize(N, None);
         }
         let slot = &mut self.mats[attr as usize % N];
-        if let Some((a, v, m)) = slot {
-            // 编号可能已换了内容,扩展属性块相同才算同一份
-            if *a == attr
-                && *v == st.version
-                && m.ext.ptr_eq(&base.ext)
-                && m.recursive.as_ref().map(Arc::as_ptr) == base.recursive.as_ref().map(Arc::as_ptr)
-                && m.from == base.from
-                && m.preference == base.preference
-                && m.scope == base.scope
-                && m.source == base.source
-                && m.bgp == base.bgp
-            {
-                return (m.clone(), g);
+        if let Some(m) = slot {
+            if Arc::ptr_eq(&m.base, base) && m.host == host && m.version == st.version {
+                return (m.full.clone(), g);
             }
         }
         let full = Arc::new(RouteAttrs {
@@ -1956,7 +1957,12 @@ impl Shard {
             igp_metric: st.igp_metric,
             ..(**base).clone()
         });
-        *slot = Some((attr, st.version, full.clone()));
+        *slot = Some(Mat {
+            base: base.clone(),
+            host,
+            version: st.version,
+            full: full.clone(),
+        });
         (full, g)
     }
 

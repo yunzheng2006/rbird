@@ -213,3 +213,80 @@ fn real_kernel_round_trip() {
     assert_eq!(show.lines().count(), 1, "只剩别人的:{show}");
     assert_eq!(ip("-6 route show table 1001"), "");
 }
+
+/// 真内核上的写失败:一批里坏一条不影响别的;别人动过的删除照样算删掉;
+/// 被内核悄悄清走的要补回来;清空之后一条都不剩。残留的旧路由会把流量带进黑洞。
+#[test]
+#[ignore = "需要独立网络命名空间和 CAP_NET_ADMIN"]
+fn real_kernel_write_failures() {
+    const ROUTES: u32 = 300;
+    guard();
+    ip("link add d1 type dummy");
+    ip("link set d1 up");
+    ip("addr add 192.0.2.129/25 dev d1");
+    let ifi: u32 = std::fs::read_to_string("/sys/class/net/d1/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let to = |gw: &str| {
+        let d = Dest::via(gw.parse().unwrap(), IfIndex(ifi));
+        Arc::new(KAttrs::new(d, 32))
+    };
+    let net = |i: u32| {
+        let a = std::net::Ipv4Addr::from(0xc612_0000 + (i << 8));
+        p4(&a.to_string(), 24)
+    };
+    let table = 1002;
+    let lines = || ip("route show table 1002").lines().count();
+    let id = KrtId(7);
+    let mut r = Rig::new();
+    let st = r.s.add(id, KrtConfig { af: Af::V4, table }).unwrap();
+    r.s.feed_end(id);
+    r.sync(id);
+
+    // 每 50 条夹一条网关不可达的
+    let bad = |i: u32| i % 50 == 7;
+    for i in 0..ROUTES {
+        let gw = if bad(i) { "203.0.113.9" } else { "192.0.2.130" };
+        r.s.set(id, net(i), Some(to(gw)));
+    }
+    r.s.flush();
+    let n_bad = (0..ROUTES).filter(|i| bad(*i)).count();
+    assert_eq!(lines(), ROUTES as usize - n_bad);
+    assert_eq!(r.s.notices.len(), n_bad, "{:?}", r.s.notices);
+    r.s.notices.clear();
+    for i in 0..ROUTES {
+        assert_eq!(st.is_unsynced(&net(i)), bad(i), "{i}");
+    }
+
+    // 网关可达之后,下一次扫描补上
+    ip("addr add 203.0.113.1/24 dev d1");
+    r.sync(id);
+    assert_eq!((lines(), st.failed_count()), (ROUTES as usize, 0));
+
+    // 被别人删掉的再撤销:内核答"没有这条",就是已经没了
+    ip("route del 198.18.0.0/24 table 1002");
+    r.s.set(id, net(0), None);
+    r.s.set(id, net(1), None);
+    r.s.flush();
+    assert_eq!(lines(), ROUTES as usize - 2);
+    assert_eq!(r.s.notices, [], "删已经不在的不算出错");
+
+    // 接口关掉时内核不声不响清走路由;再打开后扫描补齐
+    ip("link set d1 down");
+    assert_eq!(lines(), 0);
+    r.sync(id);
+    r.s.notices.clear();
+    ip("link set d1 up");
+    r.sync(id);
+    assert_eq!(lines(), ROUTES as usize - 2);
+
+    // 清空途中有一部分已经不在、有一部分被换了内容
+    ip("route del 198.18.5.0/24 table 1002");
+    ip("route replace 198.18.6.0/24 via 192.0.2.131 table 1002 proto bird metric 32");
+    r.s.notices.clear();
+    r.s.remove(id, true);
+    r.finish();
+    assert_eq!(ip("route show table 1002"), "", "{:?}", r.s.notices);
+}

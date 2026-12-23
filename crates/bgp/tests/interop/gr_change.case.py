@@ -1,7 +1,7 @@
 """对端平滑重启后换一套能力回来:add-path 从无到有再到无,IPv6 地址族消失再出现。
 本机留下的通道必须换上新的协商结果,不再支持的地址族要关掉并清路由。
 
-用对拍框架跑:compat/run.py crates/bgp/tests/interop/gr_change.py
+用对拍框架跑:compat/run.py crates/bgp/tests/interop/gr_change.case.py
 """
 
 COVERS = []

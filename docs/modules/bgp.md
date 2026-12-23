@@ -132,7 +132,7 @@ loop {
 ## 测试
 
 - `cargo test -p rbird-bgp`:两个会话面对面跑(`tests/pair.rs`),时间自己推进;含解析器随机测试。
-- `tests/interop/gr_change.py`:对端平滑重启后换能力回来(add-path 有无、地址族增减),用 `compat/run.py` 跑。
+- `tests/interop/gr_change.case.py`:对端平滑重启后换能力回来(add-path 有无、地址族增减),用 `compat/run.py` 跑。
   与官方 bird 全部一致。
 - `tests/interop/interop.py <relay 程序> [场景…]`:与官方 bird 对拍。同一个 bird 把路由喂给官方 bird 和
   本程序(`examples/relay.rs`),两者配置相同,再各自转给同一个下游,比收到的和发出的属性。

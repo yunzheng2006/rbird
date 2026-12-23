@@ -1066,6 +1066,7 @@ impl Daemon {
             down: None,
             reconfiguring: None,
             waiting: false,
+            stopping: false,
             logged: "",
             conf: c,
         };
@@ -1347,33 +1348,45 @@ impl Daemon {
         }
     }
 
+    /// 停下之后各通道的状态:路由表里还开着的要等它清完。只看路由表,
+    /// 清完的通知和协议线程的答复走两条路,先后不定。
+    fn igp_flushing(&mut self, id: ProtoId) {
+        let rib = self.rib.clone();
+        for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+            c.state = match rib.channel_config(c.id) {
+                Some(_) => ChannelState::Flushing,
+                None => ChannelState::Down,
+            };
+        }
+    }
+
     fn igp_notice(&mut self, id: ProtoId, n: IgpNotice) {
+        let Some(p) = self.proto(id) else { return };
+        if n == IgpNotice::State(ProtoState::Down) {
+            p.waiting = false;
+            if !std::mem::take(&mut p.stopping) {
+                // 没叫它停:起不来(原因已经写进日志)。不能马上再起,否则一直空转
+                p.disabled = true;
+            }
+            self.igp_flushing(id);
+            self.set_state(id, ProtoState::Down);
+            self.rethink(id);
+            return;
+        }
+        if p.stopping {
+            // 叫它停之前发出的
+            return;
+        }
         match n {
             IgpNotice::Channel(s) => {
-                if let Some(p) = self.proto(id) {
-                    for c in &mut p.chans {
-                        c.state = s;
-                        c.open = s != ChannelState::Down;
-                    }
+                for c in &mut p.chans {
+                    c.state = s;
                 }
                 if s == ChannelState::Up {
                     self.warn_roa(id, |_| true);
                 }
             }
-            IgpNotice::State(s) => {
-                if s == ProtoState::Down {
-                    if let Some(p) = self.proto(id) {
-                        p.waiting = false;
-                        for c in &mut p.chans {
-                            c.state = match c.open {
-                                true => ChannelState::Flushing,
-                                false => ChannelState::Down,
-                            };
-                        }
-                    }
-                }
-                self.set_state(id, s);
-            }
+            IgpNotice::State(s) => self.set_state(id, s),
         }
     }
 
@@ -1493,16 +1506,21 @@ impl Daemon {
                 self.bgp.send(id, BgpMsg::Stop(id, s));
                 return;
             }
-            Driver::Ospf => {
-                self.send_ospf(OspfMsg::Stop(id));
-                return;
-            }
-            Driver::Bfd => {
-                self.hub.stop(id);
-                return;
-            }
-            Driver::Rpki => {
-                let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
+            Driver::Ospf | Driver::Bfd | Driver::Rpki => {
+                if p.stopping {
+                    return;
+                }
+                p.stopping = true;
+                match p.driver {
+                    Driver::Ospf => self.send_ospf(OspfMsg::Stop(id)),
+                    Driver::Bfd => self.hub.stop(id),
+                    _ => {
+                        let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
+                    }
+                }
+                self.igp_flushing(id);
+                // 与 BIRD 相同:当场算 down,清完之前显示 flush
+                self.set_state(id, ProtoState::Down);
                 return;
             }
             Driver::Kernel(slot) => {
