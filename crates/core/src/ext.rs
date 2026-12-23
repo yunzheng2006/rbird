@@ -286,6 +286,7 @@ impl<'a> Raw<'a> {
 }
 
 fn push_header(out: &mut Vec<u32>, code: AttrCode, flags: AttrFlags, kind: u8, len: usize) {
+    debug_assert!(!code.is_mpls(), "标签放在 `RouteAttrs` 上,见 `Mpls`");
     out.push((code.0 as u32) << 16 | flags.0 as u32);
     out.push((kind as u32) << 24 | len as u32);
 }
@@ -655,7 +656,7 @@ mod tests {
     /// 几种取法结果一致:逐个取、一次取好几项、只取整数、整个走一遍。
     #[test]
     fn lookups_agree() {
-        let codes = [1u16, 2, 3, 4, 5, 8, 16, 32, 0x100, 0x203].map(AttrCode);
+        let codes = [0u16, 2, 3, 4, 5, 8, 16, 32, 0x100, 0x203].map(AttrCode);
         for mask in 0u32..1 << codes.len() {
             let mut e = ExtAttrs::default();
             for (i, c) in codes.iter().enumerate().filter(|x| mask >> x.0 & 1 == 1) {
@@ -705,7 +706,7 @@ mod tests {
         let mut one_by_one = ExtAttrs::default();
         let mut b = ExtBuilder::new();
         for (i, v) in vals.iter().enumerate().rev() {
-            let code = AttrCode(i as u16);
+            let code = AttrCode(0x300 + i as u16);
             one_by_one.put(code, OT, v.as_ref());
             b.push(code, OT, AttrRef::U32(0));
             b.push(code, OT, v.as_ref());
@@ -713,18 +714,18 @@ mod tests {
         assert_eq!(b.finish(), one_by_one);
         // 按编号顺着放走的是另一条路,结果一样;空的也一样
         for (i, v) in vals.iter().enumerate() {
-            b.push(AttrCode(i as u16), OT, v.as_ref());
+            b.push(AttrCode(0x300 + i as u16), OT, v.as_ref());
         }
         assert_eq!(b.finish(), one_by_one);
         assert_eq!(b.finish(), ExtAttrs::default());
         for (i, v) in vals.iter().enumerate() {
-            let e = one_by_one.entry(AttrCode(i as u16)).unwrap();
+            let e = one_by_one.entry(AttrCode(0x300 + i as u16)).unwrap();
             assert_eq!(&e.value.to_value(), v);
             assert_eq!(e.flags, OT);
         }
         assert!(one_by_one
             .iter()
-            .map(|e| e.code.0 as usize)
+            .map(|e| e.code.0 as usize - 0x300)
             .eq(0..vals.len()));
     }
 
@@ -785,7 +786,7 @@ mod tests {
             };
             let mut base = ExtAttrs::default();
             for _ in 0..rnd(10) {
-                let c = AttrCode(rnd(8) as u16);
+                let c = AttrCode(rnd(8) as u16 + 2);
                 let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);
                 let v = value(rnd(4), rnd(9) as usize);
                 match rnd(4) {
@@ -797,7 +798,7 @@ mod tests {
             markers += base.raw().any(|r| r.kind == K_UNSET) as u32;
             let mut edits: Vec<(AttrCode, AttrFlags, Option<AttrRef<'_>>)> = vec![];
             for _ in 0..rnd(7) {
-                let c = AttrCode(rnd(8) as u16);
+                let c = AttrCode(rnd(8) as u16 + 2);
                 if edits.iter().all(|e| e.0 != c) {
                     let v = value(rnd(4), rnd(9) as usize);
                     let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);

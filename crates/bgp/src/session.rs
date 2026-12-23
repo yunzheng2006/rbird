@@ -223,7 +223,7 @@ struct Chan {
     recover_by: BTime,
     /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
     /// 结果还取决于会话和配置,这些一变就要清掉。
-    memo: Option<(Arc<RouteAttrs>, ExtAttrs)>,
+    memo: Option<(Arc<RouteAttrs>, export::Out)>,
     /// 属于哪个参数组:同组的会话共用改好的属性。和 `memo` 同时作废。
     group: Option<export::Group>,
 }
@@ -2320,12 +2320,13 @@ impl Session {
     }
 
     /// 把前缀里的标签放进属性和下一跳(`bgp_apply_mpls_labels`)。
-    fn with_labels(&mut self, a: &RouteAttrs, l: &[Label]) -> Arc<RouteAttrs> {
+    /// 扩展属性块仍是同一份:对端可以在一条更新里塞几千个不同标签,再带一块最大的属性。
+    fn with_labels(&mut self, a: &RouteAttrs, l: &[u32]) -> Arc<RouteAttrs> {
         let mut a = a.clone();
-        let all: Vec<u32> = l.iter().map(|l| l.0).collect();
-        a.ext.put_bgp(attr::MPLS_LABEL_STACK, AttrRef::Clist(&all));
+        a.set_stack(l);
         // 只有一个隐式空标签等于没有标签
-        let l = if l == [IMPLICIT_NULL] { &[] } else { l };
+        let l = if l == [IMPLICIT_NULL.0] { &[] } else { l };
+        let hop = || l.iter().map(|l| Label(*l)).collect();
         if l.len() > MAX_STACK {
             // 字面如此:BIRD 的格式串写错了,打不出个数
             self.report(LogClass::Remote, "Too many MPLS labels ($u)");
@@ -2333,12 +2334,12 @@ impl Session {
         } else if let Some(r) = &a.recursive {
             if !l.is_empty() {
                 let mut r = Recursive::clone(r);
-                r.labels = l.into();
+                r.labels = hop();
                 a.recursive = Some(Arc::new(r));
             }
         } else if let Dest::Unicast(n) = &mut a.dest {
             for n in n {
-                n.labels = l.into();
+                n.labels = hop();
             }
         }
         Arc::new(a)
@@ -2390,7 +2391,7 @@ impl Session {
         let (mut attrs, shape) = (attrs, Shape::of(cc.af));
         if let (Some(s), Some(a)) = (shape.filter(|s| s.mpls), &attrs) {
             // 长度字节只有一个,标签多了放不下;和前缀长度有关,所以不能在改属性时查
-            let n = labeled::labels_of(a).len();
+            let n = a.labels.len();
             if !s.fits(n, &c.net) {
                 why = Some(format!("Malformed MPLS stack - too many labels ({n})"));
                 attrs = None;
@@ -2406,11 +2407,18 @@ impl Session {
         let k = &mut self.chans[ch];
         k.group = group;
         if let (Some(r), Some(a)) = (&c.new, &attrs) {
-            if !k.memo.as_ref().is_some_and(|m| m.1.ptr_eq(a)) {
+            if !k
+                .memo
+                .as_ref()
+                .is_some_and(|m| m.1.ext.ptr_eq(&a.ext) && m.1.labels == a.labels)
+            {
                 k.memo = Some((r.attrs.clone(), a.clone()));
             }
         }
-        k.q.push(c.net, id, attrs);
+        match attrs {
+            Some(a) if !a.labels.is_empty() => k.q.push_labeled(c.net, id, a.ext, a.labels),
+            a => k.q.push(c.net, id, a.map(|a| a.ext)),
+        };
         self.want_update(ch);
     }
 

@@ -26,6 +26,10 @@ impl AttrCode {
     pub const fn custom(id: u16) -> Self {
         Self(id | Self::CUSTOM_BIT)
     }
+    /// 不进 [`ExtAttrs`] 的两个:见 [`Mpls`]。
+    pub const fn is_mpls(self) -> bool {
+        self.0 == Self::MPLS_LABEL.0 || self.0 == Self::BGP_MPLS_LABEL_STACK.0
+    }
     pub const fn is_custom(self) -> bool {
         self.0 & Self::CUSTOM_BIT != 0
     }
@@ -125,6 +129,17 @@ pub struct Recursive {
     pub labels: SmallVec<[Label; 2]>,
 }
 
+/// 路由自己的 MPLS 标签。单独放,不进 [`ExtAttrs`]:标签往往每个前缀一个,放进去的话每条路由都要
+/// 把整块扩展属性复制一遍,对端用一块大属性加几千个标签就能把内存撑大几百倍。
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Mpls {
+    /// [`AttrCode::MPLS_LABEL`]:本机分配的标签。
+    pub label: Option<u32>,
+    /// [`AttrCode::BGP_MPLS_LABEL_STACK`]:收到的、或原样转发的标签栈;空的就是没有这个属性。
+    /// 只管显示和转发给别人,往哪里送看下一跳上的标签。
+    pub stack: SmallVec<[u32; 2]>,
+}
+
 /// 路由来自哪个 BGP 会话。会话建立时新建一份,只读;跟着属性走,选路和反射就不用跨线程查会话。
 #[derive(Clone, Debug)]
 pub struct BgpPeer {
@@ -193,6 +208,8 @@ pub struct RouteAttrs {
     pub recursive: Option<Arc<Recursive>>,
     pub bgp: Option<PeerRef>,
     pub ext: ExtAttrs,
+    /// 都空时一定是 `None`,所以只通过 [`RouteAttrs::set_label`]、[`RouteAttrs::set_stack`] 改。
+    mpls: Option<Arc<Mpls>>,
 }
 
 impl RouteAttrs {
@@ -207,6 +224,7 @@ impl RouteAttrs {
             recursive: None,
             bgp: None,
             ext: ExtAttrs::default(),
+            mpls: None,
         }
     }
     /// 复制一份,换上下一跳的解析结果,路由自带的标签接在后面(`rta_apply_hostentry()`)。
@@ -222,33 +240,161 @@ impl RouteAttrs {
             recursive: self.recursive.clone(),
             bgp: self.bgp.clone(),
             ext: self.ext.clone(),
+            mpls: self.mpls.clone(),
         }
     }
     /// 递归路由自带的标签;解析结果是按地址共用的,不含它。
     pub fn own_labels(&self) -> &[Label] {
         self.recursive.as_ref().map_or(&[], |r| &r.labels)
     }
+    pub fn mpls(&self) -> Option<&Arc<Mpls>> {
+        self.mpls.as_ref()
+    }
+    /// 本机分配的标签。
+    pub fn label(&self) -> Option<u32> {
+        self.mpls.as_ref()?.label
+    }
+    /// 标签栈;没有就是空的。
+    pub fn stack(&self) -> &[u32] {
+        self.mpls.as_ref().map_or(&[], |m| &m.stack)
+    }
+    pub fn set_label(&mut self, l: Option<u32>) {
+        if self.label() != l {
+            self.edit_mpls(|m| m.label = l);
+        }
+    }
+    pub fn set_stack(&mut self, l: &[u32]) {
+        if self.stack() != l {
+            self.edit_mpls(|m| m.stack = l.into());
+        }
+    }
+    fn edit_mpls(&mut self, f: impl FnOnce(&mut Mpls)) {
+        let mut m = self.mpls.take().unwrap_or_default();
+        f(Arc::make_mut(&mut m));
+        // 归一:否则同样的属性比起来不相等、哈希也不同
+        self.mpls = (*m != Mpls::default()).then_some(m);
+    }
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
-        self.ext.get(code)
+        match code {
+            AttrCode::MPLS_LABEL => self.label().map(AttrRef::U32),
+            AttrCode::BGP_MPLS_LABEL_STACK => {
+                let l = self.stack();
+                (!l.is_empty()).then_some(AttrRef::Clist(l))
+            }
+            _ => self.ext.get(code),
+        }
     }
     /// 32 位整数属性;没有或类型不符时返回 `None`。
     pub fn get_u32(&self, code: AttrCode) -> Option<u32> {
-        self.ext.get_u32(code)
+        match code {
+            AttrCode::MPLS_LABEL => self.label(),
+            _ => self.ext.get_u32(code),
+        }
     }
     /// 连同标志位。
     pub fn entry(&self, code: AttrCode) -> Option<ExtAttr<'_>> {
+        if code.is_mpls() {
+            let flags = AttrFlags::NONE;
+            return self.get(code).map(|value| ExtAttr { code, flags, value });
+        }
         self.ext.entry(code)
+    }
+    /// 全部属性,按编号升序,包括放在外面的标签。显示、过滤器遍历都用它,不要直接遍历 `ext`。
+    pub fn attrs(&self) -> impl Iterator<Item = ExtAttr<'_>> + '_ {
+        let mut own = [AttrCode::MPLS_LABEL, AttrCode::BGP_MPLS_LABEL_STACK]
+            .into_iter()
+            .filter_map(|c| self.entry(c))
+            .peekable();
+        let mut ext = self.ext.iter().peekable();
+        std::iter::from_fn(move || match (own.peek(), ext.peek()) {
+            (Some(a), Some(b)) if a.code > b.code => ext.next(),
+            (Some(_), _) => own.next(),
+            (None, _) => ext.next(),
+        })
     }
     /// 过滤器赋值,见 [`ExtAttrs::set`]。
     pub fn set(&mut self, code: AttrCode, flags: AttrFlags, v: &AttrValue) {
+        if code.is_mpls() {
+            return self.put(code, flags, v.as_ref());
+        }
         self.ext.set(code, flags, v.as_ref())
     }
     /// 过滤器删除,见 [`ExtAttrs::unset`]。
     pub fn unset(&mut self, code: AttrCode) {
-        self.ext.unset(code)
+        match code {
+            AttrCode::MPLS_LABEL => self.set_label(None),
+            AttrCode::BGP_MPLS_LABEL_STACK => self.set_stack(&[]),
+            _ => self.ext.unset(code),
+        }
     }
-    /// 协议自己放属性(解码、协议内部改写),见 [`ExtAttrs::put`]。
+    /// 协议自己放属性(解码、协议内部改写),见 [`ExtAttrs::put`]。标签没有标志位。
     pub fn put(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
-        self.ext.put(code, flags, v)
+        match (code, v) {
+            (AttrCode::MPLS_LABEL, v) => self.set_label(v.as_u32()),
+            (AttrCode::BGP_MPLS_LABEL_STACK, AttrRef::Clist(l)) => self.set_stack(l),
+            (AttrCode::BGP_MPLS_LABEL_STACK, _) => debug_assert!(false, "标签栈的类型不对"),
+            _ => self.ext.put(code, flags, v),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> RouteAttrs {
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+        for c in [AttrCode(0), AttrCode::MPLS_POLICY, AttrCode::BGP_ORIGIN] {
+            a.put(c, AttrFlags::NONE, AttrRef::U32(7));
+        }
+        a.put(AttrCode::custom(1), AttrFlags::NONE, AttrRef::U32(8));
+        a
+    }
+
+    /// 标签改来改去不碰扩展属性块;清空之后与从没有过的相等。
+    #[test]
+    fn labels_live_outside_the_block() {
+        let (old, mut a) = (base(), base());
+        a.ext = old.ext.clone();
+        a.put(AttrCode::MPLS_LABEL, AttrFlags::NONE, AttrRef::U32(100));
+        a.put(
+            AttrCode::BGP_MPLS_LABEL_STACK,
+            AttrFlags::NONE,
+            AttrRef::Clist(&[3]),
+        );
+        assert!(a.ext.ptr_eq(&old.ext) && a != old);
+        assert_eq!((a.label(), a.stack()), (Some(100), &[3][..]));
+        assert_eq!(a.get_u32(AttrCode::MPLS_LABEL), Some(100));
+        let b = a.clone();
+        assert!(Arc::ptr_eq(a.mpls().unwrap(), b.mpls().unwrap()));
+        a.unset(AttrCode::MPLS_LABEL);
+        assert_eq!((a.label(), b.label()), (None, Some(100)));
+        a.set_stack(&[]);
+        assert!(a.mpls().is_none() && a == old);
+    }
+
+    /// 合起来遍历按编号排,标签插在该在的位置。
+    #[test]
+    fn walk_is_in_code_order() {
+        let mut a = base();
+        let codes = |a: &RouteAttrs| a.attrs().map(|e| e.code).collect::<Vec<_>>();
+        assert_eq!(codes(&a).len(), 4);
+        a.set_label(Some(5));
+        a.set_stack(&[1, 2]);
+        let want = [
+            AttrCode(0),
+            AttrCode::MPLS_LABEL,
+            AttrCode::MPLS_POLICY,
+            AttrCode::BGP_ORIGIN,
+            AttrCode::BGP_MPLS_LABEL_STACK,
+            AttrCode::custom(1),
+        ];
+        assert_eq!(codes(&a), want);
+        for e in a.attrs() {
+            assert_eq!(a.entry(e.code), Some(e));
+        }
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+        a.set_stack(&[9]);
+        assert_eq!(codes(&a), [AttrCode::BGP_MPLS_LABEL_STACK]);
     }
 }

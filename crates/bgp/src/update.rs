@@ -634,11 +634,6 @@ pub fn put_attrs(
                     }
                 }
             }
-            // 写在前缀里,不是线路上的属性
-            (_, MPLS_LABEL_STACK) => {
-                o.truncate(head);
-                continue;
-            }
             (AttrRef::U32(v), ORIGIN) => o.push(v as u8),
             (AttrRef::U32(v) | AttrRef::Bitfield(v) | AttrRef::RouterId(RouterId(v)), _) => {
                 o.extend_from_slice(&v.to_be_bytes())

@@ -4,11 +4,10 @@
 //! 标签(每个 24 位)和 RD(64 位)。接受什么、用哪个错误子码,照 `proto/bgp/packets.c`。
 
 use crate::af::Af;
-use crate::attrs::{BgpExt, Nh};
+use crate::attrs::Nh;
 use crate::config::LlnhFormat;
 use crate::update;
-use rbird_bgp_types::attr::MPLS_LABEL_STACK;
-use rbird_core::{ExtAttrs, Label, Net, NetType, Prefix4, Prefix6, Rd};
+use rbird_core::{Label, Net, NetType, Prefix4, Prefix6, Rd};
 use smallvec::SmallVec;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -18,7 +17,7 @@ const BOTTOM: u32 = 1;
 pub const IMPLICIT_NULL: Label = Label(3);
 
 /// 长度字节最多 255 位,所以最多 10 个。
-pub type Labels = SmallVec<[Label; 2]>;
+pub type Labels = SmallVec<[u32; 2]>;
 
 /// 一个地址族的前缀长什么样。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,7 +85,7 @@ impl Shape {
             let l = u32::from_be_bytes([0, l[0], l[1], l[2]]);
             (b, len) = (tail, len - 24);
             if reach {
-                labels.push(Label(l >> 4));
+                labels.push(l >> 4);
             }
             more = reach && l & BOTTOM == 0;
         }
@@ -130,7 +129,7 @@ impl Shape {
     /// 写一条前缀。没有标签时(撤销)标签栏写 0 加栈底标记,与官方相同。
     /// 类型不符、或者标签多到放不下([`fits`](Self::fits) 为假)时什么也不写,返回假。
     #[must_use]
-    pub fn put(self, o: &mut Vec<u8>, id: Option<u32>, labels: &[Label], net: &Net) -> bool {
+    pub fn put(self, o: &mut Vec<u8>, id: Option<u32>, labels: &[u32], net: &Net) -> bool {
         let (rd, a4, a6);
         let addr: &[u8] = match net {
             Net::Ip4(p) if self.v4 && !self.vpn => {
@@ -151,7 +150,7 @@ impl Shape {
             }
             _ => return false,
         };
-        let none = [Label(0)];
+        let none = [0];
         let labels = match (self.mpls, labels) {
             (false, _) => &[],
             (true, []) => &none[..],
@@ -166,7 +165,7 @@ impl Shape {
         o.push((24 * labels.len() + 64 * self.vpn as usize) as u8 + net.plen());
         for (i, l) in labels.iter().enumerate() {
             let end = if i + 1 == labels.len() { BOTTOM } else { 0 };
-            o.extend_from_slice(&((l.0 & 0xf_ffff) << 4 | end).to_be_bytes()[1..]);
+            o.extend_from_slice(&((l & 0xf_ffff) << 4 | end).to_be_bytes()[1..]);
         }
         if let Some(r) = rd {
             o.extend_from_slice(&r.to_be_bytes());
@@ -174,12 +173,6 @@ impl Shape {
         o.extend_from_slice(&addr[..(net.plen() as usize).div_ceil(8)]);
         true
     }
-}
-
-/// 属性里的标签栈(`BA_MPLS_LABEL_STACK`)。
-pub fn labels_of(a: &ExtAttrs) -> Labels {
-    let l = a.clist(MPLS_LABEL_STACK).unwrap_or(&[]);
-    l.iter().map(|l| Label(*l)).collect()
 }
 
 /// 按地址族解析 `MP_REACH` 里的下一跳。
@@ -241,9 +234,8 @@ mod tests {
         Prefix6::new(a.parse().unwrap(), n).unwrap()
     }
     fn wire(s: Shape, id: Option<u32>, l: &[u32], n: &Net) -> Vec<u8> {
-        let l: Vec<_> = l.iter().map(|x| Label(*x)).collect();
         let mut o = vec![];
-        assert!(s.put(&mut o, id, &l, n));
+        assert!(s.put(&mut o, id, l, n));
         assert!(o.len() <= s.max_len(l.len()));
         o
     }
@@ -252,7 +244,7 @@ mod tests {
         let mut l = Labels::new();
         let (id, n) = s.next(&mut d, path, reach, &mut l)?;
         assert!(d.is_empty());
-        Ok((id, n, l.iter().map(|x| x.0).collect()))
+        Ok((id, n, l.to_vec()))
     }
 
     #[test]
@@ -344,7 +336,7 @@ mod tests {
         let n = Net::Vpn6(Rd(1), p6("2001:db8::1", 128));
         assert!(V6.fits(2, &n) && !V6.fits(3, &n));
         let mut o = vec![9];
-        assert!(!V6.put(&mut o, Some(1), &[Label(1); 3], &n));
+        assert!(!V6.put(&mut o, Some(1), &[1; 3], &n));
         // 类型不符也一样
         assert!(!L4.put(&mut o, None, &[], &n));
         assert_eq!(o, [9]);

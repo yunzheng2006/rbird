@@ -154,7 +154,9 @@ fn parts(changes: &[RouteChange]) {
         .iter()
         .map(|c| {
             let r = &c.new.as_ref().unwrap().attrs;
-            update_attrs(&x, &cf, &cf.channels[0], &ch, r, None, &mut b).unwrap()
+            update_attrs(&x, &cf, &cf.channels[0], &ch, r, None, &mut b)
+                .unwrap()
+                .ext
         })
         .collect();
     rate("    其中改属性", t, ROUTES, 0);
