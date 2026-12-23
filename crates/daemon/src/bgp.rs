@@ -22,7 +22,7 @@ use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -103,6 +103,8 @@ struct Chan {
     /// 平滑重启恢复期间先不导出。
     gr_wait: bool,
     pending: bool,
+    /// 取来了、会话还放不下的。
+    held: VecDeque<ExportEvent>,
     /// 正在从 import table 重放。
     replay: bool,
 }
@@ -791,6 +793,7 @@ impl Worker {
                 slot,
                 gr_wait: inf.gr_wait,
                 pending: false,
+                held: VecDeque::new(),
                 replay: false,
             };
             if let Some(x) = self.sess.get_mut(&p) {
@@ -879,6 +882,7 @@ impl Worker {
         for c in x.chans.iter_mut().flatten() {
             c.exporter.stop();
             c.pending = false;
+            c.held = VecDeque::new();
         }
     }
 
@@ -998,27 +1002,31 @@ impl Worker {
         let Some(Some(c)) = x.chans.get_mut(i) else {
             return;
         };
-        let room = x.s.room(i);
-        if room == 0 {
-            c.pending = true;
-            return;
+        let mut ended = 0;
+        // 上次放不下的先交;还是放不下就等 `transmit` 腾出地方
+        let mut stuck = false;
+        if !c.held.is_empty() {
+            let h = x.s.export(i, &mut c.held, &mut self.events);
+            (stuck, ended) = (h.stuck, h.ended);
         }
-        c.pending = c.exporter.poll(room.min(256), &mut self.events);
-        for e in self.events.drain(..) {
-            match e {
-                ExportEvent::Route(r) => x.s.announce(i, &r),
-                ExportEvent::FeedBegin { initial, .. } => x.s.feed_begin(i, initial),
-                ExportEvent::FeedEnd { .. } => {
-                    x.s.feed_end(i);
-                    // 只用来写日志,丢了不要紧
-                    let fed = Msg::Fed(c.exporter.channel());
-                    let _ = self.main.try_send(Lane::Control, fed);
-                }
+        let room = x.s.room(i);
+        if stuck || room == 0 {
+            c.pending = true;
+        } else {
+            c.pending = c.exporter.poll(room.min(256), &mut self.events);
+            let h = x.s.export(i, &mut c.held, &mut self.events);
+            ended += h.ended;
+            if h.stuck {
+                c.pending = true;
+            } else if c.pending {
+                // 先让别的会话和计时跑一轮,再接着取
+                self.r.mailbox().set_flag(c.slot);
             }
         }
-        if c.pending {
-            // 先让别的会话和计时跑一轮,再接着取
-            self.r.mailbox().set_flag(c.slot);
+        // 会话真收下了结尾才算灌完,留在 `held` 里的不算。只用来写日志,丢了不要紧
+        for _ in 0..ended {
+            let fed = Msg::Fed(c.exporter.channel());
+            let _ = self.main.try_send(Lane::Control, fed);
         }
     }
 

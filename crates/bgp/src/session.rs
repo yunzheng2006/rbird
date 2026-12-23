@@ -299,6 +299,15 @@ impl ExportRules {
     }
 }
 
+/// [`Session::export`] 收下了多少。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Handed {
+    /// 有放不下、留在调用者手里的。
+    pub stuck: bool,
+    /// 会话收下了几个 `FeedEnd`:前面的路由都已经进了发送队列。留着的不算,等真收下那次才算。
+    pub ended: usize,
+}
+
 pub struct Session {
     p: SessionParams,
     cf: Arc<BgpConfig>,
@@ -2340,9 +2349,57 @@ impl Session {
         }
     }
 
+    /// 把从路由表取来的 `events` 交进来。放不下的按原次序留在 `held` 里,下次先处理它们。
+    /// 有留下的就等 `transmit` 腾出地方再来,这之前不要再去取。
+    ///
+    /// 不能取来多少就收多少:一批按前缀算,add-path 加扩展报文时能有几百兆,而且改写之后每个会话
+    /// 各占一份。留着的只是路由表里那一份的引用。
+    pub fn export(
+        &mut self,
+        ch: usize,
+        held: &mut VecDeque<ExportEvent>,
+        events: &mut Vec<ExportEvent>,
+    ) -> Handed {
+        let mut h = Handed::default();
+        while let Some(e) = held.pop_front() {
+            if let Some(e) = self.one_event(ch, e, &mut h) {
+                held.push_front(e);
+                held.extend(events.drain(..));
+                h.stuck = true;
+                return h;
+            }
+        }
+        if held.capacity() > 1024 {
+            held.shrink_to(0);
+        }
+        let mut it = events.drain(..);
+        while let Some(e) = it.next() {
+            if let Some(e) = self.one_event(ch, e, &mut h) {
+                held.push_back(e);
+                held.extend(it);
+                h.stuck = true;
+                return h;
+            }
+        }
+        h
+    }
+    /// 放不下就原样还回来。
+    fn one_event(&mut self, ch: usize, e: ExportEvent, h: &mut Handed) -> Option<ExportEvent> {
+        match &e {
+            ExportEvent::Route(r) if r.new.is_some() && self.room(ch) == 0 => return Some(e),
+            ExportEvent::Route(r) => self.announce(ch, r),
+            ExportEvent::FeedBegin { initial, .. } => self.feed_begin(ch, *initial),
+            ExportEvent::FeedEnd { .. } => {
+                self.feed_end(ch);
+                h.ended += 1;
+            }
+        }
+        None
+    }
+
     /// 还能去取多少条发布。为 0 时应当暂停,等 `transmit` 腾出地方。
     ///
-    /// 按批给的多出一截没有关系,给了的都收下,见 [`tx`](crate::tx)。
+    /// 按批给的多出一截交给 [`export`](Self::export) 处理。
     pub fn room(&self, ch: usize) -> usize {
         self.chans[ch].q.room()
     }

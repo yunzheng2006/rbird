@@ -8,6 +8,7 @@ use rbird_bgp::config::*;
 use rbird_bgp::types::attr;
 use rbird_bgp::*;
 use rbird_core::*;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const E: [u32; 2] = [64496, 65551];
@@ -627,81 +628,114 @@ fn resend_end_needs_real_silence() {
     assert_eq!((p.n[B].recovered, end(&p)), (2, true));
 }
 
-/// 对端收得慢:照 `room` 说的给,但按整批给、每次都会多出一截(路由表就是这样)。
-/// 一条都不该丢,更不该整张表重发。
+/// 对端收得慢,路由表按批给、每批都放不下:一条不丢、次序不变、不要求整张表重发,
+/// 队列也不超过上限。add-path 时一个前缀有几条路径就给几条。
 #[test]
 fn a_slow_peer_is_fed_once() {
-    const BATCH: usize = 128;
-    let mut p = Pair::new(config(A, E), config(B, E));
-    p.n[A].s = session_with(A, config(A, E), |x| x.tx_cap = 3000);
-    p.up(A, false);
-    p.run(5);
-    assert!(p.is_up());
-    p.n[A].s.feed_begin(0, true);
-    let (mut i, mut full) = (0u32, 0);
-    while i < 20_000 {
-        let room = p.n[A].s.room(0);
-        if room == 0 {
-            // 满了才让它发一点
-            full += 1;
-            p.step();
-            continue;
-        }
-        for _ in 0..room.min(256).next_multiple_of(BATCH) {
-            let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
-            p.announce(A, 0, &n, Some(static_route()), 0);
-            i += 1;
-        }
-        let held = p.n[A].s.info(p.now).channels[0].tx_pending.0;
-        assert!(held <= 3000 + 255 + BATCH, "{held}");
-    }
-    p.n[A].s.feed_end(0);
-    p.drain(A);
-    p.run(1);
-    assert!(full > 3, "没有真的满过");
-    assert_eq!(p.n[A].feeds, [], "要求整张表重发");
-    assert!(p.logged(B, "Got END-OF-RIB"));
-    assert_eq!(p.n[B].rib.len(), i as usize);
-}
-
-/// 同上,开着 add-path:路由表按前缀数封批,一个前缀有几条路径就给几条。
-#[test]
-fn a_slow_add_path_peer_is_fed_once() {
-    for paths in [1, 8, 20, 32] {
-        slow_add_path(paths);
+    for paths in [1, 8, 32] {
+        slow_peer(paths);
     }
 }
-fn slow_add_path(paths: u32) {
+fn slow_peer(paths: u32) {
+    const CAP: usize = 3000;
     let on = |h| {
         let mut c = config(h, E);
-        c.channels[0].add_path = 3;
+        c.channels[0].add_path = if paths > 1 { 3 } else { 0 };
         c
     };
     let mut p = Pair::new(on(A), on(B));
-    p.n[A].s = session_with(A, on(A), |x| x.tx_cap = 10_000);
+    p.n[A].s = session_with(A, on(A), |x| x.tx_cap = CAP);
     p.up(A, false);
     p.run(5);
     assert!(p.is_up());
-    p.n[A].s.feed_begin(0, true);
-    let mut i = 0u32;
-    while i < 4_000 {
-        if p.n[A].s.room(0) == 0 {
+    let name = |i: u32| format!("10.{}.{}.0/24", i >> 8, i & 255);
+    let (mut held, mut ev) = (VecDeque::new(), vec![]);
+    let (mut i, mut full, mut gone) = (0u32, 0, 0);
+    // 结尾交进去过几次;结尾先留下来、后来才交的有几次
+    let (mut ended, mut late) = (0, 0);
+    let top = 20_000 / paths;
+    ev.push(ExportEvent::FeedBegin {
+        feed: 1,
+        initial: true,
+    });
+    while i < top || !held.is_empty() {
+        let h = p.n[A].s.export(0, &mut held, &mut ev);
+        ended += h.ended;
+        late += h.ended;
+        // 只在后面什么都不剩的那次报:所有路由都已经交进去了
+        assert!(h.ended == 0 || i >= top && held.is_empty() && !h.stuck);
+        if h.stuck {
+            // 满了才让它发一点
+            full += 1;
+            p.drain(A);
             p.step();
             continue;
         }
+        if i >= top {
+            break;
+        }
         for _ in 0..128 {
-            let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
             for path in 0..paths {
-                p.announce(A, 0, &n, Some(static_route()), path);
+                let c = p.change(A, 0, &name(i), Some(static_route()), path);
+                ev.push(ExportEvent::Route(c));
+            }
+            // 每批撤掉一条刚给的:留着的里面也要保持先后
+            if i % 128 == 100 {
+                gone += 1;
+                let c = p.change(A, 0, &name(i), None, 0);
+                ev.push(ExportEvent::Route(c));
             }
             i += 1;
         }
+        if i >= top {
+            ev.push(ExportEvent::FeedEnd { feed: 1 });
+        }
+        let h = p.n[A].s.export(0, &mut held, &mut ev);
+        ended += h.ended;
+        assert!(h.ended == 0 || i >= top && held.is_empty() && !h.stuck);
+        let n = p.n[A].s.info(p.now).channels[0].tx_pending.0;
+        assert!(n <= CAP, "{n}");
     }
-    p.n[A].s.feed_end(0);
     p.drain(A);
     p.run(1);
+    assert!(full > 3, "没有真的满过");
+    assert_eq!(ended, 1, "结尾要恰好报一次");
+    // 一批比队列还大时,结尾必定先被留下,后来才交进去
+    assert!(late == 1 || (paths * 128) as usize <= CAP);
     assert_eq!(p.n[A].feeds, [], "要求整张表重发");
-    assert_eq!(p.n[B].rib.len(), (i * paths) as usize);
+    assert!(p.logged(B, "Got END-OF-RIB"));
+    assert_eq!(p.n[B].rib.len(), (i * paths - gone) as usize);
+}
+
+/// 上限也按字节算:一批里全是各不相同的特大属性,改写后的副本不能都堆在队列里。
+#[test]
+fn a_batch_of_huge_attributes_is_held_back() {
+    let on = |h| {
+        let mut c = config(h, E);
+        c.enable_extended_messages = true;
+        c
+    };
+    let mut p = Pair::establish(on(A), on(B));
+    let (mut held, mut ev) = (VecDeque::new(), vec![]);
+    const N: u32 = 800;
+    for i in 0..N {
+        let mut a = static_route();
+        let l: Vec<u32> = (i..i + 15_000).collect();
+        a.ext.put_bgp(attr::COMMUNITY, AttrRef::Clist(&l));
+        let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
+        ev.push(ExportEvent::Route(p.change(A, 0, &n, Some(a), 0)));
+    }
+    assert!(p.n[A].s.export(0, &mut held, &mut ev).stuck);
+    let n = p.n[A].s.info(p.now).channels[0].tx_pending.0;
+    assert!((n - 1) * 60_000 < 32 << 20, "{n}");
+    assert_eq!(n + held.len(), N as usize);
+    while p.n[A].s.export(0, &mut held, &mut ev).stuck {
+        p.drain(A);
+        p.step();
+    }
+    p.drain(A);
+    p.run(1);
+    assert_eq!(p.n[B].rib.len(), N as usize);
 }
 
 /// 对端狂发刷新请求:一次下发期间不管来多少,只再补一遍。

@@ -374,6 +374,19 @@ impl Pair {
 
     /// 从 `h` 发布一条(当作来自静态协议)。
     pub fn announce(&mut self, h: usize, ch: usize, n: &str, r: Option<RouteAttrs>, path: u32) {
+        let c = self.change(h, ch, n, r, path);
+        self.n[h].s.announce(ch, &c);
+        self.drain(h);
+    }
+    /// 同上,只造出这条变化。
+    pub fn change(
+        &self,
+        h: usize,
+        ch: usize,
+        n: &str,
+        r: Option<RouteAttrs>,
+        path: u32,
+    ) -> RouteChange {
         let src = RouteSrc {
             proto: ProtoId(99),
             private: path,
@@ -389,15 +402,13 @@ impl Pair {
             filtered: false,
         });
         let any = self.n[h].infos[ch].export_mode == ExportMode::Any;
-        let c = RouteChange {
+        RouteChange {
             net,
             path: any.then_some(src),
             replaces: new.is_none(),
             new,
             nh_group: None,
-        };
-        self.n[h].s.announce(ch, &c);
-        self.drain(h);
+        }
     }
     pub fn logged(&self, h: usize, s: &str) -> bool {
         self.n[h].log.iter().any(|l| l.contains(s))
