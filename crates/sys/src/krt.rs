@@ -121,7 +121,7 @@ struct Table {
     /// 第一轮对账已完成,此后的变化才直接写内核(BIRD 的 `initialized`)。
     initialized: bool,
     scanning: bool,
-    /// 第几轮扫描,从 1 起。
+    /// 最近一轮扫描的编号,见 [`Syncer::scans`]。
     epoch: u64,
     status: Arc<SyncStatus>,
     /// 这一轮扫到的、不该在内核里的(前缀、metric)。扫完再删:内核按地址次序吐,照着这个次序删最慢。
@@ -220,6 +220,8 @@ pub struct Syncer<K> {
     pub notices: Vec<Notice>,
     /// 整表清空、首次补全这样的大活,由 [`step`](Syncer::step) 一点点做。
     work: VecDeque<Work>,
+    /// 开始过多少轮扫描,各表共用:协议停掉马上又起来时,旧扫描迟到的结果不会撞上新表的轮次。
+    scans: u64,
     /// 一批多少条,随实测耗时调整。
     batch_msgs: usize,
     /// 写内核花掉的时间(微秒),调用者取走后清零。
@@ -322,6 +324,7 @@ impl<K: KernelIo> Syncer<K> {
             base_seq: 1,
             notices: Vec::new(),
             work: VecDeque::new(),
+            scans: 0,
             batch_msgs: BATCH_MSGS / 4,
             spent: 0,
             target: 2000,
@@ -771,7 +774,8 @@ impl<K: KernelIo> Syncer<K> {
         }
         let t = self.tables.get_mut(&id).filter(|t| !t.scanning)?;
         t.scanning = true;
-        t.epoch += 1;
+        self.scans += 1;
+        t.epoch = self.scans;
         Some(ScanRequest {
             id,
             cfg: t.cfg,
@@ -1375,6 +1379,39 @@ mod tests {
         };
         assert_eq!(r.s.add(KrtId(2), c).err(), Some(ID));
         assert!(r.s.add(KrtId(2), KrtConfig { af: Af::V6, ..c }).is_ok());
+    }
+
+    /// 协议停掉马上又起来:旧扫描迟到的结果不能算进新的一轮,否则清掉的会被当成还在。
+    #[test]
+    fn scans_of_a_restarted_protocol_do_not_mix() {
+        let mut r = Rig::new();
+        r.set(1, Some(via(1, 32)));
+        r.s.feed_end(ID);
+        r.sync();
+        let old = r.s.begin_scan(ID).unwrap();
+        let late = r.dump();
+        let cfg = old.cfg;
+        r.s.remove(ID, true);
+        r.finish();
+        assert!(r.dump().is_empty());
+        r.st = r.s.add(ID, cfg).unwrap();
+        r.set(1, Some(via(1, 32)));
+        r.s.feed_end(ID);
+        // 旧协议扫过几轮,新协议就试几轮,总会轮到同一个数
+        for _ in 0..3 {
+            let q = r.s.begin_scan(ID).unwrap();
+            assert_ne!(q.epoch, old.epoch);
+            for x in late.clone() {
+                r.s.scanned(&old, x);
+            }
+            r.s.end_scan(&old, true);
+            for x in r.dump() {
+                r.s.scanned(&q, x);
+            }
+            r.s.end_scan(&q, true);
+            r.finish();
+            assert_eq!(r.dump().len(), 1);
+        }
     }
 
     /// 随机操作序列:不论何时扫描、扫描看到的是新是旧,最后内核必须与期望一致。
