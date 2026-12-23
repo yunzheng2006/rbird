@@ -220,6 +220,8 @@ struct Chan {
     /// 取回到什么时候算完;不支持增强刷新时随更新往后推,但不超过 `recover_by`。
     recover: Timer,
     recover_by: BTime,
+    /// 请求之后收到过更新(只在不支持增强刷新时用)。
+    resent: bool,
     /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
     /// 结果还取决于会话和配置,这些一变就要清掉。
     memo: Option<(Arc<RouteAttrs>, ExtAttrs)>,
@@ -255,6 +257,7 @@ impl Chan {
             intake: Intake::Full,
             recover: None,
             recover_by: BTime(0),
+            resent: false,
             memo: None,
             group: None,
         }
@@ -514,10 +517,18 @@ impl Session {
                 self.gr_done(i);
             }
             if due(&mut self.chans[i].recover) {
-                // 对端不标明重发到哪里为止,静下来就当收完了。一直没静下来的不算
-                if !self.enhanced_refresh && now < self.chans[i].recover_by {
-                    let end = Output::Channel(i, ChannelOp::ResendEnd);
-                    self.out.push_back(end);
+                let c = &mut self.chans[i];
+                if !self.enhanced_refresh && now < c.recover_by {
+                    // 对端不标明重发到哪里为止,静下来就当收完了。还有数据压着没读的不是静下来
+                    if rx_pending {
+                        c.recover = Some(BTime(now.0 + RECOVER_IDLE).min(c.recover_by));
+                        continue;
+                    }
+                    // 一条都没来:多半没理会这次请求,不能当成收完
+                    if c.resent {
+                        let end = Output::Channel(i, ChannelOp::ResendEnd);
+                        self.out.push_back(end);
+                    }
                 }
                 self.recovered(i);
             }
@@ -2225,6 +2236,7 @@ impl Session {
         let add_path = ch.add_path_rx;
         if ch.intake == Intake::Recovering && !self.enhanced_refresh {
             ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE).min(ch.recover_by));
+            ch.resent = true;
         }
         let min = if af.is_ipv4() { 4 } else { 5 };
         let mut nets = Vec::with_capacity(d.len() / min + 1);
@@ -2674,6 +2686,7 @@ impl Session {
             let k = &mut self.chans[ch];
             k.intake = Intake::Recovering;
             k.recover_by = by;
+            k.resent = false;
             k.recover = Some(if self.enhanced_refresh { by } else { idle });
             if !self.enhanced_refresh {
                 let begin = Output::Channel(ch, ChannelOp::ResendBegin);

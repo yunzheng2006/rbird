@@ -196,8 +196,7 @@ fn list_is_capped_and_only_a_full_resend_clears_it() {
         put(&mut a, nth(7), 0, at(120));
         assert_eq!(state(&rib), (100, false), "更新已记着的不占新名额");
         put(&mut a, nth(100), 0, at(100));
-        let (n, part) = state(&rib);
-        assert!(part && (100..=101).contains(&n), "{n}");
+        assert_eq!(state(&rib), (100, true));
         // 全撤回:真的一条不缺,但我们不能肯定
         for k in 0..101 {
             put(&mut a, nth(k), 0, None);
@@ -226,6 +225,13 @@ fn list_is_capped_and_only_a_full_resend_clears_it() {
         a.flush_wait();
         assert_eq!(state(&rib), (0, false));
         assert_eq!(dump(&rib, T0).len(), 150);
+        // 对端不标明起止的,只算未确认,会话重建才清掉
+        let unsure = || rib.channel_stats(CH).unwrap().missing_unsure > 0;
+        assert_eq!(unsure(), end == ChannelOp::ResendEnd);
+        a.op(ChannelOp::Flush);
+        a.flush_wait();
+        rib.settle();
+        assert!(!unsure());
     }
 }
 
@@ -306,4 +312,99 @@ fn receive_limit_beyond_the_list() {
     send(&mut a, 25_000, 100);
     rib.settle();
     assert_eq!(hits(), 1);
+}
+
+/// 拒收着,明细只记 100 条,接收上限 5000;先收下 0..3000,再开始拒收。
+fn nearly_full() -> (Rib, Arc<Log>, Importer) {
+    let (rib, log, mut a) = refusing(100, |c| c.limits = limited(5000, LimitAction::Block));
+    rib.set_intake(CH, Intake::Open);
+    announce(&mut a, 0..3000, 100);
+    rib.settle();
+    rib.set_intake(CH, Intake::KnownOnly);
+    (rib, log, a)
+}
+fn announce(a: &mut Importer, r: std::ops::Range<u32>, v: u16) {
+    r.for_each(|k| put(a, nth(k), 0, at(v)));
+}
+fn hits(log: &Log) -> usize {
+    log.limits.lock().unwrap().len()
+}
+fn about(rib: &Rib) -> u32 {
+    rib.settle();
+    let s = rib.channel_stats(CH).unwrap();
+    s.missing_routes + s.missing_partial
+}
+
+/// 不相干的更新、撤销不能把估数压下去,否则夹带着它们就能绕过接收上限。
+#[test]
+fn unrelated_changes_do_not_lower_the_estimate() {
+    // 更新已在表里的
+    let (rib, log, mut a) = nearly_full();
+    announce(&mut a, 3000..4500, 100);
+    let n = about(&rib);
+    assert!((1200..=1500).contains(&n), "{n}");
+    announce(&mut a, 0..3000, 120);
+    assert_eq!(about(&rib), n);
+    announce(&mut a, 4500..7000, 100);
+    rib.settle();
+    assert_eq!(hits(&log), 1);
+    // 被上限挡下的不算补上,反复来也不变
+    let n = about(&rib);
+    for v in 0..3 {
+        announce(&mut a, 6500..7000, 130 + v);
+        assert!(about(&rib) >= n);
+    }
+    // 夹带等量的、从没宣告过的撤销
+    let (rib, log, mut a) = nearly_full();
+    for k in 3000..7000 {
+        put(&mut a, nth(k), 0, at(100));
+        put(&mut a, nth(1_000_000 + k), 0, None);
+    }
+    rib.settle();
+    assert_eq!(hits(&log), 1);
+    // 同一批宣告、撤销、再宣告
+    let (rib, log, mut a) = nearly_full();
+    for k in 3000..7000 {
+        put(&mut a, nth(k), 0, at(100));
+        put(&mut a, nth(k), 0, None);
+        put(&mut a, nth(k), 0, at(100));
+    }
+    rib.settle();
+    assert_eq!(hits(&log), 1);
+}
+
+/// 平常的宣告、撤销交替,还有压力来回、只补了一半又停收,都不误触发。
+#[test]
+fn ordinary_churn_does_not_hit_the_limit() {
+    let (rib, log, mut a) = nearly_full();
+    announce(&mut a, 3000..4900, 100);
+    for v in 0..5 {
+        for k in 4000..4900 {
+            put(&mut a, nth(k), 0, None);
+        }
+        announce(&mut a, 4000..4900, 110 + v);
+    }
+    rib.settle();
+    assert_eq!(hits(&log), 0);
+    for (begin, half) in [
+        (ChannelOp::RefreshBegin, 4000),
+        (ChannelOp::ResendBegin, 4500),
+    ] {
+        rib.set_intake(CH, Intake::Open);
+        a.op(begin);
+        announce(&mut a, 0..half, 100);
+        rib.settle();
+        rib.set_intake(CH, Intake::KnownOnly);
+        announce(&mut a, half..4900, 100);
+        rib.settle();
+        assert_eq!(hits(&log), 0);
+        assert!(state(&rib).1);
+    }
+    rib.set_intake(CH, Intake::Open);
+    a.op(ChannelOp::RefreshBegin);
+    announce(&mut a, 0..4900, 100);
+    a.op(ChannelOp::RefreshEnd);
+    a.flush_wait();
+    assert_eq!(state(&rib), (0, false));
+    assert_eq!((hits(&log), dump(&rib, T0).len()), (0, 4900));
 }

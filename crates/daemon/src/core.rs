@@ -981,14 +981,21 @@ impl Daemon {
         .collect()
     }
 
-    /// 缺着的条数怎么说:明细不全时只知道至少几条。
+    /// 缺着的条数怎么说:明细不全时只知道至少几条、大约几条。
     pub fn missing_text(&self, c: ChannelId, n: u32) -> String {
-        let part = |s: rbird_rib::ChannelStats| s.missing_partial > 0;
-        if self.rib.channel_stats(c).is_some_and(part) {
-            format!("at least {n}")
-        } else {
-            n.to_string()
+        match self.rib.channel_stats(c).map_or(0, |s| s.missing_partial) {
+            0 => n.to_string(),
+            more => format!("at least {n} (about {})", n.saturating_add(more)),
         }
+    }
+    /// 缺过的已经请对端重发,但对端没有标明到哪里为止,不能肯定补齐了。
+    pub fn unsure(&self, c: ChannelId) -> bool {
+        let is = |s: rbird_rib::ChannelStats| s.missing_unsure > 0 && s.missing_routes == 0;
+        self.overload.may_lose() && self.rib.channel_stats(c).is_some_and(is)
+    }
+    pub fn all_unsure(&self) -> Vec<ChannelId> {
+        let all = self.protos.iter().flat_map(|p| &p.chans).map(|c| c.id);
+        all.filter(|c| self.unsure(*c)).collect()
     }
 
     fn overload_step(&mut self) {
@@ -1024,6 +1031,10 @@ impl Daemon {
             match n {
                 // 会话断了,不是补齐了
                 0 if !up => {}
+                0 if self.unsure(c) => log!(
+                    Warn,
+                    "{p}.{name}: Routes were sent again, but the peer does not mark the end: completeness is NOT CONFIRMED"
+                ),
                 0 => log!(Info, "{p}.{name}: Table is complete again"),
                 n => log!(
                     Warn,
