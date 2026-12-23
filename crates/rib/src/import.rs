@@ -3,6 +3,7 @@
 use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::env::RibEnv;
+use crate::hash::Seeds;
 use crate::host::{Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
@@ -151,7 +152,8 @@ impl Importer {
     /// `replay` 是从 `import table` 取出来的那份属性。
     fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>) {
         let st = self.ch.imp();
-        let s = self.rib.shard_of(&u.net);
+        let hash = self.rib.seeds.net(&u.net);
+        let s = Seeds::shard(hash, self.batch.len());
         let (mut rejected, mut raw) = (false, RawPart::None);
         let kind = match u.attrs {
             None => {
@@ -184,6 +186,7 @@ impl Importer {
         }
         self.batch[s].push(Item {
             net: u.net,
+            hash,
             src: u.src,
             class,
             kind,

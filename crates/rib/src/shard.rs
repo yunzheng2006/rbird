@@ -65,6 +65,8 @@ pub(crate) struct Given {
 
 pub(crate) struct Item {
     pub net: Net,
+    /// `net` 的哈希,选分片时算的。
+    pub hash: u64,
     pub src: RouteSrc,
     pub class: ProtoClass,
     pub kind: ItemKind,
@@ -437,6 +439,8 @@ fn slot<T>(v: &mut Vec<Option<T>>, i: usize) -> &mut Option<T> {
     &mut v[i]
 }
 
+/// 一次先查这么多条。
+const LOOKAHEAD: usize = 16;
 /// 攒够这么多条更新才重新算一遍内存账。
 const ACCOUNT: usize = 256;
 
@@ -602,8 +606,22 @@ impl Shard {
                     .pressure
                     .report_delay((self.now.0 - at.0).clamp(0, u32::MAX as i64) as u32);
                 self.given = attrs.into_iter().map(|g| (Some(g), NONE)).collect();
-                for it in items {
-                    self.update(ch, it);
+                let mut items = items.into_iter().peekable();
+                while items.peek().is_some() {
+                    // 先成批查一遍:几次内存缺失叠在一起等,比一条一条等快
+                    let some: SmallVec<[Item; LOOKAHEAD]> =
+                        items.by_ref().take(LOOKAHEAD).collect();
+                    let mut at: SmallVec<[u32; LOOKAHEAD]> = SmallVec::new();
+                    if let Some(t) = self.table_of(ch) {
+                        let nets = &self.tab(t).nets;
+                        at.extend(
+                            some.iter()
+                                .map(|i| nets.find_hashed(&i.net, i.hash).unwrap_or(NONE)),
+                        );
+                    }
+                    for (k, it) in some.into_iter().enumerate() {
+                        self.update(ch, it, at.get(k).copied().unwrap_or(NONE));
+                    }
                 }
                 // 这一批自己占着的引用
                 for (_, h) in std::mem::take(&mut self.given) {
@@ -1187,7 +1205,8 @@ impl Shard {
 
     // ---- 更新 ----
 
-    fn update(&mut self, ch: ChannelId, it: Item) {
+    /// `seen`:刚才查到的编号,没有为 `NONE`;同一批里前面的更新可能已经改了它。
+    fn update(&mut self, ch: ChannelId, it: Item, seen: u32) {
         let Some(t) = self.table_of(ch) else {
             return;
         };
@@ -1197,7 +1216,15 @@ impl Shard {
         if it.rejected {
             self.stat(ch, |s| inc(&s.imp_updates_filtered));
         }
-        let found = self.tab(t).nets.find(&it.net);
+        let known_only = |c: &Chan| c.l.sh.intake.get() == Intake::KnownOnly;
+        let known_only = matches!(self.chans.get(ch.index()), Some(Some(c)) if known_only(c));
+        let nets = &self.tab(t).nets;
+        let found = match seen {
+            i if i != NONE && nets.is(i, &it.net) => Some(i),
+            // 多半是新前缀,放进去时还要再查一次,这里就不查了
+            _ if matches!(it.kind, ItemKind::Route { .. }) && !known_only => None,
+            _ => nets.find_hashed(&it.net, it.hash),
+        };
         let (at, filtered) = match it.kind {
             ItemKind::Withdraw => {
                 match found {
@@ -1223,7 +1250,7 @@ impl Shard {
             return;
         };
         // 开了 `import table` 时"是不是已有的"以那边为准(刚才查过),两边才不会不一致
-        if c.l.sh.intake.get() == Intake::KnownOnly
+        if known_only
             && c.raw.is_none()
             && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
         {
@@ -1231,7 +1258,10 @@ impl Shard {
             return;
         }
         let proto = c.l.sh.proto;
-        let Some(net) = found.or_else(|| self.tab_mut(t).nets.get_or_insert(&it.net)) else {
+        let Some(net) = found.or_else(|| {
+            let nets = &mut self.tab_mut(t).nets;
+            nets.get_or_insert_hashed(&it.net, it.hash)
+        }) else {
             // 前缀类型和表不符
             self.stat(ch, |s| inc(&s.imp_updates_invalid));
             return;
@@ -1261,7 +1291,7 @@ impl Shard {
         };
         let (epoch, l, count_rx) = (c.epoch, c.l.clone(), c.count_rx);
         let st = &l.sh.stats[self.id];
-        let mut net = raw.nets.find(&it.net);
+        let mut net = raw.nets.find_hashed(&it.net, it.hash);
         let (mut prev, mut old) = (NONE, NONE);
         let mut r = net.map_or(NONE, |n| raw.nets.head(n));
         while r != NONE && self.src(r).src != it.src {
@@ -1336,7 +1366,7 @@ impl Shard {
             return false;
         };
         if net.is_none() {
-            net = raw.nets.get_or_insert(&it.net);
+            net = raw.nets.get_or_insert_hashed(&it.net, it.hash);
         }
         let Some(n) = net else {
             // 前缀类型和表不符
@@ -3120,7 +3150,8 @@ mod tests {
     fn put(s: &mut Shard, k: u32) {
         let a = Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Blackhole, 100));
         let items = vec![Item {
-            net: Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap()),
+            net: nth(k),
+            hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
                 proto: ProtoId(0),
                 private: 0,
@@ -3160,7 +3191,8 @@ mod tests {
             .collect();
         let kind = route_or_not(&attrs);
         let items = vec![Item {
-            net: Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap()),
+            net: nth(k),
+            hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
                 proto: ProtoId(0),
                 private: 0,
@@ -3390,6 +3422,7 @@ mod tests {
         let kind = route_or_not(&attrs);
         let items = vec![Item {
             net: nth(k),
+            hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
                 proto: ProtoId(0),
                 private: p.remote_id.0,

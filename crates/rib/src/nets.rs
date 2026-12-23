@@ -244,15 +244,18 @@ impl<K: Key> Nets<K> {
             seeds,
         }
     }
-    fn find(&self, n: &Net) -> Option<u32> {
+    /// `h` 是 [`hash_net`] 的值,提交的线程选分片时已经算过。
+    fn find(&self, n: &Net, h: u64) -> Option<u32> {
         let k = K::of(n)?;
-        self.idx
-            .find(k.hash(&self.seeds), |&i| self.ents.get(i).key == k)
-            .copied()
+        self.idx.find(h, |&i| self.ents.get(i).key == k).copied()
     }
-    fn get_or_insert(&mut self, n: &Net) -> Option<u32> {
+    fn is(&self, i: u32, n: &Net) -> bool {
+        self.ents.present(i)
+            && self.ents.get(i).refs != DEAD
+            && K::of(n) == Some(self.ents.get(i).key)
+    }
+    fn get_or_insert(&mut self, n: &Net, h: u64) -> Option<u32> {
         let k = K::of(n)?;
-        let h = k.hash(&self.seeds);
         if let Some(&i) = self.idx.find(h, |&i| self.ents.get(i).key == k) {
             return Some(i);
         }
@@ -313,12 +316,23 @@ impl NetTab {
     }
     #[inline]
     pub fn find(&self, n: &Net) -> Option<u32> {
-        each!(self, t => t.find(n))
+        each!(self, t => t.find(n, hash_net(&t.seeds, n)))
+    }
+    /// 知道哈希时用它。
+    pub fn find_hashed(&self, n: &Net, h: u64) -> Option<u32> {
+        each!(self, t => t.find(n, h))
+    }
+    /// 编号 `i` 现在正是前缀 `n`。编号可以是过时的。
+    pub fn is(&self, i: u32, n: &Net) -> bool {
+        each!(self, t => t.is(i, n))
     }
     /// 类型不符时返回 `None`。
     #[inline]
     pub fn get_or_insert(&mut self, n: &Net) -> Option<u32> {
-        each!(self, t => t.get_or_insert(n))
+        each!(self, t => t.get_or_insert(n, hash_net(&t.seeds, n)))
+    }
+    pub fn get_or_insert_hashed(&mut self, n: &Net, h: u64) -> Option<u32> {
+        each!(self, t => t.get_or_insert(n, h))
     }
     pub fn remove(&mut self, i: u32) {
         each!(self, t => t.remove(i))
