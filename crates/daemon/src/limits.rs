@@ -27,6 +27,10 @@ pub struct Limits {
     pub bgp_threads: usize,
     /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
     pub shed: bool,
+    /// 写内核路由最多占多少时间(千分之几):这把锁全机共用。
+    pub kernel_share: u32,
+    /// 每批写内核的目标耗时,微秒。
+    pub kernel_batch: i64,
     /// 不经两次确认就应用配置的途径(脚本里的 `configure`、SIGHUP)一律拒绝。
     pub strict: bool,
     /// 配置版本存在哪里;不写按控制口的路径取默认位置。
@@ -51,6 +55,9 @@ impl Default for Limits {
             shards: 0,
             bgp_threads: 0,
             shed: false,
+            // 按小机器定
+            kernel_share: 250,
+            kernel_batch: 2000,
             strict: false,
             state_dir: None,
             history: 20,
@@ -100,6 +107,8 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "reserve-cores" => l.sched.reserve_cores = num(v, 0, 64)? as usize,
         "shards" => l.shards = num(v, 0, 16)? as usize,
         "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
+        "kernel-share" => l.kernel_share = percent(v)?.max(10),
+        "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
         "config-mode" => {
             l.strict = match v {
                 "compat" => false,

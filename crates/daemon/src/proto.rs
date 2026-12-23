@@ -34,6 +34,8 @@ pub struct Chan {
     pub importer: Option<Importer>,
     /// 平滑重启恢复要等它。
     pub gr_lock: bool,
+    /// 路由表里的通道开着,停的时候要等它清完。
+    pub open: bool,
     /// `c->reloadable`:入方向能重新来一遍。
     pub reloadable: bool,
     /// 过载时丢过或拒收过路由,还没补齐。
@@ -52,6 +54,9 @@ pub enum Driver {
     Kernel(Option<u32>),
     Pipe,
     Bgp,
+    Ospf,
+    Bfd,
+    Rpki,
 }
 
 /// 为什么停(`down_code`)。
@@ -115,6 +120,9 @@ impl Proto {
             Driver::Kernel(_) => ProtoClass::Kernel,
             Driver::Pipe => ProtoClass::Pipe,
             Driver::Bgp => ProtoClass::Bgp,
+            Driver::Ospf => ProtoClass::Ospf,
+            Driver::Bfd => ProtoClass::Bfd,
+            Driver::Rpki => ProtoClass::Rpki,
         }
     }
 }

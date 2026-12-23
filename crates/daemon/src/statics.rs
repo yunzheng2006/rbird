@@ -120,6 +120,34 @@ impl Static {
         })
     }
 
+    /// 现在需要哪些 BFD 会话:(对端, 接口, 本地地址)(`static_update_bfd`)。
+    pub fn bfd_wants(&self, ifaces: &[Arc<Iface>]) -> Vec<(IpAddr, IfIndex)> {
+        let mut v = Vec::new();
+        for i in &self.items {
+            let StaticDest::Nexthops(h) = &i.cfg.dest else {
+                continue;
+            };
+            for n in h.iter().filter(|n| n.bfd) {
+                let Some(via) = n.via else { continue };
+                let want = match &n.iface {
+                    Some(name) => match ifaces.iter().find(|i| i.name == *name) {
+                        Some(i) => Some(i.index),
+                        None => continue,
+                    },
+                    None => None,
+                };
+                let nb = find_neighbor(ifaces, via, want, n.onlink, None);
+                if let Some(nb) = nb.filter(|nb| nb.scope > Scope::Host) {
+                    let k = (via, nb.iface.index);
+                    if !v.contains(&k) {
+                        v.push(k);
+                    }
+                }
+            }
+        }
+        v
+    }
+
     /// 按当前接口和 BFD 状态重算,给出变化。
     pub fn update(&mut self, ifaces: &[Arc<Iface>], bfd: BfdUp) -> Vec<Announce> {
         self.run(ifaces, bfd, false)

@@ -4,7 +4,9 @@
 use crate::msg::Msg;
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, PreExport};
-use rbird_sys::krt::{scan, KrtConfig, KrtId, NetlinkIo, Notice, ScanRequest, SyncStatus, Syncer};
+use rbird_sys::krt::{
+    scan, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step, SyncStatus, Syncer,
+};
 use rbird_sys::log::RateLimit;
 use rbird_sys::nl::route::{KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX};
 use rbird_sys::nl::{Socket, RX_BUF};
@@ -23,6 +25,8 @@ pub enum KrtMsg {
     Stop {
         proto: ProtoId,
         flush: bool,
+        /// 关机:不限占比,只保留小批之间的让出,免得超过服务管理器的停止时限。
+        hurry: bool,
     },
     Debug(ProtoId, u32),
     /// 出方向过滤器换了,重新下发。
@@ -76,14 +80,24 @@ struct Worker {
     protos: HashMap<ProtoId, Proto>,
     slots: HashMap<u32, ProtoId>,
     /// 相同属性只转换一次:全表的路由常常只有几百种内核属性。
+    pace: Pace,
+    /// 额度用完了,等着接着导出的。
+    waiting: Vec<ProtoId>,
+    /// 连续几次写内核出问题,决定隔多久重新对账。
+    failures: u32,
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
 }
 
+/// 节流计时器;其余编号是协议号。
+const T_PACE: TimerId = TimerId(u64::MAX);
 const CACHE_MAX: usize = 4096;
 
 /// 起两个线程,返回写入线程的邮箱。
+/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒)。
 pub fn spawn(
     main: Mailbox<Msg>,
+    share: u32,
+    batch: i64,
     policy: rbird_sys::thread::SchedPolicy,
 ) -> io::Result<Mailbox<KrtMsg>> {
     use rbird_sys::thread::{spawn, Class};
@@ -108,15 +122,19 @@ pub fn spawn(
     spawn("krt-scan", Class::Worker, policy, warn, move || {
         scan_loop(sr, sock, back)
     })?;
-    let w = Worker {
+    let mut w = Worker {
         r,
         main,
         s: Syncer::new(NetlinkIo::new()?),
         scanner,
         protos: HashMap::new(),
         slots: HashMap::new(),
+        pace: Pace::new(share, 20_000),
+        waiting: Vec::new(),
+        failures: 0,
         cache: HashMap::new(),
     };
+    w.s.set_batch_time(batch);
     spawn("krt", Class::Worker, policy, warn, move || w.run())?;
     Ok(mb)
 }
@@ -178,6 +196,12 @@ fn kid(p: ProtoId) -> KrtId {
     KrtId(p.0)
 }
 
+/// 过一会儿再试可能就成的错误。
+fn transient(e: i32) -> bool {
+    // EAGAIN、ENOMEM、EBUSY、ENOBUFS
+    matches!(e, 11 | 12 | 16 | 105)
+}
+
 impl Worker {
     fn run(mut self) {
         let mut ev = Vec::new();
@@ -187,54 +211,121 @@ impl Worker {
                 return;
             }
             for e in ev.drain(..) {
-                let r = match e {
+                match e {
                     Event::Msg(m) => self.msg(m),
-                    Event::Flag(s) => match self.slots.get(&s) {
-                        Some(p) => self.export(*p),
-                        None => Ok(()),
-                    },
+                    Event::Flag(s) => {
+                        if let Some(p) = self.slots.get(&s) {
+                            self.export(*p);
+                        }
+                    }
+                    Event::Timer(T_PACE) => {
+                        // 逐个来:谁写失败都不影响别的,失败的由重新对账补
+                        for p in std::mem::take(&mut self.waiting) {
+                            self.export(p);
+                        }
+                    }
                     Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
-                    Event::Io { .. } => Ok(()),
-                };
-                self.check(r);
+                    Event::Io { .. } => {}
+                }
+                // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
+                if let Some(t) = self.rest() {
+                    let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
+                    if self.pace_debt(t) {
+                        std::thread::sleep(std::time::Duration::from_micros(us));
+                    }
+                }
             }
-            let r = self.s.flush();
-            self.check(r);
+            self.s.flush();
+            self.work();
             self.report();
         }
     }
 
-    fn check(&self, r: io::Result<()>) {
-        static RL: RateLimit = RateLimit::new();
-        if let Err(e) = r {
-            log_rl!(RL, Err, "KRT: Netlink: {e}");
-        }
-    }
-
+    /// 记下写内核的问题,需要的话安排重新对账。
     fn report(&mut self) {
         static RL: RateLimit = RateLimit::new();
+        let text = |e| rbird_sys::process::strerror(&io::Error::from_raw_os_error(e));
         let mut resync = false;
         for n in std::mem::take(&mut self.s.notices) {
             match n {
                 Notice::Failed(net, e) => {
-                    let e = rbird_sys::process::strerror(&io::Error::from_raw_os_error(e));
-                    log_rl!(RL, Warn, "Netlink: {net}: {e}");
+                    // 暂时的问题很快再试;配置造成的(比如网关不可达)等平常的扫描
+                    resync |= transient(e);
+                    log_rl!(RL, Warn, "Netlink: {net}: {}", text(e));
                 }
-                Notice::Overrun => resync = true,
+                Notice::Stuck(net, e) => {
+                    resync = true;
+                    log_rl!(RL, Err, "Netlink: Cannot remove {net}: {}", text(e));
+                }
+                Notice::Overrun => {
+                    resync = true;
+                    log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
+                }
+                Notice::Io(e) => {
+                    resync = true;
+                    log_rl!(RL, Err, "KRT: Netlink: {}, resyncing", text(e));
+                }
+                Notice::Left {
+                    table,
+                    count,
+                    errno,
+                } => log!(
+                    Err,
+                    "KRT: {count} routes could not be removed from kernel table {table}: {}",
+                    text(errno)
+                ),
             }
         }
         if resync {
-            log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
-            let now = BTime::now().0;
+            // 一直失败就越隔越久,最长约一分钟
+            let at = BTime(BTime::now().0 + (1_000_000 << self.failures.min(6)));
+            self.failures += 1;
             for p in self.protos.keys() {
-                self.r
-                    .timers
-                    .set(TimerId(p.0.into()), BTime(now + 1_000_000));
+                self.r.timers.set(TimerId(p.0.into()), at);
             }
         }
     }
 
-    fn msg(&mut self, m: KrtMsg) -> io::Result<()> {
+    /// 把写内核的耗时记到账上;额度用完时返回要等到什么时候。
+    fn rest(&mut self) -> Option<BTime> {
+        let now = BTime::now();
+        let us = self.s.take_spent();
+        self.pace.spend(now, us);
+        self.pace.wait(now)
+    }
+
+    /// 欠得多:要等一百毫秒以上。
+    fn pace_debt(&self, until: BTime) -> bool {
+        until.0 - BTime::now().0 > 100_000
+    }
+
+    /// 有额度就做一步大活,然后回去照看别的消息。
+    fn work(&mut self) {
+        let mut until = self.rest();
+        let mut retry = None;
+        if until.is_none() && self.s.busy() {
+            match self.s.step() {
+                Step::Idle | Step::More => {}
+                Step::Retry => retry = Some(BTime(BTime::now().0 + 100_000)),
+                // 没删掉的已经告警。停止流程必须走完,不能让主线程一直等
+                Step::Cleared { id, .. } => {
+                    let m = Msg::KrtStopped(ProtoId(id.0));
+                    let _ = self.main.send_wait(Lane::Control, m);
+                }
+                Step::Rescan(k) => {
+                    let at = BTime(BTime::now().0 + 1_000_000);
+                    self.r.timers.set(TimerId(k.0.into()), at);
+                }
+            }
+            until = self.rest();
+        }
+        if !self.waiting.is_empty() || self.s.busy() {
+            let at = until.max(retry).unwrap_or(BTime::now());
+            self.r.timers.set(T_PACE, at);
+        }
+    }
+
+    fn msg(&mut self, m: KrtMsg) {
         match m {
             KrtMsg::Start(s) => {
                 let r = self.s.add(kid(s.proto), s.cfg).map_err(|k| ProtoId(k.0));
@@ -252,10 +343,17 @@ impl Worker {
                     };
                     p.exporter.start();
                     self.protos.insert(s.proto, p);
-                    return self.export(s.proto);
+                    self.export(s.proto);
                 }
             }
-            KrtMsg::Stop { proto, flush } => {
+            KrtMsg::Stop {
+                proto,
+                flush,
+                hurry,
+            } => {
+                if hurry {
+                    self.pace = Pace::new(1000, 20_000);
+                }
                 if let Some(mut p) = self.protos.remove(&proto) {
                     p.exporter.stop();
                     self.slots.remove(&p.slot);
@@ -263,9 +361,10 @@ impl Worker {
                     drop(p);
                     self.r.timers.cancel(TimerId(proto.0.into()));
                     self.cache.clear();
-                    let r = self.s.remove(kid(proto), flush);
-                    let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
-                    return r;
+                    self.waiting.retain(|p| *p != proto);
+                    // 清完了由 `work` 报告
+                    self.s.remove(kid(proto), flush);
+                    return;
                 }
                 let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
             }
@@ -278,12 +377,12 @@ impl Worker {
                 if let Some(x) = self.protos.get_mut(&p) {
                     x.exporter.refeed();
                 }
-                return self.export(p);
+                self.export(p);
             }
             KrtMsg::Scanned(q, v) => {
                 for r in v {
                     // `learn` 还没做:别人写的路由只看不管
-                    self.s.scanned(&q, r)?;
+                    self.s.scanned(&q, r);
                 }
             }
             KrtMsg::ScanDone(q, r) => {
@@ -294,7 +393,10 @@ impl Worker {
                         false
                     }
                 };
-                self.s.end_scan(&q, complete)?;
+                self.s.end_scan(&q, complete);
+                if complete && self.s.notices.is_empty() {
+                    self.failures = 0;
+                }
                 let p = ProtoId(q.id.0);
                 if let Some(x) = self.protos.get(&p) {
                     // 没扫完整的一秒后重来,不等下个周期
@@ -306,22 +408,35 @@ impl Worker {
                 }
             }
         }
-        Ok(())
     }
 
-    fn start_scan(&mut self, p: ProtoId) -> io::Result<()> {
+    fn start_scan(&mut self, p: ProtoId) {
         if self.protos.contains_key(&p) {
-            if let Some(q) = self.s.begin_scan(kid(p))? {
+            match self.s.begin_scan(kid(p)) {
                 // 每个协议同时只有一个扫描,队列按协议数留够了
-                let _ = self.scanner.try_send(Lane::Control, q);
+                Some(q) => drop(self.scanner.try_send(Lane::Control, q)),
+                None if self.s.busy() => {
+                    let at = BTime(BTime::now().0 + 200_000);
+                    self.r.timers.set(TimerId(p.0.into()), at);
+                }
+                None => {}
             }
         }
-        Ok(())
     }
 
-    fn export(&mut self, id: ProtoId) -> io::Result<()> {
+    fn export(&mut self, id: ProtoId) {
+        if !self.protos.contains_key(&id) {
+            return;
+        }
+        if self.rest().is_some() {
+            // 额度用完:变化留在路由表的导出队列里按前缀合并着,到时再取
+            if !self.waiting.contains(&id) {
+                self.waiting.push(id);
+            }
+            return;
+        }
         let Some(p) = self.protos.get_mut(&id) else {
-            return Ok(());
+            return;
         };
         let mut ev = Vec::new();
         let more = p.exporter.poll(512, &mut ev);
@@ -344,7 +459,7 @@ impl Worker {
                         self.cache.insert(key, (r.attrs, p.metric, k.clone()));
                         k
                     });
-                    self.s.set(kid(id), c.net, new)?;
+                    self.s.set(kid(id), c.net, new);
                 }
                 ExportEvent::FeedBegin { .. } => {}
                 ExportEvent::FeedEnd { .. } => ready = true,
@@ -361,10 +476,9 @@ impl Worker {
                 if p.debug & rbird_conf::debug::EVENTS != 0 {
                     log!(Trace, "{name}: Scanning routing table");
                 }
-                return self.start_scan(id);
+                self.start_scan(id);
             }
         }
-        Ok(())
     }
 }
 

@@ -850,6 +850,25 @@ impl<'a> P<'a> {
         Ok(w.into())
     }
 
+    /// `optproto opttext`,后面必须结束。`more` 是这个位置还允许的别的词。
+    fn proto_text(&mut self, more: &[&str]) -> R<(Option<String>, Option<String>)> {
+        let p = self.opt_proto()?;
+        let t = self.opt_text()?;
+        if !matches!(self.scan()?.0, Tok::End) {
+            let mut want = vec!["END"];
+            match (&p, &t) {
+                (_, Some(_)) => {}
+                (Some(_), None) => want.push("TEXT"),
+                (None, None) => {
+                    want.extend(["CF_SYM_KNOWN", "TEXT"]);
+                    want.extend(more);
+                }
+            }
+            return self.unexpected(&want);
+        }
+        Ok((p, t))
+    }
+
     fn show_ospf(&mut self) -> R<Command> {
         let (t, end) = self.scan()?;
         let w = match t {
@@ -861,12 +880,17 @@ impl<'a> P<'a> {
             self.pos = end;
         }
         Ok(match w {
-            "neighbors" => Command::ShowOspfNeighbors(self.opt_proto()?, self.opt_text()?),
-            "interface" => Command::ShowOspfInterface(self.opt_proto()?, self.opt_text()?),
+            "neighbors" | "interface" => {
+                let (p, t) = self.proto_text(&[])?;
+                match w {
+                    "neighbors" => Command::ShowOspfNeighbors(p, t),
+                    _ => Command::ShowOspfInterface(p, t),
+                }
+            }
             "topology" | "state" => {
                 let all = self.eat("all")?;
-                let proto = self.opt_proto()?;
-                self.opt_text()?;
+                let more: &[&str] = if all { &[] } else { &["ALL"] };
+                let (proto, _) = self.proto_text(more)?;
                 Command::ShowOspfState {
                     proto,
                     state: w == "state",
@@ -900,7 +924,13 @@ impl<'a> P<'a> {
                 }
                 Command::ShowOspfLsadb(a)
             }
-            _ => Command::ShowOspf(self.opt_proto()?),
+            _ => {
+                let p = self.opt_proto()?;
+                if p.is_none() && !matches!(self.scan()?.0, Tok::End) {
+                    return self.unexpected(&[]);
+                }
+                Command::ShowOspf(p)
+            }
         })
     }
 
@@ -1269,6 +1299,14 @@ mod tests {
         for (c, e) in [
             ("show", "syntax error, unexpected END"),
             ("disable nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT or ALL"),
+            ("show ospf nosuch", "syntax error, unexpected CF_SYM_UNDEFINED"),
+            ("show ospf neighbors nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or CF_SYM_KNOWN or TEXT"),
+            ("show ospf interface s1 nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or TEXT"),
+            ("show ospf state nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or CF_SYM_KNOWN or TEXT or ALL"),
+            ("show ospf topology all nosuch", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or CF_SYM_KNOWN or TEXT"),
+            ("show ospf lsadb nosuch", "syntax error, unexpected CF_SYM_UNDEFINED"),
+            ("show bfd sessions nosuch", "syntax error, unexpected CF_SYM_UNDEFINED"),
+            ("show ospf neighbors \"x\" y", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
             ("show foo", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("show protocols s1 extra", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
             ("show protocols t1", "Protocol name required"),

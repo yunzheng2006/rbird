@@ -9,13 +9,14 @@
 use crate::fd::Af;
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
-use rbird_core::{Dest, Net, NextHops, Prefix4, Prefix6};
+use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// 内核协议的编号,使用者自定(通常是 `ProtoId`)。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -182,24 +183,143 @@ pub struct ScanRequest {
 pub enum Notice {
     /// 内核拒绝了某条路由。
     Failed(Net, i32),
-    /// 内核丢了应答,已安排重新对账。
+    /// 内核丢了应答:不知道哪些成了,要重新对账。
     Overrun,
+    /// 一整批没送成,要重新对账。
+    Io(i32),
+    /// 该删的没删掉,要重新对账:留在内核里的旧路由会把流量带进黑洞。
+    Stuck(Net, i32),
+    /// 注销一张表时重试到上限还有这么多条删不掉,只能留在内核里。
+    Left {
+        table: u32,
+        count: usize,
+        errno: i32,
+    },
 }
+
+/// 本批里一条请求是为谁发的。
+#[derive(Clone, Copy)]
+enum Who {
+    Route(KrtId, Net),
+    Delete(Net),
+    /// 清空时这一小批里的第几条。
+    Clear(usize),
+}
+
+/// [`Syncer::step`] 的结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    Idle,
+    More,
+    /// 有失败的,隔一会儿再来。
+    Retry,
+    /// 注销完成。`left` 条没能删掉(已经告警)。
+    Cleared {
+        id: KrtId,
+        left: usize,
+    },
+    /// 补缺没补成,安排一次扫描来补。
+    Rescan(KrtId),
+}
+
+/// 同一小批最多试几次。
+const TRIES: u32 = 10;
+/// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
+const HOPELESS: u32 = 3;
 
 pub struct Syncer<K> {
     io: K,
     tables: HashMap<KrtId, Table>,
     attrs: Interner,
     batch: Builder,
-    /// 本批每条请求对应哪条路由;删除不关心结果,记 `None`。
-    slots: Vec<Option<(KrtId, Net)>>,
+    slots: Vec<Who>,
+    /// 清空时没删成的(序号),以及最近一次的错误号。
+    clear_bad: Vec<usize>,
+    clear_errno: i32,
     base_seq: u32,
     pub notices: Vec<Notice>,
+    /// 整表清空、首次补全这样的大活,由 [`step`](Syncer::step) 一点点做。
+    work: VecDeque<Work>,
+    /// 一批多少条,随实测耗时调整。
+    batch_msgs: usize,
+    /// 写内核花掉的时间(微秒),调用者取走后清零。
+    spent: i64,
+    target: i64,
+}
+
+enum Work {
+    /// 删掉已注销的表留在内核里的路由。
+    Clear {
+        id: KrtId,
+        cfg: KrtConfig,
+        rest: std::vec::IntoIter<(Net, u32)>,
+        /// 真的去删;否则只清账。
+        write: bool,
+        /// 上一次没删成的。
+        redo: Vec<(Net, u32)>,
+        tries: u32,
+        hopeless: u32,
+        left: usize,
+    },
+    /// 补上内核里缺的。
+    Fill {
+        id: KrtId,
+        rest: std::vec::IntoIter<Net>,
+        redo: Vec<Net>,
+        tries: u32,
+    },
+}
+
+/// 写内核的节流:路由表的写入要拿全机共用的内核锁(RTNL),一口气写几十万条会拖住同机的
+/// 所有网络操作。限额和命名空间都管不住它,只能自己让。
+///
+/// 按内核处理耗时算:平均占用不超过 `share`,但积攒了一小段突发额度,所以平常的增减不受影响。
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// 千分之几。
+    pub share: u32,
+    /// 最多攒多少突发(微秒)。
+    pub burst: i64,
+    tokens: i64,
+    at: i64,
+}
+
+impl Pace {
+    pub fn new(share: u32, burst: i64) -> Self {
+        Self {
+            share: share.clamp(10, 1000),
+            burst: burst.max(1000),
+            tokens: burst.max(1000),
+            at: 0,
+        }
+    }
+    fn refill(&mut self, now: BTime) {
+        if self.at != 0 {
+            let dt = (now.0 - self.at).clamp(0, 60_000_000);
+            self.tokens = (self.tokens + dt * i64::from(self.share) / 1000).min(self.burst);
+        }
+        self.at = now.0;
+    }
+    /// 刚写内核花了 `us`。
+    pub fn spend(&mut self, now: BTime, us: i64) {
+        self.refill(now);
+        self.tokens -= us;
+    }
+    /// 现在可以接着写就是 `None`,否则给出到什么时候。
+    pub fn wait(&mut self, now: BTime) -> Option<BTime> {
+        self.refill(now);
+        (self.tokens <= 0).then(|| {
+            // 攒回四分之一突发再动手,免得每次只写几条
+            let need = self.burst / 4 - self.tokens;
+            BTime(now.0 + need * 1000 / i64::from(self.share) + 1)
+        })
+    }
 }
 
 /// 一批的上限。太大时内核要一次分配整块内存。
 const BATCH_BYTES: usize = 48 * 1024;
 const BATCH_MSGS: usize = 512;
+const BATCH_MIN: usize = 16;
 
 impl<K: KernelIo> Syncer<K> {
     pub fn new(io: K) -> Self {
@@ -209,8 +329,14 @@ impl<K: KernelIo> Syncer<K> {
             attrs: Interner::default(),
             batch: Builder::with_capacity(BATCH_BYTES + 4096),
             slots: Vec::with_capacity(BATCH_MSGS),
+            clear_bad: Vec::new(),
+            clear_errno: 0,
             base_seq: 1,
             notices: Vec::new(),
+            work: VecDeque::new(),
+            batch_msgs: BATCH_MSGS / 4,
+            spent: 0,
+            target: 2000,
         }
     }
 
@@ -236,31 +362,179 @@ impl<K: KernelIo> Syncer<K> {
         Ok(status)
     }
 
+    /// 每批的目标耗时,微秒。
+    pub fn set_batch_time(&mut self, us: i64) {
+        self.target = us.max(100);
+    }
+    /// 上次取过之后写内核花的时间,微秒。
+    pub fn take_spent(&mut self) -> i64 {
+        std::mem::take(&mut self.spent)
+    }
+
     /// 注销。`flush` 为真时从内核里删掉自己写的;否则原样留着(`persist`、平滑重启、异常退出)。
-    pub fn remove(&mut self, id: KrtId, flush: bool) -> io::Result<()> {
+    /// 只是登记下来,由 [`step`](Self::step) 分步做;做完由它报告。
+    pub fn remove(&mut self, id: KrtId, flush: bool) {
+        // 还没补完的不必补了
+        self.work
+            .retain(|w| !matches!(w, Work::Fill { id: i, .. } if *i == id));
         let Some(t) = self.tables.remove(&id) else {
-            return Ok(());
+            return;
         };
-        let nets =
-            t.v4.iter()
-                .map(|(p, e)| (Net::Ip4(*p), *e))
-                .chain(t.v6.iter().map(|(p, e)| (Net::Ip6(*p), *e)));
-        for (n, e) in nets {
+        let v4 = t.v4.iter().map(|(p, e)| (Net::Ip4(*p), e.attrs));
+        let v6 = t.v6.iter().map(|(p, e)| (Net::Ip6(*p), e.attrs));
+        let all: Vec<_> = v4.chain(v6).collect();
+        self.work.push_back(Work::Clear {
+            id,
+            cfg: t.cfg,
+            rest: all.into_iter(),
             // 第一轮对账之前没写过东西,也就没有可删的
-            if flush && t.initialized {
-                if let Some(a) = self.attrs.get(e.attrs) {
-                    self.push(None, Op::Delete, &n, t.cfg.table, &a)?;
+            write: flush && t.initialized,
+            redo: Vec::new(),
+            tries: 0,
+            hopeless: 0,
+            left: 0,
+        });
+    }
+
+    /// 还有没做完的大活。
+    pub fn busy(&self) -> bool {
+        !self.work.is_empty()
+    }
+
+    /// 做一小步(约一批)。失败的留着下次再试,不会丢;试到上限也一定给出结果。
+    pub fn step(&mut self) -> Step {
+        // 先把别人攒的发掉,这一步的成败才分得清
+        self.flush();
+        match self.work.pop_front() {
+            None => Step::Idle,
+            Some(w @ Work::Clear { .. }) => self.step_clear(w),
+            Some(w @ Work::Fill { .. }) => self.step_fill(w),
+        }
+    }
+
+    fn step_clear(&mut self, mut w: Work) -> Step {
+        let Work::Clear {
+            id,
+            cfg,
+            rest,
+            write,
+            redo,
+            tries,
+            hopeless,
+            left,
+        } = &mut w
+        else {
+            return Step::Idle;
+        };
+        let mut chunk = std::mem::take(redo);
+        while chunk.len() < self.batch_msgs {
+            let Some(x) = rest.next() else { break };
+            chunk.push(x);
+        }
+        if chunk.is_empty() {
+            let (id, left) = (*id, *left);
+            if left > 0 {
+                self.notices.push(Notice::Left {
+                    table: cfg.table,
+                    count: left,
+                    errno: self.clear_errno,
+                });
+            }
+            return Step::Cleared { id, left };
+        }
+        if *write {
+            for (k, (n, i)) in chunk.iter().enumerate() {
+                if let Some(a) = self.attrs.get(*i) {
+                    self.push(Who::Clear(k), Op::Delete, n, cfg.table, &a);
                 }
             }
-            self.attrs.release(e.attrs);
+            self.flush();
         }
-        self.flush()
+        let bad = std::mem::take(&mut self.clear_bad);
+        let all = bad.len() >= chunk.len();
+        for (k, x) in chunk.into_iter().enumerate() {
+            // `bad` 按序号递增
+            if bad.binary_search(&k).is_ok() {
+                redo.push(x);
+            } else {
+                self.attrs.release(x.1);
+            }
+        }
+        if redo.is_empty() {
+            (*tries, *hopeless) = (0, 0);
+            self.work.push_front(w);
+            return Step::More;
+        }
+        *tries += 1;
+        if *tries >= TRIES {
+            *tries = 0;
+            *hopeless = if all { *hopeless + 1 } else { 0 };
+            let mut drop = std::mem::take(redo);
+            if *hopeless >= HOPELESS {
+                drop.extend(rest);
+            }
+            *left += drop.len();
+            for (_, i) in drop {
+                self.attrs.release(i);
+            }
+        }
+        self.work.push_front(w);
+        Step::Retry
+    }
+
+    fn step_fill(&mut self, mut w: Work) -> Step {
+        let Work::Fill {
+            id,
+            rest,
+            redo,
+            tries,
+        } = &mut w
+        else {
+            return Step::Idle;
+        };
+        let mut chunk = std::mem::take(redo);
+        while chunk.len() < self.batch_msgs {
+            let Some(x) = rest.next() else { break };
+            chunk.push(x);
+        }
+        if chunk.is_empty() {
+            if let Some(t) = self.tables.get(id) {
+                t.status.synced_once.store(true, Ordering::Release);
+            }
+            return Step::More;
+        }
+        for n in &chunk {
+            let Some(t) = self.tables.get_mut(id) else {
+                break;
+            };
+            let table = t.cfg.table;
+            // 排队期间撤销的没有了,改过的已经直接写了
+            let Some(e) = t.get(n).filter(|e| !e.synced) else {
+                continue;
+            };
+            if let Some(a) = self.attrs.get(e.attrs) {
+                // 不用替换:同键的可能是别人写的。重试时遇到"已存在",由随后的扫描核对
+                self.push(Who::Route(*id, *n), Op::Add, n, table, &a);
+            }
+        }
+        if self.flush() {
+            *tries = 0;
+            self.work.push_front(w);
+            return Step::More;
+        }
+        *redo = chunk;
+        *tries += 1;
+        if *tries >= TRIES {
+            return Step::Rescan(*id);
+        }
+        self.work.push_front(w);
+        Step::Retry
     }
 
     /// 某条路由应该是什么样;`None` 是撤销。对账完成之前只记账,不碰内核。
-    pub fn set(&mut self, id: KrtId, net: Net, new: Option<Arc<KAttrs>>) -> io::Result<()> {
+    pub fn set(&mut self, id: KrtId, net: Net, new: Option<Arc<KAttrs>>) {
         let Some(t) = self.tables.get_mut(&id) else {
-            return Ok(());
+            return;
         };
         let (live, table, mark) = (t.initialized, t.cfg.table, t.mark());
         let old = match (new.as_ref(), &net) {
@@ -276,10 +550,10 @@ impl<K: KernelIo> Syncer<K> {
                 match &net {
                     Net::Ip4(p) => put(t.v4.entry(*p), e),
                     Net::Ip6(p) => put(t.v6.entry(*p), e),
-                    _ => return Ok(()),
+                    _ => return,
                 }
             }
-            _ => return Ok(()),
+            _ => return,
         };
         if new.is_none() {
             t.status.lock().remove(&net);
@@ -290,7 +564,7 @@ impl<K: KernelIo> Syncer<K> {
             a
         });
         if !live {
-            return Ok(());
+            return;
         }
         let old = old.flatten();
         self.replace(id, &net, table, new.as_deref(), old.as_deref())
@@ -304,94 +578,107 @@ impl<K: KernelIo> Syncer<K> {
         table: u32,
         new: Option<&KAttrs>,
         old: Option<&KAttrs>,
-    ) -> io::Result<()> {
-        let who = Some((id, *net));
+    ) {
+        let who = Who::Route(id, *net);
         match (new, old) {
             (Some(n), Some(o)) if can_replace(net, n, o) => {
-                self.push(who, Op::Replace, net, table, n)
+                self.push(who, Op::Replace, net, table, n);
             }
             _ => {
                 if let Some(o) = old {
-                    self.push(None, Op::Delete, net, table, o)?;
+                    self.push(Who::Delete(*net), Op::Delete, net, table, o);
                 }
-                match new {
-                    Some(n) => self.push(who, Op::Add, net, table, n),
-                    None => Ok(()),
+                if let Some(n) = new {
+                    self.push(who, Op::Add, net, table, n);
                 }
             }
         }
     }
 
-    fn push(
-        &mut self,
-        who: Option<(KrtId, Net)>,
-        op: Op,
-        net: &Net,
-        table: u32,
-        a: &KAttrs,
-    ) -> io::Result<()> {
+    fn push(&mut self, who: Who, op: Op, net: &Net, table: u32, a: &KAttrs) {
         let seq = self.base_seq.wrapping_add(self.slots.len() as u32);
         if put_route(&mut self.batch, seq, op, net, table, a) {
             self.slots.push(who);
         }
-        if self.batch.len() >= BATCH_BYTES || self.slots.len() >= BATCH_MSGS {
-            self.flush()?;
+        if self.batch.len() >= BATCH_BYTES || self.slots.len() >= self.batch_msgs {
+            self.flush();
         }
-        Ok(())
     }
 
-    /// 把攒着的发出去。处理完一轮消息就调一次。
-    pub fn flush(&mut self) -> io::Result<()> {
+    /// 把攒着的发出去。处理完一轮消息就调一次。返回假:整批没送成,或者不知道哪些成了;
+    /// 账目已经记成"没同步"并留了通知,调用者只需安排重新对账。
+    pub fn flush(&mut self) -> bool {
         if self.batch.is_empty() {
-            return Ok(());
+            return true;
         }
+        let from = Instant::now();
         let r = self.io.exec(&self.batch);
+        let us = from.elapsed().as_micros() as i64;
+        self.spent += us;
+        // 每批控制在目标耗时上下
+        let n = self.slots.len();
+        if us > self.target {
+            let fit = n as i64 * self.target / us.max(1);
+            self.batch_msgs = (fit as usize).clamp(BATCH_MIN, BATCH_MSGS);
+        } else if us < self.target / 2 && n >= self.batch_msgs {
+            self.batch_msgs = (self.batch_msgs * 2).min(BATCH_MSGS);
+        }
         self.batch.clear();
         let slots = std::mem::take(&mut self.slots);
         let base = self.base_seq;
         self.base_seq = base.wrapping_add(slots.len() as u32);
-        let lost = match &r {
-            Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                self.notices.push(Notice::Overrun);
-                true
-            }
-            _ => false,
+        let (errors, lost) = match r {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e.raw_os_error().unwrap_or(libc::EIO))),
         };
-        let errors = match r {
-            Ok(v) => v,
-            // 不知道哪些成了:全部算没同步,靠对账补
-            Err(_) if lost => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        match lost {
+            Some(libc::ENOBUFS) => self.notices.push(Notice::Overrun),
+            Some(e) => self.notices.push(Notice::Io(e)),
+            None => {}
+        }
         let bad: HashMap<u32, i32> = errors
             .into_iter()
             .map(|(s, e)| (s.wrapping_sub(base), e))
             .collect();
         for (i, who) in slots.iter().enumerate() {
-            let Some((id, net)) = who else { continue };
             let err = bad.get(&(i as u32)).copied();
-            let Some(t) = self.tables.get_mut(id) else {
-                continue;
-            };
-            let Some(e) = t.get(net) else { continue };
-            e.synced = err.is_none() && !lost;
-            let ok = e.synced;
-            let mut f = t.status.lock();
-            if ok {
-                if !f.is_empty() {
-                    f.remove(net);
+            match who {
+                Who::Route(id, net) => {
+                    let Some(t) = self.tables.get_mut(id) else {
+                        continue;
+                    };
+                    let Some(e) = t.get(net) else { continue };
+                    e.synced = err.is_none() && lost.is_none();
+                    let ok = e.synced;
+                    let mut f = t.status.lock();
+                    if !ok {
+                        f.insert(*net);
+                    } else if !f.is_empty() {
+                        f.remove(net);
+                    }
+                    drop(f);
+                    if let Some(e) = err {
+                        self.notices.push(Notice::Failed(*net, e));
+                    }
                 }
-            } else {
-                f.insert(*net);
-            }
-            drop(f);
-            if let Some(e) = err {
-                self.notices.push(Notice::Failed(*net, e));
+                // 本来就没有(被别人删了、随接口一起没了)正是想要的结果
+                Who::Delete(net) => {
+                    if let Some(e) = err.filter(|e| *e != libc::ESRCH) {
+                        self.notices.push(Notice::Stuck(*net, e));
+                    }
+                }
+                Who::Clear(k) => {
+                    let e = lost.or(err.filter(|e| *e != libc::ESRCH));
+                    if let Some(e) = e {
+                        self.clear_errno = e;
+                        self.clear_bad.push(*k);
+                    }
+                }
             }
         }
         self.slots = slots;
         self.slots.clear();
-        Ok(())
+        lost.is_none()
     }
 
     /// 完整下发已收齐,可以对账了。调用者随后安排一次扫描。
@@ -402,50 +689,53 @@ impl<K: KernelIo> Syncer<K> {
     }
 
     /// 开始一轮扫描;上一轮还没完时返回 `None`。
-    pub fn begin_scan(&mut self, id: KrtId) -> io::Result<Option<ScanRequest>> {
+    pub fn begin_scan(&mut self, id: KrtId) -> Option<ScanRequest> {
         // 攒着没发的必须先落地,否则会被当成"内核里没有"
-        self.flush()?;
-        let Some(t) = self.tables.get_mut(&id).filter(|t| !t.scanning) else {
-            return Ok(None);
+        self.flush();
+        // 还在补缺,或者同一张内核表还没清完:现在扫出来的作不得准
+        let cfg = self.tables.get(&id).map(|t| t.cfg);
+        let pending = |w: &Work| match w {
+            Work::Fill { id: i, .. } => *i == id,
+            Work::Clear { cfg: c, .. } => Some(*c) == cfg,
         };
+        if self.work.iter().any(pending) {
+            return None;
+        }
+        let t = self.tables.get_mut(&id).filter(|t| !t.scanning)?;
         t.scanning = true;
         t.epoch += 1;
-        Ok(Some(ScanRequest {
+        Some(ScanRequest {
             id,
             cfg: t.cfg,
             epoch: t.epoch,
-        }))
+        })
     }
 
     /// 扫描线程送来的一条路由。不是我们写的(`learn` 用)原样返回。
-    pub fn scanned(&mut self, req: &ScanRequest, r: KRoute) -> io::Result<Option<KRoute>> {
+    pub fn scanned(&mut self, req: &ScanRequest, r: KRoute) -> Option<KRoute> {
         if r.protocol != RTPROT_BIRD {
-            return Ok(Some(r));
+            return Some(r);
         }
-        let Some(t) = self.tables.get_mut(&req.id) else {
-            return Ok(None);
-        };
+        let t = self.tables.get_mut(&req.id)?;
         if t.epoch != req.epoch || !t.ready || r.table != t.cfg.table {
-            return Ok(None);
+            return None;
         }
         let (mark, seen, table) = (t.mark(), t.epoch as u8, t.cfg.table);
         let Some(e) = t.get(&r.net) else {
             // 上一个进程留下的,或者本轮刚撤销的(再删一次无害)
-            self.push(None, Op::Delete, &r.net, table, &r.attrs)?;
-            return Ok(None);
+            self.push(Who::Delete(r.net), Op::Delete, &r.net, table, &r.attrs);
+            return None;
         };
         if e.changed == mark {
             e.seen = seen;
-            return Ok(None);
+            return None;
         }
         let (idx, synced) = (e.attrs, e.synced);
-        let Some(want) = self.attrs.get(idx) else {
-            return Ok(None);
-        };
+        let want = self.attrs.get(idx)?;
         if kernel_metric(&r.net, want.metric) != kernel_metric(&r.net, r.attrs.metric) {
             // 同一前缀、别的 metric:在内核里是另一条路由
-            self.push(None, Op::Delete, &r.net, table, &r.attrs)?;
-            return Ok(None);
+            self.push(Who::Delete(r.net), Op::Delete, &r.net, table, &r.attrs);
+            return None;
         }
         // 自己写成功过的,与 BIRD 一样只比去向;否则(刚启动)全比,一致就不重写
         let same = if synced {
@@ -453,9 +743,7 @@ impl<K: KernelIo> Syncer<K> {
         } else {
             same_route(&r.net, &want, &r.attrs)
         };
-        let Some(t) = self.tables.get_mut(&req.id) else {
-            return Ok(None);
-        };
+        let t = self.tables.get_mut(&req.id)?;
         if let Some(e) = t.get(&r.net) {
             e.seen = seen;
             if same {
@@ -467,44 +755,49 @@ impl<K: KernelIo> Syncer<K> {
         if same {
             t.status.lock().remove(&r.net);
         } else {
-            self.replace(req.id, &r.net, table, Some(&want), Some(&r.attrs))?;
+            self.replace(req.id, &r.net, table, Some(&want), Some(&r.attrs));
         }
-        Ok(None)
+        None
     }
 
     /// 扫描结束。`complete` 为假(中途出错)时不补缺,等下一轮。
-    pub fn end_scan(&mut self, req: &ScanRequest, complete: bool) -> io::Result<()> {
+    pub fn end_scan(&mut self, req: &ScanRequest, complete: bool) {
         let Some(t) = self.tables.get_mut(&req.id) else {
-            return Ok(());
+            return;
         };
         if t.epoch != req.epoch {
-            return Ok(());
+            return;
         }
         t.scanning = false;
         if !complete || !t.ready {
-            return Ok(());
+            // 扫描途中攒下的清理照样发出去
+            self.flush();
+            return;
         }
-        let (mark, seen, table) = (t.mark(), t.epoch as u8, t.cfg.table);
+        let (mark, seen) = (t.mark(), t.epoch as u8);
         let mut missing = Vec::new();
         let mut check = |n: Net, e: &mut Entry| {
             if e.seen != seen && e.changed != mark {
                 e.changed = mark;
-                missing.push((n, e.attrs));
+                e.synced = false;
+                missing.push(n);
             }
         };
         t.v4.iter_mut().for_each(|(p, e)| check(Net::Ip4(*p), e));
         t.v6.iter_mut().for_each(|(p, e)| check(Net::Ip6(*p), e));
-        for (n, i) in missing {
-            if let Some(a) = self.attrs.get(i) {
-                self.push(Some((req.id, n)), Op::Add, &n, table, &a)?;
-            }
-        }
-        self.flush()?;
-        if let Some(t) = self.tables.get_mut(&req.id) {
-            t.initialized = true;
+        // 从现在起的变化直接写内核;缺的分步补
+        t.initialized = true;
+        if missing.is_empty() {
             t.status.synced_once.store(true, Ordering::Release);
+        } else {
+            self.work.push_back(Work::Fill {
+                id: req.id,
+                rest: missing.into_iter(),
+                redo: Vec::new(),
+                tries: 0,
+            });
         }
-        Ok(())
+        self.flush();
     }
 
     /// 某个内核协议现在记着多少条。
@@ -654,6 +947,10 @@ mod tests {
         ops: Vec<(Op, Net)>,
         refuse: Option<Net>,
         overrun: bool,
+        /// 接下来各批整批失败:错误号,以及失败前做了几条。
+        broken: VecDeque<(i32, usize)>,
+        /// 这条路由还要失败几次。
+        flaky: BTreeMap<Net, (i32, u32)>,
     }
     #[derive(Clone, Default)]
     struct Io(Rc<RefCell<Fake>>);
@@ -662,7 +959,11 @@ mod tests {
         fn exec(&mut self, b: &Builder) -> io::Result<Vec<(u32, i32)>> {
             let mut k = self.0.borrow_mut();
             let mut errs = Vec::new();
-            for m in Msgs(b.bytes()) {
+            let broken = k.broken.pop_front();
+            for (i, m) in Msgs(b.bytes()).enumerate() {
+                if let Some((e, _)) = broken.filter(|b| b.1 == i) {
+                    return Err(io::Error::from_raw_os_error(e));
+                }
                 let del = m.ty == libc::RTM_DELROUTE;
                 let op = if del {
                     Op::Delete
@@ -680,7 +981,12 @@ mod tests {
                 k.ops.push((op, r.net));
                 let key = (r.net, r.attrs.metric);
                 let has = k.routes.contains_key(&key);
+                let flaky = k.flaky.get_mut(&r.net).filter(|f| f.1 > 0).map(|f| {
+                    f.1 -= 1;
+                    f.0
+                });
                 let e = match op {
+                    _ if flaky.is_some() => flaky.unwrap_or(0),
                     _ if k.refuse == Some(r.net) => libc::EINVAL,
                     Op::Delete if !has => libc::ESRCH,
                     Op::Delete => {
@@ -696,6 +1002,9 @@ mod tests {
                 if e != 0 {
                     errs.push((m.seq, e));
                 }
+            }
+            if let Some((e, _)) = broken {
+                return Err(io::Error::from_raw_os_error(e));
             }
             if std::mem::take(&mut k.overrun) {
                 return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
@@ -741,16 +1050,23 @@ mod tests {
         fn dump(&self) -> Vec<KRoute> {
             self.k.borrow().routes.values().cloned().collect()
         }
-        fn sync(&mut self) {
-            let r = self.s.begin_scan(ID).unwrap().unwrap();
-            for x in self.dump() {
-                self.s.scanned(&r, x).unwrap();
+        /// 把大活做完。
+        fn finish(&mut self) {
+            while self.s.busy() {
+                assert!(self.s.step() != Step::Idle);
             }
-            self.s.end_scan(&r, true).unwrap();
+        }
+        fn sync(&mut self) {
+            let r = self.s.begin_scan(ID).unwrap();
+            for x in self.dump() {
+                self.s.scanned(&r, x);
+            }
+            self.s.end_scan(&r, true);
+            self.finish();
         }
         fn set(&mut self, i: u8, a: Option<Arc<KAttrs>>) {
-            self.s.set(ID, net(i), a).unwrap();
-            self.s.flush().unwrap();
+            self.s.set(ID, net(i), a);
+            self.s.flush();
         }
         fn preload(&self, i: u8, a: Arc<KAttrs>, protocol: u8) {
             let r = KRoute {
@@ -804,7 +1120,8 @@ mod tests {
         r.sync();
         assert!(r.take_ops().is_empty());
         // 停止:只删自己的
-        r.s.remove(ID, true).unwrap();
+        r.s.remove(ID, true);
+        r.finish();
         let left = r.dump();
         assert!(left.len() == 1 && left[0].protocol == 4);
         assert!(r.s.attrs.index.is_empty());
@@ -816,7 +1133,8 @@ mod tests {
         r.s.feed_end(ID);
         r.sync();
         r.set(1, Some(via(1, 32)));
-        r.s.remove(ID, false).unwrap();
+        r.s.remove(ID, false);
+        r.finish();
         assert_eq!(r.dump().len(), 1);
     }
 
@@ -830,17 +1148,18 @@ mod tests {
         r.sync();
         r.take_ops();
         // 扫描读到旧样子之后,1 换了去向,2 撤销,6 新增
-        let q = r.s.begin_scan(ID).unwrap().unwrap();
-        assert!(r.s.begin_scan(ID).unwrap().is_none());
+        let q = r.s.begin_scan(ID).unwrap();
+        assert!(r.s.begin_scan(ID).is_none());
         let old = r.dump();
         r.set(1, Some(via(2, 32)));
         r.set(2, None);
         r.set(6, Some(via(3, 32)));
         r.take_ops();
         for x in old {
-            r.s.scanned(&q, x).unwrap();
+            r.s.scanned(&q, x);
         }
-        r.s.end_scan(&q, true).unwrap();
+        r.s.end_scan(&q, true);
+        r.finish();
         // 只多了一次无害的删除,1 和 6 没被改回去
         assert_eq!(r.take_ops(), [(Op::Delete, net(2))]);
         let want: Vec<_> = r
@@ -861,8 +1180,9 @@ mod tests {
         let mut r = Rig::new();
         r.s.feed_end(ID);
         r.set(1, Some(via(1, 32)));
-        let q = r.s.begin_scan(ID).unwrap().unwrap();
-        r.s.end_scan(&q, false).unwrap();
+        let q = r.s.begin_scan(ID).unwrap();
+        r.s.end_scan(&q, false);
+        r.finish();
         assert!(r.take_ops().is_empty() && !r.s.is_initialized(ID));
         r.sync();
         assert_eq!(r.take_ops(), [(Op::Add, net(1))]);
@@ -955,35 +1275,37 @@ mod tests {
                             Some(a) => want.insert(net(i), a.dest.clone()),
                             None => want.remove(&net(i)),
                         };
-                        r.s.set(ID, net(i), a).unwrap();
+                        r.s.set(ID, net(i), a);
                     }
                     5 => {
-                        if let Some(q) = r.s.begin_scan(ID).unwrap() {
+                        if let Some(q) = r.s.begin_scan(ID) {
                             scan = Some((q, r.dump()));
                         }
                     }
                     6 => {
                         if let Some((q, v)) = &mut scan {
                             for x in v.drain(..v.len() / 2) {
-                                r.s.scanned(q, x).unwrap();
+                                r.s.scanned(q, x);
                             }
                         }
                     }
                     _ => {
                         if let Some((q, v)) = scan.take() {
                             for x in v {
-                                r.s.scanned(&q, x).unwrap();
+                                r.s.scanned(&q, x);
                             }
-                            r.s.end_scan(&q, true).unwrap();
+                            r.s.end_scan(&q, true);
+                            r.finish();
                         }
                     }
                 }
             }
             if let Some((q, v)) = scan.take() {
                 for x in v {
-                    r.s.scanned(&q, x).unwrap();
+                    r.s.scanned(&q, x);
                 }
-                r.s.end_scan(&q, true).unwrap();
+                r.s.end_scan(&q, true);
+                r.finish();
             }
             r.sync();
             let got: BTreeMap<_, _> = r
@@ -994,6 +1316,212 @@ mod tests {
             assert_eq!(got, want);
             assert_eq!(r.s.count(ID), want.len());
         }
+    }
+
+    /// 大活分步做:中间来的变化不会被旧内容盖掉,清完才报告。
+    #[test]
+    fn big_jobs_are_done_in_steps() {
+        let mut r = Rig::new();
+        r.s.batch_msgs = 8;
+        r.s.target = i64::MAX;
+        for i in 0..60 {
+            r.set(i, Some(via(1, 0)));
+        }
+        r.s.feed_end(ID);
+        let q = r.s.begin_scan(ID).unwrap();
+        r.s.end_scan(&q, true);
+        assert!(r.s.busy() && r.dump().is_empty(), "只登记,还没写");
+        r.s.batch_msgs = 8;
+        assert_eq!(r.s.step(), Step::More);
+        let n = r.dump().len();
+        assert!((1..=8).contains(&n), "一步最多一批,写了 {n}");
+        // 没补完之前不扫描,否则会把没补的当成又丢了
+        assert!(r.s.begin_scan(ID).is_none());
+        for i in 0..60 {
+            r.set(i, (i % 2 == 0).then(|| via(2, 0)));
+        }
+        r.s.flush();
+        r.finish();
+        let k = r.dump();
+        assert_eq!(k.len(), 30);
+        let gw = via(2, 0).dest.clone();
+        assert!(k.iter().all(|x| x.attrs.dest == gw), "旧内容盖掉了新的");
+        r.s.remove(ID, true);
+        r.s.batch_msgs = 8;
+        assert_eq!(r.s.step(), Step::More);
+        assert!(!r.dump().is_empty());
+        let mut done = Step::Idle;
+        while r.s.busy() {
+            done = r.s.step();
+        }
+        assert_eq!(done, Step::Cleared { id: ID, left: 0 });
+        assert!(r.dump().is_empty());
+        assert_eq!(r.s.attrs.index.len(), 0, "属性没有还清");
+    }
+
+    /// 清空途中哪一批失败、怎么失败,最后内核里都不能剩下我们的路由。
+    #[test]
+    fn clearing_survives_failures() {
+        for errno in [libc::ENOBUFS, libc::EBUSY, libc::ENOMEM] {
+            for nth in 0..4 {
+                for done in [0, 3, 8] {
+                    let mut r = filled(40);
+                    r.s.remove(ID, true);
+                    for _ in 0..nth {
+                        r.s.batch_msgs = 8;
+                        assert_eq!(r.s.step(), Step::More);
+                    }
+                    r.k.borrow_mut().broken = vec![(errno, done); 3].into();
+                    assert_eq!(drain(&mut r), (Step::Cleared { id: ID, left: 0 }, 3));
+                    assert!(r.dump().is_empty(), "{errno} 第 {nth} 批,做了 {done} 条");
+                    assert_eq!(r.s.attrs.index.len(), 0);
+                }
+            }
+        }
+    }
+
+    /// 个别路由暂时删不掉:只重试它们。本来就没有的(ESRCH)不算失败。
+    #[test]
+    fn clearing_retries_single_routes() {
+        let mut r = filled(40);
+        r.k.borrow_mut().routes.remove(&(net(5), 0));
+        r.k.borrow_mut().routes.remove(&(net(5), 32));
+        r.k.borrow_mut().flaky.insert(net(7), (libc::EBUSY, 4));
+        r.k.borrow_mut().flaky.insert(net(30), (libc::EBUSY, 2));
+        r.s.remove(ID, true);
+        assert_eq!(drain(&mut r).0, Step::Cleared { id: ID, left: 0 });
+        assert!(r.dump().is_empty());
+    }
+
+    /// 怎么都删不掉:在有限步内结束,报告停止并告警。
+    #[test]
+    fn clearing_gives_up_loudly_but_always_finishes() {
+        let mut r = filled(40);
+        r.k.borrow_mut()
+            .flaky
+            .insert(net(7), (libc::EBUSY, u32::MAX));
+        r.s.remove(ID, true);
+        assert_eq!(drain(&mut r).0, Step::Cleared { id: ID, left: 1 });
+        assert_eq!(r.dump().len(), 1, "别的都要删掉");
+        let left = |r: &Rig| {
+            r.s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::Left { count, .. } if *count > 0))
+        };
+        assert!(left(&r));
+        // 内核什么都不收
+        let mut r = filled(200);
+        r.k.borrow_mut().broken = vec![(libc::EPERM, 0); 100_000].into();
+        r.s.remove(ID, true);
+        let (last, tries) = drain(&mut r);
+        assert_eq!(last, Step::Cleared { id: ID, left: 60 });
+        assert!(tries <= TRIES * HOPELESS, "试了 {tries} 次");
+        assert!(left(&r));
+        assert_eq!(r.s.attrs.index.len(), 0);
+    }
+
+    /// 首次补缺时失败:重试或重扫之后补齐,不多不少。
+    #[test]
+    fn filling_survives_failures() {
+        for errno in [libc::ENOBUFS, libc::EBUSY] {
+            for done in [0, 3] {
+                for times in [1, 30] {
+                    let mut r = Rig::new();
+                    r.s.target = i64::MAX;
+                    for i in 0..40 {
+                        r.set(i, Some(via(1, 0)));
+                    }
+                    r.s.feed_end(ID);
+                    r.s.batch_msgs = 8;
+                    let q = r.s.begin_scan(ID).unwrap();
+                    r.s.end_scan(&q, true);
+                    r.k.borrow_mut().broken = vec![(errno, done); times].into();
+                    let (last, _) = drain(&mut r);
+                    if times > 1 {
+                        assert_eq!(last, Step::Rescan(ID), "到上限要安排重扫");
+                    }
+                    r.k.borrow_mut().broken.clear();
+                    assert!(!r.s.notices.is_empty(), "失败要留通知,好安排重扫");
+                    r.sync();
+                    assert_eq!(r.dump().len(), 40);
+                    assert_eq!(r.st.failed_count(), 0);
+                    assert!((0..40).all(|i| !r.st.is_unsynced(&net(i))));
+                }
+            }
+        }
+    }
+
+    /// 平常的撤销没成:要通知,重扫后旧路由必须消失。
+    #[test]
+    fn a_failed_withdraw_is_noticed_and_fixed_by_a_scan() {
+        for whole in [false, true] {
+            let mut r = filled(10);
+            r.s.notices.clear();
+            if whole {
+                r.k.borrow_mut().broken = vec![(libc::ENOMEM, 0)].into();
+            } else {
+                r.k.borrow_mut().flaky.insert(net(3), (libc::EBUSY, 1));
+            }
+            r.set(3, None);
+            r.s.flush();
+            assert_eq!(r.dump().len(), 10);
+            assert!(matches!(
+                r.s.notices[..],
+                [Notice::Stuck(_, libc::EBUSY)] | [Notice::Io(libc::ENOMEM)]
+            ));
+            r.sync();
+            assert_eq!(r.dump().len(), 9);
+        }
+    }
+
+    fn filled(n: u8) -> Rig {
+        let mut r = Rig::new();
+        r.s.target = i64::MAX;
+        for i in 0..n.min(60) {
+            r.set(i, Some(via(1, 0)));
+        }
+        r.s.feed_end(ID);
+        r.sync();
+        assert_eq!(r.dump().len(), n.min(60) as usize);
+        r.s.batch_msgs = 8;
+        r
+    }
+    /// 做到没有活为止,返回最后一步和重试了几次。
+    fn drain(r: &mut Rig) -> (Step, u32) {
+        let (mut last, mut tries) = (Step::Idle, 0);
+        for _ in 0..10_000 {
+            if !r.s.busy() {
+                return (last, tries);
+            }
+            last = r.s.step();
+            tries += u32::from(last == Step::Retry);
+        }
+        panic!("停不下来");
+    }
+
+    #[test]
+    fn writes_take_only_their_share_of_time() {
+        let mut p = Pace::new(250, 20_000);
+        // 平常的小改动从不等
+        let mut now = 1_000_000;
+        for _ in 0..1000 {
+            assert!(p.wait(BTime(now)).is_none());
+            p.spend(BTime(now), 100);
+            now += 10_000;
+        }
+        // 大批写:每批两毫秒,量一量实际占比
+        let (from, mut busy) = (now, 0);
+        while busy < 2_000_000 {
+            if let Some(t) = p.wait(BTime(now)) {
+                now = t.0;
+                continue;
+            }
+            now += 2000;
+            p.spend(BTime(now), 2000);
+            busy += 2000;
+        }
+        let share = busy * 1000 / (now - from);
+        assert!((200..=280).contains(&share), "占了千分之 {share}");
     }
 
     #[test]

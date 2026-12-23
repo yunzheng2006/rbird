@@ -76,7 +76,7 @@ impl Store {
         File::open(&self.dir)?.sync_all()
     }
 
-    fn ids(&self) -> io::Result<Vec<u64>> {
+    pub fn ids(&self) -> io::Result<Vec<u64>> {
         let mut v = Vec::new();
         for e in fs::read_dir(&self.dir)? {
             v.extend(e?.file_name().to_str().and_then(|n| n.parse::<u64>().ok()));

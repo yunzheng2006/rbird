@@ -263,6 +263,7 @@ dependencies = [
  "rbird-filter",
  "rbird-ospf",
  "rbird-rib",
+ "rbird-rpki",
  "rbird-sys",
 ]
 

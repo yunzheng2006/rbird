@@ -24,7 +24,11 @@ pub enum Msg {
     /// 内核协议已经停下(该清的清了)。
     KrtStopped(ProtoId),
     Bgp(ProtoId, BgpNotice),
+    #[allow(dead_code)]
+    Igp(ProtoId, crate::bfdd::IgpNotice),
     Pressure(crate::overload::Report),
+    /// 第几次改动之前送进路由表的都处理完了。
+    Settled(u64),
     /// 某个计划的宣告试算完了。
     Trial(u64, Vec<rbird_rib::TrialResult>),
     /// 日志线程以外产生的日志,转给控制口的 `echo`。
@@ -42,6 +46,8 @@ pub struct Opened {
 
 pub enum BgpNotice {
     State(ProtoState),
+    /// 会话起来了,要等同一对端的别的会话让位。
+    Lock(crate::locks::Key),
     /// 会话建立,每个通道的情况。
     Channels(Vec<Opened>),
     /// 过载时丢过或拒收过的路由补齐了。

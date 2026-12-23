@@ -217,11 +217,11 @@ struct Sub {
     table: TableId,
     mode: ExportMode,
     pending: PagedBits,
-    /// 已放进 `gone` 的。
-    pending_gone: PagedBits,
+    /// 已放进 `first` 的。
+    pending_first: PagedBits,
     changed: VecDeque<u32>,
-    /// 前缀没了的优先发:晚了会把流量送进黑洞。
-    gone: VecDeque<u32>,
+    /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
+    first: VecDeque<u32>,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
@@ -301,6 +301,8 @@ pub(crate) struct Shard {
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
     nhu_again: bool,
+    /// 正在因下一跳变化重算,引起的导出要优先(经 pipe 传到别的表也算)。
+    in_nhu: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
     next_bulk: Option<Instant>,
@@ -340,6 +342,7 @@ impl Shard {
             jobs: VecDeque::new(),
             nhu: None,
             nhu_again: false,
+            in_nhu: false,
             mats: Vec::new(),
             next_bulk: None,
             mem,
@@ -1974,9 +1977,9 @@ impl Shard {
             table: t,
             mode,
             pending: PagedBits::default(),
-            pending_gone: PagedBits::default(),
+            pending_first: PagedBits::default(),
             changed: VecDeque::new(),
-            gone: VecDeque::new(),
+            first: VecDeque::new(),
             feed: Some((feed, 0)),
             stalled: false,
             queued: true,
@@ -2010,14 +2013,14 @@ impl Shard {
 
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
     fn mark(&mut self, id: u32, t: TableId, net: u32) {
-        let gone = !self.valid(self.tab(t).nets.head(net));
+        let first = self.in_nhu || !self.valid(self.tab(t).nets.head(net));
         let Some(Some(s)) = self.subs.get_mut(id as usize) else {
             return;
         };
         let fresh = s.pending.set(net);
-        if gone {
-            if s.pending_gone.set(net) {
-                s.gone.push_back(net);
+        if first {
+            if s.pending_first.set(net) {
+                s.first.push_back(net);
             }
         } else if fresh {
             s.changed.push_back(net);
@@ -2060,7 +2063,7 @@ impl Shard {
         let busy = self.ready.iter().any(|id| {
             self.subs[*id as usize]
                 .as_ref()
-                .is_some_and(|s| bulk || !s.changed.is_empty() || !s.gone.is_empty())
+                .is_some_and(|s| bulk || !s.changed.is_empty() || !s.first.is_empty())
         });
         (busy, lazy)
     }
@@ -2075,17 +2078,17 @@ impl Shard {
         };
         let mut turn = 0u32;
         while b.items.len() < max {
-            // 撤销优先,但每四个里留一个给别的,免得一直轮不到
+            // 要紧的优先,但每四个里留一个给别的,免得一直轮不到
             turn += 1;
             let (first, second) = if turn.is_multiple_of(4) {
-                (&mut s.changed, &mut s.gone)
+                (&mut s.changed, &mut s.first)
             } else {
-                (&mut s.gone, &mut s.changed)
+                (&mut s.first, &mut s.changed)
             };
             let Some(n) = first.pop_front().or_else(|| second.pop_front()) else {
                 break;
             };
-            s.pending_gone.clear(n);
+            s.pending_first.clear(n);
             if s.pending.clear(n) {
                 let it = self.snapshot(s, n, false);
                 b.items.push(it);
@@ -2129,7 +2132,7 @@ impl Shard {
         if !b.items.is_empty() || b.feed_end.is_some() {
             s.q.push(self.id, b);
         }
-        !s.changed.is_empty() || !s.gone.is_empty() || (bulk && s.feed.is_some())
+        !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
     }
 
     fn snapshot(&mut self, s: &Sub, net: u32, feed: bool) -> NetState {
@@ -2304,6 +2307,7 @@ impl Shard {
             return;
         }
         self.recomputed += 1;
+        self.in_nhu = true;
         // pipe 处理途中不会动这张表的这个前缀(`busy` 挡着),编号一直有效
         for &r in &hit {
             self.announce(t, net, Some((r, r)), None, true);
@@ -2313,6 +2317,7 @@ impl Shard {
         let best = self.tab(t).nets.head(net);
         let moved = hit.contains(&best) || hit.contains(&old_best);
         self.announce(t, net, None, Some((best, old_best)), moved);
+        self.in_nhu = false;
         if self.tab(t).default == net {
             self.note_default(t, net);
         }

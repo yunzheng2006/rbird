@@ -1,5 +1,6 @@
 //! BGP 监听口。条件相同的会话共用一个套接字,由主线程持有;接进来的连接转给会话线程认领。
 
+use crate::dev::device;
 use rbird_bgp::{Incoming, ListenSpec};
 use rbird_core::{IfIndex, Iface, ProtoId};
 use rbird_sys::sock::{Md5Key, SockOpts, TcpListener, TcpStream};
@@ -105,19 +106,6 @@ fn md5(l: &ListenSpec, ifs: &[Arc<Iface>]) -> Option<Md5Key> {
 /// 不替它验证,从那里来的连接等于没有密码,有密码的会话不能认。没密码的照 BIRD:都可以认。
 pub fn may_claim(secured: bool, who: ProtoId, owners: &[ProtoId]) -> bool {
     !secured || owners.contains(&who)
-}
-
-/// 绑定用的设备名。0 是没有配;配了但现在找不到必须报错,
-/// 当成没有配就会到默认 VRF 里去监听或连接。
-pub fn device(ix: IfIndex, ifs: &[Arc<Iface>]) -> io::Result<Option<String>> {
-    if ix.0 == 0 {
-        return Ok(None);
-    }
-    match ifs.iter().find(|i| i.index == ix) {
-        Some(i) => Ok(Some(i.name.clone())),
-        // ENODEV,与内核绑定不存在的设备时相同
-        None => Err(io::Error::from_raw_os_error(19)),
-    }
 }
 
 fn in_range(a: IpAddr, k: &Md5Key) -> bool {

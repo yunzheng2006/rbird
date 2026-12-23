@@ -190,6 +190,10 @@ impl Ospf {
     pub fn config(&self) -> &Arc<OspfConfig> {
         &self.cf
     }
+    /// `debug` 命令:只换调试开关。
+    pub fn set_debug(&mut self, d: rbird_bfd::util::Debug) {
+        Arc::make_mut(&mut self.cf).debug = d;
+    }
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
