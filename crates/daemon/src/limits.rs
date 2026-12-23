@@ -33,7 +33,7 @@ pub struct Limits {
     pub kernel_share: u32,
     /// 每批写内核的目标耗时,微秒。
     pub kernel_batch: i64,
-    /// 零散更新由会话线程当场写内核时,一次最多占多久(微秒);0 是都交给写入线程。
+    /// 零散更新由会话线程当场写内核时,一次最多占多久(微秒);0 是都交给写入线程,默认如此。
     pub kernel_direct: i64,
     /// 内核写入落后这么久就告警,微秒;之后每翻一倍再告警一次。
     pub kernel_lag: i64,
@@ -65,7 +65,7 @@ impl Default for Limits {
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
             kernel_batch: 2000,
-            kernel_direct: 5000,
+            kernel_direct: 0,
             kernel_lag: 10_000_000,
             strict: false,
             state_dir: None,
@@ -209,7 +209,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_kernel_writes_can_be_turned_off() {
+    fn direct_kernel_writes_are_off_unless_asked_for() {
+        assert_eq!(Limits::default().kernel_direct, 0);
         for (v, want) in [("0", 0), ("0ms", 0), ("5ms", 5000), ("9s", 100_000)] {
             let l = parse(&format!("kernel-direct-time = {v}\n")).unwrap();
             assert_eq!(l.kernel_direct, want, "{v}");

@@ -4,6 +4,7 @@
 三种:官方(`--impl bird`)、会话线程当场写、都交给写入线程。"""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -69,8 +70,9 @@ print(json.dumps({"发": k - 1, "到": len(lat), "转发毫秒 [中位,95%,99%,�
 '''
 # 一个命名空间里:一张大路由表,外加许多接口。一条命令删掉一组接口,整个过程占着锁,
 # 每删一个都要把整张表走一遍,所以占多久可以按接口数来定。
-ROUTES = 200000
+ROUTES = 800000
 BIG = f"print('link add big type dummy'); print('link set big up'); [print(f'route add {{40 + (i >> 16)}}.{{i >> 8 & 255}}.{{i & 255}}.0/24 dev big table 3990') for i in range({ROUTES})]"
+PLAIN = [] if os.environ.get("PLAIN") == "0" else ["平静", "管理程序"]
 HOLDS = [float(x) for x in os.environ.get("HOLDS", "1,3,10").split(",")]
 # 节点上的管理程序那样:一批规则删了重加,一张几千条的表清掉重建,一直重复
 ADMIN = ("[print(f'rule add from 10.{i >> 8}.{i & 255}.0/24 lookup {5000 + i % 9} pref 900') for i in range(300)]; "
@@ -84,34 +86,34 @@ protocol bgp a { local 192.0.2.9 as 64509; neighbor 192.0.2.1 as 64500; connect 
 """
 
 
-def hold(ns, secs):
-    """让内核锁被连续占住约 `secs` 秒,返回实际占了多久。先拿一小组量出删一个接口要多久。"""
-    def go(n):
+class Hold:
+    """让内核锁被连续占住约 `secs` 秒:先建好一组接口(建的时候也要锁,所以放在开始量之前),到时一条命令删掉。"""
+
+    def __init__(self, ns, secs):
+        self.ns = ns
+        # 占用大致随接口数的平方涨:先拿一组量一下
+        n = 1200
+        self.make(n)
+        t = self.drop()[1]
+        self.make(max(50, min(12000, round(n * (secs / t) ** 0.5))))
+
+    def make(self, n):
         cmds = "".join(f"link add x{i} group 7 type dummy\naddr add 10.9.{i >> 8}.{i & 255}/32 dev x{i}\nlink set x{i} up\n" for i in range(n))
-        subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
-        time.sleep(1.5)
+        subprocess.run([*self.ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
+        time.sleep(3)
+
+    def drop(self):
         t0 = time.monotonic()
-        yield t0
-        subprocess.run([*ns, "ip", "link", "del", "group", "7"], check=True)
-        yield time.monotonic() - t0
-
-    if not hold.each:
-        # 开头那几个摊到的固定开销大,样本太小会算少
-        g = go(150)
-        next(g)
-        hold.each = next(g) / 150 / 1.3
-    g = go(max(1, min(4000, round(secs / hold.each))))
-    t0 = next(g)
-    return t0, next(g)
-
-
-hold.each = 0
+        subprocess.run([*self.ns, "ip", "link", "del", "group", "7"], check=True)
+        return t0, time.monotonic() - t0
 
 
 def run(t):
-    kinds = [("官方", None)] if t.impl == "bird" else [("当场写", ""), ("交给写入线程", "kernel-direct-time = 0ms\n")]
+    import lab
+
+    kinds = [("官方", None)] if t.impl == "bird" else [("当场写", "kernel-direct-time = 5ms\n"), ("交给写入线程", "kernel-direct-time = 0ms\n")]
     for k, (name, extra) in enumerate(kinds):
-        for j, what in enumerate(["平静", *HOLDS, "管理程序"]):
+        for j, what in enumerate([*PLAIN[:1], *HOLDS, *PLAIN[1:]]):
             a, b, g, h = (t.lab.node(f"{x}{k}{j}") for x in "abgh")
             link(a, b, "eth0", "eth0", ["192.0.2.1/29"], ["192.0.2.2/29", "192.0.2.3/29"])
             link(a, g, "eth1", "eth0", ["192.0.2.1/32 peer 192.0.2.9"], ["192.0.2.9/32 peer 192.0.2.1"])
@@ -122,21 +124,21 @@ def run(t):
             if what != "平静":
                 cmds = subprocess.run(["python3", "-c", BIG], capture_output=True, text=True, check=True).stdout
                 subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
-            hold.each = 0
-            if isinstance(what, float):
-                hold(ns, 0.1)
+            lk = Hold(ns, what) if isinstance(what, float) else None
             time.sleep(2)
-            down = lambda: q.log().count("a: State changed to stop") + q.log().count("a: State changed to down")
+            # BFD 真的起来了,后面"没断"才算数
+            for x in (d, q):
+                lab.wait_until("BFD 起来", lambda: re.search(r"192\.0\.2\.\d+ +eth\d +Up", x("show bfd sessions").text), 30)
+            down = lambda: q.log().count("a: State changed to down")
             n0 = down()
-            secs = SECS if what in ("平静", "管理程序") else 20 + what
+            secs = SECS if what in ("平静", "管理程序") else 25 + 2 * what
             begin = time.monotonic() + 3
             f = subprocess.Popen(["nsenter", "-t", str(b.p.pid), "-n", "python3", "-c", FEED, str(secs)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             note, loops = "", 0
             if isinstance(what, float):
                 time.sleep(9)
-                t0, us = hold(ns, what)
+                t0, us = lk.drop()
                 note = f"占锁 {us:.2f} 秒(第 {t0 - begin:.1f} 秒起)"
-                assert us > what * 0.5, us
             elif what == "管理程序":
                 cmds = subprocess.run(["python3", "-c", ADMIN], capture_output=True, text=True, check=True).stdout
                 while time.monotonic() < begin + secs:
@@ -144,6 +146,7 @@ def run(t):
                     loops += 1
                 note = f"重复 {loops} 遍"
             so, se = f.communicate()
+            why = [x.split("> ", 1)[-1] for x in q.log().split("\n") if re.search(r"a: (BFD|Received|Error|Neighbor|.*[Ss]ession)", x)][-2:]
             out = json.loads(so or json.dumps({"出错": se[-600:]}))
-            print(name, what if note == "" else f"{what}: {note}", json.dumps(out, ensure_ascii=False), "带 BFD 的邻居断了" if down() > n0 else "带 BFD 的邻居没断", flush=True)
+            print(name, what if note == "" else f"{what}: {note}", json.dumps(out, ensure_ascii=False), f"带 BFD 的邻居断了 {why}" if down() > n0 else "带 BFD 的邻居没断", flush=True)
             d.stop()

@@ -1,6 +1,6 @@
 """会话线程当场写内核,和写入线程来回换手:三个会话抢同一批前缀,随机宣告、撤销、换下一跳,
 条数忽多忽少;每一轮停下来后,内核表要和路由表逐条相同。扫描关掉,写乱了、漏了没有别的东西会来补。
-三种设置:默认;上限压到最低,旁边还有程序反复占住内核的锁,不停地分开又合上;从不当场写(对照)。只跑 rbird。"""
+三种设置:5 毫秒;上限压到最低,旁边还有程序反复占住内核的锁,不停地分开又合上;从不当场写(对照)。只跑 rbird。"""
 import os
 import random
 import re
@@ -62,7 +62,7 @@ HOG = ("print('link add hog0 type dummy'); print('link set hog0 up'); "
 def run(t):
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
     print("种子", seed)
-    for k, (name, extra) in enumerate((("默认", ""), ("不用", "kernel-direct-time = 0ms\n"), ("1毫秒", "kernel-direct-time = 1ms\n"))):
+    for k, (name, extra) in enumerate((("5毫秒", "kernel-direct-time = 5ms\n"), ("不用", "kernel-direct-time = 0ms\n"), ("1毫秒", "kernel-direct-time = 1ms\n"))):
         a, b = t.lab.node(f"a{k}"), t.lab.node(f"b{k}")
         link(a, b, "eth0", "eth0", ["192.0.2.1/24"], [f"192.0.2.{p}/24" for p in PEERS])
         d = t.dut(a, CONF, files={"rbird.limits": "bgp-threads = 3\nshards = 4\nkernel-share = 100%\n" + extra})
