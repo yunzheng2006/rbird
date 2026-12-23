@@ -5,7 +5,7 @@ use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
 use crate::dev::{device, ENODEV};
 use crate::listen::{may_claim, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
-use crate::overload::{read_rate, read_turn, Act};
+use crate::overload::{reading, Act};
 use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
@@ -603,14 +603,15 @@ impl Worker {
 
     fn read(&mut self, p: ProtoId, id: SockId) {
         let mut buf = std::mem::take(&mut self.buf);
-        let level = self.pressure.now();
-        let turn = read_turn(level);
         let mut total = 0;
-        while total < turn {
+        loop {
             let Some(x) = self.sess.get_mut(&p) else {
                 break;
             };
-            let rate = read_rate(level, x.internal);
+            let (turn, rate) = reading(&self.pressure, x.internal);
+            if total >= turn {
+                break;
+            }
             if rate != x.rate {
                 x.rate = rate;
                 x.s.set_rx_rate(self.now, rate);

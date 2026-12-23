@@ -66,7 +66,7 @@ pub fn monitor(
             if changed {
                 p.set(mem.level, cpu.level);
             }
-            p.set_now(judge_memory(&x, &th).0.max(judge_cpu(&x, &th).0));
+            p.set_now(judge_memory(&x, &th).0, judge_cpu(&x, &th).0);
             let r = Report {
                 mem: (mem.level, mem.reason),
                 cpu: (cpu.level, cpu.reason),
@@ -321,7 +321,7 @@ impl Losses {
 }
 
 /// 一轮里最多从一个会话读多少,读完先照顾别的会话。
-pub fn read_turn(level: Level) -> usize {
+fn read_turn(level: Level) -> usize {
     match level {
         Level::Normal => 256 << 10,
         Level::Elevated => 64 << 10,
@@ -329,12 +329,20 @@ pub fn read_turn(level: Level) -> usize {
     }
 }
 
-/// 会话的读取速率(字节每秒),`None` 不限。累计由会话的令牌桶做,低于它的保底速率时按保底算。
+/// 现在该怎么读一个会话:一轮读多少;每秒最多读多少(`None` 不限)。
+/// 限速只看内存:CPU 紧张时每轮少读一点,早些换别的会话,但不限速。
+pub fn reading(p: &Pressure, internal: bool) -> (usize, Option<u32>) {
+    let (mem, cpu) = p.now();
+    (read_turn(mem.max(cpu)), read_rate(mem, internal))
+}
+
+/// 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存:CPU 紧张时少读一点就换别的会话,不限速。
+/// 累计由会话的令牌桶做,低于它的保底速率时按保底算。
 /// iBGP 不减速:骨干路由最后才让。
 ///
 /// 同机别的程序占着内存时可能长时间停在危急,所以危急时也要跟得上平常的变化:一条更新约 100 字节,
 /// 256 KB 是每秒两千多条。全是新路由时每秒多占几百 KB,有时间腾。
-pub fn read_rate(level: Level, internal: bool) -> Option<u32> {
+fn read_rate(level: Level, internal: bool) -> Option<u32> {
     match level {
         _ if internal => None,
         Level::Normal | Level::Elevated => None,
@@ -527,6 +535,24 @@ mod tests {
             c.step(BTime(60 * S), Level::Normal, &ch, |_| 0),
             [Act::Reopen(ch[0])]
         );
+    }
+
+    #[test]
+    fn a_busy_cpu_does_not_slow_reading() {
+        let p = Pressure::default();
+        let calm = reading(&p, false);
+        assert_eq!(calm.1, None);
+        for cpu in [Level::Elevated, Level::High, Level::Critical] {
+            p.set_now(Level::Normal, cpu);
+            let r = reading(&p, false);
+            assert_eq!(r.1, None, "CPU {cpu:?}、内存正常时不限速");
+            assert!(r.0 < calm.0, "只是每轮少读一点");
+        }
+        p.set_now(Level::High, Level::Normal);
+        assert!(reading(&p, false).1.is_some());
+        // 压力一过马上恢复
+        p.set_now(Level::Normal, Level::Normal);
+        assert_eq!(reading(&p, false), calm);
     }
 
     #[test]
