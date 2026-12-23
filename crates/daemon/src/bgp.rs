@@ -1,0 +1,957 @@
+//! BGP 会话线程:一个线程管若干会话,负责套接字、计时、把路由送进路由表、把变化发给对端。
+//! 会话本身是纯逻辑(`rbird_bgp::Session`),这里只搬运。
+
+use crate::listen::{device, may_claim, Arrival};
+use crate::msg::{BgpNotice, Msg, Opened};
+use crate::overload::{read_rate, read_turn, Act};
+use rbird_bgp::{
+    Accept, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure, Session,
+    SessionParams, Shutdown, SockId, Transmit,
+};
+use rbird_core::pressure::PressureLevel;
+use rbird_core::*;
+use rbird_rib::{ChannelConfig, ExportPolicy, Exporter, Importer, Intake, PreExport, Rib, Waker};
+use rbird_sys::iface::Snapshot;
+use rbird_sys::log::{write, Level};
+use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
+use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
+use std::collections::HashMap;
+use std::io;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+pub enum BgpMsg {
+    Add {
+        proto: ProtoId,
+        params: SessionParams,
+        cfg: Arc<BgpConfig>,
+    },
+    /// 通道的过滤器等模板;会话建立时用它开通道。
+    Start {
+        proto: ProtoId,
+        channels: Vec<ChannelConfig>,
+        gr_recovery: bool,
+    },
+    Stop(ProtoId, Shutdown),
+    Remove(ProtoId),
+    Reconfigure {
+        proto: ProtoId,
+        cfg: Arc<BgpConfig>,
+        router_id: RouterId,
+        hostname: String,
+        channels: Vec<ChannelConfig>,
+        reply: Sender<Option<Vec<(bool, bool)>>>,
+    },
+    /// 每个通道:(请对端重发,重新下发)。
+    Reload(ProtoId, Vec<(bool, bool)>),
+    /// 过载:限制或放开一个通道收路由。
+    Limit(ProtoId, usize, Act),
+    Ifaces(Snapshot),
+    Info(ProtoId, Sender<(BgpInfo, String)>),
+    Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
+    Offer {
+        a: Arrival,
+        /// 已经问过几个线程;问满一圈后再问一圈,这次接受动态邻居。
+        asked: usize,
+    },
+    ListenFailed(ProtoId, bool),
+    Debug(ProtoId, u32),
+    /// 平滑重启恢复结束,放开推迟的导出。
+    GrDone,
+}
+
+struct Rules(ExportRules);
+impl ExportPolicy for Rules {
+    fn preexport(&self, r: &Route) -> PreExport {
+        if self.0.allows(r) {
+            PreExport::Process
+        } else {
+            PreExport::Reject
+        }
+    }
+}
+
+struct Conn {
+    stream: TcpStream,
+    token: u64,
+    connecting: bool,
+    out: Vec<u8>,
+    pos: usize,
+    interest: Interest,
+}
+
+struct Chan {
+    importer: Importer,
+    exporter: Exporter,
+    slot: u32,
+    /// 平滑重启恢复期间先不导出。
+    gr_wait: bool,
+    pending: bool,
+}
+
+struct Sess {
+    s: Session,
+    templates: Vec<ChannelConfig>,
+    conns: HashMap<SockId, Conn>,
+    chans: Vec<Option<Chan>>,
+    /// 路由表忙,先不读套接字。
+    blocked: bool,
+    /// 过载时读满一份就歇到这时(计时器编号加 `THROTTLE`)。
+    throttled: bool,
+    rate: Option<u32>,
+    internal: bool,
+    /// 有 TCP 密码。
+    secured: bool,
+}
+
+/// 限速计时器:会话编号加上它。
+const THROTTLE: u64 = 1 << 32;
+
+struct Worker {
+    r: Reactor<BgpMsg>,
+    main: Mailbox<Msg>,
+    rib: Arc<Rib>,
+    /// 全部会话线程的邮箱,转交没人认领的连接用。
+    peers: Vec<Mailbox<BgpMsg>>,
+    me: usize,
+    sess: HashMap<ProtoId, Sess>,
+    tokens: HashMap<u64, (ProtoId, SockId)>,
+    next_token: u64,
+    /// 唤醒标志位 → 会话与通道。
+    slots: Vec<Option<(ProtoId, usize)>>,
+    ifaces: rbird_bgp::neigh::Ifaces,
+    pressure: Arc<Pressure>,
+    buf: Vec<u8>,
+}
+
+/// 每个线程最多多少个通道。
+const SLOTS: usize = 16 * 1024;
+const TX_CHUNK: usize = 64 * 1024;
+
+pub struct Pool {
+    pub workers: Vec<Mailbox<BgpMsg>>,
+}
+
+impl Pool {
+    pub fn new(
+        n: usize,
+        main: Mailbox<Msg>,
+        rib: &Arc<Rib>,
+        pressure: &Arc<Pressure>,
+        policy: rbird_sys::thread::SchedPolicy,
+    ) -> io::Result<Self> {
+        let mut rs = Vec::new();
+        for _ in 0..n.max(1) {
+            rs.push(Reactor::new(ReactorSize {
+                queue: 8192,
+                flags: SLOTS,
+                preallocate: false,
+            })?);
+        }
+        let workers: Vec<_> = rs.iter().map(|r| r.1.clone()).collect();
+        for (me, (r, _)) in rs.into_iter().enumerate() {
+            let w = Worker {
+                r,
+                main: main.clone(),
+                rib: rib.clone(),
+                peers: workers.clone(),
+                me,
+                sess: HashMap::new(),
+                tokens: HashMap::new(),
+                next_token: 0,
+                slots: Vec::new(),
+                ifaces: Arc::new([]),
+                pressure: pressure.clone(),
+                buf: vec![0; 64 * 1024],
+            };
+            let warn = |w: &str| log!(Warn, "{w}");
+            let class = rbird_sys::thread::Class::Worker;
+            rbird_sys::thread::spawn(&format!("bgp-{me}"), class, policy, warn, move || w.run())?;
+        }
+        Ok(Self { workers })
+    }
+    pub fn of(&self, p: ProtoId) -> &Mailbox<BgpMsg> {
+        &self.workers[p.index() % self.workers.len()]
+    }
+    /// 主线程专用:会话线程从不等主线程,可以等它腾出队列。
+    pub fn send(&self, p: ProtoId, m: BgpMsg) {
+        if self.of(p).send_wait(Lane::Control, m).is_err() {
+            log!(Bug, "BGP worker is gone");
+        }
+    }
+    pub fn broadcast(&self, f: impl Fn() -> BgpMsg) {
+        for w in &self.workers {
+            let _ = w.send_wait(Lane::Control, f());
+        }
+    }
+}
+
+fn sock_opts(o: &rbird_bgp::SockOpts) -> SockOpts {
+    SockOpts {
+        ttl: Some(o.ttl),
+        min_ttl: o.min_ttl,
+        tos: Some(0xc0),
+        ..Default::default()
+    }
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut ev = Vec::new();
+        loop {
+            if let Err(e) = self.r.poll(&mut ev) {
+                log!(Err, "BGP: {e}");
+                return;
+            }
+            for e in ev.drain(..) {
+                match e {
+                    Event::Timer(t) if t.0 >= THROTTLE => {
+                        let p = ProtoId(t.0 as u32);
+                        if let Some(x) = self.sess.get_mut(&p) {
+                            x.throttled = false;
+                        }
+                        self.rearm(p);
+                    }
+                    Event::Timer(t) => {
+                        let p = ProtoId(t.0 as u32);
+                        let rx = self.rx_pending(p);
+                        self.with(p, |s, now| s.timeout(now, rx));
+                    }
+                    Event::Io {
+                        token,
+                        readable,
+                        writable,
+                    } => self.io(token.0, readable, writable),
+                    Event::Flag(f) => self.woken(f),
+                    Event::Msg(m) => self.msg(m),
+                }
+            }
+        }
+    }
+
+    fn notify(&self, p: ProtoId, n: BgpNotice) {
+        // 主线程可能正在等本线程答复,所以不能无限等它;它的控制队列按协议数留够了
+        if self.main.try_send(Lane::Control, Msg::Bgp(p, n)).is_err() {
+            log!(Bug, "main queue refused a BGP notice");
+        }
+    }
+
+    /// 对会话做一件事,然后把它的要求都办了。
+    fn with(&mut self, p: ProtoId, f: impl FnOnce(&mut Session, BTime)) {
+        let now = BTime::now();
+        if let Some(x) = self.sess.get_mut(&p) {
+            f(&mut x.s, now);
+            self.settle(p);
+        }
+    }
+
+    fn settle(&mut self, p: ProtoId) {
+        loop {
+            let Some(x) = self.sess.get_mut(&p) else {
+                return;
+            };
+            let Some(o) = x.s.poll() else { break };
+            self.output(p, o);
+        }
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let mut blocked = false;
+        for c in x.chans.iter_mut().flatten() {
+            blocked |= !c.importer.flush();
+        }
+        let was = std::mem::replace(&mut x.blocked, blocked);
+        match x.s.next_timeout() {
+            Some(t) => self.r.timers.set(TimerId(p.0.into()), t),
+            None => self.r.timers.cancel(TimerId(p.0.into())),
+        }
+        if was != blocked {
+            self.rearm(p);
+        }
+    }
+
+    /// 按当前需要重新登记每条连接关心什么。
+    fn rearm(&mut self, p: ProtoId) {
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        for c in x.conns.values_mut() {
+            let want = Interest {
+                read: !c.connecting && !x.blocked && !x.throttled,
+                write: c.connecting || c.pos < c.out.len(),
+            };
+            if want != c.interest && self.r.modify(&c.stream, Token(c.token), want).is_ok() {
+                c.interest = want;
+            }
+        }
+    }
+
+    fn rx_pending(&self, p: ProtoId) -> bool {
+        let Some(x) = self.sess.get(&p) else {
+            return false;
+        };
+        x.conns.values().any(|c| c.stream.readable())
+    }
+
+    fn output(&mut self, p: ProtoId, o: Output) {
+        match o {
+            Output::Log(c, m) => write(
+                match c {
+                    LogClass::Trace => Level::Trace,
+                    LogClass::Info => Level::Info,
+                    LogClass::Remote => Level::Remote,
+                    LogClass::Warn => Level::Warn,
+                    LogClass::Error => Level::Err,
+                },
+                format_args!("{m}"),
+            ),
+            Output::State(st) => {
+                match st {
+                    ProtoState::Up => self.start_export(p),
+                    ProtoState::Stop | ProtoState::Down => self.stop_channels(p),
+                    ProtoState::Start => {}
+                }
+                self.notify(p, BgpNotice::State(st));
+            }
+            Output::Disabled => self.notify(p, BgpNotice::Disabled),
+            Output::Listen(l) => self.notify(p, BgpNotice::Listen(l)),
+            Output::Unlisten(l) => self.notify(p, BgpNotice::Unlisten(l)),
+            Output::GrUnlock(c) => self.notify(p, BgpNotice::GrUnlock(c)),
+            Output::Connect(id, c) => self.connect(p, id, &c),
+            Output::Close(id) => {
+                if let Some(c) = self.sess.get_mut(&p).and_then(|x| x.conns.remove(&id)) {
+                    self.tokens.remove(&c.token);
+                }
+            }
+            Output::WantWrite(id) => self.transmit(p, id),
+            Output::Established(_, info) => {
+                if let Some(x) = self.sess.get_mut(&p) {
+                    // 限速是跟着连接的,新连接要重新设
+                    x.rate = None;
+                }
+                let limited = self.open_channels(p, &info);
+                let up = info.iter().enumerate().map(|(i, c)| Opened {
+                    active: c.active,
+                    reloadable: c.reloadable,
+                    limited: limited.contains(&i),
+                });
+                self.notify(p, BgpNotice::Channels(up.collect()));
+            }
+            Output::Routes(b) => {
+                if let Some(c) = self.chan(p, b.channel) {
+                    for (net, path) in b.nets {
+                        let src = c.importer.source(path);
+                        c.importer.update(RouteUpdate {
+                            net,
+                            src,
+                            attrs: b.attrs.clone(),
+                        });
+                    }
+                }
+            }
+            Output::Channel(i, op) => {
+                if let Some(c) = self.chan(p, i) {
+                    c.importer.op(op);
+                }
+            }
+            Output::RequestFeed(i) => {
+                if let Some(c) = self.chan(p, i) {
+                    c.exporter.refeed();
+                    self.export(p, i);
+                }
+            }
+            Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
+            // BFD 接入之前,配置阶段就拒绝带 bfd 的会话,这里不会出现
+            Output::Bfd(_) => {}
+        }
+    }
+
+    fn name(&self, p: ProtoId) -> String {
+        self.sess
+            .get(&p)
+            .and_then(|x| x.templates.first())
+            .and_then(|_| self.rib.filter_env().proto_name(p))
+            .map_or_else(|| "?".into(), |n| n.to_string())
+    }
+
+    fn chan(&mut self, p: ProtoId, i: usize) -> Option<&mut Chan> {
+        self.sess.get_mut(&p)?.chans.get_mut(i)?.as_mut()
+    }
+
+    // ---- 连接 ----
+
+    fn connect(&mut self, p: ProtoId, id: SockId, c: &ConnectSpec) {
+        let dev = match device(c.iface.unwrap_or(c.vrf), &self.ifaces) {
+            Ok(d) => d,
+            Err(e) => {
+                log!(Err, "{}: {e}", self.name(p));
+                if let Some(x) = self.sess.get_mut(&p) {
+                    x.s.closed(BTime::now(), id, ENODEV);
+                }
+                return;
+            }
+        };
+        let o = ConnectOpts {
+            remote: c.remote,
+            port: c.port,
+            local: c.local,
+            local_port: 0,
+            md5: c.md5.clone(),
+            opts: SockOpts {
+                bind_dev: dev,
+                scope: c.iface.unwrap_or_default(),
+                freebind: c.free_bind,
+                ..sock_opts(&c.sock)
+            },
+        };
+        let r = TcpStream::connect(&o).and_then(|s| self.attach(p, id, s, true));
+        if let Err(e) = r {
+            let errno = e.raw_os_error().unwrap_or(0);
+            if let Some(x) = self.sess.get_mut(&p) {
+                x.s.closed(BTime::now(), id, errno);
+            }
+        }
+    }
+
+    fn attach(&mut self, p: ProtoId, id: SockId, s: TcpStream, connecting: bool) -> io::Result<()> {
+        self.next_token += 1;
+        let token = self.next_token;
+        let interest = if connecting {
+            Interest::WRITE
+        } else {
+            Interest::READ
+        };
+        self.r.register(&s, Token(token), interest)?;
+        self.tokens.insert(token, (p, id));
+        if let Some(x) = self.sess.get_mut(&p) {
+            let c = Conn {
+                stream: s,
+                token,
+                connecting,
+                out: Vec::new(),
+                pos: 0,
+                interest,
+            };
+            x.conns.insert(id, c);
+        }
+        Ok(())
+    }
+
+    fn io(&mut self, token: u64, readable: bool, writable: bool) {
+        // 同一批事件里前面的可能已经关掉了这条连接
+        let Some(&(p, id)) = self.tokens.get(&token) else {
+            return;
+        };
+        let Some(c) = self.sess.get_mut(&p).and_then(|x| x.conns.get_mut(&id)) else {
+            return;
+        };
+        if c.connecting {
+            let err = match c.stream.take_error() {
+                Ok(None) if writable => None,
+                Ok(None) => return,
+                Ok(Some(e)) | Err(e) => Some(e.raw_os_error().unwrap_or(libc_eio())),
+            };
+            c.connecting = false;
+            let local = c.stream.local().map(|l| l.0);
+            self.rearm(p);
+            match (err, local) {
+                (None, Ok(ip)) => self.with(p, |s, now| s.connected(now, id, ip)),
+                (e, _) => self.with(p, |s, now| s.closed(now, id, e.unwrap_or(0))),
+            }
+            return;
+        }
+        if writable {
+            self.transmit(p, id);
+            self.settle(p);
+        }
+        if readable {
+            self.read(p, id);
+        }
+    }
+
+    fn read(&mut self, p: ProtoId, id: SockId) {
+        let mut buf = std::mem::take(&mut self.buf);
+        let level = self.pressure.level();
+        let turn = read_turn(level);
+        let mut total = 0;
+        while total < turn {
+            let Some(x) = self.sess.get_mut(&p) else {
+                break;
+            };
+            let rate = read_rate(level, x.internal);
+            if rate != x.rate {
+                x.rate = rate;
+                x.s.set_rx_rate(BTime::now(), rate);
+            }
+            let room = match x.s.read_budget(BTime::now(), id) {
+                (0, Some(until)) => {
+                    x.throttled = true;
+                    let t = TimerId(THROTTLE + u64::from(p.0));
+                    self.r.timers.set(t, until);
+                    self.rearm(p);
+                    break;
+                }
+                (0, None) => break,
+                (n, _) => n.min(buf.len()),
+            };
+            let Some(c) = x.conns.get(&id).filter(|_| !x.blocked) else {
+                break;
+            };
+            match c.stream.read(buf.get_mut(..room).unwrap_or(&mut [])) {
+                Ok(0) => {
+                    self.with(p, |s, now| s.closed(now, id, 0));
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                    let data = buf.get(..n).unwrap_or(&[]);
+                    self.with(p, |s, now| s.recv(now, id, data));
+                    if n < room {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or(0);
+                    self.with(p, |s, now| s.closed(now, id, errno));
+                    break;
+                }
+            }
+        }
+        self.buf = buf;
+    }
+
+    fn transmit(&mut self, p: ProtoId, id: SockId) {
+        loop {
+            let Some(x) = self.sess.get_mut(&p) else {
+                return;
+            };
+            let Some(c) = x.conns.get_mut(&id).filter(|c| !c.connecting) else {
+                return;
+            };
+            if c.pos < c.out.len() {
+                match c.stream.write(c.out.get(c.pos..).unwrap_or(&[])) {
+                    Ok(n) => {
+                        c.pos += n;
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        // EPIPE 只是对端已关闭
+                        let n = e.raw_os_error().filter(|n| *n != 32).unwrap_or(0);
+                        x.s.closed(BTime::now(), id, n);
+                        return;
+                    }
+                }
+            }
+            c.out.clear();
+            c.pos = 0;
+            if x.s.transmit(BTime::now(), id, &mut c.out, TX_CHUNK) == Transmit::Idle
+                && c.out.is_empty()
+            {
+                break;
+            }
+        }
+        self.rearm(p);
+        // 队列腾出了位置,接着取等着的导出
+        let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
+        for i in 0..n {
+            if self.chan(p, i).is_some_and(|c| c.pending) {
+                self.export(p, i);
+            }
+        }
+    }
+
+    // ---- 通道 ----
+
+    fn waker(&self, slot: u32) -> Waker {
+        let mb = self.r.mailbox();
+        Arc::new(move || mb.set_flag(slot))
+    }
+
+    fn take_slot(&mut self, v: (ProtoId, usize)) -> Option<u32> {
+        let i = match self.slots.iter().position(Option::is_none) {
+            Some(i) => i,
+            None if self.slots.len() < SLOTS => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+            None => return None,
+        };
+        self.slots[i] = Some(v);
+        Some(i as u32)
+    }
+
+    /// 返回一打开就限制住的通道:危急时不能先放一阵再等主线程来关。
+    fn open_channels(&mut self, p: ProtoId, info: &[rbird_bgp::ChannelInfo]) -> Vec<usize> {
+        let mut limited = Vec::new();
+        for (i, inf) in info.iter().enumerate() {
+            let Some(x) = self.sess.get_mut(&p) else {
+                return limited;
+            };
+            // 平滑重启:通道还留着,接着用
+            if !inf.active {
+                continue;
+            }
+            if x.chans.get(i).is_some_and(Option::is_some) {
+                if self.gate(p, i) {
+                    limited.push(i);
+                }
+                continue;
+            }
+            let (Some(mut cfg), Some(rules)) = (x.templates.get(i).cloned(), x.s.export_rules(i))
+            else {
+                continue;
+            };
+            cfg.mode = inf.export_mode;
+            cfg.policy = Arc::new(Rules(rules));
+            let ch = match self.rib.open_channel(cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    log!(Bug, "Cannot open BGP channel: {e}");
+                    continue;
+                }
+            };
+            let Some(slot) = self.take_slot((p, i)) else {
+                log!(Err, "Too many BGP channels in one thread");
+                let _ = self.rib.close_channel(ch.id());
+                continue;
+            };
+            let w = self.waker(slot);
+            let mut importer = ch.importer();
+            importer.set_waker(w.clone());
+            let c = Chan {
+                importer,
+                exporter: ch.exporter(w),
+                slot,
+                gr_wait: inf.gr_wait,
+                pending: false,
+            };
+            if let Some(x) = self.sess.get_mut(&p) {
+                if x.chans.len() <= i {
+                    x.chans.resize_with(i + 1, || None);
+                }
+                x.chans[i] = Some(c);
+            }
+            if self.gate(p, i) {
+                limited.push(i);
+            }
+        }
+        limited
+    }
+
+    /// 会话刚建立:危急就先拒收新前缀,否则放开(平滑重启留下来的通道可能还限制着)。
+    /// 要在读到第一条更新之前做,不然对端发来的全量会漏。返回是否限制了。
+    fn gate(&mut self, p: ProtoId, i: usize) -> bool {
+        let critical = self.pressure.parts().0 == PressureLevel::Critical;
+        let Some(x) = self.sess.get_mut(&p) else {
+            return false;
+        };
+        let Some(Some(c)) = x.chans.get(i) else {
+            return false;
+        };
+        let limit = critical && x.s.shed(BTime::now(), i).is_ok();
+        let v = if limit {
+            Intake::KnownOnly
+        } else {
+            Intake::Open
+        };
+        self.rib.set_intake(c.importer.channel(), v);
+        limit
+    }
+
+    /// 主线程要求限制或放开一个通道。
+    fn limit(&mut self, p: ProtoId, i: usize, a: Act) {
+        let now = BTime::now();
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let Some(Some(c)) = x.chans.get(i) else {
+            return;
+        };
+        let id = c.importer.channel();
+        match a {
+            // 先问会话:对端不支持刷新的,拒收或丢掉的再也要不回来,只能限速
+            Act::Close(_) | Act::Shed(_) => match x.s.shed(now, i) {
+                Ok(()) if matches!(a, Act::Shed(_)) => self.rib.shed(id),
+                Ok(()) => self.rib.set_intake(id, Intake::KnownOnly),
+                Err(_) => self.notify(p, BgpNotice::ShedRefused(i)),
+            },
+            Act::Reopen(_) => {
+                // 先放开再请对端重发
+                self.rib.set_intake(id, Intake::Open);
+                x.s.recover(now, i);
+            }
+        }
+        self.settle(p);
+    }
+
+    fn start_export(&mut self, p: ProtoId) {
+        let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
+        for i in 0..n {
+            if let Some(c) = self.chan(p, i).filter(|c| !c.gr_wait) {
+                c.exporter.start();
+                self.export(p, i);
+            }
+        }
+    }
+
+    fn stop_channels(&mut self, p: ProtoId) {
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        for mut c in std::mem::take(&mut x.chans).into_iter().flatten() {
+            c.exporter.stop();
+            // 要在主线程关通道之前释放,否则会误停之后新开的同一通道
+            drop(c.exporter);
+            c.importer.op(ChannelOp::Flush);
+            // 清空必须送到;会话已经停了,等一下没关系
+            c.importer.flush_wait();
+            if let Some(s) = self.slots.get_mut(c.slot as usize) {
+                *s = None;
+            }
+        }
+    }
+
+    fn woken(&mut self, slot: u32) {
+        let Some(Some((p, i))) = self.slots.get(slot as usize).copied() else {
+            return;
+        };
+        self.export(p, i);
+        // 分片腾出了地方:把攒着的送出去,能读就接着读
+        self.settle(p);
+    }
+
+    fn export(&mut self, p: ProtoId, i: usize) {
+        let now = BTime::now();
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let Some(Some(c)) = x.chans.get_mut(i) else {
+            return;
+        };
+        let room = x.s.room(i);
+        if room == 0 {
+            c.pending = true;
+            return;
+        }
+        let mut ev = Vec::new();
+        c.pending = c.exporter.poll(room.min(256), &mut ev);
+        for e in ev {
+            match e {
+                ExportEvent::Route(r) => x.s.announce(i, &r),
+                ExportEvent::FeedBegin { initial, .. } => x.s.feed_begin(i, initial),
+                ExportEvent::FeedEnd { .. } => x.s.feed_end(i),
+            }
+        }
+        if c.pending {
+            // 先让别的会话和计时跑一轮,再接着取
+            self.r.mailbox().set_flag(c.slot);
+        }
+        let _ = now;
+    }
+
+    // ---- 主线程的命令 ----
+
+    fn msg(&mut self, m: BgpMsg) {
+        match m {
+            BgpMsg::Add { proto, params, cfg } => {
+                let internal = cfg.is_internal();
+                let secured = cfg.password.is_some();
+                let x = Sess {
+                    s: Session::new(params, cfg),
+                    templates: Vec::new(),
+                    conns: HashMap::new(),
+                    chans: Vec::new(),
+                    blocked: false,
+                    throttled: false,
+                    rate: None,
+                    internal,
+                    secured,
+                };
+                self.sess.insert(proto, x);
+            }
+            BgpMsg::Start {
+                proto,
+                channels,
+                gr_recovery,
+            } => {
+                let ifs = self.ifaces.clone();
+                if let Some(x) = self.sess.get_mut(&proto) {
+                    x.templates = channels;
+                }
+                self.with(proto, |s, now| {
+                    s.start(now, ifs, gr_recovery);
+                    // 同一对端的会话互斥由主线程保证
+                    s.acquired(now);
+                });
+            }
+            BgpMsg::Stop(p, why) => self.with(p, |s, now| s.shutdown(now, why)),
+            BgpMsg::Remove(p) => {
+                if let Some(x) = self.sess.remove(&p) {
+                    for c in x.conns.values() {
+                        self.tokens.remove(&c.token);
+                    }
+                }
+                self.r.timers.cancel(TimerId(p.0.into()));
+                self.r.timers.cancel(TimerId(THROTTLE + u64::from(p.0)));
+            }
+            BgpMsg::Reconfigure {
+                proto,
+                cfg,
+                router_id,
+                hostname,
+                channels,
+                reply,
+            } => {
+                let Some(x) = self.sess.get_mut(&proto) else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                x.secured = cfg.password.is_some();
+                match x.s.reconfigure(BTime::now(), cfg, router_id, &hostname) {
+                    Reconfigure::Restart => {
+                        let _ = reply.send(None);
+                    }
+                    Reconfigure::Applied(needs) => {
+                        x.templates = channels;
+                        for (i, t) in x.templates.iter().enumerate() {
+                            if !matches!(x.chans.get(i), Some(Some(_))) {
+                                continue;
+                            }
+                            // 导出模式和协议规则是会话协商出来的,沿用
+                            let Some(old) = self.rib.channel_config(t.id) else {
+                                continue;
+                            };
+                            let mut n = t.clone();
+                            n.mode = old.mode;
+                            n.policy = match x.s.export_rules(i) {
+                                Some(r) => Arc::new(Rules(r)),
+                                None => old.policy.clone(),
+                            };
+                            if let Err(e) = self.rib.reconfigure_channel(n) {
+                                log!(Bug, "Cannot reconfigure BGP channel: {e}");
+                            }
+                        }
+                        let _ =
+                            reply.send(Some(needs.iter().map(|n| (n.import, n.export)).collect()));
+                        self.settle(proto);
+                    }
+                }
+            }
+            BgpMsg::Limit(p, i, a) => self.limit(p, i, a),
+            BgpMsg::Reload(p, what) => {
+                for (i, (import, export)) in what.into_iter().enumerate() {
+                    if import {
+                        if let Some(c) = self.chan(p, i) {
+                            c.importer.reset_limits();
+                            self.with(p, |s, now| {
+                                s.request_refresh(now, i);
+                            });
+                        }
+                    }
+                    if export {
+                        if let Some(c) = self.chan(p, i) {
+                            c.exporter.refeed();
+                            self.export(p, i);
+                        }
+                    }
+                }
+                self.settle(p);
+            }
+            BgpMsg::Ifaces(s) => {
+                self.ifaces = s.iter().cloned().collect();
+                let all: Vec<_> = self.sess.keys().copied().collect();
+                for p in all {
+                    let i = self.ifaces.clone();
+                    self.with(p, |s, now| s.ifaces(now, i));
+                }
+            }
+            BgpMsg::Info(p, tx) => {
+                if let Some(x) = self.sess.get_mut(&p) {
+                    let i = x.s.info(BTime::now());
+                    let _ = tx.send((i, x.s.status()));
+                }
+            }
+            BgpMsg::Status(v, tx) => {
+                let r = v
+                    .into_iter()
+                    .filter_map(|p| Some((p, self.sess.get(&p)?.s.status())))
+                    .collect();
+                let _ = tx.send(r);
+            }
+            BgpMsg::Offer { a, asked } => self.offer(a, asked),
+            BgpMsg::ListenFailed(p, auth) => self.with(p, |s, now| s.listen_failed(now, auth)),
+            BgpMsg::Debug(p, d) => {
+                if let Some(x) = self.sess.get_mut(&p) {
+                    x.s.set_debug(d);
+                }
+            }
+            BgpMsg::GrDone => {
+                let all: Vec<_> = self.sess.keys().copied().collect();
+                for p in all {
+                    let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
+                    for i in 0..n {
+                        if let Some(c) = self.chan(p, i).filter(|c| c.gr_wait) {
+                            c.gr_wait = false;
+                            c.exporter.start();
+                            self.export(p, i);
+                        }
+                    }
+                    self.settle(p);
+                }
+            }
+        }
+    }
+
+    fn offer(&mut self, a: Arrival, asked: usize) {
+        let dynamic = asked >= self.peers.len();
+        let hit = self
+            .sess
+            .iter()
+            .find(|(p, x)| {
+                may_claim(x.secured, **p, &a.owners) && x.s.matches(&a.what) == Some(dynamic)
+            })
+            .map(|(p, _)| *p);
+        let Some(p) = hit else {
+            if asked + 1 >= 2 * self.peers.len() {
+                self.notify(ProtoId(0), BgpNotice::Unclaimed(a.what));
+                return;
+            }
+            let next = &self.peers[(self.me + 1) % self.peers.len()];
+            let m = BgpMsg::Offer {
+                a,
+                asked: asked + 1,
+            };
+            // 队满就丢掉这条连接,对端会重连
+            let _ = next.try_send(Lane::Data, m);
+            return;
+        };
+        let Arrival { what, stream, .. } = a;
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        match x.s.accept(BTime::now(), &what) {
+            Accept::Yes(id, o) => {
+                let set = o.min_ttl.map_or(Ok(()), |t| stream.set_min_ttl(t));
+                let r = set
+                    .and_then(|()| stream.set_ttl(o.ttl))
+                    .and_then(|()| self.attach(p, id, stream, false));
+                if let Err(e) = r {
+                    let n = e.raw_os_error().unwrap_or(0);
+                    self.with(p, |s, now| s.closed(now, id, n));
+                }
+            }
+            // 动态邻居还没做:配置阶段已拒绝 `neighbor range`
+            Accept::No | Accept::Spawn(_) => {}
+        }
+        self.settle(p);
+    }
+}
+
+fn libc_eio() -> i32 {
+    5
+}
+const ENODEV: i32 = 19;

@@ -457,7 +457,7 @@ fn shed_and_recover() {
         assert!(p.is_up());
         assert_eq!(p.n[A].rib.len(), 1, "我方宣告不变");
         let now = p.now;
-        p.n[B].s.recover(now, 0);
+        assert!(p.n[B].s.recover(now, 0));
         p.drain(B);
         p.run(1);
         assert_eq!(p.n[A].feeds, [0]);
@@ -794,6 +794,103 @@ fn update_decoder_fuzz() {
         assert_eq!(a2, a, "{log:?}");
     }
     assert!(accepted > 10_000, "用例太偏:只有 {accepted} 条被接受");
+}
+
+/// 恢复期过去以后,重连时不能再说自己"正在重启"。
+#[test]
+fn restart_bit_is_cleared_after_recovery() {
+    let mut p = gr_pair(false);
+    let now = p.now;
+    let restart = |p: &mut Pair| {
+        let c = p.n[B].s.info(p.now).up.unwrap().local_caps;
+        (
+            c.gr_flags,
+            c.af(Af::IPV4).gr_af_flags,
+            p.n[B].infos[0].gr_wait,
+        )
+    };
+    // 我方(B)平滑重启,带着恢复标志起来
+    p.n[B].s.shutdown(now, Shutdown::Graceful);
+    p.drain(B);
+    p.run(1);
+    p.up(B, true);
+    p.run(10);
+    assert!(p.is_up());
+    assert_eq!(
+        restart(&mut p),
+        (msg::GRF_RESTART, msg::GRF_FORWARDING, true)
+    );
+    p.n[B].s.gr_recovery_done();
+    // 之后对端平滑重启:B 不经过 Down 就重连
+    let now = p.now;
+    p.n[A].s.shutdown(now, Shutdown::Graceful);
+    p.drain(A);
+    p.run(1);
+    assert_eq!(p.n[B].state, ProtoState::Start);
+    p.up(A, false);
+    p.run(10);
+    assert!(p.is_up());
+    assert_eq!(restart(&mut p), (0, 0, false));
+}
+
+/// 有缺口或正在取回时会话断了:必须告诉调用方不用再等。
+#[test]
+fn session_loss_ends_recovery() {
+    for recovering in [false, true] {
+        let mut p = pair(|c| {
+            c.gr_mode = GrMode::Off;
+            c.llgr_mode = None;
+        });
+        let now = p.now;
+        p.n[B].s.shed(now, 0).unwrap();
+        if recovering {
+            assert!(p.n[B].s.recover(now, 0));
+        }
+        let s = p.n[B].sock.unwrap();
+        p.n[B].s.closed(now, s, 104);
+        p.drain(B);
+        assert_eq!(p.n[B].recovered, 1);
+        assert!(!p.n[B].s.recover(now, 0), "没有缺口了,不用等");
+        p.run(300);
+        assert_eq!(p.n[B].recovered, 1);
+    }
+}
+
+/// 对端一直有更新:不支持增强刷新时也要在期限内收尾;支持的则一定等到 EoRR。
+#[test]
+fn recovery_ends_despite_constant_updates() {
+    for enhanced in [false, true] {
+        let mut p = pair(|c| c.enable_enhanced_refresh = enhanced);
+        sync(&mut p, A, 10, true);
+        p.run(1);
+        let now = p.now;
+        p.n[B].s.shed(now, 0).unwrap();
+        assert!(p.n[B].s.recover(now, 0));
+        p.drain(B);
+        let mut done = None;
+        for i in 0..1000u32 {
+            // 前 100 秒每秒都有;之后安静,增强刷新的不能因此提前算完
+            if !enhanced || i < 100 {
+                let mut r = static_route();
+                r.set(AttrCode::BGP_MED, AttrFlags(0x80), &AttrValue::U32(i));
+                p.announce(A, 0, "198.51.100.0/24", Some(r), 0);
+            }
+            if enhanced && i == 300 {
+                assert_eq!(p.n[B].recovered, 0, "还没收到 EoRR");
+                sync(&mut p, A, 10, false);
+            }
+            p.run(1);
+            if p.n[B].recovered > 0 {
+                done = Some(i);
+                break;
+            }
+        }
+        match done {
+            Some(i) if enhanced => assert_eq!(i, 300),
+            Some(i) => assert!(i <= 600, "用了 {i} 秒"),
+            None => panic!("一直不收尾"),
+        }
+    }
 }
 
 /// 会话里任意改动字节:不 panic,状态仍然自洽。

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 
 /// 描述符的标识,由使用者自己编号。`u64::MAX` 保留。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -251,12 +251,17 @@ impl Timers {
 pub struct Reactor<M> {
     epoll: OwnedFd,
     shared: Arc<Shared<M>>,
+    /// 上一轮队列正被发送方占着,没取成。
+    retry: bool,
     pub timers: Timers,
 }
 
 const WAKE: u64 = u64::MAX;
 /// 一轮最多取多少条消息,免得消息洪水饿死计时器和套接字。
 const MSG_BATCH: usize = 256;
+/// 队列没取成时隔多久再试,微秒。必须真的睡:占着锁的普通线程可能正等着
+/// 用本线程的 CPU,实时线程原地空转会让它永远放不了锁。
+const RETRY_US: i64 = 500;
 
 /// 事件循环的大小,建立时定死。
 #[derive(Clone, Copy, Debug)]
@@ -304,6 +309,7 @@ impl<M> Reactor<M> {
         let r = Self {
             epoll,
             shared: shared.clone(),
+            retry: false,
             timers: Timers::default(),
         };
         r.ctl(
@@ -349,13 +355,16 @@ impl<M> Reactor<M> {
     /// 等到至少有一件事发生(或被信号打断),把事件追加到 `out`。
     /// 顺序:到点的计时器、描述符、标志位、消息(`Control` 在前)。
     pub fn poll(&mut self, out: &mut Vec<Event<M>>) -> io::Result<()> {
-        let pending = !self.shared.gauge.is_empty();
-        let wait = if pending {
+        let timer = self
+            .timers
+            .next()
+            .map(|t| t.0.saturating_sub(BTime::now().0).max(0));
+        let wait = if self.retry {
+            Some(timer.map_or(RETRY_US, |t| t.min(RETRY_US)))
+        } else if !self.shared.gauge.is_empty() {
             Some(0)
         } else {
-            self.timers
-                .next()
-                .map(|t| t.0.saturating_sub(BTime::now().0).max(0))
+            timer
         };
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let n = match self.wait(&mut evs, wait) {
@@ -394,7 +403,16 @@ impl<M> Reactor<M> {
                 bits &= bits - 1;
             }
         }
-        let mut q = lock(&self.shared.queues);
+        // 不等锁:发送方可能是低优先级线程,拿着锁被抢占时 BFD、OSPF 线程不能陪着等。
+        let mut q = match self.shared.queues.try_lock() {
+            Ok(q) => q,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.retry = true;
+                return Ok(());
+            }
+        };
+        self.retry = false;
         let c = q.control.len().min(MSG_BATCH);
         let d = q.data.len().min(MSG_BATCH - c);
         let mut oldest = now.0;
@@ -467,6 +485,36 @@ impl<M> Drop for Reactor<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 发送方拿着队列锁不放时,计时器照常到点,锁一放消息就到。
+    #[test]
+    fn a_held_queue_lock_does_not_delay_timers() {
+        let (mut r, mb) = Reactor::<u8>::new(ReactorSize::default()).unwrap();
+        mb.try_send(Lane::Data, 7).unwrap();
+        let shared = r.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _q = lock(&shared.queues);
+            tx.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        rx.recv().unwrap();
+        r.timers.set(TimerId(1), BTime(BTime::now().0 + 5_000));
+        let mut out = Vec::new();
+        while out.is_empty() {
+            // 等锁的话这里永远回不来
+            r.poll(&mut out).unwrap();
+        }
+        assert!(matches!(out[..], [Event::Timer(TimerId(1))]));
+        go.send(()).unwrap();
+        holder.join().unwrap();
+        out.clear();
+        while out.is_empty() {
+            r.poll(&mut out).unwrap();
+        }
+        assert!(matches!(out[..], [Event::Msg(7)]));
+    }
 
     #[test]
     fn timers_fire_in_order_and_can_be_moved() {

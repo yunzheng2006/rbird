@@ -1,5 +1,286 @@
-//! rbird 守护进程入口。
+//! rbird 守护进程入口。启动次序照 BIRD 的 `main()`:
+//! 控制口 → 降权 → 读配置 → 转后台 → 之后才起线程。
+
+mod args;
+mod bgp;
+mod bgpconf;
+mod clients;
+mod commands;
+mod core;
+mod crash;
+mod direct;
+mod ifmon;
+mod krt;
+mod limits;
+mod listen;
+mod logging;
+mod msg;
+mod overload;
+mod proto;
+mod route;
+mod statics;
+#[cfg_attr(not(test), expect(dead_code))] // 提交与回退接线时用
+mod versions;
+
+use crate::core::{Daemon, Parts};
+use rbird_core::{Pressure, ProtoClass};
+use rbird_rib::{Rib, RibConfig};
+use rbird_sys::{log, process, Interest, Reactor, ReactorSize};
+use std::path::{Path, PathBuf};
+use std::process::exit;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `die()`:记日志后退出。
+fn die(m: impl std::fmt::Display) -> ! {
+    log!(Fatal, "{m}");
+    exit(1)
+}
+
+/// 要换到哪个组。只给 `-u` 时 BIRD 仍留在 root 组并带着全部附加组,这里改用该用户的主组;
+/// 查不到主组就不启动。都没给(或都是 root)时不动。
+fn group(
+    uid: Option<u32>,
+    gid: Option<u32>,
+    primary: impl Fn(u32) -> Option<u32>,
+) -> Result<Option<u32>, String> {
+    match (uid.filter(|u| *u != 0), gid) {
+        (None, g) => Ok(g.filter(|g| *g != 0)),
+        (Some(_), Some(g)) => Ok(Some(g)),
+        (Some(u), None) => primary(u)
+            .map(Some)
+            .ok_or_else(|| format!("Cannot find primary group of user {u}, use -g")),
+    }
+}
 
 fn main() {
-    eprintln!("rbird {}", env!("CARGO_PKG_VERSION"));
+    let argv: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let a = match args::parse(&argv) {
+        args::Parsed::Run(a) => *a,
+        args::Parsed::Exit(text, code) => {
+            eprint!("{text}");
+            exit(code)
+        }
+    };
+    logging::initial(&a);
+
+    let uid = a
+        .user
+        .as_ref()
+        .map(|u| process::uid_of(u).unwrap_or_else(|| die(format_args!("Cannot find user '{u}'"))));
+    let gid = a.group.as_ref().map(|g| {
+        process::gid_of(g).unwrap_or_else(|| die(format_args!("Cannot find group '{g}'")))
+    });
+
+    let gid = group(uid, gid, process::primary_gid).unwrap_or_else(|e| die(e));
+
+    let (r, mb) = Reactor::new(ReactorSize {
+        queue: 65536,
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| die(format_args!("Cannot create event loop: {e}")));
+    let mut clients = clients::Clients::default();
+    if !a.parse_only {
+        if std::os::unix::net::UnixStream::connect(&a.socket).is_ok() {
+            die("I found another BIRD running.");
+        }
+        if let Err(e) = clients.listen(&r, &a.socket, false, true) {
+            let e = process::strerror(&e);
+            log!(Err, "Cannot create control socket {}: {e}", a.socket);
+            die("Won't run without control socket");
+        }
+        if uid.is_some() || gid.is_some() {
+            if let Err(e) = std::os::unix::fs::chown(&a.socket, uid, gid) {
+                die(format_args!(
+                    "Cannot chown control socket {}: {e}",
+                    a.socket
+                ));
+            }
+        }
+    }
+    if let Some(g) = gid {
+        process::drop_gid(g).unwrap_or_else(|e| die(format_args!("setgid: {e}")));
+    }
+    if let Some(u) = uid.filter(|u| *u != 0) {
+        process::drop_uid(u).unwrap_or_else(|e| die(format_args!("setresuid: {e}")));
+    }
+    let pid = a.pid_file.as_ref().filter(|_| !a.parse_only).map(|p| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(p)
+            .unwrap_or_else(|e| {
+                die(format_args!(
+                    "Cannot create PID file {p}: {}",
+                    process::strerror(&e)
+                ))
+            })
+    });
+
+    let limits = read_limits(&a);
+    let cfg = rbird_conf::parse(&a.config).unwrap_or_else(|e| die(e));
+    if let Err(e) = core::check_supported(&cfg) {
+        die(e);
+    }
+    if a.parse_only {
+        for w in &cfg.warnings {
+            log!(Warn, "{}:{}:{} {}", w.file, w.line, w.col, w.msg);
+        }
+        exit(0);
+    }
+
+    if !a.foreground {
+        match process::daemonize() {
+            Ok(true) => exit(0),
+            Ok(false) => {}
+            Err(e) => die(format_args!("fork: {e}")),
+        }
+    }
+    if let Some(mut f) = pid {
+        use std::io::Write;
+        let r = f
+            .set_len(0)
+            .and_then(|()| f.write_all(format!("{}\n", std::process::id()).as_bytes()));
+        r.unwrap_or_else(|e| die(format_args!("write: {e}")));
+    }
+
+    let crash = crash_log(&a, &limits);
+    if crash.1 >= limits.crash_count as usize && limits.crash_count > 0 {
+        log!(
+            Warn,
+            "{} unclean exits recently, starting in conservative mode",
+            crash.1
+        );
+    }
+    let conservative = limits.crash_count > 0 && crash.1 >= limits.crash_count as usize;
+    let mut d = assemble(a, limits, cfg, r, mb, clients, conservative)
+        .unwrap_or_else(|e| die(format_args!("Cannot start: {e}")));
+    if let Err(e) = d.boot() {
+        die(e);
+    }
+    log!(Info, "Started");
+    d.run();
+
+    // 应答要在关掉控制口之前送完
+    d.clients.finish(&d.r);
+    if let Some(p) = &d.args.pid_file {
+        let _ = std::fs::remove_file(p);
+    }
+    d.clients.close_all();
+    crash.0.clean_exit();
+    log!(Fatal, "Shutdown completed");
+    exit(0);
+}
+
+fn read_limits(a: &args::Args) -> limits::Limits {
+    let p = match &a.limits {
+        Some(p) => PathBuf::from(p),
+        None => Path::new(&a.config).with_file_name("rbird.limits"),
+    };
+    match std::fs::read_to_string(&p) {
+        Ok(t) => limits::parse(&t).unwrap_or_else(|e| die(format_args!("{}:{e}", p.display()))),
+        // 指名要的文件必须在
+        Err(e) if a.limits.is_some() => {
+            die(format_args!("{}: {}", p.display(), process::strerror(&e)))
+        }
+        Err(_) => limits::Limits::default(),
+    }
+}
+
+fn crash_log(a: &args::Args, l: &limits::Limits) -> (crash::CrashLog, usize) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let p = PathBuf::from(format!("{}.starts", a.socket));
+    crash::CrashLog::begin(p, now.as_secs(), l.crash_window.into())
+}
+
+fn assemble(
+    args: args::Args,
+    limits: limits::Limits,
+    cfg: rbird_conf::Config,
+    r: Reactor<msg::Msg>,
+    mb: rbird_sys::Mailbox<msg::Msg>,
+    clients: clients::Clients,
+    conservative: bool,
+) -> std::io::Result<Daemon> {
+    // 信号要在起线程之前屏蔽,新线程继承
+    let signals = rbird_sys::signal::Signals::new()?;
+    r.register(&signals, core::TOK_SIGNAL, Interest::READ)?;
+    let echo = mb.clone();
+    rbird_sys::log::set_echo(Box::new(move |l, m| {
+        let _ = echo.try_send(rbird_sys::Lane::Data, msg::Msg::Echo(l as u32, m.into()));
+    }));
+    rbird_filter::set_logger(|c, m| match c {
+        rbird_conf::lang::env::LogClass::Info => log!(Info, "{m}"),
+        rbird_conf::lang::env::LogClass::Err => {
+            static RL: rbird_sys::log::RateLimit = rbird_sys::log::RateLimit::new();
+            rbird_sys::log_rl!(RL, Err, "{m}")
+        }
+    });
+
+    let cores = rbird_sys::thread::cpu_count();
+    // 保守模式:少开线程
+    let pick = |n: usize, auto: usize| {
+        if conservative {
+            1
+        } else if n > 0 {
+            n
+        } else {
+            auto
+        }
+    };
+    let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
+    rc.shards = pick(limits.shards, cores.min(16));
+    let pressure: Arc<Pressure> = rc.pressure.clone();
+    let rib = Arc::new(Rib::new(rc));
+    rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp::types::select::BgpOps));
+
+    let mut m = rbird_sys::iface::Monitor::new()?;
+    m.rescan()?;
+    m.table.flush();
+    let ifaces = m.table.snapshot();
+    let policy = limits.sched;
+    let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
+    let krt = krt::spawn(mb.clone(), policy)?;
+    let n = pick(limits.bgp_threads, cores.div_ceil(2).min(16));
+    let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, policy)?;
+    let mut gauges = vec![mb.gauge(), krt.gauge()];
+    gauges.extend(bgp.workers.iter().map(|w| w.gauge()));
+    overload::monitor(&limits, pressure.clone(), gauges, mb.clone())?;
+    Ok(Daemon::new(Parts {
+        args,
+        limits,
+        r,
+        signals,
+        rib,
+        ifmon,
+        krt,
+        bgp,
+        clients,
+        cfg,
+        ifaces,
+        pressure,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group;
+
+    #[test]
+    fn a_user_without_a_group_never_keeps_the_root_group() {
+        let p = |u| (u == 100).then_some(200);
+        assert_eq!(group(Some(100), None, p), Ok(Some(200)));
+        assert!(group(Some(101), None, p).is_err());
+        assert_eq!(group(Some(100), Some(300), p), Ok(Some(300)));
+        // 明说要 root 组也要走一遍 drop_gid,好清掉附加组
+        assert_eq!(group(Some(100), Some(0), p), Ok(Some(0)));
+        assert_eq!(group(None, None, p), Ok(None));
+        assert_eq!(group(Some(0), Some(0), p), Ok(None));
+        assert_eq!(group(None, Some(300), p), Ok(Some(300)));
+    }
 }

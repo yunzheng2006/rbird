@@ -46,6 +46,8 @@ struct Relay {
     rib: BTreeMap<Key, (usize, usize, RouteSrc, Arc<RouteAttrs>)>,
     srcs: HashMap<(usize, u32), RouteSrc>,
     best: HashMap<Net, u32>,
+    /// 本机平滑重启恢复中。
+    recovering: bool,
     dials: mpsc::Sender<(usize, SockId, std::io::Result<TcpStream>)>,
 }
 
@@ -95,6 +97,8 @@ fn parse(text: &str) -> (HashMap<String, String>, Vec<(String, BgpConfig)>) {
             "confederation" => c.confederation = n(),
             "confederation_member" => c.confederation_member = on,
             "gr" => c.gr_mode = GrMode::Able,
+            "gr_time" => c.gr_time = n(),
+            "llgr_time" => c.llgr_time = n(),
             "llgr" => c.llgr_mode = Some(GrMode::Able),
             "passive" => c.passive = on,
             "enforce_first_as" => c.enforce_first_as = on,
@@ -225,6 +229,9 @@ impl Relay {
         } else {
             Af::IPV6
         };
+        if self.recovering {
+            return;
+        }
         for p in 0..self.peers.len() {
             let Some(ch) = self.peers[p]
                 .s
@@ -326,7 +333,8 @@ impl Relay {
                 }
                 Output::State(ProtoState::Up) => {
                     for ch in 0..self.peers[p].infos.len() {
-                        if self.peers[p].infos[ch].active {
+                        // 恢复期内先不发:等源会话收完 End-of-RIB,否则对端会提前清掉旧路由
+                        if self.peers[p].infos[ch].active && !self.recovering {
                             self.feed(p, ch, true, now);
                         }
                     }
@@ -365,6 +373,34 @@ impl Relay {
                     let k = self.peers[p].stale.remove(&ch).unwrap_or_default();
                     println!("refresh end: {} stale routes", k.len());
                     self.drop_routes(k, now);
+                }
+                Output::GrUnlock(_) if self.recovering && self.peers[p].name == "s" => {
+                    println!("recovery done");
+                    self.recovering = false;
+                    for q in 0..self.peers.len() {
+                        self.peers[q].s.gr_recovery_done();
+                        for ch in 0..self.peers[q].infos.len() {
+                            if self.peers[q].infos[ch].active {
+                                self.feed(q, ch, true, now);
+                            }
+                        }
+                    }
+                }
+                Output::Channel(ch, ChannelOp::ModifyStale) => {
+                    use rbird_bgp::types::select::BgpOps;
+                    let old = self.peers[p].stale.get(&ch).cloned().unwrap_or_default();
+                    for (n, src) in old {
+                        let Some(v) = self.rib.get(&(n, src.global)) else {
+                            continue;
+                        };
+                        match BgpOps.modify_stale(&v.3) {
+                            StaleAction::Keep => {}
+                            StaleAction::Drop => self.change(n, src, None, now),
+                            StaleAction::Replace(a) => {
+                                self.change(n, src, Some((p, ch, Arc::new(a))), now)
+                            }
+                        }
+                    }
                 }
                 Output::RequestFeed(ch) => self.feed(p, ch, false, now),
                 _ => {}
@@ -429,6 +465,7 @@ fn main() {
         rib: BTreeMap::new(),
         srcs: HashMap::new(),
         best: HashMap::new(),
+        recovering: g.contains_key("recovering"),
         dials: tx,
     };
     let now = BTime::now();
@@ -451,7 +488,7 @@ fn main() {
             log_rate: 0,
         };
         let mut s = Session::new(p, Arc::new(cf));
-        s.start(now, ifaces.clone(), false);
+        s.start(now, ifaces.clone(), r.recovering);
         s.acquired(now);
         let n = s.config().channels.len();
         r.peers.push(Peer {

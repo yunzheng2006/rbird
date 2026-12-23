@@ -10,7 +10,8 @@
     -v                       打印全部记录
   KEEP=1 失败时保留现场目录
 
-用例放 compat/cases/,文件名以 .case.py 结尾。顶部可以写:
+用例放 compat/cases/,文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
+只用 rbird 跑,不符合就抛异常;--impl bird、--twice、--mutate 时跳过。顶部可以写:
   COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
   MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动
 里面有 `run(t)`:
@@ -105,7 +106,9 @@ def compare(a, b, names):
 
 def find(args):
     every = sorted(
-        glob.glob(f"{HERE}/smoke/*.py") + glob.glob(f"{HERE}/cases/**/*.case.py", recursive=True)
+        p
+        for k in ("smoke/*.py", "cases/**/*.case.py", "cases/**/*.only.py")
+        for p in glob.glob(f"{HERE}/{k}", recursive=True)
     )
     if not args:
         return every
@@ -130,10 +133,14 @@ def main():
         sys.exit("没有匹配的用例")
     for p in cases:
         name = os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
+        only = p.endswith(".only.py")
+        if only and (o.impl == "bird" or o.twice or o.mutate):
+            print(f"跳过 {name}:官方 bird 没有这个功能")
+            continue
         t0 = time.monotonic()
         got = []
         try:
-            for k, i in enumerate(impls):
+            for k, i in enumerate(["rbird"] if only else impls):
                 got.append(one(p, i, o.mutate and k == 1))
         except Exception as e:
             # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算

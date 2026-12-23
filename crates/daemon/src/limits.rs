@@ -1,0 +1,173 @@
+//! `rbird.limits`:过载保护的阈值(设计文档第 5 节)。单独一个文件,不碰 BIRD 的配置语法。
+//!
+//! 每行 `名字 = 值`,`#` 起注释。没有文件就全用默认值;写错的行报错并指出行号,不悄悄忽略。
+
+use rbird_sys::pressure::Thresholds;
+use rbird_sys::thread::SchedPolicy;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LockMemory {
+    Off,
+    /// 只锁 BFD、OSPF 线程用到的。
+    Critical,
+    All,
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// 内存上限(字节);实际取它、cgroup 上限、物理内存比例三者最小。
+    pub memory: Option<u64>,
+    /// 最多用物理内存的千分之几。
+    pub ram_share: u32,
+    pub thresholds: Thresholds,
+    pub sched: SchedPolicy,
+    pub lock_memory: LockMemory,
+    /// 路由表分片数、BGP 线程数;0 = 自动。
+    pub shards: usize,
+    pub bgp_threads: usize,
+    /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
+    pub shed: bool,
+    /// 这么多秒内异常退出这么多次,下次以保守模式启动。
+    pub crash_window: u32,
+    pub crash_count: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory: None,
+            ram_share: 800,
+            thresholds: Thresholds::default(),
+            sched: SchedPolicy::default(),
+            lock_memory: LockMemory::Critical,
+            shards: 0,
+            bgp_threads: 0,
+            shed: false,
+            crash_window: 600,
+            crash_count: 3,
+        }
+    }
+}
+
+pub fn parse(text: &str) -> Result<Limits, String> {
+    let mut l = Limits::default();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let r = match line.split_once('=') {
+            Some((k, v)) => set(&mut l, k.trim(), v.trim()),
+            None => Err("expected `name = value`".into()),
+        };
+        r.map_err(|e| format!("{}: {e}", i + 1))?;
+    }
+    let m = l.thresholds.memory;
+    if !(m[0] < m[1] && m[1] < m[2] && m[2] <= 1000) {
+        return Err("memory-elevated < memory-high < memory-critical <= 100% required".into());
+    }
+    Ok(l)
+}
+
+fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
+    let t = &mut l.thresholds;
+    match k {
+        "memory-limit" => l.memory = Some(bytes(v)?),
+        "ram-share" => l.ram_share = percent(v)?,
+        "memory-elevated" => t.memory[0] = percent(v)?,
+        "memory-high" => t.memory[1] = percent(v)?,
+        "memory-critical" => t.memory[2] = percent(v)?,
+        "memory-stall-some" => t.mem_some = percent(v)?,
+        "memory-stall-full" => t.mem_full = percent(v)?,
+        "queue-delay-elevated" => t.queue_delay[0] = time(v)?,
+        "queue-delay-high" => t.queue_delay[1] = time(v)?,
+        "cpu-stall" => t.cpu_some = percent(v)?,
+        "recover-hold" => t.hold = time(v)?,
+        "realtime" => l.sched.realtime = boolean(v)?,
+        "worker-nice" => l.sched.worker_nice = num(v, 0, 19)? as i32,
+        "reserve-cores" => l.sched.reserve_cores = num(v, 0, 64)? as usize,
+        "shards" => l.shards = num(v, 0, 16)? as usize,
+        "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
+        "shed-received-routes" => l.shed = boolean(v)?,
+        "crash-window" => l.crash_window = (time(v)? / 1_000_000) as u32,
+        "crash-count" => l.crash_count = num(v, 0, 1000)? as u32,
+        "lock-memory" => {
+            l.lock_memory = match v {
+                "off" => LockMemory::Off,
+                "critical" => LockMemory::Critical,
+                "all" => LockMemory::All,
+                _ => return Err(format!("expected off, critical or all, got `{v}`")),
+            }
+        }
+        _ => return Err(format!("unknown setting `{k}`")),
+    }
+    Ok(())
+}
+
+fn num(v: &str, lo: u64, hi: u64) -> Result<u64, String> {
+    v.parse()
+        .ok()
+        .filter(|n| (lo..=hi).contains(n))
+        .ok_or_else(|| format!("expected a number in {lo}-{hi}, got `{v}`"))
+}
+fn boolean(v: &str) -> Result<bool, String> {
+    match v {
+        "yes" | "on" | "true" => Ok(true),
+        "no" | "off" | "false" => Ok(false),
+        _ => Err(format!("expected yes or no, got `{v}`")),
+    }
+}
+/// `85%` → 850
+fn percent(v: &str) -> Result<u32, String> {
+    let n = v.strip_suffix('%').unwrap_or(v).trim();
+    Ok(num(n, 1, 100)? as u32 * 10)
+}
+fn unit(v: &str, units: &[(&str, u64)]) -> Result<u64, String> {
+    let at = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let (n, u) = v.split_at(at);
+    let m = units.iter().find(|x| x.0 == u.trim()).map(|x| x.1);
+    n.parse::<u64>()
+        .ok()
+        .zip(m)
+        .and_then(|(n, m)| n.checked_mul(m))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("bad value `{v}`"))
+}
+fn bytes(v: &str) -> Result<u64, String> {
+    unit(
+        v,
+        &[("", 1), ("K", 1 << 10), ("M", 1 << 20), ("G", 1 << 30)],
+    )
+}
+/// 微秒。
+fn time(v: &str) -> Result<i64, String> {
+    unit(v, &[("ms", 1000), ("s", 1_000_000), ("min", 60_000_000)])
+        .map(|n| n.min(i64::MAX as u64) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_rejects() {
+        let l = parse("# 注释\n\nmemory-limit = 2G\nmemory-high= 80%  # x\nrecover-hold = 30 s\nlock-memory = all\nshed-received-routes = yes\n").unwrap();
+        assert_eq!(l.memory, Some(2 << 30));
+        assert_eq!(l.thresholds.memory, [700, 800, 950]);
+        assert_eq!(l.thresholds.hold, 30_000_000);
+        assert!(l.shed && l.lock_memory == LockMemory::All);
+        assert!(!parse("").unwrap().shed, "默认不丢路由");
+        for (t, e) in [
+            ("\nfoo = 1", "2: unknown setting `foo`"),
+            ("memory-high", "1: expected `name = value`"),
+            ("shards = 99", "1: expected a number in 0-16, got `99`"),
+            (
+                "memory-limit = 99999999999999G",
+                "1: bad value `99999999999999G`",
+            ),
+        ] {
+            assert_eq!(parse(t).unwrap_err(), e);
+        }
+        assert!(parse("memory-elevated = 90%").is_err());
+    }
+}

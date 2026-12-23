@@ -142,7 +142,7 @@ pub enum Output {
     RequestFeed(usize),
     /// 本机平滑重启恢复:这个通道不用再等(`channel_graceful_restart_unlock`)。
     GrUnlock(usize),
-    /// 过载丢弃之后已经全部取回。
+    /// `shed` 过的通道不再有缺口:取回完了,或者会话断开、重连了。每次 `shed` 对应一次。
     Recovered(usize),
     Log(LogClass, String),
 }
