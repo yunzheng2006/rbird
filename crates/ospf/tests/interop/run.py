@@ -4,8 +4,11 @@
 
 用法:run.py <场景> [bird|rbird …每台一个]
 """
-import re, sys, time
+import os, re, sys, time
 from lab import *
+
+# SELF=1:bird 之间也互相比,看它自己两次运行差在哪
+SELF = os.environ.get("SELF")
 
 H = "hello 1; dead 4; wait 3; retransmit 2;"
 
@@ -160,6 +163,18 @@ for v, t in ((2, {**SMALL, **SMALL2}), (3, {**SMALL, **SMALL3})):
         CASES[f"{k}{v}"] = ptp(k, v, kind, o, n=3 if kind != "ptp" else 2)
 
 
+def settle(lines, pat):
+    """把相邻的、匹配 pat 的行排个序。"""
+    r, run = [], []
+    for l in lines + [None]:
+        if l is not None and re.match(pat, l):
+            run.append(l)
+        else:
+            r += sorted(run) + ([l] if l is not None else [])
+            run = []
+    return r
+
+
 def shows(lab, n):
     """各种 show 的输出;时间一类必然不同的内容抹掉。"""
     r = {}
@@ -173,7 +188,15 @@ def shows(lab, n):
         for k in ("topology", "topology all", "state", "state all"):
             r[k, inst] = n.cmd(f"show ospf {k} {inst}").splitlines()
         t = n.cmd(f"show ospf lsadb {inst}")
-        r["lsadb", inst] = re.sub(r"  [0-9a-f]{8} +\d+    [0-9a-f]{4}", "  SEQ", t).splitlines()
+        t = re.sub(r"  [0-9a-f]{8} +\d+    [0-9a-f]{4}", "  SEQ", t)
+        if inst == "o3":
+            # v3 的区间网段、外部 LSA 按生成先后编号,bird 自己两次运行也不同(SELF=1 可见),
+            # 编号和由它决定的排列不比
+            t = re.sub(r"(?m)^( (?:2003|4005)  )\S+ +", r"\1ID  ", t)
+            for k in ("state", "state all"):
+                r[k, inst] = settle(r[k, inst], r"\t\txnetwork ")
+        t = t.splitlines()
+        r["lsadb", inst] = settle(t, r" [0-9a-f]{4}  ") if inst == "o3" else t
     return r
 
 
@@ -191,10 +214,13 @@ def play(case, kinds, want=None):
             snap = lambda: {i: n.routes() for i, n in lab.n.items()}
             if want:
                 t = wait(lambda: snap() == want[k][0], 25, 0.3)
+                # 与路由无关的内容(比如对端已拔线、等 dead 才消失的邻居)可能更晚才到位
+                look = lambda: {i: shows(lab, n) for i, n in lab.n.items() if n.kind == "rbird" or SELF}
+                wait(lambda: all(want[k][1][i] == x for i, x in look().items()), 12, 0.5)
             else:
-                # 基准:连续 6 秒不变才算稳定
+                # 基准:连续 12 秒不变才算稳定(初次收敛要 6–8 秒,期间路由可能一直是空的)
                 last, since = None, time.monotonic()
-                while time.monotonic() - since < 6:
+                while time.monotonic() - since < 12:
                     s = snap()
                     if s != last:
                         last, since = s, time.monotonic()
@@ -205,7 +231,7 @@ def play(case, kinds, want=None):
             got = snap(), {i: shows(lab, n) for i, n in lab.n.items()}
             out.append(got)
             if not want:
-                print(f"[{case} 基准] {name}:{sum(len(r) for r in got[0].values())} 条路由,{t:.1f} 秒")
+                print(f"[{case} 基准] {name}:{sum(len(r) for r in got[0].values())} 条路由,邻居 Full {[fulls(n) for n in lab.n.values()]},{t:.1f} 秒")
                 continue
             if t is None:
                 bad += 1
@@ -220,7 +246,7 @@ def play(case, kinds, want=None):
             for i in lab.n:
                 for x, a in want[k][1][i].items():
                     b = got[1][i][x]
-                    if a != b and lab.n[i].kind == "rbird":
+                    if a != b and (lab.n[i].kind == "rbird" or SELF):
                         bad += 1
                         import difflib
                         print(f"  n{i} show {x} 不同:")
@@ -230,7 +256,8 @@ def play(case, kinds, want=None):
                 bad += 1
                 print(f"n{i} 退出了")
             l = open(f"{n.d}/log").read()
-            m = [x for x in l.splitlines() if re.search(r"<(RMT|AUTH|ERR|WARN|BUG)>|panicked", x)]
+            m = [x for x in l.splitlines() if re.search(r"<(RMT|AUTH|ERR|WARN|BUG)>|panicked", x)
+                 and "scheduling policy" not in x]
             if m and want:
                 print(f"  n{i}({n.kind}) 日志:", *m[:6], sep="\n    ")
     finally:
