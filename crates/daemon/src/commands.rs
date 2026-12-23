@@ -229,6 +229,7 @@ impl Daemon {
         match c {
             Command::ShowStatus => self.show_status(id, o),
             Command::ShowMemory => self.show_memory(o),
+            Command::ShowLoad => self.show_load(o),
             Command::ShowProtocols { which, all } => self.show_protocols(id, &which, all, o),
             Command::ShowInterfaces { summary } => self.show_interfaces(summary, o),
             Command::ShowRoute(r) => match self.start_route(*r) {
@@ -613,6 +614,63 @@ impl Daemon {
             "Daemon is up and running"
         };
         o.end(13, m);
+    }
+
+    /// 过载级别与原因、各处用量、哪些会话受限制(设计文档 5.3)。
+    fn show_load(&self, o: &mut Out) {
+        let mut row = |n: &str, v: String| o.more(30, format!("{n:<18}{v}"));
+        match crate::overload::last() {
+            Some(r) => {
+                let s = &r.sample;
+                row(
+                    "Memory level:",
+                    format!("{} ({})", r.mem.0.as_str(), r.mem.1.as_str()),
+                );
+                row(
+                    "CPU level:",
+                    format!("{} ({})", r.cpu.0.as_str(), r.cpu.1.as_str()),
+                );
+                row(
+                    "Memory:",
+                    format!("{} of {}", size(s.used).trim(), size(s.limit).trim()),
+                );
+                if s.cg_limit != 0 {
+                    row(
+                        "Control group:",
+                        format!("{} of {}", size(s.cg_used).trim(), size(s.cg_limit).trim()),
+                    );
+                }
+                row("Memory stall:", format!("{} / 1000", s.mem_some));
+                row("CPU stall:", format!("{} / 1000", s.cpu_some));
+                row("Swapping:", format!("{} pages/s", s.swap_rate));
+                row("Queue delay:", format!("{} ms", s.queue_delay / 1000));
+            }
+            None => row("Memory level:", "not measured yet".into()),
+        }
+        row("Route updates:", format!("{} waiting", self.rib.backlog()));
+        let mut acc = self.limits_pressure().accounts();
+        acc.sort();
+        for (n, v) in acc {
+            row("Usage:", format!("{} {n}", size(v as u64).trim()));
+        }
+        for (what, list) in [
+            ("No new routes:", &self.overload.closed),
+            ("Routes dropped:", &self.overload.shed),
+        ] {
+            for c in list {
+                if let Some((p, c)) = self.find_channel(*c) {
+                    row(what, format!("{}.{c}", p.name));
+                }
+            }
+        }
+        for p in &self.protos {
+            for c in p.chans.iter().filter(|c| c.degraded) {
+                if let Some((_, n)) = self.find_channel(c.id) {
+                    row("Incomplete:", format!("{}.{n}", p.name));
+                }
+            }
+        }
+        o.end(0, "");
     }
 
     fn show_memory(&self, o: &mut Out) {

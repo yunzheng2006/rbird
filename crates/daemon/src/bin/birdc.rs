@@ -38,6 +38,7 @@ const COMMANDS: &[&str] = &[
     "show bfd sessions",
     "show interfaces",
     "show interfaces summary",
+    "show load",
     "show memory",
     "show ospf",
     "show ospf interface",

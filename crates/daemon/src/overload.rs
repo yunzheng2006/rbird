@@ -9,7 +9,7 @@ use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler};
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const PERIOD: Duration = Duration::from_millis(200);
@@ -20,6 +20,13 @@ pub struct Report {
     pub mem: (Level, Reason),
     pub cpu: (Level, Reason),
     pub sample: Sample,
+}
+
+/// 最近一次采样,给 `show load` 看。级别没变时不通知主线程,所以单独放一份。
+static LAST: Mutex<Option<Report>> = Mutex::new(None);
+
+pub fn last() -> Option<Report> {
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn monitor(
@@ -45,12 +52,13 @@ pub fn monitor(
             if changed {
                 p.set(mem.level, cpu.level);
             }
+            let r = Report {
+                mem: (mem.level, mem.reason),
+                cpu: (cpu.level, cpu.reason),
+                sample: x,
+            };
+            *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             if changed || unsent {
-                let r = Report {
-                    mem: (mem.level, mem.reason),
-                    cpu: (cpu.level, cpu.reason),
-                    sample: x,
-                };
                 // 主线程也堵着时下一轮再报
                 unsent = main.try_send(Lane::Control, Msg::Pressure(r)).is_err();
             }

@@ -129,6 +129,8 @@ pub struct TimeFormat {
 pub enum Command {
     ShowStatus,
     ShowMemory,
+    /// rbird 自己的:过载级别、各处用量、受限制的会话。
+    ShowLoad,
     ShowProtocols {
         which: Which,
         all: bool,
@@ -625,6 +627,7 @@ impl<'a> P<'a> {
         Ok(match w {
             "status" => Command::ShowStatus,
             "memory" => Command::ShowMemory,
+            "load" => Command::ShowLoad,
             "protocols" => {
                 let all = self.eat("all")?;
                 let which = if let Some(t) = self.opt_text()? {
@@ -1403,6 +1406,7 @@ mod tests {
             "configure timeout 60",
             "configure confirm",
             "configure undo",
+            "show load",
             "enable b1",
             "disable b1",
             "restart b1",
