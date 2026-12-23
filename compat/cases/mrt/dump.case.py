@@ -100,7 +100,9 @@ def live(path):
         else:
             if body[18] == 4 and by[v4] and " 04" == by[v4][-1][-3:]:
                 continue
-            line = f"{s} {b[:k].hex()} 报文 " + (body[16:19].hex(" ") if body[18] == 4 else body.hex())
+            # 建立之前的那条 KEEPALIVE:官方按上一次建立时协商的结果标 AS 号宽度(头一次总是两字节),我们按这一次的
+            early = body[18] == 4 and by[v4] and by[v4][-1].endswith("状态 00040005")
+            line = ("(建立前)" if early else f"{s} {b[:k].hex()}") + " 报文 " + (body[16:19].hex(" ") if body[18] == 4 else body.hex())
         by[v4].append(line)
     return "\n".join(f"{'v4' if k else 'v6'} {x}" for k in sorted(by) for x in by[k])
 
