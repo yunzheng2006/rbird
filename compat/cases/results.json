@@ -116,6 +116,7 @@
   "cases/cli/order": "pass",
   "cases/cli/shadow": "pass",
   "cases/cli/show": "pass",
+  "cases/cli/slow.only": "pass",
   "cases/cli/states": "pass",
   "cases/cli/symbols": "pass",
   "cases/cli/write": "pass",
@@ -203,5 +204,6 @@
   "RIB-014": "不一致",
   "RIB-018": "通过",
   "RPKI-010": "不一致"
- }
+ },
+ "lane": {}
 }

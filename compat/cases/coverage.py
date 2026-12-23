@@ -74,6 +74,9 @@ def main():
     check = "--check" in sys.argv
     results = json.loads(RES.read_text()) if RES.exists() else {}
     rbird, manual = results.get("rbird", {}), results.get("manual", {})
+    lane = results.get("lane", {})
+    if wrong := [k for k, v in lane.items() if v not in ("共用", "独占") or (k not in rbird and k not in manual)]:
+        sys.exit(f"results.json 的 lane 不对:{wrong}")
     text = DOC.read_text()
     ids = [m[1] for l in text.split("\n") if (m := ROW.match(l))]
     dup = {i for i in ids if ids.count(i) > 1}
