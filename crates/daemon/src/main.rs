@@ -315,6 +315,7 @@ fn assemble(
         mb.clone(),
         limits.kernel_share,
         limits.kernel_batch,
+        limits.kernel_gather,
         policy,
         backlog.clone(),
     )?;

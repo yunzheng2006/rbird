@@ -56,10 +56,21 @@ pub(crate) struct Batch {
 }
 
 struct QueueInner<B> {
-    q: VecDeque<(usize, B)>,
+    /// (哪个分片压的,几条,内容)
+    q: VecDeque<(usize, usize, B)>,
     out: Box<[u32]>,
     stalled: Box<[bool]>,
+    /// 各分片排着几条。
+    items: Box<[usize]>,
+    /// 取的一方正歇着,自己会回来看([`Queue::rest`])。
+    resting: bool,
+    /// 歇着时某个分片攒到这么多条就叫;`None` 是从不歇。各分片分开算:被挡住的分片靠自己那几批
+    /// 取走时叫醒,合着算的话,一批都没有的也会被挡住,就没人叫它了。
+    gather: Option<usize>,
 }
+
+/// 歇着的那一段里,零散变化一条一批,窗口要放宽才攒得下;总条数另有上限,占用不变。
+const GATHER_WINDOW: u32 = 16;
 
 /// 一个订阅的队列。每个分片最多压 `window` 批,满了分片就不再取,变化留在它的待发集合里合并。
 pub(crate) struct Queue<B> {
@@ -75,6 +86,9 @@ impl<B> Queue<B> {
                 q: VecDeque::new(),
                 out: vec![0; shards].into(),
                 stalled: vec![false; shards].into(),
+                items: vec![0; shards].into(),
+                resting: false,
+                gather: None,
             }),
             window: window.max(1),
             waker: Mutex::new(None),
@@ -83,20 +97,39 @@ impl<B> Queue<B> {
     pub fn set_waker(&self, w: Option<Waker>) {
         *lock(&self.waker) = w;
     }
+    /// 准许取的一方歇着:每个分片攒到 `items` 条之前,普通变化不去叫它。
+    pub fn gather(&self, items: usize) {
+        lock(&self.inner).gather = Some(items.max(1));
+    }
+    /// 取的一方要歇一会儿,到时自己回来看。返回假:又有了,先别歇。
+    pub fn rest(&self) -> bool {
+        let mut g = lock(&self.inner);
+        g.resting = g.gather.is_some() && g.q.is_empty();
+        g.resting
+    }
     /// 分片问还能不能放。不能时记下来,有空位了由 [`pop`](Self::pop) 的调用者去叫。
     pub fn credit(&self, shard: usize) -> bool {
         let mut g = lock(&self.inner);
-        let ok = g.out[shard] < self.window;
+        let ok = match g.gather {
+            None => g.out[shard] < self.window,
+            Some(n) => g.out[shard] < self.window * GATHER_WINDOW && g.items[shard] < 2 * n,
+        };
         g.stalled[shard] = !ok;
         ok
     }
-    pub fn push(&self, shard: usize, b: B) {
+    /// `items`:这一批几条。`urgent`:取的一方歇着也要马上叫。
+    pub fn push(&self, shard: usize, b: B, items: usize, urgent: bool) {
         let mut g = lock(&self.inner);
         g.out[shard] += 1;
-        let first = g.q.is_empty();
-        g.q.push_back((shard, b));
+        g.items[shard] += items;
+        let wake = match g.resting {
+            true => urgent || g.gather.is_none_or(|n| g.items[shard] >= n),
+            false => g.q.is_empty(),
+        };
+        g.resting &= !wake;
+        g.q.push_back((shard, items, b));
         drop(g);
-        if first {
+        if wake {
             let w = lock(&self.waker).clone();
             if let Some(w) = w {
                 w();
@@ -106,9 +139,16 @@ impl<B> Queue<B> {
     /// 取一批。后两个返回值:要不要去叫醒那个分片,后面还有没有。
     pub fn pop(&self) -> Option<(usize, B, bool, bool)> {
         let mut g = lock(&self.inner);
-        let (s, b) = g.q.pop_front()?;
+        // 回来看了,就不算歇着
+        g.resting = false;
+        let (s, n, b) = g.q.pop_front()?;
         g.out[s] -= 1;
-        let wake = g.stalled[s] && g.out[s] <= self.window / 2;
+        g.items[s] -= n;
+        let low = match g.gather {
+            None => g.out[s] <= self.window / 2,
+            Some(n) => g.out[s] <= self.window * GATHER_WINDOW / 2 && g.items[s] <= n,
+        };
+        let wake = g.stalled[s] && low;
         if wake {
             g.stalled[s] = false;
         }
@@ -456,6 +496,18 @@ impl Exporter {
 
     pub fn channel(&self) -> ChannelId {
         self.ch.id
+    }
+
+    /// 之后可以用 [`rest`](Self::rest) 攒小批。
+    pub fn gather(&self) {
+        let t = &self.rib.tuning;
+        self.q.gather(t.export_window as usize * t.export_batch / 2);
+    }
+    /// 都取完了,歇一会儿再来:歇着时普通变化不叫醒,攒着等下一次 [`poll`](Self::poll)。
+    /// 没有路由可用了、下一跳重算、默认路由、完整下发的收尾,以及攒得多了,照样马上叫。
+    /// 返回假:没歇成,要接着 `poll`。返回真之后调用者必须自己定时回来。
+    pub fn rest(&self) -> bool {
+        self.q.rest()
     }
 
     /// 开始导出:先完整下发一遍,之后跟着变化。已经开始了就等于 [`refeed`](Self::refeed)。
@@ -879,6 +931,46 @@ fn same_hops(r: &(Arc<RouteAttrs>, Option<NhGroup>), p: &Route) -> Option<NhGrou
 mod loom_tests {
     use super::*;
 
+    /// 取的一方刚要歇,急的一批正好压进来:要么没歇成,要么被叫醒,不会睡过去。
+    #[test]
+    fn urgent_wakes_a_resting_consumer() {
+        loom::model(|| {
+            let q = loom::sync::Arc::new(Queue::<u8>::new(1, 4));
+            q.gather(100);
+            let bell =
+                loom::sync::Arc::new((loom::sync::Mutex::new(false), loom::sync::Condvar::new()));
+            let b2 = bell.clone();
+            q.set_waker(Some(Arc::new(move || {
+                *b2.0.lock().unwrap() = true;
+                b2.1.notify_all();
+            })));
+            let p = q.clone();
+            let t = loom::thread::spawn(move || {
+                // 前一批不急,可能没叫;急的那批到时队列已经不空
+                p.push(0, 1, 1, false);
+                p.push(0, 2, 1, true);
+            });
+            let mut got = vec![];
+            while got.len() < 2 {
+                match q.pop() {
+                    Some((_, x, ..)) => got.push(x),
+                    None => {
+                        if q.rest() {
+                            // 这里不设定时:只靠叫醒
+                            let mut g = bell.0.lock().unwrap();
+                            while !*g {
+                                g = bell.1.wait(g).unwrap();
+                            }
+                            *g = false;
+                        }
+                    }
+                }
+            }
+            assert_eq!(got, [1, 2]);
+            t.join().unwrap();
+        });
+    }
+
     /// 窗口为 1:分片被挡住后一定会被叫醒,事件不丢、不乱序;通道一侧也不会漏掉唤醒。
     #[test]
     fn stalled_shard_is_woken() {
@@ -903,7 +995,7 @@ mod loom_tests {
                         }
                         g.1 = false;
                     }
-                    p.push(0, i);
+                    p.push(0, i, 1, false);
                 }
             });
             let mut got = vec![];
