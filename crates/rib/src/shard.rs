@@ -17,6 +17,7 @@ use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
+use ahash::AHashMap;
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -221,6 +222,8 @@ struct Chan {
     /// 从清理到的那一轮算起,又开始了几轮。轮次只有 8 位,不能让它绕回来。
     begins: u32,
     raw: Option<Raw>,
+    /// 因内存压力没收或丢掉、现在还缺着的,和最后一次见到它是哪一轮。只有打开了拒收或丢弃才会有。
+    missing: AHashMap<(Net, u32), u8>,
 }
 
 /// `import table`:过滤前的路由。和主表共用路由条目和属性的存放处,没被过滤器改过的
@@ -734,6 +737,7 @@ impl Shard {
                     reported: 0,
                     begins: 0,
                     raw,
+                    missing: AHashMap::new(),
                 }));
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
@@ -917,6 +921,11 @@ impl Shard {
             }
             ChannelOp::RefreshEnd => {
                 let keep = c.epoch;
+                // 重发了一整遍也没提到的,对端已经没有了
+                if !c.missing.is_empty() {
+                    c.missing.retain(|_, e| *e == keep);
+                    self.count_missing(ch);
+                }
                 self.add_job(
                     ch,
                     JobKind::Purge {
@@ -944,6 +953,10 @@ impl Shard {
             c.epoch = c.epoch.wrapping_add(1);
             c.begins += 1;
             keep = c.epoch;
+            if !c.missing.is_empty() {
+                c.missing.clear();
+                self.count_missing(ch);
+            }
         }
         self.add_job(
             ch,
@@ -1283,6 +1296,8 @@ impl Shard {
         let Some(t) = self.table_of(ch) else {
             return;
         };
+        // 对端又说起它了:下面要么收下,要么重新记上
+        self.found(ch, &it.net, it.src);
         if !self.raw_update(ch, &it) {
             return;
         }
@@ -1328,6 +1343,8 @@ impl Shard {
             && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
         {
             self.stat(ch, |s| inc(&s.shed_routes));
+            let epoch = c.epoch;
+            self.lost(ch, it.net, it.src, epoch);
             return;
         }
         let proto = c.l.sh.proto;
@@ -1394,6 +1411,7 @@ impl Shard {
             RawPart::New(at) => {
                 if old == NONE && l.sh.intake.get() == Intake::KnownOnly {
                     inc(&st.shed_routes);
+                    self.lost(ch, it.net, it.src, epoch);
                     return false;
                 }
                 let src = SrcEnt {
@@ -1482,7 +1500,7 @@ impl Shard {
         &mut self,
         ch: ChannelId,
         n: u32,
-        want: impl Fn(RouteSrc, &Rte) -> bool,
+        mut want: impl FnMut(RouteSrc, &Rte) -> bool,
     ) -> u32 {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return 0;
@@ -1530,6 +1548,53 @@ impl Shard {
         }
     }
 
+    /// 记下一条因内存压力没进表的。
+    fn lost(&mut self, ch: ChannelId, net: Net, src: RouteSrc, epoch: u8) {
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.missing.insert((net, src.private), epoch);
+            self.count_missing(ch);
+        }
+    }
+
+    /// 同 [`lost`](Self::lost),原来在表里、最后一次出现在 `epoch` 那一轮。
+    /// 清理正要删掉的旧路由不算缺:对端已经没有它了。
+    fn dropped(&mut self, ch: ChannelId, net: Net, src: RouteSrc, epoch: u8) {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        let cur = c.epoch;
+        let stale = self.jobs.iter().any(|j| {
+            let keep = match j.kind {
+                JobKind::Purge { keep, .. } | JobKind::PurgeRaw { keep, .. } if j.ch == ch => keep,
+                _ => return false,
+            };
+            cur.wrapping_sub(epoch) > cur.wrapping_sub(keep)
+        });
+        if !stale {
+            self.lost(ch, net, src, epoch);
+        }
+    }
+
+    /// 对端又宣告或撤销了它:不再算缺。
+    fn found(&mut self, ch: ChannelId, net: &Net, src: RouteSrc) {
+        let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
+            return;
+        };
+        if !c.missing.is_empty() && c.missing.remove(&(*net, src.private)).is_some() {
+            if c.missing.is_empty() {
+                c.missing = AHashMap::new();
+            }
+            self.count_missing(ch);
+        }
+    }
+
+    fn count_missing(&self, ch: ChannelId) {
+        if let Some(Some(c)) = self.chans.get(ch.index()) {
+            let n = c.missing.len() as u32;
+            self.stat(ch, |s| s.missing_routes.store(n, Relaxed));
+        }
+    }
+
     fn shed_raw_net(&mut self, ch: ChannelId, t: TableId, n: u32) {
         let Some(net) = self.raw(ch).map(|r| r.nets.net(n)) else {
             return;
@@ -1542,7 +1607,17 @@ impl Shard {
                     .map(|r| self.src(*r).src),
             );
         }
-        let k = self.purge_raw_net(ch, n, |s, _| !keep.contains(&s));
+        let mut gone: SmallVec<[(RouteSrc, u8); 4]> = SmallVec::new();
+        let k = self.purge_raw_net(ch, n, |s, e| {
+            let go = !keep.contains(&s);
+            if go {
+                gone.push((s, e.epoch));
+            }
+            go
+        });
+        for (s, e) in gone {
+            self.dropped(ch, net, s, e);
+        }
         self.stat(ch, |s| {
             s.shed_routes
                 .store(s.shed_routes.load(Relaxed).wrapping_add(k), Relaxed)
@@ -2995,6 +3070,8 @@ impl Shard {
             if other || !self.valid(r) {
                 let src = self.src(r).src;
                 let n = self.tab(t).nets.net(net);
+                let e = self.rtes.get(r).epoch;
+                self.dropped(ch, n, src, e);
                 self.recalc(ch, t, net, NONE, src);
                 self.drop_raw(ch, &n, src);
                 self.stat(ch, |s| inc(&s.shed_routes));
