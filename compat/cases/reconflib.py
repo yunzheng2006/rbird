@@ -131,6 +131,13 @@ def check(t, igp):
             # 反复重连时状态名是瞬时的,不比
             t.rec(f"{name}:会话", [fields("up")[0], *(x for x in fields("up")[3:] if x not in ("Idle", "Active", "Connect", "OpenSent", "OpenConfirm", "Close"))])
         time.sleep(15 if name == "OSPF 类型" else 0.5)  # 广播网要等选出 DR
+        # 内核锁被别的进程占住时,写内核会晚于会话建立(rbird 的控制口照常应答):等表稳定一秒再看。写得多晚由 load/restart.py 量
+        last, same, end = None, time.monotonic(), time.monotonic() + 10
+        while time.monotonic() - same < 1 and time.monotonic() < end:
+            now = [a.routes(tb) for tb in (3100, 3101)]
+            if now != last:
+                last, same = now, time.monotonic()
+            time.sleep(0.1)
         t.rec(name + ":内核", "\n".join(f"[{tb}] {a.routes(tb)}" for tb in (3100, 3101)))
         d.write(conf0)
         d("configure")
