@@ -424,6 +424,15 @@ def swap(a):
             d.wait()
             note(f"{tag} 进程已退出")
 
+        def fell():
+            """邻居那头记下的掉线次数。被测自己的日志不能用:真实配置没开 debug events,掉了也不写。"""
+            n = {"OSPF": 0, "BFD": 0}
+            for i in net.near:
+                with open(f"{tmp}/{i}.log") as f:
+                    for m in re.finditer(r"changed state from (Full|Up) to", f.read()):
+                        n["OSPF" if m[1] == "Full" else "BFD"] += 1
+            return n
+
         def churn(tag, rate):
             """真机上灌完不等于停下:上游一直在改。新旧两份属性会同时在,峰值可能高过灌表。"""
             again = rate in ("reset", "cease")
@@ -443,6 +452,7 @@ def swap(a):
                     feeds[k].cmd("renew")
                 shape.until("新属性备好", lambda: len(told) == len(who), 120)
             e0, o0, i0, was, room = ev(), paged("pswpout"), paged("pswpin"), sums(), int(mem("memory.max")[0]) / (1 << 20) if a.avail else 0
+            f0 = fell()
             lost.clear()
             level.clear()
             trace.clear()
@@ -472,7 +482,7 @@ def swap(a):
             back = next((x[0] - begin for x in got[peak:] if x[4] <= was * 1.05), None)
             with open(f"{a.out}/{tag}-{rate}.tsv", "w") as f:
                 f.writelines(f"{x[0] - begin:.1f}\t" + "\t".join(f"{y:.1f}" for y in x[1:]) + "\n" for x in got)
-            gone = [x for x in lost if not (again and x in who)]
+            gone = [x for x in lost if not (again and x in who)] + [f"{k} 掉 {v - f0[k]} 次" for k, v in fell().items() if v != f0[k]]
             e1 = ev()
             say(f"{tag} [{rate}]:" + ("整表重灌" if again else f"实际共改 {sum(told.values())} 条") + f",{len(who)} 个对端,用 {done:.0f} 秒;" + ("进程还在" if alive() else f"进程没了,退出码 {dut.returncode}") + f";改之前常驻加换出 {was:.0f} MB;最高 {best} MB;" + (f"最少余量 {room - max((x[3] for x in got), default=0):.0f} MB;" if room else "") + (f"第 {back:.0f} 秒落回(改之前的 105% 以内)" if back is not None else "没落回") + (f",最后 {sums():.0f} MB" if alive() else "") + f";掉的邻居 {gone or '无'};自报级别 {level or '-'};整机换出 {paged('pswpout') - o0} 页、换入 {paged('pswpin') - i0} 页;限额事件", {k: v - e0[k] for k, v in e1.items() if v != e0[k]})
 
@@ -556,6 +566,13 @@ def swap(a):
             with open(d + "/kernel", "wb") as f:
                 for v in "46":
                     subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
+        if a.churn or a.flow:  # 同一条规则必须数得到一次真的断开,否则前面的"没掉"不可信
+            f0, n0 = fell(), sum(x[0] == "closed" for f in feeds.values() for x in f.lines)
+            if dut.poll() is None:
+                shape.ctl(sock, "down")
+            bgp = lambda: sum(x[0] == "closed" for f in feeds.values() for x in f.lines) - n0
+            shape.until("收尾真断一次,OSPF、BFD、BGP 都数得到", lambda: all(v > f0[k] for k, v in fell().items()) and bgp() >= len(feeds), 60)
+            say(f"收尾真断一次,数到 {({k: v - f0[k] for k, v in fell().items()})}、BGP {bgp()}")
         for x in log:
             print(f"    {x[0]:8.2f} {x[1]}")
         with open(a.out + "/size.tsv", "w") as f:
