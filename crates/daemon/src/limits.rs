@@ -22,7 +22,7 @@ pub struct Limits {
     pub thresholds: Thresholds,
     pub sched: SchedPolicy,
     pub lock_memory: LockMemory,
-    /// 路由表分片数、BGP 线程数;0 = 自动,见 [`auto_threads`]。
+    /// 路由表分片数、BGP 线程数。默认各 1 个,与核数无关;什么时候该调高见 `docs/modules/daemon.md`。
     pub shards: usize,
     pub bgp_threads: usize,
     /// 零散更新不超过这么多条时,由会话线程当场改路由表;0 = 总是交给分片线程。
@@ -56,8 +56,8 @@ impl Default for Limits {
             thresholds: Thresholds::default(),
             sched: SchedPolicy::default(),
             lock_memory: LockMemory::Critical,
-            shards: 0,
-            bgp_threads: 0,
+            shards: 1,
+            bgp_threads: 1,
             direct: 64,
             shed: false,
             // 依据见 docs/DESIGN.md 5.7
@@ -71,20 +71,6 @@ impl Default for Limits {
             crash_window: 600,
             crash_count: 3,
         }
-    }
-}
-
-/// 分片数、BGP 线程数的默认值:两者取相同,会话线程是瓶颈,只加一种没有用。
-/// 内存小的机器优先省内存;核多也到 4 为止,再多要手工写。数据见 `docs/modules/rib.md`。
-pub fn auto_threads(cores: usize, memory: u64) -> usize {
-    // 6 GB 的机器,内核报出来的要少一些
-    if memory < 5632 << 20 {
-        return 1;
-    }
-    match cores {
-        0..=2 => 1,
-        3..=7 => 2,
-        _ => 4,
     }
 }
 
@@ -125,8 +111,8 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "realtime" => l.sched.realtime = boolean(v)?,
         "worker-nice" => l.sched.worker_nice = num(v, 0, 19)? as i32,
         "reserve-cores" => l.sched.reserve_cores = num(v, 0, 64)? as usize,
-        "shards" => l.shards = num(v, 0, 16)? as usize,
-        "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
+        "shards" => l.shards = num(v, 0, 16)?.max(1) as usize,
+        "bgp-threads" => l.bgp_threads = num(v, 0, 64)?.max(1) as usize,
         "direct-updates" => l.direct = num(v, 0, 1024)? as usize,
         "kernel-share" => l.kernel_share = percent(v)?.max(10),
         "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
@@ -204,20 +190,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_machines_use_one_thread() {
-        const G: u64 = 1 << 30;
-        let t = [
-            (1, 8),
-            (2, 32),
-            (4, 4),
-            (4, 8),
-            (7, 8),
-            (8, 4),
-            (8, 16),
-            (64, 256),
-        ];
-        let v = t.map(|(c, m)| auto_threads(c, m * G));
-        assert_eq!(v, [1, 1, 1, 2, 2, 1, 4, 4]);
+    fn one_thread_unless_asked() {
+        let l = parse("").unwrap();
+        assert_eq!((l.shards, l.bgp_threads), (1, 1));
+        // 0 以前表示"自动",留着不报错
+        let l = parse("shards = 0\nbgp-threads = 3").unwrap();
+        assert_eq!((l.shards, l.bgp_threads), (1, 3));
     }
 
     #[test]

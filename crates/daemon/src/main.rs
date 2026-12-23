@@ -266,21 +266,8 @@ fn assemble(
         }
     });
 
-    let cores = rbird_sys::thread::cpu_count();
     // 保守模式:少开线程
-    let pick = |n: usize, auto: usize| {
-        if conservative {
-            1
-        } else if n > 0 {
-            n
-        } else {
-            auto
-        }
-    };
-    let memory = rbird_sys::pressure::Sampler::new(limits.memory, 1000)
-        .sample(rbird_core::BTime::now(), 0)
-        .limit;
-    let threads = limits::auto_threads(cores, memory);
+    let pick = |n: usize| if conservative { 1 } else { n };
     let policy = limits.sched;
     // 这两个先起:锁内存时全表那些线程还没有,不会把它们的内存也锁住
     let hub: Arc<bfdd::BfdHub> = Arc::default();
@@ -303,7 +290,7 @@ fn assemble(
         }
     }
     let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
-    rc.shards = pick(limits.shards, threads);
+    rc.shards = pick(limits.shards);
     rc.tuning.direct = limits.direct;
     let pressure: Arc<Pressure> = rc.pressure.clone();
     let rib = Arc::new(Rib::new(rc));
@@ -322,7 +309,7 @@ fn assemble(
         policy,
         backlog.clone(),
     )?;
-    let n = pick(limits.bgp_threads, threads);
+    let n = pick(limits.bgp_threads);
     let rpki = rpkid::spawn(mb.clone(), rib.clone(), policy)?;
     let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, &hub, policy)?;
     // 只看会话线程(分片自己另报)。内核线程排队多半是在等别人放开全机共用的内核锁,主线程排队
