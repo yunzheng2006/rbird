@@ -17,10 +17,13 @@ use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 走这么多步还没走完就放弃。
+/// 找一次线索总共走这么多步,用完就放弃:去掉每条线索都要重走一遍,而这是在路由表线程里算的,
+/// 期间处理不了更新。
 const MAX_STEPS: usize = 20_000;
 /// 线索比这还多,查一遍就不划算了。
 const MAX_CLUES: usize = 24;
+/// 里面不必要的还没去掉时,最多这么多条。
+const MAX_SEEN: usize = 64;
 
 impl ClueSet for Trie {
     fn has(&self, n: &Net) -> bool {
@@ -70,6 +73,9 @@ pub(super) fn find(u: &Unit) -> Option<Vec<Clue>> {
     let mut all: Vec<Clue> = Vec::new();
     for c in at.iter().flatten() {
         if !all.iter().any(|x| x.same(c)) {
+            if all.len() == MAX_SEEN {
+                return None;
+            }
             all.push(c.clone());
         }
     }
@@ -77,14 +83,15 @@ pub(super) fn find(u: &Unit) -> Option<Vec<Clue>> {
     let which = |c: &Option<Clue>| c.as_ref().and_then(|c| all.iter().position(|x| x.same(c)));
     let which: Vec<Option<usize>> = at.iter().map(which).collect();
     let mut keep = vec![true; all.len()];
-    let holds = |keep: &[bool]| rejects(u, &|pc| which[pc].is_some_and(|i| keep[i]));
-    if !holds(&keep) {
+    let mut left = MAX_STEPS;
+    let mut holds = |keep: &[bool]| rejects(u, &|pc| which[pc].is_some_and(|i| keep[i]), &mut left);
+    if !holds(&keep)? {
         return None;
     }
     // 去掉它也照样必拒的,就不是必要的
     for i in 0..keep.len() {
         keep[i] = false;
-        keep[i] = !holds(&keep);
+        keep[i] = !holds(&keep)?;
     }
     let v: Vec<Clue> = all
         .iter()
@@ -95,24 +102,20 @@ pub(super) fn find(u: &Unit) -> Option<Vec<Clue>> {
     (v.len() <= MAX_CLUES).then_some(v)
 }
 
-/// `no(pc)`:第 `pc` 条是当作不成立的线索。
-fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
+/// `no(pc)`:第 `pc` 条是当作不成立的线索。`left`:还能走多少步,用完返回 `None`。
+fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool, left: &mut usize) -> Option<bool> {
     type State = (usize, SmallVec<[Abs; 8]>, SmallVec<[Abs; 8]>);
     let slots = smallvec::smallvec![Abs::Other; u.slots as usize];
     let mut todo: Vec<State> = vec![(0, SmallVec::new(), slots)];
     let mut seen: HashSet<State> = HashSet::new();
-    let mut steps = 0;
     while let Some(st) = todo.pop() {
-        steps += 1;
-        if steps > MAX_STEPS {
-            return false;
-        }
+        *left = left.checked_sub(1)?;
         if !seen.insert(st.clone()) {
             continue;
         }
         let (pc, mut s, mut slots) = st;
         let Some(op) = u.code.get(pc) else {
-            return false;
+            return Some(false);
         };
         // 栈顶的布尔值能往哪几边走;不是布尔值会出错
         let ways = |v: Option<Abs>| match v {
@@ -131,16 +134,16 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
             }),
             Op::Pop => {
                 if s.pop().is_none() {
-                    return false;
+                    return Some(false);
                 }
             }
             Op::VarGet(i) => match slots.get(i as usize) {
                 Some(v) => s.push(*v),
-                None => return false,
+                None => return Some(false),
             },
             Op::Store(i) => match (s.pop(), slots.get_mut(i as usize)) {
                 (Some(v), Some(x)) => *x = v,
-                _ => return false,
+                _ => return Some(false),
             },
             Op::NetIn(_) | Op::NetEq(_) | Op::LenCmp(..) | Op::EaIn(..) | Op::EaMatch(..) => {
                 let plain = match *op {
@@ -153,13 +156,13 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
                     _ => true,
                 };
                 if !plain {
-                    return false;
+                    return Some(false);
                 }
                 s.push(if no(pc) { Abs::No } else { Abs::Bool });
             }
             Op::EqC(_) | Op::NeqC(_) => {
                 if s.pop().is_none() {
-                    return false;
+                    return Some(false);
                 }
                 s.push(Abs::Bool);
             }
@@ -171,7 +174,7 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
                 Some(Abs::Yes) => s.push(Abs::No),
                 Some(Abs::No) => s.push(Abs::Yes),
                 Some(Abs::Bool) => s.push(Abs::Bool),
-                _ => return false,
+                _ => return Some(false),
             },
             Op::Jump(t) => {
                 todo.push((t as usize, s, slots));
@@ -180,7 +183,7 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
             Op::AndJump(t) | Op::OrJump(t) => {
                 let and = matches!(op, Op::AndJump(_));
                 let Some((yes, not)) = ways(s.last().copied()) else {
-                    return false;
+                    return Some(false);
                 };
                 let (go_on, leave) = if and { (yes, not) } else { (not, yes) };
                 if leave {
@@ -200,10 +203,10 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
                 let (a, b) = match *op {
                     Op::Br(a, b) => (a as usize, b as usize),
                     Op::JumpIfNot(t) => (next, t as usize),
-                    _ => return false,
+                    _ => return Some(false),
                 };
                 let Some((yes, not)) = ways(s.pop()) else {
-                    return false;
+                    return Some(false);
                 };
                 if yes {
                     todo.push((a, s.clone(), slots.clone()));
@@ -215,18 +218,18 @@ fn rejects(u: &Unit, no: &dyn Fn(usize) -> bool) -> bool {
             }
             Op::Case(i) => {
                 let Some(t) = u.cases.get(i as usize).filter(|_| s.pop().is_some()) else {
-                    return false;
+                    return Some(false);
                 };
                 for x in t.target.iter().chain([&t.other]) {
                     todo.push((*x as usize, s.clone(), slots.clone()));
                 }
                 continue;
             }
-            _ => return false,
+            _ => return Some(false),
         }
         todo.push((next, s, slots));
     }
-    true
+    Some(true)
 }
 
 /// [`Trie`] 在配置里是共用的一份,这里也拿着那一份:几十个过滤器用的是同一个集合,按地址就认得出。
