@@ -17,7 +17,8 @@
 先输出灌表用时与各处条数,再每档输出一行:
 - VmHWM:从启动到现在的峰值内存,MiB
 - cpu%:占单核的百分比,含内核态;sys% 是其中的内核态;busy 是最忙的一个线程
-- ginst、kinst:用户态指令数(十亿),每条前缀变化折合多少千条
+- ginst、kinst:用户态指令数(十亿),每条前缀变化折合多少千条。分母是发给被测的前缀变化条数,宣告加撤销都算
+- kinst_net、kinst_k_net:扣掉空闲开销之后每条变化的用户态、内核态指令(千条);要先跑 0 那一档
 - ginst_k、gcyc_u、gcyc_k:内核态指令、用户态周期、内核态周期(十亿)。机器忙时看这几项,别看 cpu%
 - wake/s:每秒线程主动让出又被唤醒的次数
 - krt_ms:从对端发出一条变化到它进了内核表的毫秒数 [中位数, 99%, 最大]
@@ -64,7 +65,7 @@ class Ns:
         while os.readlink(f"/proc/{self.p.pid}/ns/net") == os.readlink("/proc/self/ns/net"):
             time.sleep(0.01)
         self.pre = ["nsenter", "-t", str(self.p.pid), "-n"]
-        self.sh("sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv6.route.max_size=10000000; ip link set lo up")
+        self.sh("sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv6.conf.all.keep_addr_on_down=1 net.ipv6.conf.default.keep_addr_on_down=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv6.route.max_size=10000000; ip link set lo up")
 
     def sh(self, c):
         r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True)
@@ -407,6 +408,98 @@ def until(what, f, t=120):
         time.sleep(0.2)
 
 
+class Rig:
+    """搭好环境、起被测、等全部会话建立。`a` 要有 conf、feed、data、dut、set、dump;`limit` 限每个对端的条数。"""
+
+    def __init__(self, a, pre=(), limit=0, env=()):
+        self.a, self.tmp = a, tempfile.mkdtemp(prefix="shape-")
+        self.feeds, self.dut = {}, None
+        self.log, self.sock = self.tmp + "/dut.log", self.tmp + "/dut.ctl"
+        try:
+            self.start(pre, limit, env)
+        except BaseException:
+            self.close()
+            raise
+
+    def start(self, pre, limit, env):
+        a, tmp = self.a, self.tmp
+        with open(a.conf + "/shape.json") as f:
+            self.shape = shape = json.load(f)
+        self.c = c = Conf(a.conf, tmp + "/conf")
+        assert set(shape) <= set(c.bgp), set(shape) - set(c.bgp)
+        self.net = net = Net(c, tmp)
+        self.roa = Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp")
+        for k, s in c.bgp.items():
+            o = shape.get(k, {})
+            at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
+            nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
+            if a.dump:
+                o = {**o, "keep": 1}
+            if limit and o.get("file"):
+                o = {**o, "max": min(o.get("max", limit), limit), **({"churn": 1} if o.get("share") else {})}
+            opts = [f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items() if x != "share"]
+            self.feeds[k] = Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, *opts)
+        print(json.dumps({"dut": a.dut, "bgp": len(c.bgp), "ospf": len(c.ospf), "roa": self.roa.total, "feed": {k: f.total for k, f in self.feeds.items() if f.total}}), flush=True)
+        extra = []
+        if a.set:
+            with open(tmp + "/limits", "w") as f:
+                f.write(a.set.replace(",", "\n"))
+            extra = ["--limits", tmp + "/limits"]
+        self.dut = spawn([*pre, *net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", self.sock, "-P", tmp + "/dut.pid", *extra],
+                         stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env={**os.environ, **dict(env)})
+        self.pid = self.dut.pid
+        until("控制口", lambda: os.path.exists(self.sock) or self.dut.poll() is not None, 60)
+        if self.dut.poll() is not None:
+            sys.exit(open(self.log).read()[-3000:])
+        self.want = sum(len(o) for o in c.ospf.values())
+        try:
+            until("OSPF 邻居全部 Full", self.full, 90)
+            until("BGP 全部建立", lambda: not self.down(), 150)
+        except SystemExit:
+            print(ctl(self.sock, "show protocols"), open(self.log).read()[-3000:])
+            raise
+        quiet(self.pid)
+        # 更新从哪些对端来、各占几成
+        self.src = [(k, o["share"]) for k, o in shape.items() if o.get("share")]
+
+    def down(self):
+        """没建立的 BGP 会话。"""
+        t = ctl(self.sock, "show protocols")
+        s = {k: re.search(rf"^{k} .*", t, re.M)[0].split(None, 6)[-1].strip() for k in self.c.bgp}
+        return {k: v for k, v in s.items() if not v.startswith("Established")}
+
+    def full(self):
+        n = sum(len(re.findall(r"\bFull/", ctl(q, f"show ospf neighbors {o}"))) for _, q in self.net.near.values() for o in ("o4", "o6"))
+        return n == self.want
+
+    def announce(self):
+        for f in self.feeds.values():
+            if f.total:
+                f.cmd("announce")
+
+    def rate(self, n):
+        for k, x in self.src:
+            self.feeds[k].cmd(f"rate {round(n * x)}")
+
+    def dump(self, to):
+        """路由表、内核、各对端手里的,逐条存下;返回各对端的条数。"""
+        subprocess.run([*self.net.d.pre, sys.executable, os.path.join(HERE, "../bestdiff.py"), "dump", self.sock, to], check=True)
+        for k, f in self.feeds.items():
+            f.cmd(f"dump {to}/to-{k}")
+        return {k: int(f.want("dumped", 300)[1]) for k, f in self.feeds.items()}
+
+    def close(self):
+        if self.dut:
+            self.dut.kill()
+            self.dut.wait()
+        for f in self.feeds.values():
+            f.p.kill()
+        keep = getattr(self.a, "keep", "")
+        if keep and os.path.exists(self.log):
+            shutil.copy(self.log, keep)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("conf")
@@ -437,56 +530,18 @@ def main():
                 f.write(str(v))
         # 线程数、内存档位在启动时定,所以一开始就要在组里
         pre = ["sh", "-c", f'echo $$ > {cg}/cgroup.procs; exec "$@"', "sh", *pre]
-    tmp = tempfile.mkdtemp(prefix="shape-")
-    feeds, dut = {}, None
+    r = None
     try:
-        with open(a.conf + "/shape.json") as f:
-            shape = json.load(f)
-        c = Conf(a.conf, tmp + "/conf")
-        assert set(shape) <= set(c.bgp), set(shape) - set(c.bgp)
-        net = Net(c, tmp)
-        roa = Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp")
-        for k, s in c.bgp.items():
-            o = shape.get(k, {})
-            at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
-            nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
-            if a.dump:
-                o = {**o, "keep": 1}
-            opts = [f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items() if x != "share"]
-            feeds[k] = Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, *opts)
-        print(json.dumps({"dut": a.dut, "bgp": len(c.bgp), "ospf": len(c.ospf), "roa": roa.total, "feed": {k: f.total for k, f in feeds.items() if f.total}}), flush=True)
-
-        extra = []
-        if a.set:
-            with open(tmp + "/limits", "w") as f:
-                f.write(a.set.replace(",", "\n"))
-            extra = ["--limits", tmp + "/limits"]
-        log, sock = tmp + "/dut.log", tmp + "/dut.ctl"
+        r = Rig(a, pre)
+        net, c, feeds, pid, sock, log, src = r.net, r.c, r.feeds, r.pid, r.sock, r.log, r.src
         probe = spare(a.data)
         krt = Krt(net.d, probe)
         krt.start()
-        dut = spawn([*pre, *net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
-        pid = dut.pid
-        until("控制口", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
-        if dut.poll() is not None:
-            sys.exit(open(log).read()[-3000:])
-        state = lambda: {k: re.search(rf"^{k} .*", ctl(sock, "show protocols"), re.M)[0].split(None, 6)[-1].strip() for k in c.bgp}
-        full_n = lambda: sum(len(re.findall(r"\bFull/", ctl(q, f"show ospf neighbors {o}"))) for _, q in net.near.values() for o in ("o4", "o6"))
-        want = sum(len(o) for o in c.ospf.values())
-        try:
-            until("OSPF 邻居全部 Full", lambda: full_n() == want, 90)
-            until("BGP 全部建立", lambda: all(v.startswith("Established") for v in state().values()), 150)
-        except SystemExit:
-            print(ctl(sock, "show protocols"), open(log).read()[-3000:])
-            raise
-        quiet(pid)
         sn = Sniff(net)
         sn.start()
         count = full.Count(pid)
         before, i0, t0 = sum(ran(pid)[0].values()), count.now(), time.monotonic()
-        for f in feeds.values():
-            if f.total:
-                f.cmd("announce")
+        r.announce()
         took = quiet(pid) - t0
         if a.mem:
             grab = lambda k: open(f"{cg}/{k}").read().split("\n")
@@ -496,17 +551,13 @@ def main():
         print(json.dumps({"load_s": round(took, 1), "cpu_s": round(sum(ran(pid)[0].values()) - before, 1), "ginst": count.since(i0, count.now())[0], **rss(pid), **{k + "_ms": v for k, v in sn.take().items()},
                           "kernel": kernel(pid), "sent_to": got, "routes": ctl(sock, "show route count").strip().splitlines()}, ensure_ascii=False), flush=True)
         if a.dump:
-            subprocess.run([*net.d.pre, sys.executable, os.path.join(HERE, "../bestdiff.py"), "dump", sock, a.dump], check=True)
-            for k, f in feeds.items():
-                f.cmd(f"dump {a.dump}/to-{k}")
-            print(json.dumps({"dump": {k: int(f.want("dumped", 300)[1]) for k, f in feeds.items()}}), flush=True)
+            print(json.dumps({"dump": r.dump(a.dump)}), flush=True)
             quiet(pid)
         drops = lambda: len(re.findall(r"changed state from (?:Full|Up) to|Hold timer expired|Error: |Received: ", open(log).read())) + sum(l[0] == "closed" for f in feeds.values() for l in f.lines)
-        src = [(k, o["share"]) for k, o in shape.items() if o.get("share")]
         first = next(k for k, _ in src if c.bgp[k]["af"] == "4")
+        idle = None  # 空闲时每秒多少十亿条指令(用户态, 内核态),由 0 那一档量出
         for rate in map(int, a.rates.split(",")):
-            for k, x in src:
-                feeds[k].cmd(f"rate {round(rate * x)}")
+            r.rate(rate)
             time.sleep(3)
             perf = None
             if a.perf and rate == int(a.rates.split(",")[-1]):
@@ -544,27 +595,25 @@ def main():
             total, by = count.since(i0, i1)
             late.sort()
             pc = lambda v: round(v / secs * 100, 2)
+            if not rate:
+                idle = total / secs, hw.get("ginst_k", 0) / secs
+            net = {}
+            if idle and k1 > k0:
+                net = {"kinst_net": round((total - idle[0] * secs) * 1e6 / (k1 - k0), 1), "kinst_k_net": round((hw.get("ginst_k", 0) - idle[1] * secs) * 1e6 / (k1 - k0), 1)}
             print(json.dumps({"rate": rate, "real": round((k1 - k0) / secs), "secs": round(secs), "cpu%": pc(sum(use)), "sys%": pc(y1 - y0), "busy%": pc(use[0]),
-                              "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, **hw, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
+                              "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, **net, **hw, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
                               "krt_ms": [round(late[int(len(late) * x)], 1) for x in (0.5, 0.99)] + [round(late[-1], 1)] if late else None, "krt_lost": lost,
                               **{k + "_ms": v for k, v in sn.take().items()}, "drops": drops() - d0, "steal%": round(100 * (st1[0] - st0[0]) / (st1[1] - st0[1]), 2)}), flush=True)
-        for k, _ in src:
-            feeds[k].cmd("rate 0")
+        r.rate(0)
         quiet(pid)
-        bad = {k: v for k, v in state().items() if not v.startswith("Established")}
-        print(json.dumps({"end": kernel(pid), "ospf_full": full_n() == want, "bgp_down": bad}), flush=True)
-        if bad or full_n() != want:
+        bad, full_ok = r.down(), r.full()
+        print(json.dumps({"end": kernel(pid), "ospf_full": full_ok, "bgp_down": bad}), flush=True)
+        if bad or not full_ok:
             print(open(log).read()[-3000:])
             sys.exit(1)
     finally:
-        if dut:
-            dut.kill()
-            dut.wait()
-        for f in feeds.values():
-            f.p.kill()
-        if a.keep and os.path.exists(tmp + "/dut.log"):
-            shutil.copy(tmp + "/dut.log", a.keep)
-        shutil.rmtree(tmp, ignore_errors=True)
+        if r:
+            r.close()
         for _ in range(50 if a.mem else 0):
             try:
                 os.rmdir(cg)
@@ -573,4 +622,5 @@ def main():
                 time.sleep(0.1)
 
 
-main()
+if __name__ == "__main__":
+    main()
