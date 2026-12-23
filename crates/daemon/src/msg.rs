@@ -25,6 +25,8 @@ pub enum Msg {
     KrtStopped(ProtoId),
     Bgp(ProtoId, BgpNotice),
     Pressure(crate::overload::Report),
+    /// 第几次改动之前送进路由表的都处理完了。
+    Settled(u64),
     /// 某个计划的宣告试算完了。
     Trial(u64, Vec<rbird_rib::TrialResult>),
     /// 日志线程以外产生的日志,转给控制口的 `echo`。

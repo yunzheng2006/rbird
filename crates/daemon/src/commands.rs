@@ -2,7 +2,7 @@
 
 use crate::bgp::BgpMsg;
 use crate::clients::CLIENT_BASE;
-use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_UNDO};
+use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_SETTLE, T_UNDO};
 use crate::listen::TOKEN_BASE;
 use crate::proto::*;
 use crate::route::{pick, view, Line, RouteShow, Step, TableJob};
@@ -184,7 +184,47 @@ impl Daemon {
         self.write(id, o);
     }
 
+    /// BIRD 是同步的:`configure`、`disable` 答完,马上 `show route` 看到的就是新结果。
+    /// 这里主线程的改动要分片去做,查询又走加急道会越过它们,所以改动之后的第一次查询
+    /// 先等一等。等待在别的线程里,主线程照常工作;分片忙不过来时最多等两秒。
+    fn hold(&mut self, id: u64, c: Command) {
+        self.held.push((id, c));
+        if let Some(c) = self.clients.list.get_mut(&id) {
+            c.s.busy = true;
+        }
+        let (rib, n, mb) = (self.rib.clone(), self.changed, self.r.mailbox());
+        let r = std::thread::Builder::new()
+            .name("settle".into())
+            .spawn(move || {
+                rib.settle();
+                let _ = mb.send_wait(rbird_sys::Lane::Control, crate::msg::Msg::Settled(n));
+            });
+        self.after(T_SETTLE, if r.is_ok() { 2_000_000 } else { 0 });
+    }
+
+    pub fn release_held(&mut self) {
+        for (id, c) in std::mem::take(&mut self.held) {
+            if let Some(x) = self.clients.list.get_mut(&id) {
+                x.s.busy = false;
+                let mut o = Out::default();
+                self.query(id, c, &mut o);
+                self.write(id, o);
+            }
+        }
+    }
+
     fn command(&mut self, id: u64, c: Command, o: &mut Out) {
+        let reads = matches!(
+            c,
+            Command::ShowRoute(_) | Command::ShowProtocols { all: true, .. }
+        );
+        if reads && self.settled != self.changed {
+            return self.hold(id, c);
+        }
+        self.query(id, c, o);
+    }
+
+    fn query(&mut self, id: u64, c: Command, o: &mut Out) {
         match c {
             Command::ShowStatus => self.show_status(id, o),
             Command::ShowMemory => self.show_memory(o),
@@ -459,13 +499,14 @@ impl Daemon {
         };
         o.more(30, format!("Rolling back to version {v}"));
         log!(Warn, "Rolling back to configuration version {v}");
+        // 先应用再记录,理由同 `undo`
+        let r = self.commit(new.clone(), Reconf::Hard, None);
         self.txn
             .rolled_back(&new.sources, &format!("rollback to {v}"));
         if let Some(d) = crate::txn::differs(&new) {
             log!(Warn, "{d}");
             o.more(26, d);
         }
-        let r = self.commit(new, Reconf::Hard, None);
         let (c, m) = r.message();
         o.end(c, m);
     }

@@ -96,9 +96,10 @@ impl Txn {
                 ),
             ),
             (None, Some(r)) => {
-                let same = store
-                    .load(r)
-                    .is_ok_and(|v| v.1.changed_on_disk().is_empty());
+                // 被退掉的可能是 `configure "别的文件"`,那与启动要读的文件无关
+                let same = store.load(r).is_ok_and(|v| {
+                    v.1.main.as_os_str() == path && v.1.changed_on_disk().is_empty()
+                });
                 if !same {
                     return disk();
                 }
@@ -165,6 +166,18 @@ impl Txn {
 
     /// 应用之前登记一个版本。
     pub fn record(&mut self, s: &Sources, origin: &str, confirmed: bool) -> Result<(), String> {
+        self.store_version(s, origin, confirmed, None)
+    }
+
+    /// `rejected`:这是退回,被退掉的是它。状态一次写完:分两次写,夹在中间崩溃就会忘掉
+    /// 磁盘上那份是坏的。
+    fn store_version(
+        &mut self,
+        s: &Sources,
+        origin: &str,
+        confirmed: bool,
+        rejected: Option<u64>,
+    ) -> Result<(), String> {
         let store = self.store.as_ref().map_err(|e| e.clone())?;
         let text = |e: std::io::Error| process::strerror(&e);
         // 内容和当前确认过的一样,就不再占一份:上层可能定时重新 `configure`
@@ -177,7 +190,7 @@ impl Txn {
             Some(c) => c,
             None => store.add(s, now(), origin).map_err(text)?,
         };
-        st.rejected = None;
+        st.rejected = rejected.filter(|r| *r != id);
         // 上一个没等到确认就被换掉了
         st.pending = None;
         if confirmed {
@@ -187,11 +200,19 @@ impl Txn {
             st.unconfirmed.push(id);
         }
         store.set_state(&st).map_err(text)?;
-        let have = store.list().map_err(text)?;
-        st.unconfirmed.retain(|u| have.iter().any(|m| m.id == *u));
+        let have = store.ids().map_err(text)?;
+        st.unconfirmed.retain(|u| have.contains(u));
         self.state = st;
         self.current = Some(id);
         Ok(())
+    }
+
+    /// 两段式提交之前:正在运行的那份若没存进去过(存档曾经写不了),先补上。
+    pub fn ensure_base(&mut self, running: &Sources) -> Result<(), String> {
+        match self.current {
+            Some(_) => Ok(()),
+            None => self.record(running, "running", true),
+        }
     }
 
     /// 应用了一份配置(不管存没存进去)。
@@ -217,13 +238,9 @@ impl Txn {
 
     /// 退回到了 `s`(自动或手工)。
     pub fn rolled_back(&mut self, s: &Sources, origin: &str) {
-        let left = self.current;
-        if let Err(e) = self.record(s, origin, true) {
+        if let Err(e) = self.store_version(s, origin, true, self.current) {
             log!(Err, "Cannot store configuration version: {e}");
             self.lost_track();
-        } else {
-            self.state.rejected = left.filter(|l| self.current != Some(*l));
-            self.save();
         }
         self.applied(None);
     }
@@ -489,6 +506,36 @@ mod tests {
             t.record(&c.sources, "configure", true).unwrap();
         }
         assert_eq!(t.history().unwrap().len(), 2);
+    }
+
+    /// 存档一度写不了:恢复后提交新的,退路要是当时真正在跑的那份。
+    #[test]
+    fn the_way_back_is_what_was_really_running() {
+        let e = Env::new("base");
+        e.write(1);
+        let (mut t, ..) = e.boot();
+        let c2 = e.cfg(2);
+        // 2 应用了却没存进去
+        t.lost_track();
+        t.ensure_base(&c2.sources).unwrap();
+        t.record(&e.cfg(3).sources, "commit", false).unwrap();
+        let (_, n, archive) = e.boot();
+        assert_eq!((n, archive), (2, true));
+    }
+
+    #[test]
+    fn a_rejected_other_file_does_not_hide_the_main_one() {
+        let e = Env::new("other");
+        let c1 = e.cfg(1);
+        let (mut t, ..) = e.boot();
+        let other = e.dir.join("o.conf");
+        fs::write(&other, "router id 192.0.2.9;\nprotocol device {}\n").unwrap();
+        let o = rbird_conf::parse(&other).unwrap();
+        t.record(&o.sources, "configure", false).unwrap();
+        t.rolled_back(&c1.sources, "timeout");
+        e.write(4);
+        let (_, n, archive) = e.boot();
+        assert_eq!((n, archive), (4, false));
     }
 
     #[test]

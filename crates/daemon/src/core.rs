@@ -73,6 +73,7 @@ pub const T_GR: TimerId = TimerId(3);
 pub const T_CLI: TimerId = TimerId(4);
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
+pub const T_SETTLE: TimerId = TimerId(7);
 pub const TOK_SIGNAL: Token = Token(0);
 
 pub struct Daemon {
@@ -116,6 +117,11 @@ pub struct Daemon {
     pub txn: Txn,
     /// 等试算结果的 `configure plan`。
     pub planning: Vec<crate::impact::Waiting>,
+    /// 主线程对路由表的改动次数,以及其中已经处理完的。
+    pub changed: u64,
+    pub settled: u64,
+    /// 等改动处理完才执行的查询。
+    pub held: Vec<(u64, rbird_cli::Command)>,
     /// 最近一次级别变化。
     pub report: Option<Report>,
 }
@@ -252,6 +258,9 @@ impl Daemon {
             report: None,
             txn: p.txn,
             planning: Vec::new(),
+            changed: 0,
+            settled: 0,
+            held: Vec::new(),
             r: p.r,
             signals: p.signals,
             rib: p.rib,
@@ -296,8 +305,6 @@ impl Daemon {
         let cfg = self.cfg.clone();
         self.apply_globals(&cfg);
         self.commit_tables(&cfg);
-        // 递归下一跳要等它的 IGP 表建好才能登记
-        self.rib.settle();
         for i in 0..cfg.protos.len() {
             self.add_proto(Conf::new(&cfg, i));
         }
@@ -415,6 +422,12 @@ impl Daemon {
         if self.shutting_down {
             return Ok(Outcome::Shutdown);
         }
+        if plan.is_some() {
+            // 退路必须是正在运行的这一份
+            self.txn
+                .ensure_base(&self.cfg.sources)
+                .map_err(|e| format!("Running configuration cannot be stored, not applied: {e}"))?;
+        }
         if let Err(e) = self.txn.record(&c.sources, origin, timeout.is_none()) {
             if plan.is_some() {
                 return Err(format!(
@@ -452,20 +465,25 @@ impl Daemon {
         } else {
             old.clone()
         };
+        // 先退回再记录:写磁盘可能很慢,不能拖住回退。中途崩溃时存档里还记着"没确认",
+        // 重启后照样用确认过的版本
+        let r = if self.configuring {
+            if self.future.take().is_some() {
+                log!(Info, "Removing queued configuration");
+                Outcome::Unqueued
+            } else {
+                log!(Info, "Queueing undo configuration");
+                self.future = Some((Reconf::Undo, None));
+                Outcome::Queued
+            }
+        } else {
+            self.do_commit(old, how)
+        };
         self.txn.rolled_back(&to.sources, "undo");
         if let Some(d) = crate::txn::differs(&to) {
             log!(Warn, "{d}");
         }
-        if self.configuring {
-            if self.future.take().is_some() {
-                log!(Info, "Removing queued configuration");
-                return Outcome::Unqueued;
-            }
-            log!(Info, "Queueing undo configuration");
-            self.future = Some((Reconf::Undo, None));
-            return Outcome::Queued;
-        }
-        self.do_commit(old, how)
+        r
     }
 
     pub fn status(&self) -> Outcome {
@@ -478,6 +496,7 @@ impl Daemon {
     }
 
     fn do_commit(&mut self, c: Arc<Config>, how: Reconf) -> Outcome {
+        self.changed += 1;
         let old = std::mem::replace(&mut self.cfg, c.clone());
         self.old = Some((old, how));
         self.configuring = true;
@@ -493,7 +512,6 @@ impl Daemon {
         };
         self.router_id = rid;
         self.commit_tables(&c);
-        self.rib.settle();
         self.commit_protos(&c, how);
         self.drain();
         self.maybe_done();
@@ -1048,6 +1066,7 @@ impl Daemon {
     }
 
     fn start(&mut self, id: ProtoId) {
+        self.changed += 1;
         let rid = self.router_id;
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
             return;
@@ -1207,6 +1226,7 @@ impl Daemon {
     }
 
     fn stop(&mut self, id: ProtoId) {
+        self.changed += 1;
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
             return;
         };
@@ -1290,6 +1310,7 @@ impl Daemon {
         if out.is_empty() {
             return;
         }
+        self.changed += 1;
         let env = self.rib.filter_env();
         let rid = self.router_id;
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
@@ -1431,6 +1452,9 @@ impl Daemon {
             self.r.timers.cancel(T_UNDO);
             self.undo_available = false;
             self.old = None;
+            // 不会再自动退回了,现在这份就是要留下的:存档也要跟着改,
+            // 否则以后重启会退回旧版本,而且再也没有办法确认它
+            self.txn.confirmed();
         }
     }
 
@@ -1445,6 +1469,7 @@ impl Daemon {
     fn timer(&mut self, t: TimerId) {
         match t {
             T_LOAD => self.overload_step(),
+            T_SETTLE => self.release_held(),
             T_PLAN => {
                 // 试算早该到期了:不让发命令的人一直等
                 for id in self.planning.iter().map(|w| w.plan).collect::<Vec<_>>() {
@@ -1541,6 +1566,10 @@ impl Daemon {
             }
             Msg::LimitHit(c, dir, l) => self.limit_hit(c, dir, l),
             Msg::RoaChanged(t) => self.roa_changed(t),
+            Msg::Settled(n) => {
+                self.settled = self.settled.max(n);
+                self.release_held();
+            }
             Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
             Msg::Pressure(r) => {
                 let level = r.mem.0.max(r.cpu.0);
