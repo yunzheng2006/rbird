@@ -99,8 +99,8 @@ pub fn monitor(
                 // 主线程也堵着时下一轮再报
                 unsent = main.try_send(Lane::Control, Msg::Pressure(r)).is_err();
             }
-            let busy = unsent || settling.is_some() || mem.level.max(cpu.level) > Level::Normal;
-            pace.took(now, busy, &x, &th);
+            let open = unsent || settling.is_some();
+            pace.took(now, mem.level.max(cpu.level), open, &x, &th);
             alarm.take_moved(pace.step());
 
             let Some(nap) = pace.nap(now, bell.told()) else {

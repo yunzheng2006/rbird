@@ -227,9 +227,14 @@ pub struct Pace {
 }
 
 impl Pace {
-    /// 取过一次数。`busy`:级别不是正常,或者有事没办完。
-    pub fn took(&mut self, now: BTime, busy: bool, s: &Sample, t: &Thresholds) {
-        if busy || s.queue_delay >= t.queue_delay[0] / 4 || self.stirred.is_none() {
+    /// 取过一次数。`open`:有事没办完。级别不是正常时绝不睡,照样每轮看:逐级降下来按时间算,
+    /// 限速的放开和收回按次数算,都要靠它按时取数。
+    pub fn took(&mut self, now: BTime, level: Level, open: bool, s: &Sample, t: &Thresholds) {
+        if level > Level::Normal
+            || open
+            || s.queue_delay >= t.queue_delay[0] / 4
+            || self.stirred.is_none()
+        {
             self.stirred = Some(now);
         }
         // 离"偏高"还差多少
@@ -702,19 +707,19 @@ mod tests {
         };
         let mut p = Pace::default();
         assert_eq!(p.nap(at(0), true), None);
-        p.took(at(0), false, &roomy, &T);
+        p.took(at(0), Level::Normal, false, &roomy, &T);
         // 刚起来、刚有动静的一秒里都醒着
         assert_eq!(p.nap(at(999), true), None);
         assert_eq!(p.nap(at(1000), true), Some(SLEEP));
         assert_eq!(p.nap(at(1000), false), Some(NAP));
         assert_eq!(p.step(), STEP as i64);
-        p.took(at(1000), true, &roomy, &T);
+        p.took(at(1000), Level::Normal, true, &roomy, &T);
         assert_eq!(p.nap(at(1500), true), None);
         let queued = Sample {
             queue_delay: 50_000,
             ..roomy
         };
-        p.took(at(3000), false, &queued, &T);
+        p.took(at(3000), Level::Normal, false, &queued, &T);
         assert_eq!(p.nap(at(3900), true), None);
         // 本身还宽裕,组离界线不远:勤看,变一点就叫
         let tight = Sample {
@@ -722,7 +727,7 @@ mod tests {
             cg_limit: 2 * G,
             ..roomy
         };
-        p.took(at(3000), false, &tight, &T);
+        p.took(at(3000), Level::Normal, false, &tight, &T);
         assert_eq!(p.nap(at(9000), true), Some(NAP));
         assert!(p.step() < 7 << 20, "{}", p.step());
         // 已经过了界线
@@ -730,8 +735,31 @@ mod tests {
             used: 3 * G,
             ..roomy
         };
-        p.took(at(3000), false, &over, &T);
+        p.took(at(3000), Level::Normal, false, &over, &T);
         assert_eq!(p.step(), 1 << 20);
+    }
+
+    /// 级别不是正常就一直每轮看,多久都不睡;降回正常后再看一秒。
+    #[test]
+    fn never_sleeps_while_the_level_is_raised() {
+        let calm = Sample::default();
+        let mut p = Pace::default();
+        for level in [Level::Elevated, Level::High, Level::Critical] {
+            let mut now = BTime::from_secs(1);
+            for _ in 0..3000 {
+                p.took(now, level, false, &calm, &T);
+                assert_eq!(p.nap(now, true), None, "{level:?}");
+                now = BTime(now.0 + PERIOD);
+            }
+            let end = now.0 - PERIOD + AWAKE;
+            while now.0 < end {
+                p.took(now, Level::Normal, false, &calm, &T);
+                assert_eq!(p.nap(now, true), None);
+                now = BTime(now.0 + PERIOD);
+            }
+            p.took(now, Level::Normal, false, &calm, &T);
+            assert!(p.nap(now, true).is_some());
+        }
     }
 
     #[test]
