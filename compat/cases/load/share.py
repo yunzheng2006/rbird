@@ -63,7 +63,16 @@ def once(o, squeeze):
             f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
         # /sys/class/net 看到的是整台机器的网卡,/proc/net 才是这个命名空间的
         rx = lambda: int(re.search(r"f0: *(\d+)", a.sh(["cat", "/proc/net/dev"]))[1])
-        got = lambda: [int(d(f"show route protocol s{i} count").text.split(" ")[0]) for i in range(o.sessions)]
+        def got():
+            # 一条命令取全部会话的计数,是同一刻的;逐个 show route count 每次都要扫一遍几百万条,又慢又错开
+            n, at = {}, None
+            for x in d("show protocols all").text.split("\n"):
+                if m := re.match(r"(\S+) +BGP ", x):
+                    at = m[1]
+                elif at and (m := re.match(r"\s+Routes: +(\d+) imported", x)):
+                    n[at] = int(m[1])
+            return [n.get(f"s{i}", 0) for i in range(o.sessions)]
+
         lab.wait_until("都建立", lambda: d("show protocols").text.count("Established") == o.sessions, 60)
         t0, samples, spread = time.monotonic(), [], []
         while time.monotonic() - t0 < 600:
@@ -78,6 +87,7 @@ def once(o, squeeze):
         # 开头几秒是各套接字的接收缓冲在装,不算;线上字节含 TCP/IP 头,留一成
         mid = [x for x in samples if x[0] > 5][:-1]
         rate = max(((y[1] - x[1]) / (y[0] - x[0]) for x, y in zip(mid, mid[5:])), default=0)
+        info["采样次数"] = len(samples)
         info["合计最快 KB/秒"] = round(rate / 1024)
         info["进度(最慢, 最快)"] = spread[len(spread) // 2] if spread else None
         st = [json.load(open(s)) for s in states]
@@ -95,6 +105,7 @@ def once(o, squeeze):
         if squeeze:
             ok["一直是危急"] = "memory critical" in d.log() and "critical" in load.split("\n")[0]
             ok["合计速率不超过上限"] = len(mid) > 6 and rate <= TOTAL * 1.1
+            # 从开始收到一半的那几次看:最慢的不能落下太多
             lo, hi = info["进度(最慢, 最快)"] or (0, 1)
             ok["没有饿着的会话"] = lo >= hi * 0.6
         info["摘要"] = [digest(d, f"s{i}") for i in range(o.sessions)]
