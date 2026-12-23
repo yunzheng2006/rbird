@@ -21,7 +21,7 @@ pub fn parse_filter(cfg: &Config, text: &str) -> Result<CliFilter, ConfigError> 
 }
 
 /// `eval <表达式>`:求值并按 BIRD 的格式给出文字。
-/// 运行时错误时 `msg` 是 `runtime error`,细节在 `print` 收集到的日志里。
+/// 运行时错误时 `msg` 以 `runtime error` 开头,后面是细节。
 pub fn eval(cfg: &Config, text: &str) -> Result<String, ConfigError> {
     parser::eval_cli(cfg, text)
 }

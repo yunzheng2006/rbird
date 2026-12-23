@@ -3,7 +3,7 @@
 //! 执行期间不改 `Route`:读到的列表直接借用路由里的那份,改动先记在旁边,
 //! 接受之后才拼成新的属性。
 
-use super::env::{FilterEnv, LogClass, Roa};
+use super::env::{LogClass, Sink};
 use super::inst::{Ea, EaKind, Inst, Sa};
 use super::net::{from_v6, opt_ip, to_v6, FNet};
 use super::ops::{self, MAX_LIST};
@@ -11,8 +11,8 @@ use super::program::{build_mask, Op, Program, Unit};
 use super::value::{FType, Value, R};
 use rbird_bgp_types::{aspath, attr};
 use rbird_core::{
-    AttrCode, AttrValue, Dest, FilterId, IfIndex, Label, Net, NetType, NextHop, ProtoId, Route,
-    RouteAttrs, RouterId, Verdict,
+    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, FilterEnv, FilterId, IfIndex, Label, Net, NetType,
+    NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope, Verdict,
 };
 use smallvec::{smallvec, SmallVec};
 use std::cell::Cell;
@@ -30,20 +30,13 @@ pub const MAX_STEPS: u32 = 10_000_000;
 /// MPLS 隐式空标签。
 const MPLS_NULL: u32 = 3;
 const MPLS_MAX: u32 = 0x10_0000;
-/// `SCOPE_UNIVERSE`
-const SCOPE_UNIVERSE: u32 = 4;
-
-/// 过滤器想做的改动。
-pub struct Changes {
-    pub attrs: Option<RouteAttrs>,
-    pub preference: Option<u16>,
-}
 
 /// 运行时需要的只读环境。
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
     pub prog: &'a Program,
     pub env: Option<&'a dyn FilterEnv>,
+    pub sink: &'a dyn Sink,
     /// `false` 时不打印也不记运行时错误(BIRD 的 `FF_SILENT`)。
     pub verbose: bool,
 }
@@ -51,7 +44,8 @@ pub struct Host<'a> {
 /// 解析期求值的环境。
 pub struct Eval<'a> {
     pub prog: &'a Program,
-    pub env: &'a dyn FilterEnv,
+    pub sink: &'a dyn Sink,
+    pub env: Option<&'a dyn FilterEnv>,
 }
 
 impl Eval<'_> {
@@ -64,7 +58,8 @@ impl Eval<'_> {
     pub fn run(&self, u: &Unit) -> Result<Value<'static>, String> {
         let host = Host {
             prog: self.prog,
-            env: Some(self.env),
+            env: self.env,
+            sink: self.sink,
             verbose: true,
         };
         let mut st = State::new(host, None);
@@ -74,7 +69,7 @@ impl Eval<'_> {
                 Err("Runtime error while evaluating expression: route verdict not expected".into())
             }
             Err((line, e)) => {
-                self.env
+                self.sink
                     .log(LogClass::Err, &format!("filters, line {line}: {e}"));
                 Err(format!(
                     "Runtime error while evaluating expression; see log for details (line {line}: {e})"
@@ -84,13 +79,12 @@ impl Eval<'_> {
     }
 }
 
-/// 对一条路由执行过滤器。`Reject` / `Error` 时没有改动。
-pub fn run(host: Host<'_>, id: FilterId, route: &Route) -> (Verdict, Option<Changes>) {
+/// 对一条路由执行过滤器。改了属性就给出新的一份;`Reject` / `Error` 时没有。
+pub fn run(host: Host<'_>, id: FilterId, route: &Route) -> (Verdict, Option<RouteAttrs>) {
     let Some((f, unit)) = host.prog.filter(id) else {
         return (Verdict::Error, None);
     };
     let net = FNet::Core(route.net);
-    // 名字表里没有的协议(动态会话)提前问好,免得在循环里反复问
     let mut st = State::new(host, Some((route, &net)));
     let stack = STACK.take();
     let (end, stack) = st.go_with(unit, stack);
@@ -148,7 +142,9 @@ struct State<'a> {
     dest: Option<Dest>,
     /// 改过 `gw` / `dest` / `ifname`:不再是递归下一跳。
     unlink: bool,
-    scope: u32,
+    scope: Option<Scope>,
+    /// 改过标签:递归路由自带的标签也要跟着换。
+    relabel: bool,
     out: String,
 }
 
@@ -178,14 +174,15 @@ impl<'a> State<'a> {
             from: None,
             dest: None,
             unlink: false,
-            scope: SCOPE_UNIVERSE,
+            scope: None,
+            relabel: false,
             out: String::new(),
         }
     }
 
     fn err(&self, msg: String) {
-        if let (true, Some(e)) = (self.host.verbose, self.host.env) {
-            e.log(LogClass::Err, &msg);
+        if self.host.verbose {
+            self.host.sink.log(LogClass::Err, &msg);
         }
     }
 
@@ -403,8 +400,8 @@ impl<'a> State<'a> {
                     }
                 }
                 Op::Flush => {
-                    if let (true, Some(e)) = (self.host.verbose, self.host.env) {
-                        e.log(LogClass::Info, &self.out);
+                    if self.host.verbose {
+                        self.host.sink.log(LogClass::Info, &self.out);
                     }
                     self.out.clear();
                 }
@@ -446,14 +443,15 @@ impl<'a> State<'a> {
                     let (Value::Path(p), Value::Bool(up)) = (&path, &up) else {
                         return type_err("ASPA_CHECK_EXPLICIT", "bgppath", &path);
                     };
-                    let env = self.env()?;
-                    let v = aspa_check(p, *up, |a| env.aspa_providers(t, a));
+                    let sink = self.host.sink;
+                    let v = aspa_check(p, *up, |a| sink.aspa_providers(t, a));
                     s.push(Value::Enum(FType::EnumAspa, v));
                 }
                 Op::Assert(i) => {
                     let ok = matches!(pop!(s), Value::Bool(true));
                     let line = u.lines[*pc - 1];
-                    self.env()?
+                    self.host
+                        .sink
                         .assertion(ok, line, &u.consts[i as usize].format());
                 }
             }
@@ -479,7 +477,7 @@ impl<'a> State<'a> {
         let r = match self.host.prog.roa_v6.get(t.index()).copied().flatten() {
             None => return Err("Table type must be either ROA4 or ROA6".into()),
             // 地址族对不上:一律 unknown;VPN 等前缀在 BIRD 里也落到这里
-            v6 if v6 != want || !matches!(n, Net::Ip4(_) | Net::Ip6(_)) => Roa::Unknown,
+            v6 if v6 != want || !matches!(n, Net::Ip4(_) | Net::Ip6(_)) => RoaResult::Unknown,
             _ => self.env()?.roa_check(t, n, asn),
         };
         Ok(Value::Enum(FType::EnumRoa, r as u32))
@@ -507,7 +505,7 @@ impl<'a> State<'a> {
             }
             Sa::Source => Value::Enum(FType::EnumRts, r.attrs.source as u32),
             Sa::Proto => {
-                let id = r.origin.proto;
+                let id = r.src.proto;
                 match self.host.prog.proto_name(id) {
                     Some(n) => Value::Str(R::B(n)),
                     None => match self.env()?.proto_name(id) {
@@ -518,7 +516,7 @@ impl<'a> State<'a> {
             }
             Sa::From => Value::Ip(self.from.unwrap_or_else(|| opt(r.attrs.from))),
             Sa::Gw => Value::Ip(opt(self.hop().and_then(|h| h.gw))),
-            Sa::Scope => Value::Enum(FType::EnumScope, self.scope),
+            Sa::Scope => Value::Enum(FType::EnumScope, self.scope.unwrap_or(r.attrs.scope) as u32),
             Sa::Dest => {
                 let d = match self.cur_dest() {
                     None | Some(Dest::None) => 0,
@@ -531,16 +529,12 @@ impl<'a> State<'a> {
             }
             Sa::Ifname => {
                 let i = self.hop().map_or(IfIndex(0), |h| h.iface);
-                let n = if i.0 == 0 {
-                    None
-                } else {
-                    self.env()?.iface_name(i)
-                };
-                Value::Str(R::O(n.unwrap_or_else(|| "".into())))
+                let n = if i.0 == 0 { None } else { self.env()?.iface(i) };
+                Value::str(n.as_ref().map_or("", |i| &i.name))
             }
             Sa::Ifindex => Value::Int(self.hop().map_or(0, |h| h.iface.0)),
             Sa::Weight => Value::Int(self.hop().map_or(0, |h| h.weight as u32) + 1),
-            Sa::Preference => Value::Int(self.pref.unwrap_or(r.preference as u32)),
+            Sa::Preference => Value::Int(self.pref.unwrap_or(r.attrs.preference as u32)),
             Sa::GwMpls => {
                 let l = self.hop().and_then(|h| h.labels.first());
                 Value::Int(l.map_or(MPLS_NULL, |l| l.0))
@@ -587,11 +581,20 @@ impl<'a> State<'a> {
                 let addr = from_v6(ip);
                 let found = self
                     .env()?
-                    .neighbor(r.origin.proto, addr, hint, onlink)
+                    .neighbor(addr, hint, onlink)
                     .ok_or("Invalid gw address")?;
                 self.set_hop(opt_ip(ip), found, onlink);
             }
-            (Sa::Scope, Value::Enum(_, x)) => self.scope = x,
+            (Sa::Scope, Value::Enum(_, x)) => {
+                self.scope = Some(match x {
+                    0 => Scope::Host,
+                    1 => Scope::Link,
+                    2 => Scope::Site,
+                    3 => Scope::Organization,
+                    4 => Scope::Universe,
+                    _ => Scope::Undefined,
+                })
+            }
             (Sa::Dest, Value::Enum(_, x)) => {
                 self.dest =
                     Some(match x {
@@ -606,7 +609,11 @@ impl<'a> State<'a> {
                 self.unlink = true;
             }
             (Sa::Ifname, Value::Str(n)) => {
-                let i = self.env()?.iface_by_name(&n).ok_or("Invalid iface name")?;
+                let i = self
+                    .env()?
+                    .iface_by_name(&n)
+                    .ok_or("Invalid iface name")?
+                    .index;
                 let onlink = self.hop().is_some_and(|h| h.onlink);
                 self.set_hop(None, i, onlink);
             }
@@ -614,6 +621,7 @@ impl<'a> State<'a> {
                 if l >= MPLS_MAX {
                     return Err("Invalid MPLS label".into());
                 }
+                self.relabel = true;
                 if let Some(h) = self.hops_mut().and_then(|v| v.first_mut()) {
                     h.labels.clear();
                     if l != MPLS_NULL {
@@ -632,6 +640,7 @@ impl<'a> State<'a> {
                 {
                     return Err(format!("Invalid MPLS label ({x})"));
                 }
+                self.relabel = true;
                 if let Some(h) = self.hops_mut().and_then(|v| v.first_mut()) {
                     h.labels = l
                         .iter()
@@ -675,22 +684,20 @@ impl<'a> State<'a> {
         }
         let (r, _) = self.route?;
         Some(match r.attrs.get(AttrCode(e.code))? {
-            AttrValue::U32(x) => match e.kind {
+            AttrRef::U32(x) | AttrRef::Bitfield(x) => match e.kind {
                 EaKind::Bit(b) => Value::Bool(x >> b & 1 != 0),
-                _ if e.ty.is_enum() => Value::Enum(e.ty, *x),
-                _ => Value::Int(*x),
+                _ if e.ty.is_enum() => Value::Enum(e.ty, x),
+                _ => Value::Int(x),
             },
-            AttrValue::Ip(a) => Value::Ip(to_v6(*a)),
-            AttrValue::RouterId(x) => Value::Quad(x.0),
-            AttrValue::AsPath(p) => Value::Path(R::B(p)),
-            AttrValue::Clist(l) => Value::Clist(R::B(l)),
-            AttrValue::Eclist(l) => Value::Eclist(R::B(l)),
-            AttrValue::Lclist(l) => Value::Lclist(R::B(l)),
-            AttrValue::Opaque(_) if e.ty == FType::EnumEmpty => Value::Enum(FType::EnumEmpty, 0),
-            AttrValue::Opaque(b) if e.kind == EaKind::String => {
-                Value::str(&String::from_utf8_lossy(b))
-            }
-            AttrValue::Opaque(b) => Value::Bytes(R::B(b)),
+            AttrRef::Ip(a) | AttrRef::NextHop(a, _) => Value::Ip(to_v6(a)),
+            AttrRef::RouterId(x) => Value::Quad(x.0),
+            AttrRef::AsPath(p) => Value::Path(R::S(p)),
+            AttrRef::Clist(l) => Value::Clist(R::S(l)),
+            AttrRef::Eclist(l) => Value::Eclist(R::O(l.iter().collect())),
+            AttrRef::Lclist(l) => Value::Lclist(R::S(l)),
+            AttrRef::Str(s) => Value::Str(R::S(s)),
+            AttrRef::Opaque(_) if e.ty == FType::EnumEmpty => Value::Enum(FType::EnumEmpty, 0),
+            AttrRef::Opaque(b) => Value::Bytes(R::S(b)),
         })
     }
     #[inline]
@@ -727,60 +734,70 @@ impl<'a> State<'a> {
     }
 
     /// 把记下的改动拼成新的属性。没改就返回 `None`,路由继续共用原来那份。
-    fn changes(&mut self, route: &Route) -> Option<Changes> {
-        let touched = !self.eas.is_empty() || self.from.is_some() || self.dest.is_some();
-        if !touched && self.pref.is_none() {
+    fn changes(&mut self, route: &Route) -> Option<RouteAttrs> {
+        let touched = !self.eas.is_empty()
+            || self.from.is_some()
+            || self.dest.is_some()
+            || self.pref.is_some()
+            || self.scope.is_some();
+        if !touched {
             return None;
         }
-        let attrs = touched.then(|| {
-            let mut a = RouteAttrs::clone(&route.attrs);
-            if let Some(ip) = self.from {
-                a.from = opt_ip(ip);
+        let mut a = RouteAttrs::clone(&route.attrs);
+        if let Some(ip) = self.from {
+            a.from = opt_ip(ip);
+        }
+        if let Some(d) = self.dest.take() {
+            a.dest = d;
+        }
+        if self.unlink {
+            a.recursive = None;
+        } else if let (true, Some(r)) = (self.relabel, &a.recursive) {
+            let mut r = (**r).clone();
+            r.labels = match &a.dest {
+                Dest::Unicast(v) => v.first().map(|h| h.labels.clone()).unwrap_or_default(),
+                _ => SmallVec::new(),
+            };
+            a.recursive = Some(Arc::new(r));
+        }
+        if let Some(p) = self.pref {
+            a.preference = p as u16;
+        }
+        if let Some(s) = self.scope {
+            a.scope = s;
+        }
+        for (e, v) in self.eas.drain(..) {
+            let code = AttrCode(e.code);
+            match v.as_ref().and_then(|v| to_attr(&e, v)) {
+                Some(v) => a.ext.set(code, wire_flags(code), v),
+                None => a.unset(code),
             }
-            if let Some(d) = self.dest.take() {
-                a.dest = d;
-                if self.unlink {
-                    a.recursive_via = None;
-                }
-            }
-            for (e, v) in self.eas.drain(..) {
-                let code = AttrCode(e.code);
-                match v.and_then(to_attr) {
-                    // TODO(core 标志位):改用带 FRESH 的写法。ORIGINATED 沿用原值,
-                    // 原来没有这个属性才置位(rt-attr.c 的 ea_do_prune 取最旧那份的)
-                    Some(v) => a.set(code, v),
-                    None => a.unset(code),
-                }
-            }
-            a
-        });
-        Some(Changes {
-            attrs,
-            preference: self.pref.map(|p| p as u16),
-        })
+        }
+        Some(a)
     }
 }
 
-fn to_attr(v: Value<'_>) -> Option<AttrValue> {
-    // 全局空列表代表"未定义",存进路由的要换成普通的空列表
-    fn own<T>(l: R<'_, [T]>) -> Arc<[T]> {
-        if l.is_empty() {
-            Arc::from([])
-        } else {
-            l.into_arc()
-        }
+/// BGP 属性的线路标志(`dynamic_attr` 里的 `$$.flags`);自定义的按可选可传递。
+fn wire_flags(c: AttrCode) -> AttrFlags {
+    if c.is_custom() || c.class_id() != ProtoClass::Bgp as u8 {
+        return AttrFlags::NONE;
     }
+    AttrFlags(attr::known(c.id()).map_or(attr::OPTIONAL | attr::TRANSITIVE, |k| k.1) as u16)
+}
+
+fn to_attr<'v>(e: &Ea, v: &'v Value<'_>) -> Option<AttrRef<'v>> {
     Some(match v {
-        Value::Int(x) | Value::Enum(_, x) | Value::Pair(x) => AttrValue::U32(x),
-        Value::Bool(b) => AttrValue::U32(b as u32),
-        Value::Quad(x) => AttrValue::RouterId(RouterId(x)),
-        Value::Ip(a) => AttrValue::Ip(from_v6(a)),
-        Value::Path(l) => AttrValue::AsPath(own(l)),
-        Value::Clist(l) => AttrValue::Clist(own(l)),
-        Value::Eclist(l) => AttrValue::Eclist(own(l)),
-        Value::Lclist(l) => AttrValue::Lclist(own(l)),
-        Value::Bytes(b) => AttrValue::Opaque(b.into_arc()),
-        Value::Str(s) => AttrValue::Opaque(s.as_bytes().into()),
+        Value::Int(x) if matches!(e.kind, EaKind::Bit(_)) => AttrRef::Bitfield(*x),
+        Value::Int(x) | Value::Enum(_, x) | Value::Pair(x) => AttrRef::U32(*x),
+        Value::Quad(x) => AttrRef::RouterId(RouterId(*x)),
+        Value::Ip(a) if e.code == AttrCode::BGP_NEXT_HOP.0 => AttrRef::NextHop(from_v6(*a), None),
+        Value::Ip(a) => AttrRef::Ip(from_v6(*a)),
+        Value::Path(l) => AttrRef::AsPath(l),
+        Value::Clist(l) => AttrRef::Clist(l),
+        Value::Eclist(l) => AttrRef::Eclist(EcSlice::Plain(l)),
+        Value::Lclist(l) => AttrRef::Lclist(l),
+        Value::Bytes(b) => AttrRef::Opaque(b),
+        Value::Str(s) => AttrRef::Str(s),
         _ => return None,
     })
 }

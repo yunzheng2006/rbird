@@ -56,7 +56,7 @@ pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 #[inline]
-pub fn bin<'a>(op: BinOp, a: &Value<'_>, b: &Value<'_>) -> Result<Value<'a>, String> {
+pub fn bin<'a>(op: BinOp, a: &Value<'a>, b: &Value<'_>) -> Result<Value<'a>, String> {
     let int = |n: &'static str| -> Result<(u32, u32), String> {
         Ok((*arg!(a, Int, 1, n, Int), *arg!(b, Int, 2, n, Int)))
     };
@@ -177,19 +177,49 @@ fn community(v: &Value<'_>) -> Result<u32, String> {
     }
 }
 
-fn list_add<'a>(a: &Value<'_>, b: &Value<'_>) -> Result<Value<'a>, String> {
+/// 加一个。已经有就不动,省掉一次复制。
+fn add_one<'a, T: Copy + PartialEq>(l: &R<'a, [T]>, x: T) -> Result<R<'a, [T]>, String>
+where
+    for<'x> &'x [T]: Into<Arc<[T]>>,
+{
+    if l.contains(&x) {
+        return Ok(l.clone());
+    }
+    Ok(R::O(cap(comm::add(&l.to_arc(), x))?))
+}
+fn add_all<'a, T: Copy + PartialEq>(l: &R<'a, [T]>, m: &[T]) -> Result<R<'a, [T]>, String>
+where
+    for<'x> &'x [T]: Into<Arc<[T]>>,
+{
+    if m.iter().all(|x| l.contains(x)) {
+        return Ok(l.clone());
+    }
+    Ok(R::O(cap(comm::union(&l.to_arc(), m))?))
+}
+/// 只留 `keep` 为真的。全都留下时不复制。
+fn keep_some<'a, T: Copy>(l: &R<'a, [T]>, keep: impl Fn(&T) -> bool) -> R<'a, [T]>
+where
+    for<'x> &'x [T]: Into<Arc<[T]>>,
+{
+    if l.iter().all(&keep) {
+        return l.clone();
+    }
+    R::O(comm::retain(&l.to_arc(), keep))
+}
+
+fn list_add<'a>(a: &Value<'a>, b: &Value<'_>) -> Result<Value<'a>, String> {
     Ok(match (a, b) {
-        (Value::Clist(l), Value::Clist(m)) => Value::Clist(R::O(cap(comm::union(l.arc(), m))?)),
-        (Value::Clist(l), v) => Value::Clist(R::O(cap(comm::add(l.arc(), community(v)?))?)),
-        (Value::Eclist(l), Value::Eclist(m)) => Value::Eclist(R::O(cap(comm::union(l.arc(), m))?)),
-        (Value::Eclist(l), Value::Ec(x)) => Value::Eclist(R::O(cap(comm::add(l.arc(), *x))?)),
-        (Value::Lclist(l), Value::Lclist(m)) => Value::Lclist(R::O(cap(comm::union(l.arc(), m))?)),
-        (Value::Lclist(l), Value::Lc(x)) => Value::Lclist(R::O(cap(comm::add(l.arc(), *x))?)),
+        (Value::Clist(l), Value::Clist(m)) => Value::Clist(add_all(l, m)?),
+        (Value::Clist(l), v) => Value::Clist(add_one(l, community(v)?)?),
+        (Value::Eclist(l), Value::Eclist(m)) => Value::Eclist(add_all(l, m)?),
+        (Value::Eclist(l), Value::Ec(x)) => Value::Eclist(add_one(l, *x)?),
+        (Value::Lclist(l), Value::Lclist(m)) => Value::Lclist(add_all(l, m)?),
+        (Value::Lclist(l), Value::Lc(x)) => Value::Lclist(add_one(l, *x)?),
         (a, b) => return Err(format!("Can't add {} to {}", b.ty().name(), a.ty().name())),
     })
 }
 
-fn list_filter<'a>(a: &Value<'_>, b: &Value<'_>, keep: bool) -> Result<Value<'a>, String> {
+fn list_filter<'a>(a: &Value<'a>, b: &Value<'_>, keep: bool) -> Result<Value<'a>, String> {
     let bad = || Err("Mismatched set type".to_string());
     Ok(match (a, b) {
         (Value::Clist(l), Value::Set(s)) => {
@@ -198,40 +228,33 @@ fn list_filter<'a>(a: &Value<'_>, b: &Value<'_>, keep: bool) -> Result<Value<'a>
                 None if s.is_empty() => false,
                 None => return bad(),
             };
-            let f = |x: &u32| s.find_community(quad, *x) == keep;
-            Value::Clist(R::O(comm::retain(l.arc(), f)))
+            Value::Clist(keep_some(l, |x| s.find_community(quad, *x) == keep))
         }
-        (Value::Clist(l), Value::Clist(m)) => {
-            Value::Clist(R::O(comm::retain(l.arc(), |x| m.contains(x) == keep)))
-        }
+        (Value::Clist(l), Value::Clist(m)) => Value::Clist(keep_some(l, |x| m.contains(x) == keep)),
         (Value::Clist(l), v) if !keep => {
             let x = community(v)?;
-            Value::Clist(R::O(comm::retain(l.arc(), |y| *y != x)))
+            Value::Clist(keep_some(l, |y| *y != x))
         }
         (Value::Eclist(l), Value::Set(s)) => {
             if !s.is_empty() && !s.is_ec() {
                 return bad();
             }
-            Value::Eclist(R::O(comm::retain(l.arc(), |x| s.find_ec(*x) == keep)))
+            Value::Eclist(keep_some(l, |x| s.find_ec(*x) == keep))
         }
         (Value::Eclist(l), Value::Eclist(m)) => {
-            Value::Eclist(R::O(comm::retain(l.arc(), |x| m.contains(x) == keep)))
+            Value::Eclist(keep_some(l, |x| m.contains(x) == keep))
         }
-        (Value::Eclist(l), Value::Ec(x)) if !keep => {
-            Value::Eclist(R::O(comm::retain(l.arc(), |y| y != x)))
-        }
+        (Value::Eclist(l), Value::Ec(x)) if !keep => Value::Eclist(keep_some(l, |y| y != x)),
         (Value::Lclist(l), Value::Set(s)) => {
             if !s.is_empty() && !s.is_lc() {
                 return bad();
             }
-            Value::Lclist(R::O(comm::retain(l.arc(), |x| s.find_lc(x) == keep)))
+            Value::Lclist(keep_some(l, |x| s.find_lc(x) == keep))
         }
         (Value::Lclist(l), Value::Lclist(m)) => {
-            Value::Lclist(R::O(comm::retain(l.arc(), |x| m.contains(x) == keep)))
+            Value::Lclist(keep_some(l, |x| m.contains(x) == keep))
         }
-        (Value::Lclist(l), Value::Lc(x)) if !keep => {
-            Value::Lclist(R::O(comm::retain(l.arc(), |y| y != x)))
-        }
+        (Value::Lclist(l), Value::Lc(x)) if !keep => Value::Lclist(keep_some(l, |y| y != x)),
         (a, b) => {
             return Err(format!(
                 "Can't filter {} by {}",

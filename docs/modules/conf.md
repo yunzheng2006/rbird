@@ -5,17 +5,16 @@
 ```rust
 rbird_conf::parse(path) -> Result<Config, ConfigError>              // 第一次
 rbird_conf::parse_with(path, Some(&old)) -> Result<Config, …>       // 重配置:编号按名字沿用,没变的大集合共用
-rbird_filter::compile_with(&cfg, 通道.in_filter, env) -> Arc<dyn RouteFilter>
-rbird_filter::compile(&cfg, id)                                     // 没有环境,测试用
+rbird_filter::compile(&cfg, 通道.in_filter) -> Arc<dyn RouteFilter>
+rbird_filter::set_logger(f)                                         // print 与运行时错误的去处,启动时一次
 ```
 
 - `ConfigError` 的显示格式是 `文件:行:列 说明`,与 BIRD 相同;`line == 0` 时只有说明。
 - `Config` 里模板已展开、`*_postconfig` 的检查和默认值都已做完,协议模块不用再查一遍。
 - 编号:协议、通道、表按名字跨配置稳定;`FilterId` 只在本配置内有效。`FILTER_ACCEPT`(0)、`FILTER_REJECT`(1)是固定的。
-- 过滤器运行时要问外面的(接口名、邻居、ROA 表、日志)都在 `FilterEnv` 里,由 daemon 实现,**不得阻塞**。
+- 过滤器运行时要问外面的(接口、邻居、ROA 表)都从 `FilterCtx::env` 取。协议名先查配置里的名字表,动态会话才问环境。
 - 静态路由后面 `{ … }` 里的语句也是过滤器(`StaticRoute::cmds`),执行后总是 `Accept`,改动总是保留。
 - `rbird_conf::diff::proto_diff(旧配置, 旧协议, 新配置, 新协议)` 给出 相同 / 原地换(每个通道要不要重载入、出方向)/ 重启。
-- `Program::roa_tables(id)`:过滤器用到的 ROA 表,`rpki reload` 订阅用。
 - `rbird_conf::iface::iface_match`:接口匹配,direct / device / OSPF / BFD / `router id from` 共用。
 - 控制口:`rbird_conf::cli::{parse_filter, eval, symbols}`。
 

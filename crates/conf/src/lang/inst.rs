@@ -355,7 +355,11 @@ pub fn lc(line: u32, a: Inst, b: Inst, c: Inst) -> Res<Inst> {
 pub fn mask_item(v: &Value<'_>) -> Res<MaskItem<Arc<Set>>> {
     match v {
         Value::Int(a) => Ok(MaskItem::Asn(*a)),
-        Value::Set(s) if s.is_int() => Ok(MaskItem::Set(s.arc().clone())),
+        Value::Set(s) if s.is_int() => Ok(MaskItem::Set(match s {
+            R::B(a) => (*a).clone(),
+            R::S(a) => Arc::new((*a).clone()),
+            R::O(a) => a.clone(),
+        })),
         Value::Set(_) => Err("Only integer sets allowed in path mask".into()),
         _ => Err("Error resolving path mask template: value not an integer".into()),
     }

@@ -1,67 +1,67 @@
 //! 可执行的过滤器:把 [`rbird_conf`] 编译好的字节码包装成 [`RouteFilter`]。
 //!
 //! ```ignore
+//! rbird_filter::set_logger(|class, msg| …);          // 启动时一次
 //! let cfg = rbird_conf::parse("/etc/bird/bird.conf")?;
-//! let f = rbird_filter::compile_with(&cfg, channel.in_filter, env);
-//! match f.run(&ctx, &mut route) { … }
+//! let f = rbird_filter::compile(&cfg, channel.in_filter);
+//! match f.run(&ctx, &mut route) { … }                // 接口、邻居、ROA 从 ctx.env 取
 //! ```
 
-pub use rbird_conf::lang::env::{FilterEnv, LogClass, Roa};
+pub use rbird_conf::lang::env::LogClass;
+use rbird_conf::lang::env::Sink;
 use rbird_conf::lang::exec::{self, Host};
 use rbird_conf::lang::program::Program;
 use rbird_conf::{Config, FILTER_ACCEPT, FILTER_REJECT};
-use rbird_core::{FilterCtx, FilterId, Route, RouteFilter, Verdict};
+use rbird_core::{FilterCtx, FilterId, Route, RouteFilter, TableId, Verdict};
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// 不带运行环境的过滤器:只用到路由本身的都能跑;
-/// 用到接口名、`gw` 赋值、`roa_check` 的会得到运行时错误。正式运行用 [`compile_with`]。
+type Logger = fn(LogClass, &str);
+static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+/// `print` 和运行时错误的去处,进程启动时设一次。会在工作线程里调用,不得阻塞。
+/// BIRD 对运行时错误限速(每秒 1 条,突发 5 条),由实现方照做。
+pub fn set_logger(f: Logger) {
+    let _ = LOGGER.set(f);
+}
+
+struct Global;
+impl Sink for Global {
+    fn log(&self, class: LogClass, msg: &str) {
+        if let Some(f) = LOGGER.get() {
+            f(class, msg);
+        }
+    }
+}
+
+/// 取出配置里的一个过滤器。代码是共用的,重复调用不费事。
 pub fn compile(cfg: &Config, id: FilterId) -> Arc<dyn RouteFilter> {
-    compile_program(&cfg.program, id, None)
+    compile_program(&cfg.program, id)
 }
 
-pub fn compile_with(cfg: &Config, id: FilterId, env: Arc<dyn FilterEnv>) -> Arc<dyn RouteFilter> {
-    compile_program(&cfg.program, id, Some(env))
-}
-
-/// 给控制口的临时过滤器用(见 [`rbird_conf::cli::parse_filter`])。
-pub fn compile_program(
-    prog: &Arc<Program>,
-    id: FilterId,
-    env: Option<Arc<dyn FilterEnv>>,
-) -> Arc<dyn RouteFilter> {
+/// 控制口的临时过滤器用(见 [`rbird_conf::cli::parse_filter`])。
+pub fn compile_program(prog: &Arc<Program>, id: FilterId) -> Arc<dyn RouteFilter> {
     Arc::new(CompiledFilter {
         prog: prog.clone(),
         id,
-        env,
-        verbose: true,
+        roa: prog.roa_tables(id),
     })
 }
 
 pub struct CompiledFilter {
     prog: Arc<Program>,
     id: FilterId,
-    env: Option<Arc<dyn FilterEnv>>,
-    verbose: bool,
+    roa: Vec<TableId>,
 }
 
 impl CompiledFilter {
-    /// 不打印也不记运行时错误(BIRD 的 `FF_SILENT`,`show route` 等只读场合用)。
-    pub fn silent(&self) -> Arc<dyn RouteFilter> {
-        Arc::new(CompiledFilter {
-            prog: self.prog.clone(),
-            id: self.id,
-            env: self.env.clone(),
-            verbose: false,
-        })
-    }
     pub fn id(&self) -> FilterId {
         self.id
     }
 }
 
 impl RouteFilter for CompiledFilter {
-    fn run(&self, _ctx: &FilterCtx, route: &mut Route) -> Verdict {
+    fn run(&self, ctx: &FilterCtx<'_>, route: &mut Route) -> Verdict {
         match self.id {
             FILTER_ACCEPT => return Verdict::Accept,
             FILTER_REJECT => return Verdict::Reject,
@@ -69,17 +69,13 @@ impl RouteFilter for CompiledFilter {
         }
         let host = Host {
             prog: &self.prog,
-            env: self.env.as_deref(),
-            verbose: self.verbose,
+            env: Some(ctx.env),
+            sink: &Global,
+            verbose: !ctx.silent,
         };
-        let (v, ch) = exec::run(host, self.id, route);
-        if let Some(ch) = ch {
-            if let Some(a) = ch.attrs {
-                route.attrs = Arc::new(a);
-            }
-            if let Some(p) = ch.preference {
-                route.preference = p;
-            }
+        let (v, attrs) = exec::run(host, self.id, route);
+        if let Some(a) = attrs {
+            route.attrs = Arc::new(a);
         }
         v
     }
@@ -104,5 +100,9 @@ impl RouteFilter for CompiledFilter {
                 None => "(unnamed)",
             },
         }
+    }
+
+    fn roa_tables(&self) -> &[TableId] {
+        &self.roa
     }
 }

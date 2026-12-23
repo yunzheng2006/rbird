@@ -117,45 +117,75 @@ impl FType {
     }
 }
 
-/// 大块数据:要么借自配置或路由,要么自己持有。
-/// 借用避免多线程同时改同一个引用计数。
+/// 大块数据:借自配置(`B`)、借自路由属性(`S`),或者自己持有(`O`)。
+/// 能借就借,免得多线程同时改同一个引用计数。
 pub enum R<'a, T: ?Sized> {
     B(&'a Arc<T>),
+    S(&'a T),
     O(Arc<T>),
 }
 impl<T: ?Sized> Deref for R<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        self.arc()
+        match self {
+            R::B(a) => a,
+            R::S(a) => a,
+            R::O(a) => a,
+        }
     }
 }
 impl<T: ?Sized> Clone for R<'_, T> {
     fn clone(&self) -> Self {
         match self {
             R::B(a) => R::B(a),
+            R::S(a) => R::S(a),
             R::O(a) => R::O(a.clone()),
         }
     }
 }
 impl<T: ?Sized> R<'_, T> {
     #[inline]
-    pub fn arc(&self) -> &Arc<T> {
+    fn borrow(&self) -> R<'_, T> {
         match self {
-            R::B(a) => a,
-            R::O(a) => a,
+            R::B(a) => R::B(a),
+            R::S(a) => R::S(a),
+            R::O(a) => R::B(a),
         }
     }
+    fn is_ptr(&self, o: &Arc<T>) -> bool {
+        match self {
+            R::B(a) => Arc::ptr_eq(a, o),
+            R::O(a) => Arc::ptr_eq(a, o),
+            R::S(_) => false,
+        }
+    }
+}
+impl<T: ?Sized> R<'_, T>
+where
+    for<'x> &'x T: Into<Arc<T>>,
+{
     pub fn into_arc(self) -> Arc<T> {
         match self {
             R::B(a) => a.clone(),
+            R::S(a) => a.into(),
             R::O(a) => a,
         }
     }
-    #[inline]
-    fn borrow(&self) -> R<'_, T> {
-        R::B(self.arc())
+    pub fn to_arc(&self) -> Arc<T> {
+        self.clone().into_arc()
     }
+}
+/// 集合、前缀等定长对象只会借自配置,不会是 `S`。
+fn own<T>(r: R<'_, T>) -> R<'static, T>
+where
+    T: Clone,
+{
+    R::O(match r {
+        R::B(a) => a.clone(),
+        R::S(a) => Arc::new(a.clone()),
+        R::O(a) => a,
+    })
 }
 impl<T: ?Sized> From<Arc<T>> for R<'_, T> {
     fn from(a: Arc<T>) -> Self {
@@ -268,16 +298,16 @@ impl<'a> Value<'a> {
             Value::Lc(x) => Value::Lc(x),
             Value::Rd(x) => Value::Rd(x),
             Value::Ip(x) => Value::Ip(x),
-            Value::Net(x) => Value::Net(R::O(x.into_arc())),
+            Value::Net(x) => Value::Net(own(x)),
             Value::Str(x) => Value::Str(R::O(x.into_arc())),
             Value::Bytes(x) => Value::Bytes(R::O(x.into_arc())),
             Value::Path(x) => Value::Path(R::O(x.into_arc())),
             Value::Clist(x) => Value::Clist(R::O(x.into_arc())),
             Value::Eclist(x) => Value::Eclist(R::O(x.into_arc())),
             Value::Lclist(x) => Value::Lclist(R::O(x.into_arc())),
-            Value::PathMask(x) => Value::PathMask(R::O(x.into_arc())),
-            Value::Set(x) => Value::Set(R::O(x.into_arc())),
-            Value::PrefixSet(x) => Value::PrefixSet(R::O(x.into_arc())),
+            Value::PathMask(x) => Value::PathMask(own(x)),
+            Value::Set(x) => Value::Set(own(x)),
+            Value::PrefixSet(x) => Value::PrefixSet(own(x)),
         }
     }
 
@@ -308,10 +338,10 @@ impl<'a> Value<'a> {
     pub fn is_undefined(&self) -> bool {
         match self {
             Value::Void => true,
-            Value::Path(l) => Arc::ptr_eq(l.arc(), &NULL.0),
-            Value::Clist(l) => Arc::ptr_eq(l.arc(), &NULL.1),
-            Value::Eclist(l) => Arc::ptr_eq(l.arc(), &NULL.2),
-            Value::Lclist(l) => Arc::ptr_eq(l.arc(), &NULL.3),
+            Value::Path(l) => l.is_ptr(&NULL.0),
+            Value::Clist(l) => l.is_ptr(&NULL.1),
+            Value::Eclist(l) => l.is_ptr(&NULL.2),
+            Value::Lclist(l) => l.is_ptr(&NULL.3),
             _ => false,
         }
     }
@@ -376,8 +406,8 @@ impl<'a> Value<'a> {
         use Value::*;
         match (self, o) {
             (Path(a), Path(b)) => **a == **b,
-            (PrefixSet(a), PrefixSet(b)) => Arc::ptr_eq(a.arc(), b.arc()) || **a == **b,
-            (Set(a), Set(b)) => Arc::ptr_eq(a.arc(), b.arc()) || **a == **b,
+            (PrefixSet(a), PrefixSet(b)) => std::ptr::eq(&**a, &**b) || **a == **b,
+            (Set(a), Set(b)) => std::ptr::eq(&**a, &**b) || **a == **b,
             _ => self.ty() == o.ty() && self.same(o),
         }
     }
