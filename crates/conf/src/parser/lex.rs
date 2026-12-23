@@ -97,6 +97,9 @@ pub struct Lexer {
     pub pos: Pos,
     /// 最近一个记号的起止(相对当前文件),`bt_assert` 取原文用。
     pub span: (usize, usize),
+    /// 只走完整的规则,给对照用例用。
+    #[cfg(test)]
+    no_plain: bool,
 }
 
 type LexResult<T> = Result<T, ConfigError>;
@@ -262,6 +265,8 @@ impl Lexer {
             queue: Vec::new(),
             files,
             span: (0, 0),
+            #[cfg(test)]
+            no_plain: false,
         }
     }
 
@@ -356,6 +361,9 @@ impl Lexer {
 
     /// 读下一个记号。
     pub fn next(&mut self) -> LexResult<Tok> {
+        if let Some(t) = self.plain() {
+            return Ok(t);
+        }
         loop {
             let Some(s) = self.stack.last_mut() else {
                 return Ok(Tok::End);
@@ -414,6 +422,72 @@ impl Lexer {
             }
             return Ok(tok);
         }
+    }
+
+    /// 大集合里反复出现的几种:空格后的数字、IPv4 地址和不会与后文连成别的记号的标点。
+    /// 有一点拿不准就返回 `None`,什么也不动,由完整的规则去认(包括报错)。
+    fn plain(&mut self) -> Option<Tok> {
+        #[cfg(test)]
+        if self.no_plain {
+            return None;
+        }
+        let s = self.stack.last_mut()?;
+        // 行首可能是 include
+        if s.at == s.bol {
+            return None;
+        }
+        let b = &s.text[..];
+        let at = s.at + run(b.get(s.at..)?, |c| c == b' ');
+        let (tok, len) = match *b.get(at)? {
+            c @ (b',' | b';' | b'{' | b'}' | b']' | b'+') => (Tok::Ch(c), 1),
+            b'/' if b.get(at + 1).is_some_and(|c| is_digit(*c)) => (Tok::Ch(b'/'), 1),
+            b'0'..=b'9' => {
+                let mut v = [0u32; 4];
+                let (mut k, mut i, mut from) = (0, at, at);
+                loop {
+                    match b.get(i) {
+                        // 九位以内不会溢出
+                        Some(c) if is_digit(*c) && i - from < 9 => {
+                            v[k] = v[k] * 10 + u32::from(c - b'0');
+                            i += 1;
+                        }
+                        Some(b'.') if k < 3 && i > from => {
+                            k += 1;
+                            i += 1;
+                            from = i;
+                        }
+                        Some(b' ' | b'\n' | b'/' | b',' | b';' | b'{' | b'}' | b']' | b'+')
+                            if i > from =>
+                        {
+                            break
+                        }
+                        _ => return None,
+                    }
+                }
+                let t = match k {
+                    0 => Tok::Num(v[0]),
+                    // 前导零、超过 255 的交给完整的规则
+                    3 if i - at <= 15 && v.iter().all(|x| *x < 256) => {
+                        let zero = |w: &[u8]| w.len() > 1 && w[0] == b'0';
+                        if b[at..i].split(|c| *c == b'.').any(zero) {
+                            return None;
+                        }
+                        Tok::Ip4(std::net::Ipv4Addr::from(v.map(|x| x as u8)))
+                    }
+                    _ => return None,
+                };
+                (t, i - at)
+            }
+            _ => return None,
+        };
+        s.at = at + len;
+        if !Rc::ptr_eq(&self.pos.file, &s.name) {
+            self.pos.file = s.name.clone();
+        }
+        self.pos.line = s.line;
+        self.pos.col = (at - s.bol) as u32 + 1;
+        self.span = (at, at + len);
+        Some(tok)
     }
 
     fn comment(&mut self) -> LexResult<()> {
@@ -633,5 +707,94 @@ pub fn host_net(ip: std::net::IpAddr) -> Net {
     match ip {
         std::net::IpAddr::V4(a) => Net::Ip4(Prefix4::masked(a, 32).expect("32 合法")),
         std::net::IpAddr::V6(a) => Net::Ip6(Prefix6::masked(a, 128).expect("128 合法")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 直路与完整的规则逐个记号相同:内容、位置、起止、报错都算。
+    #[test]
+    fn the_plain_path_agrees_with_the_full_rules() {
+        let parts = [
+            " ",
+            " ",
+            " ",
+            "\n",
+            "\t",
+            ",",
+            ";",
+            "{",
+            "}",
+            "]",
+            "[",
+            "[=",
+            "=]",
+            "+",
+            "-",
+            "/",
+            "/*x*/",
+            "#c\n",
+            ".",
+            "..",
+            "0",
+            "7",
+            "00",
+            "24",
+            "032",
+            "255",
+            "256",
+            "4294967295",
+            "4294967296",
+            "99999999999",
+            "0x1f",
+            "10.0.0.0",
+            "1.2.3",
+            "1.2.3.4.5",
+            "01.2.3.4",
+            "300.1.1.1",
+            "192.0.2.1",
+            "192.0.2.1:7",
+            "1:2",
+            "2:3:4",
+            "2001:db8::1",
+            "::",
+            "abc",
+            "a1",
+            "9z",
+            "else:",
+            "'q-1'",
+            "\"s\"",
+            "ab:cd:ef",
+            "->",
+            "%",
+            "!",
+        ];
+        let mut seed = 1u64;
+        let mut rnd = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..60_000 {
+            let text: String = (0..1 + rnd(9)).map(|_| parts[rnd(parts.len())]).collect();
+            let run = |slow: bool| {
+                let mut l = Lexer::new("t", text.as_bytes().into(), Files::default());
+                l.no_plain = slow;
+                let mut out = Vec::new();
+                loop {
+                    let t = l.next();
+                    let end = !matches!(&t, Ok(t) if *t != Tok::End);
+                    let t = t.map_err(|e| e.to_string());
+                    out.push((t, l.pos.file.clone(), l.pos.line, l.pos.col, l.span));
+                    if end {
+                        return out;
+                    }
+                }
+            };
+            assert_eq!(run(false), run(true), "{text:?}");
+        }
     }
 }

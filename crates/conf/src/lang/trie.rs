@@ -41,6 +41,10 @@ fn local_mask(px: u128, plen: u32, nlen: u32) -> u32 {
     1 << ((1 << step) + bits(px, nlen, step))
 }
 fn amask_to_local(px: u128, amask: u128, nlen: u32) -> u32 {
+    // 下面要看的几位多半全空:往下走的每一层都要问一次
+    if (amask << nlen.saturating_sub(1).min(127)) >> 124 == 0 {
+        return 0;
+    }
     let mut local = 0;
     for plen in nlen.max(1)..nlen + STEP {
         if plen <= 128 && bit(amask, plen - 1) {
