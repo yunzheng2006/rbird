@@ -3,7 +3,7 @@
 
 use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
 use crate::dev::{device, ENODEV};
-use crate::listen::{may_claim, Arrival};
+use crate::listen::{claims, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
 use crate::overload::{read_rate, read_turn, Act};
 use ahash::AHashMap;
@@ -1196,16 +1196,19 @@ impl Worker {
     }
 
     fn offer(&mut self, a: Arrival, asked: usize) {
-        let dynamic = asked >= self.peers.len();
+        let round = asked / self.peers.len();
         let hit = self
             .sess
             .iter()
             .find(|(p, x)| {
-                may_claim(x.secured, **p, &a.owners) && x.s.matches(&a.what) == Some(dynamic)
+                let trusted = !x.secured || a.owners.contains(p);
+                let running = matches!(x.s.state(), ProtoState::Start | ProtoState::Up);
+                x.s.matches(&a.what)
+                    .is_some_and(|dynamic| claims(round, dynamic, running, trusted))
             })
             .map(|(p, _)| *p);
         let Some(p) = hit else {
-            if asked + 1 >= 2 * self.peers.len() {
+            if asked + 1 >= 3 * self.peers.len() {
                 self.notify(ProtoId(0), BgpNotice::Unclaimed(a.what));
                 return;
             }

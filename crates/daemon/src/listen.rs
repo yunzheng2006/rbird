@@ -105,12 +105,21 @@ fn md5(l: &ListenSpec, ifs: &[Arc<Iface>]) -> Option<Md5Key> {
     })
 }
 
-/// 会话能不能认领从某个监听口来的连接。
+/// 会话在第几轮能不能认领从某个监听口来的连接。`dynamic`:地址段的原协议;`trusted`:没有密码,
+/// 或者在这个监听口上登记过。
+///
+/// 三轮:写明对端、在跑的;写明对端、停着的;地址段。停着的认领了就拒绝,连接不会落到地址段上,
+/// 否则停用一个写明的会话,地址段马上替它另生成一个。
 ///
 /// 密钥只装在会话自己登记的监听口上。没有登记的那些口(比如别的会话 `strict bind` 的具体地址)
 /// 不替它验证,从那里来的连接等于没有密码,有密码的会话不能认。没密码的照 BIRD:都可以认。
-pub fn may_claim(secured: bool, who: ProtoId, owners: &[ProtoId]) -> bool {
-    !secured || owners.contains(&who)
+/// 停着的会话已经退掉了登记,而它反正不收,所以不看这一条。
+pub fn claims(round: usize, dynamic: bool, running: bool, trusted: bool) -> bool {
+    match round {
+        0 => !dynamic && running && trusted,
+        1 => !dynamic && !running,
+        _ => dynamic && (trusted || !running),
+    }
 }
 
 fn in_range(a: IpAddr, k: &Md5Key) -> bool {
@@ -294,10 +303,23 @@ mod tests {
 
     #[test]
     fn sessions_with_a_password_only_claim_from_their_own_listener() {
-        let (me, other) = (ProtoId(1), ProtoId(2));
-        assert!(!may_claim(true, me, &[other]));
-        assert!(may_claim(true, me, &[other, me]));
-        assert!(may_claim(false, me, &[other]));
+        // 在跑的
+        for (round, dynamic) in [(0, false), (2, true)] {
+            assert!(claims(round, dynamic, true, true));
+            assert!(!claims(round, dynamic, true, false));
+        }
+    }
+
+    #[test]
+    fn stopped_session_keeps_its_peer_from_the_range() {
+        let rounds =
+            |dynamic, running, trusted| [0, 1, 2].map(|r| claims(r, dynamic, running, trusted));
+        assert_eq!(rounds(false, true, true), [true, false, false]);
+        // 停着的:没有登记也认领,但排在在跑的后面、地址段前面
+        assert_eq!(rounds(false, false, false), [false, true, false]);
+        assert_eq!(rounds(false, false, true), [false, true, false]);
+        assert_eq!(rounds(true, true, true), [false, false, true]);
+        assert_eq!(rounds(true, false, false), [false, false, true]);
     }
 
     #[test]

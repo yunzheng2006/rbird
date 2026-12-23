@@ -302,10 +302,15 @@ impl Parser<'_> {
             "dynamic" => {
                 self.expect_kw("name")?;
                 if self.kw("digits")? {
-                    let m = "Dynamic name digits must be at most 10";
-                    c.dynamic_name_digits = self.expr_in(0, 10, m)?;
+                    let v = self.expr()?;
+                    self.peek()?;
+                    if v > 10 {
+                        return self.err("Dynamic name digits must be at most 10");
+                    }
+                    c.dynamic_name_digits = v;
                 } else {
                     let t = self.text()?;
+                    self.peek()?;
                     if t.contains('%') {
                         return self.err("Forbidden character '%' in dynamic name");
                     }

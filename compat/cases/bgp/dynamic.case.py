@@ -88,6 +88,12 @@ def run(t):
     t.rec("停用后", "\n".join(" ".join(l.split()[:4]) for l in d("show protocols").text.split("\n")[1:] if l.startswith("rs")))
     exits(t, d, ("enable", "rs002"))
     established(d, "rs002")
+    # 停用写明的会话:对端还在连,地址段不能替它生成一个
+    exits(t, d, ("disable", "fixed"))
+    time.sleep(4)
+    t.rec("停用写明的", "\n".join(" ".join(l.split()[:4]) for l in d("show protocols").text.split("\n")[1:] if l.startswith(("rs", "fixed"))))
+    exits(t, d, ("enable", "fixed"))
+    established(d, "fixed")
     # 停用原协议不影响已经生成的
     exits(t, d, ("disable", "rs"))
     t.rec("原协议停用", "\n".join(" ".join(l.split()[:4]) for l in d("show protocols").text.split("\n")[1:] if l.startswith("rs")))
