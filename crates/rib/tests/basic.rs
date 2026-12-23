@@ -1854,3 +1854,150 @@ fn a_new_next_hop_after_quiet_updates_does_not_stall() {
         });
     }
 }
+
+/// 过滤器凭来源就必拒 BGP 的(OSPF 只引入本机地址):全表怎么变都不叫醒它,轮到它的事一次不能漏叫。
+///
+/// 收的一方照真的来:叫了才去取。与总是送过去的老办法逐步比:手里的路由、各项计数都要一样。
+#[test]
+fn a_channel_that_never_takes_bgp_is_not_woken_for_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    struct OnlyDevice(bool);
+    impl RouteFilter for OnlyDevice {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            match r.attrs.source == RtsSource::Device {
+                true => Verdict::Accept,
+                false => Verdict::Reject,
+            }
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "only_device"
+        }
+        fn rejects_source(&self, s: RtsSource) -> bool {
+            self.0 && s == RtsSource::Bgp
+        }
+    }
+    struct NotOwn(ProtoId);
+    impl ExportPolicy for NotOwn {
+        fn preexport(&self, r: &Route) -> PreExport {
+            match r.src.proto == self.0 {
+                true => PreExport::Reject,
+                false => PreExport::Process,
+            }
+        }
+        fn never(&self, src: ProtoId, _: Option<&PeerRef>) -> bool {
+            src == self.0
+        }
+        fn origin_only(&self) -> bool {
+            true
+        }
+    }
+    let run = |early: bool| {
+        let (rib, _) = rib(3, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        // 1、2 是 BGP,3 是直连,4 是静态,9 是收的一方自己
+        let mut im: Vec<_> = [1, 2, 3, 4]
+            .map(|k| chan(&rib, k, T0, |_| {}).importer())
+            .into();
+        let ch = chan(&rib, 9, T0, |c| {
+            c.policy = Arc::new(NotOwn(ProtoId(9)));
+            c.out_filter = FilterSpec::Filter(Arc::new(OnlyDevice(early)));
+        });
+        im.push(ch.importer());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let mut e = ch.exporter(Arc::new(move || {
+            c.fetch_add(1, SeqCst);
+        }));
+        let route = |r: &mut Rng, k: usize| {
+            let gw = format!("198.51.100.{}", 1 + r.below(3));
+            let mut a = attrs(100 + r.below(3) as u16, &gw);
+            match k {
+                0 | 1 => {
+                    a.source = RtsSource::Bgp;
+                    a.bgp = Some(some_peer(k as u32 + 1));
+                }
+                2 => a.source = RtsSource::Device,
+                4 => a.source = RtsSource::Ospf,
+                _ => {}
+            }
+            a
+        };
+        let mut r = Rng(7);
+        let (mut peer, mut log, mut seen, mut idle) = (Peer::default(), vec![], 0, 0);
+        // 先有一些,再开始下发
+        for step in 0..6000 {
+            if step == 300 {
+                e.start();
+            }
+            // 大半是 BGP 的变化,与真的一样
+            let k = [0, 0, 0, 0, 1, 1, 1, 2, 3, 4][r.below(10) as usize];
+            // 一半的 BGP 变化落在别人不碰的前缀上:这些一次都不该叫
+            let pure = k < 2 && r.below(2) == 0;
+            let n = format!("10.{}.{}.0/24", pure as u8, r.below(60));
+            let a = (r.below(3) > 0).then(|| route(&mut r, k));
+            send(&mut im[k], &n, a);
+            rib.settle();
+            let now = calls.load(SeqCst);
+            if now != seen {
+                // 叫了才取,取到空为止
+                seen = now;
+                let mut v = vec![];
+                while e.poll(1000, &mut v) {}
+                idle += (pure && step >= 300) as usize;
+                peer.apply(v);
+            }
+            // 该有的:最优路由是直连的那些
+            let want: Vec<Net> = dump(&rib, T0)
+                .into_iter()
+                .filter(|(_, l)| l[0].attrs.source == RtsSource::Device)
+                .map(|x| x.0)
+                .collect();
+            let have: Vec<Net> = peer.have.keys().map(|k| k.0).collect();
+            if step >= 300 {
+                assert_eq!(have, want, "第 {step} 步,漏叫了");
+            }
+            if step % 50 == 0 {
+                log.push(format!("{:?}", rib.channel_stats(ChannelId(9)).unwrap()));
+            }
+        }
+        (log, idle, seen)
+    };
+    let (slow, idle, all) = run(false);
+    let (fast, wasted, few) = run(true);
+    assert_eq!(slow, fast);
+    println!("叫了 {all} 次,只有 BGP 的前缀占 {idle} 次;改后 {few} 次,占 {wasted} 次");
+    assert!(
+        idle > 500 && wasted == 0 && few < all / 2,
+        "{idle} {wasted}"
+    );
+}
+
+fn some_peer(id: u32) -> PeerRef {
+    PeerRef(Arc::new(BgpPeer {
+        proto: ProtoId(id),
+        remote_ip: std::net::Ipv4Addr::from(0xc000_0200 + id).into(),
+        iface: IfIndex(0),
+        local_as: 64496,
+        remote_as: 64500 + id,
+        confederation: 0,
+        remote_id: RouterId(id),
+        rr_cluster_id: 0,
+        is_internal: false,
+        is_interior: false,
+        rr_client: false,
+        rs_client: false,
+        default_local_pref: 100,
+        default_med: 0,
+        compare_path_lengths: true,
+        med_metric: false,
+        igp_metric: true,
+        prefer_older: false,
+        deterministic_med: false,
+    }))
+}

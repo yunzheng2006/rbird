@@ -194,6 +194,11 @@ impl Program {
         let f = self.filters.get(id.0.checked_sub(RESERVED)? as usize)?;
         Some((f, &**self.units.get(f.unit as usize)?))
     }
+    /// 见 `RouteFilter::rejects_source`。每次都要整理一遍代码,调用方自己记下结果。
+    pub fn rejects_source(&self, id: FilterId, s: rbird_core::RtsSource) -> bool {
+        self.filter(id)
+            .is_some_and(|(_, u)| super::opt::rejects_source(u, s))
+    }
     pub(super) fn proto_name(&self, id: ProtoId) -> Option<&Arc<str>> {
         self.proto_names.get(id.index())?.as_ref()
     }

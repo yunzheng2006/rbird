@@ -1,5 +1,6 @@
 //! 过滤器的执行接口。实现放在 rbird-filter,路由表和协议只依赖这里。
 
+use crate::attrs::RtsSource;
 use crate::ids::{IfIndex, ProtoId, RouterId, TableId};
 use crate::iface::Iface;
 use crate::net::Net;
@@ -66,5 +67,10 @@ pub trait RouteFilter: Send + Sync {
     /// 用到哪些 ROA 表:这些表变了,要重载用到它的通道(`rpki reload`)。
     fn roa_tables(&self) -> &[TableId] {
         &[]
+    }
+    /// 只凭 `source` 是 `s` 就能断定必被拒绝,而且过程中不写日志、不会出错。
+    /// 宁可答假:答假只是慢一点,答错会少宣告路由。
+    fn rejects_source(&self, _s: RtsSource) -> bool {
+        false
     }
 }

@@ -35,7 +35,7 @@ pub(crate) struct NetState {
     /// 来自完整下发:内容没变也要重发。
     pub feed: bool,
     /// 最优路由必定过不了协议检查(见 [`ExportPolicy::never`]),没带来;宣告过的要撤销。
-    pub blocked: bool,
+    pub blocked: Pass,
 }
 
 /// 一批里用到的属性,各带下一跳组。
@@ -305,6 +305,28 @@ pub(crate) struct OutRules<'a> {
     pub cfg: &'a ChannelConfig,
     pub env: &'a RibEnv,
     pub silent: bool,
+}
+
+/// 只凭来历看,最优路由过不过得了出方向。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Pass {
+    /// 说不准,要送过去细看。
+    Unknown,
+    /// 协议检查必拒。
+    Rejected,
+    /// 过得了协议检查,但过滤器必拒。
+    Filtered,
+}
+impl Pass {
+    /// 挡下一条更新时该记的数。
+    pub fn count(self, st: &StatCell) {
+        inc(&st.exp_updates_received);
+        match self {
+            Pass::Unknown => {}
+            Pass::Rejected => inc(&st.exp_updates_rejected),
+            Pass::Filtered => inc(&st.exp_updates_filtered),
+        }
+    }
 }
 
 pub(crate) enum OutVerdict {
@@ -627,9 +649,8 @@ impl Exporter {
                 let had = g.bits[shard].test(n.id);
                 let mut nh = None;
                 let new = match n.routes.first() {
-                    None if n.blocked => {
-                        inc(&st.exp_updates_received);
-                        inc(&st.exp_updates_rejected);
+                    None if n.blocked != Pass::Unknown => {
+                        n.blocked.count(st);
                         None
                     }
                     None => {

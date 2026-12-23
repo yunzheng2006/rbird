@@ -6,11 +6,12 @@
 //! 只做不改变结果的事:出错的行号照旧(行号跟着指令走),会出错的运算不提前算;
 //! 重配置比较仍按被调函数的名字和内容来(`Unit::inlined`)。唯一的差别是执行的指令变少。
 
-use super::inst::{BinOp, UnOp};
+use super::inst::{BinOp, Sa, UnOp};
 use super::net::NetKind;
 use super::ops;
 use super::program::{CaseTable, Op, Program, Unit};
 use super::value::{FType, Value, R};
+use rbird_core::Verdict;
 use std::sync::Arc;
 
 /// 被内联的函数最多多少条指令,调用者最多长到多少条。
@@ -49,6 +50,28 @@ pub(super) fn run(p: &mut Program) {
         new.by_kind = special;
         *u = Arc::new(new);
     }
+}
+
+/// 把 `source` 换成常量再整理,剩下的一条直路走到 `reject`:只认常量与跳转,别的一概当作说不准。
+pub(super) fn rejects_source(u: &Unit, s: rbird_core::RtsSource) -> bool {
+    let mut e = Edit::new(u);
+    let c = e.konst(&Value::Enum(FType::EnumRts, s as u32));
+    for op in &mut e.code {
+        if *op == Op::SaGet(Sa::Source) {
+            *op = Op::Const(c);
+        }
+    }
+    e.fold();
+    let mut at = 0;
+    for _ in 0..e.code.len() {
+        match e.code.get(at) {
+            Some(Op::Const(_) | Op::Pop) => at += 1,
+            Some(Op::Jump(t)) => at = *t as usize,
+            Some(Op::Die(v)) => return *v == Verdict::Reject,
+            _ => return false,
+        }
+    }
+    false
 }
 
 struct Edit {

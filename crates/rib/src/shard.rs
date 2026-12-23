@@ -7,7 +7,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
-use crate::export::{Batch, NetState, RouteOut, SentAttrs, SubQueue};
+use crate::export::{Batch, NetState, Pass, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
 use crate::mailbox::Taken;
@@ -290,7 +290,7 @@ impl Sub {
         &self,
         me: usize,
         net: u32,
-        blocked: impl FnOnce(&Gate) -> Option<bool>,
+        blocked: impl FnOnce(&Gate) -> Option<Pass>,
         feeding: bool,
     ) -> bool {
         let Some(g) = &self.gate else {
@@ -305,11 +305,8 @@ impl Sub {
         let st = &g.ch.stats[me];
         match blocked(g) {
             None => inc(&st.exp_withdraws_received),
-            Some(true) => {
-                inc(&st.exp_updates_received);
-                inc(&st.exp_updates_rejected);
-            }
-            Some(false) => return false,
+            Some(Pass::Unknown) => return false,
+            Some(p) => p.count(st),
         }
         true
     }
@@ -318,8 +315,10 @@ impl Sub {
 struct Gate {
     ch: Arc<ChannelShared>,
     policy: Arc<dyn ExportPolicy>,
-    /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
-    memo: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
+    /// 协议只看来历,而且过滤器必拒 BGP 来的(OSPF 只引入本机地址时就是这样)。
+    no_bgp: bool,
+    /// 上一次的结果:相邻的路由多半同一来历。
+    memo: RefCell<Option<(ProtoId, Option<PeerRef>, Pass)>>,
 }
 /// 最优路由的来历,各订阅共用,只取一次。
 #[derive(Clone, Copy)]
@@ -328,12 +327,18 @@ struct Origin<'a> {
     peer: Option<&'a PeerRef>,
 }
 impl Gate {
-    fn blocks(&self, o: Origin<'_>) -> bool {
+    fn blocks(&self, o: Origin<'_>) -> Pass {
         let mut memo = self.memo.borrow_mut();
         match &*memo {
             Some((p, q, v)) if *p == o.src && q.as_ref() == o.peer => *v,
             _ => {
-                let v = self.policy.never(o.src, o.peer);
+                let v = if self.policy.never(o.src, o.peer) {
+                    Pass::Rejected
+                } else if self.no_bgp && o.peer.is_some() {
+                    Pass::Filtered
+                } else {
+                    Pass::Unknown
+                };
                 *memo = Some((o.src, o.peer.cloned(), v));
                 v
             }
@@ -2383,6 +2388,8 @@ impl Shard {
                 .map(|c| Gate {
                     ch: c.l.sh.clone(),
                     policy: c.l.cfg.policy.clone(),
+                    no_bgp: c.l.cfg.policy.origin_only()
+                        && c.l.cfg.out_filter.rejects_source(RtsSource::Bgp),
                     memo: RefCell::default(),
                 });
     }
@@ -2393,7 +2400,10 @@ impl Shard {
             return None;
         }
         let s = self.src(r);
-        debug_assert_eq!(s.peer, self.attrs.arc(self.rtes.get(r).attr).bgp);
+        let a = self.attrs.arc(self.rtes.get(r).attr);
+        debug_assert_eq!(s.peer, a.bgp);
+        // 门闸靠这一条把"有对端"当作 `source = RTS_BGP`
+        debug_assert!(s.peer.is_none() || a.source == RtsSource::Bgp);
         Some(Origin {
             src: s.src.proto,
             peer: s.peer.as_ref(),
@@ -2401,7 +2411,7 @@ impl Shard {
     }
 
     /// 现在的最优路由过不过得了关:没有这道关、没有最优的或它无效,为 `None`。
-    fn blocked(&self, s: &Sub, net: u32) -> Option<bool> {
+    fn blocked(&self, s: &Sub, net: u32) -> Option<Pass> {
         let g = s.gate.as_ref()?;
         let r = self.tab(s.table).nets.head(net);
         let o = self.origin(if self.valid(r) { r } else { NONE })?;
@@ -2484,7 +2494,8 @@ impl Shard {
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
                 if !s.skip(self.id, n, |_| blocked, false) {
-                    let it = self.snapshot(s, n, false, blocked == Some(true), &mut b.attrs);
+                    let it =
+                        self.snapshot(s, n, false, blocked.unwrap_or(Pass::Unknown), &mut b.attrs);
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -2528,7 +2539,13 @@ impl Shard {
                     }
                     let blocked = self.blocked(s, n);
                     if !s.skip(self.id, n, |_| blocked, true) {
-                        let it = self.snapshot(s, n, true, blocked == Some(true), &mut b.attrs);
+                        let it = self.snapshot(
+                            s,
+                            n,
+                            true,
+                            blocked.unwrap_or(Pass::Unknown),
+                            &mut b.attrs,
+                        );
                         b.items.push(it);
                     }
                 }
@@ -2564,12 +2581,15 @@ impl Shard {
         s: &mut Sub,
         net: u32,
         feed: bool,
-        blocked: bool,
+        blocked: Pass,
         attrs: &mut SentAttrs,
     ) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
-        let mut r = if blocked { NONE } else { head };
+        let mut r = match blocked {
+            Pass::Unknown => head,
+            _ => NONE,
+        };
         if s.mode == ExportMode::Optimal {
             // 只看表头,它无效就没有有效的;`fresh` 只有逐条导出的才看
             if self.valid(r) {
