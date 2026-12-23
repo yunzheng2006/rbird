@@ -736,6 +736,14 @@ impl Daemon {
                 row("CPU stall:", format!("{} / 1000", s.cpu_some));
                 row("Swapping:", format!("{} pages/s", s.swap_rate));
                 row("Queue delay:", format!("{} ms", s.queue_delay / 1000));
+                let how = match r.eased {
+                    0 => "strict when memory is high".to_string(),
+                    n => format!("memory steady, eased to {}/s", size(n.into()).trim()),
+                };
+                row(
+                    "Reading limit:",
+                    format!("{how}, changed {} times", r.flips),
+                );
             }
             None => row("Memory level:", "not measured yet".into()),
         }

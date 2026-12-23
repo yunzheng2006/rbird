@@ -22,6 +22,10 @@ pub struct Report {
     pub mem: (Level, Reason),
     pub cpu: (Level, Reason),
     pub sample: Sample,
+    /// 占用平稳而放宽到的合计速率(字节每秒);0 是没放宽。
+    pub eased: u32,
+    /// 起来以后放开、收回过多少次。一直涨说明在来回跳。
+    pub flips: u32,
 }
 
 /// 最近一次采样,给 `show status load` 看。级别没变时不通知主线程,所以单独放一份。
@@ -75,7 +79,8 @@ pub fn monitor(
             let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
             let x = s.sample(now, delay);
             let strained = x.mem_some > 50 || x.swap_rate > 0;
-            meter.eased.store(ease.step(room(&x), strained), Relaxed);
+            let eased = ease.step(room(&x), strained);
+            meter.eased.store(eased, Relaxed);
             let changed = mem.update(now, judge_memory(&x, &th), th.hold)
                 | cpu.update(now, judge_cpu(&x, &th), th.hold);
             if changed {
@@ -86,6 +91,8 @@ pub fn monitor(
                 mem: (mem.level, mem.reason),
                 cpu: (cpu.level, cpu.reason),
                 sample: x,
+                eased,
+                flips: ease.flips,
             };
             *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             if changed || unsent {
@@ -414,6 +421,9 @@ pub struct Ease {
     calm: Option<u64>,
     all: u64,
     ticks: u32,
+    /// 真的比最严时快,和切换过几次。
+    fast: bool,
+    pub flips: u32,
 }
 /// 3 秒。
 const CALM: usize = 15;
@@ -429,6 +439,14 @@ const SWELL: u64 = 16;
 impl Ease {
     /// 每次采样调一次。`strained`:正在回收内存或换页。返回放宽后的合计速率,0 是不放宽。
     pub fn step(&mut self, room: u64, strained: bool) -> u32 {
+        let v = self.rate(room, strained);
+        // 放开了也不比最严快的不算:余量在分界附近来回时,快慢是连着变的
+        let fast = v > STRICT;
+        self.flips += u32::from(fast != self.fast);
+        self.fast = fast;
+        v
+    }
+    fn rate(&mut self, room: u64, strained: bool) -> u32 {
         self.past.push_back(room);
         if self.past.len() > CALM {
             self.past.pop_front();
@@ -441,8 +459,13 @@ impl Ease {
             Some(at) => self.calm = Some(at.max(room)),
             None if strained => self.past.clear(),
             None => {
-                let first = self.past.front().copied().unwrap_or(room);
-                if self.past.len() == CALM && first <= room + STEADY {
+                // 这段时间里从高处最多往下掉了多少。只比一头一尾的话,来回跳时会碰巧相等
+                let (mut top, mut fell) = (0, 0);
+                for x in &self.past {
+                    top = top.max(*x);
+                    fell = fell.max(top - x);
+                }
+                if self.past.len() == CALM && fell <= STEADY {
                     self.calm = Some(room);
                     (self.all, self.ticks) = (STRICT.into(), 0);
                 }
@@ -733,6 +756,28 @@ mod tests {
         let again = (0..20).map(|_| e.step(room - 6 * MB, false)).last();
         assert!(again > Some(0));
         assert_eq!(e.step(room - 6 * MB, true), 0, "开始回收内存了");
+    }
+
+    /// 余量在分界(约 51 MB)附近来回:快慢连着变,不跳;大起大落也要隔几秒才切换一次。
+    #[test]
+    fn hovering_at_the_margin_does_not_flap() {
+        let mut e = Ease::default();
+        let small: Vec<u32> = (0..3000u64)
+            .map(|k| e.step(51 * MB + k * 7919 % (3 * MB), false))
+            .collect();
+        let on = &small[20..];
+        assert!(on.windows(2).all(|w| w[0].abs_diff(w[1]) < STRICT / 8));
+        assert!(on.iter().all(|v| v.abs_diff(STRICT) < STRICT / 8));
+        // 每次采样都在 45 与 60 之间跳十分钟:等不到平稳,一次都不放
+        let mut e = Ease::default();
+        (0..3000).for_each(|k| assert_eq!(e.step((45 + k % 2 * 15) * MB, false), 0));
+        assert_eq!(e.flips, 0);
+        // 半分钟高、半分钟低,差得多:一个来回最多切换两次
+        let mut e = Ease::default();
+        for k in 0..3000u64 {
+            e.step(if k / 150 % 2 == 0 { 200 * MB } else { 100 * MB }, false);
+        }
+        assert!(e.flips <= 2 * 20 + 1, "{}", e.flips);
     }
 
     /// 余量小时放不开:哪怕对端发的都是塞满前缀的,两次采样之间也吃不掉四分之一。

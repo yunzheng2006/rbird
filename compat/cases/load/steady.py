@@ -7,6 +7,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -75,6 +76,7 @@ def once(o, limit):
             time.sleep(12)
             info["稳定占用 MB"] = [round(d.rss_kb() / 1e3, 1), round(int(g.get("memory.current")) / 1e6, 1)]
             info["每收 1 字节多占"] = round((d.rss_kb() * 1024 - base) / max(1, rx() - rx0), 1)
+            info["限速放开与收回"] = next((x.split(":", 1)[1].strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "")
             info["稳定时"] = d("show status load").text.split("\n")[0]
             # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
             with open(states[0] + ".cmd", "w") as fh:
@@ -92,6 +94,11 @@ def once(o, limit):
             info["改动 20 秒,停后追平秒数"] = round(time.monotonic() - t1, 1)
             info["改动轮数"] = quiet()["rounds"]
             time.sleep(3)
+            flips = lambda: int(re.search(r"changed (\d+) times", d("show status load").text)[1])
+            n0 = flips()
+            time.sleep(30)
+            info["改动之后 30 秒里切换次数"] = flips() - n0
+            info["全程切换次数"] = flips()
             alive = d.pid() == pid
         stop.set()
         ev = g.events()
@@ -125,6 +132,8 @@ def main():
         sys.exit(2)
     got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * 100 / o.at)
     ok["稳定时落在危急"] = "critical" in got.get("稳定时", "")
+    ok["限速不来回跳"] = got.get("全程切换次数", 99) <= 12 and got.get("改动之后 30 秒里切换次数", 99) <= 2
+    ok["实测倍数不超过留的 16 倍"] = free["每收 1 字节多占"] <= 16
     ok["100 秒内收齐"] = bool(got["收齐秒数"]) and got["收齐秒数"] <= 100
     ok["逐条与不限时相同"] = free["摘要"] == got.get("摘要")
     for n, i in (("不限", free), ("贴着危急", got)):
