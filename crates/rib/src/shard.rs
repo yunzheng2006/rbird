@@ -262,6 +262,124 @@ impl Slot for Rte {
     }
 }
 
+/// 几条路由共用的一份:来源、属性、时刻、轮次、标志都相同,而且都在链尾(`next` 为 `NONE`)。
+#[derive(Default)]
+struct Twin {
+    e: Rte,
+    refs: u32,
+}
+impl Slot for Twin {
+    fn dead(&self) -> bool {
+        self.refs == 0
+    }
+    fn link(&self) -> u32 {
+        self.e.next
+    }
+    fn set_link(&mut self, v: u32) {
+        self.e.next = v
+    }
+}
+/// 编号带这一位的是共用的。
+const TWIN: u32 = 1 << 31;
+
+/// 路由条目。
+///
+/// 一条 UPDATE 带来的前缀、一次收齐的 ROA,条目里的内容完全一样。全表里多数前缀只有一两条路由,
+/// 所以每个前缀链尾的那条尽量共用一份:没人改它时只占前缀条目里的一个编号。
+///
+/// 改动只认自己独有的。处理一个前缀之前先 [`Shard::open`],把链尾换成独有的一份;处理完
+/// [`Shard::close`] 再合回去。中间的全部逻辑看到的都是普通条目,编号也不变。
+struct Rtes {
+    own: Slab<Rte>,
+    twins: Slab<Twin>,
+    /// 最近合过的,按属性编号取模:同样内容的多半接连到来,不必为找它另建索引。
+    recent: Box<[u32; RECENT]>,
+}
+const RECENT: usize = 256;
+impl Default for Rtes {
+    fn default() -> Self {
+        Self {
+            own: Slab::default(),
+            twins: Slab::default(),
+            recent: Box::new([NONE; RECENT]),
+        }
+    }
+}
+impl Rtes {
+    #[inline(always)]
+    fn get(&self, r: u32) -> &Rte {
+        if r & TWIN == 0 {
+            self.own.get(r)
+        } else {
+            &self.twins.get(r & !TWIN).e
+        }
+    }
+    /// 只能改独有的。
+    #[inline(always)]
+    fn get_mut(&mut self, r: u32) -> &mut Rte {
+        debug_assert!(r & TWIN == 0, "共用的条目不能直接改");
+        self.own.get_mut(r)
+    }
+    fn insert(&mut self, e: Rte) -> u32 {
+        self.own.insert(e)
+    }
+    fn remove(&mut self, r: u32) -> Rte {
+        if r & TWIN == 0 {
+            return self.own.remove(r);
+        }
+        let t = self.twins.get_mut(r & !TWIN);
+        let e = t.e;
+        if t.refs == 1 {
+            self.twins.remove(r & !TWIN);
+        } else {
+            t.refs -= 1;
+        }
+        e
+    }
+    /// 换成共用的一份,返回新编号。
+    fn share(&mut self, r: u32) -> u32 {
+        let e = self.own.remove(r);
+        let k = &mut self.recent[e.attr as usize % RECENT];
+        let i = *k & !TWIN;
+        if *k != NONE && self.twins.present(i) {
+            let t = self.twins.get_mut(i);
+            if t.refs > 0 && t.refs < u32::MAX && t.e.attr == e.attr && t.e.bits == e.bits {
+                t.refs += 1;
+                return *k;
+            }
+        }
+        *k = self.twins.insert(Twin { e, refs: 1 }) | TWIN;
+        *k
+    }
+    /// 换成独有的一份,返回新编号。
+    fn unshare(&mut self, r: u32) -> u32 {
+        let e = self.remove(r);
+        self.own.insert(Rte { next: NONE, ..e })
+    }
+    /// 从 `at` 起走 `n` 个编号,把太久没变的钉住;返回下次从哪里接着走。
+    fn pin(&mut self, at: u32, n: u32, now: BTime) -> Option<u32> {
+        let (a, b) = (self.own.top(), self.twins.top());
+        let end = at.saturating_add(n).min(a + b);
+        for r in at..end {
+            if r < a {
+                if self.own.present(r) && !self.own.get(r).dead() {
+                    self.own.get_mut(r).pin(now);
+                }
+            } else if self.twins.present(r - a) && !self.twins.get(r - a).dead() {
+                self.twins.get_mut(r - a).e.pin(now);
+            }
+        }
+        (end < a + b).then_some(end)
+    }
+    fn compact(&mut self) {
+        self.own.compact();
+        self.twins.compact();
+    }
+    fn bytes(&self) -> usize {
+        self.own.bytes() + self.twins.bytes()
+    }
+}
+
 struct Table {
     cfg: Arc<TableConfig>,
     nets: NetTab,
@@ -570,7 +688,7 @@ pub(crate) struct Shard {
     live: Vec<ChannelId>,
     subs: Vec<Option<Box<Sub>>>,
     ready: VecDeque<u32>,
-    rtes: Slab<Rte>,
+    rtes: Rtes,
     /// 来源编号放不进条目的路由 → 真编号。
     wide: Wide,
     /// 下次什么时候去钉太久没变的时刻;正在走时是走到哪。
@@ -647,7 +765,7 @@ impl Shard {
             live: Vec::new(),
             subs: Vec::new(),
             ready: VecDeque::new(),
-            rtes: Slab::default(),
+            rtes: Rtes::default(),
             wide: HashMap::default(),
             pin_next: BTime(BTime::now().0 + PIN_EVERY * 1000),
             pinning: None,
@@ -728,13 +846,7 @@ impl Shard {
         }
         if let Some(at) = self.pinning {
             left += 1;
-            let end = (at + quantum as u32).min(self.rtes.top());
-            for r in at..end {
-                if self.rtes.present(r) && !self.rtes.get(r).dead() {
-                    self.rtes.get_mut(r).pin(self.now);
-                }
-            }
-            self.pinning = (end < self.rtes.top()).then_some(end);
+            self.pinning = self.rtes.pin(at, quantum as u32, self.now);
         }
         // 要把所有的表和通道看一遍;零散更新时每一步只有几条,不值得步步都算
         self.unaccounted += work;
@@ -1997,8 +2109,56 @@ impl Shard {
         }
     }
 
+    /// 要动这个前缀的路由了:链尾如果是共用的,换成独有的一份。见 [`Rtes`]。
+    fn open(&mut self, t: TableId, net: u32) {
+        let (mut prev, mut r) = (NONE, self.tab(t).nets.head(net));
+        while r != NONE {
+            if r & TWIN != 0 {
+                let own = self.rtes.unshare(r);
+                self.relink(t, net, prev, own);
+                return;
+            }
+            prev = r;
+            r = self.rtes.get(r).next;
+        }
+    }
+    /// 动完了,链尾能共用就共用。之前拿到的编号从此作废。
+    fn close(&mut self, t: TableId, net: u32) {
+        let nets = &self.tab(t).nets;
+        if !nets.live(net) {
+            return;
+        }
+        let (mut prev, mut r) = (NONE, nets.head(net));
+        if r == NONE {
+            return;
+        }
+        while self.rtes.get(r).next != NONE {
+            (prev, r) = (r, self.rtes.get(r).next);
+        }
+        let e = self.rtes.get(r);
+        // 属性只有它一条在用的,不会有第二条一样的
+        if r & TWIN != 0 || e.src() == WIDE || self.attrs.ents.get(e.attr).refs < 2 {
+            return;
+        }
+        let twin = self.rtes.share(r);
+        self.relink(t, net, prev, twin);
+    }
+    fn relink(&mut self, t: TableId, net: u32, prev: u32, r: u32) {
+        if prev == NONE {
+            self.tab_mut(t).nets.set_head(net, r);
+        } else {
+            self.rtes.get_mut(prev).next = r;
+        }
+    }
+
     /// `rte_recalculate()`。`new` 是还没挂上链的路由,`NONE` 表示删除。
     fn recalc(&mut self, ch: ChannelId, t: TableId, net: u32, new: u32, src: RouteSrc) {
+        self.open(t, net);
+        self.recalc_open(ch, t, net, new, src);
+        self.close(t, net);
+    }
+    /// 同上,前缀已经 [`open`](Self::open) 过,调用者手里的编号一直有效。
+    fn recalc_open(&mut self, ch: ChannelId, t: TableId, net: u32, new: u32, src: RouteSrc) {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
         };
@@ -3058,6 +3218,11 @@ impl Shard {
 
     /// `rt_next_hop_update_net()`。路由条目不换,变的是共用的解析结果。
     fn nhu_net(&mut self, t: TableId, net: u32) {
+        self.open(t, net);
+        self.nhu_open(t, net);
+        self.close(t, net);
+    }
+    fn nhu_open(&mut self, t: TableId, net: u32) {
         let old_best = self.tab(t).nets.head(net);
         let mut hit: SmallVec<[u32; 8]> = SmallVec::new();
         let mut r = old_best;
@@ -3244,14 +3409,18 @@ impl Shard {
         let cur = c.epoch;
         // 按"距现在几轮"比:清理途中又开始新一轮也不会错
         let max_age = cur.wrapping_sub(keep);
-        let v = self.of_channel(ch, t, net, |e| cur.wrapping_sub(e.epoch()) > max_age);
-        for r in &v {
-            let src = self.src(*r).src;
-            self.recalc(ch, t, net, NONE, src);
+        let old = |e: &Rte| cur.wrapping_sub(e.epoch()) > max_age;
+        if self.of_channel(ch, t, net, old).is_empty() {
+            return;
         }
-        if !v.is_empty() {
-            self.reap(t, net);
+        // 下面拿着编号,中途不能换
+        self.open(t, net);
+        for r in self.of_channel(ch, t, net, old) {
+            let src = self.src(r).src;
+            self.recalc_open(ch, t, net, NONE, src);
         }
+        self.close(t, net);
+        self.reap(t, net);
     }
 
     fn stale_net(&mut self, ch: ChannelId, t: TableId, net: u32) {
@@ -3259,18 +3428,20 @@ impl Shard {
             return;
         };
         let (cur, class) = (c.epoch, c.l.sh.class);
-        let v = self.of_channel(ch, t, net, |e| e.epoch() != cur && !e.filtered());
         let ops = self.ops.clone();
         let Some(f) = ops.get(class) else {
             return;
         };
+        // 下面拿着编号,中途不能换
+        self.open(t, net);
+        let v = self.of_channel(ch, t, net, |e| e.epoch() != cur && !e.filtered());
         for r in v {
             let e = *self.rtes.get(r);
             let src = self.src(r).bare();
             let from = src.src;
             match f.modify_stale(self.attrs.arc(e.attr)) {
                 StaleAction::Keep => {}
-                StaleAction::Drop => self.recalc(ch, t, net, NONE, src.src),
+                StaleAction::Drop => self.recalc_open(ch, t, net, NONE, src.src),
                 StaleAction::Replace(mut a) => {
                     a.ext.normalize();
                     let h = self.attrs.ents.get(e.attr).host;
@@ -3285,19 +3456,22 @@ impl Shard {
                     if new != NONE {
                         self.rtes.get_mut(new).set_epoch(e.epoch());
                     }
-                    self.recalc(ch, t, net, new, from);
+                    self.recalc_open(ch, t, net, new, from);
                 }
             }
         }
+        self.close(t, net);
         self.reap(t, net);
     }
 
     /// 丢掉 `ch` 收来的路由,前提是流量另有去路。
     fn shed_net(&mut self, ch: ChannelId, t: TableId, net: u32) {
-        let v = self.of_channel(ch, t, net, |_| true);
-        if v.is_empty() {
+        if self.of_channel(ch, t, net, |_| true).is_empty() {
             return;
         }
+        // 下面拿着编号,中途不能换
+        self.open(t, net);
+        let v = self.of_channel(ch, t, net, |_| true);
         let mut other = self.rib.default_elsewhere(t, ch) && self.tab(t).default != net;
         let mut r = self.tab(t).nets.head(net);
         while r != NONE && !other {
@@ -3311,11 +3485,12 @@ impl Shard {
                 let n = self.tab(t).nets.net(net);
                 let e = self.rtes.get(r).epoch();
                 self.dropped(ch, n, src, e);
-                self.recalc(ch, t, net, NONE, src);
+                self.recalc_open(ch, t, net, NONE, src);
                 self.drop_raw(ch, &n, src);
                 self.stat(ch, |s| inc(&s.shed_routes));
             }
         }
+        self.close(t, net);
         self.reap(t, net);
     }
 
@@ -3575,31 +3750,43 @@ mod tests {
         }
     }
     fn put(s: &mut Shard, k: u32) {
-        let a = Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Blackhole, 100));
+        put_from(s, k, 1, 100);
+    }
+    /// 来源 `src` 宣告一条,`p` 是优先级;不同的 `p` 就是不同的属性。
+    fn put_from(s: &mut Shard, k: u32, src: u32, p: u16) {
+        let a = Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Blackhole, p));
+        let at = ItemKind::Route {
+            at: 0,
+            filtered: false,
+        };
+        let given = Given {
+            attrs: a,
+            hash: p as u32,
+            host: None,
+        };
+        send_from(s, k, src, at, smallvec![given]);
+    }
+    fn del_from(s: &mut Shard, k: u32, src: u32) {
+        send_from(s, k, src, ItemKind::Withdraw, smallvec![]);
+    }
+    fn send_from(s: &mut Shard, k: u32, src: u32, kind: ItemKind, attrs: Gifts) {
         let items = smallvec![Item {
             net: nth(k),
             hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
                 proto: ProtoId(0),
-                private: 0,
-                global: 1,
+                private: src - 1,
+                global: src,
             },
             class: ProtoClass::Static,
-            kind: ItemKind::Route {
-                at: 0,
-                filtered: false,
-            },
+            kind,
             rejected: false,
             raw: RawPart::None,
         }];
         s.message(Msg::Updates {
             ch: CH,
             items,
-            attrs: smallvec![Given {
-                attrs: a,
-                hash: 1,
-                host: None,
-            }],
+            attrs,
             at: BTime::now(),
         });
     }
@@ -3967,25 +4154,63 @@ mod tests {
         }
     }
 
+    /// 内容相同的链尾只存一份;改其中一个前缀,别的不受影响;全撤掉后一份不剩。
+    #[test]
+    fn equal_tails_share_one_entry() {
+        let mut s = single(3);
+        // 每个前缀两条:来源不同。链尾各自一样
+        for src in 1..=2 {
+            (0..1000).for_each(|k| put_from(&mut s, k, src, 100 + src as u16));
+        }
+        let count = |s: &Shard| (s.rtes.own.len(), s.rtes.twins.len());
+        let (own, twins) = count(&s);
+        // 头一条各自一份,尾一条合成几份(最先来的那条还没有第二个用同一属性的)
+        assert!((1000..1010).contains(&own) && twins < 10, "{own} {twins}");
+        put_from(&mut s, 7, 1, 300);
+        for k in 0..1000 {
+            let n = s.tab(T).nets.find(&nth(k)).unwrap();
+            let mut got = Vec::new();
+            let mut r = s.tab(T).nets.head(n);
+            while r != NONE {
+                let v = s.view(r);
+                got.push((v.src.global, v.attrs.preference));
+                r = s.rtes.get(r).next;
+            }
+            got.sort_unstable();
+            assert_eq!(got, [(1, if k == 7 { 300 } else { 101 }), (2, 102)], "{k}");
+        }
+        for src in 1..=2 {
+            (0..1000).for_each(|k| del_from(&mut s, k, src));
+        }
+        assert_eq!((count(&s), s.attrs.ents.len()), ((0, 0), 0));
+        assert_eq!(s.srcs.ents.len(), 0);
+    }
+
     /// 到时候会自己走一遍,把太久没变的钉住;年轻的不动,别的字段也不动。
     #[test]
     fn old_routes_are_pinned_in_background() {
         let mut s = single(3);
         (0..20).for_each(|k| put(&mut s, k));
         let old = BTime(s.now.0 - (AGED + 86_400_000) * 1000);
-        for r in 0..10 {
+        // 链尾可能是共用的:打开再改,改完合回去,两种都要走到
+        for n in 0..10 {
+            s.open(T, n);
+            let r = s.tab(T).nets.head(n);
             let e = *s.rtes.get(r);
             let mut aged = Rte::new(e.attr, e.src(), old, e.epoch(), e.filtered());
             aged.next = e.next;
             *s.rtes.get_mut(r) = aged;
+            s.close(T, n);
         }
+        assert!((0..20).any(|n| s.tab(T).nets.head(n) & TWIN != 0));
         s.pin_next = BTime(0);
         while s.step(&mut Taken::default()) != Next::Idle {}
         assert!(s.pinning.is_none() && s.pin_next > s.now);
         let later = BTime(s.now.0 + 5 * AGED / 4 * 1000);
-        for r in 0..20 {
+        for n in 0..20 {
+            let r = s.tab(T).nets.head(n);
             let age = (later.0 - s.rtes.get(r).changed(later).0) / 1000;
-            assert_eq!(age == AGED, r < 10, "{r} {age}");
+            assert_eq!(age == AGED, n < 10, "{n} {age}");
         }
         assert_eq!(s.tab(T).nets.len(), 20);
     }
