@@ -10,7 +10,7 @@
 //!   `<目录>/vrp`:真实前缀与起源里约 55% 有 ROA,其中约 1% 起源对不上。
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
-//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)。标准输入一行一个命令,见 [`peer`]。
+//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、`gr=1`(声明平滑重启能力,整表后发 End-of-RIB)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -443,9 +443,22 @@ fn peer(a: &[String]) {
     for v6 in &af {
         caps.extend([1, 4, 0, if *v6 { 2 } else { 1 }, 0, 1]);
     }
+    // gr=1:像官方缺省的 aware 那样声明平滑重启能力,整表发完后发 End-of-RIB
+    let gr = o.contains_key("gr");
+    if gr {
+        caps.extend([64, 2, 0, 0]);
+    }
     open.extend([caps.len() as u8 + 2, 2, caps.len() as u8]);
     open.extend(caps);
 
+    let mut end = Vec::new();
+    for v6 in &af {
+        if gr && !*v6 {
+            message(&mut end, 2, &[0; 4]);
+        } else if gr {
+            message(&mut end, 2, &[0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1]);
+        }
+    }
     let listener = TcpListener::bind(local).unwrap_or_else(|e| panic!("{local}: {e}"));
     let conn: Arc<Mutex<Option<TcpStream>>> = Arc::default();
     let held: Held = Arc::default();
@@ -517,7 +530,7 @@ fn peer(a: &[String]) {
         let l = l.unwrap();
         let w: Vec<&str> = l.split_whitespace().collect();
         match w[..] {
-            ["announce"] => println!("sent {}", send(&up)),
+            ["announce"] => println!("sent {}", send(&up) && send(&end)),
             ["withdraw"] => println!("sent {}", send(&down)),
             ["rate", n] => {
                 rate.store(n.parse().unwrap(), Relaxed);

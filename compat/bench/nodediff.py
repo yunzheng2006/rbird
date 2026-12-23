@@ -6,9 +6,10 @@
 
 配置目录与 shape.json 的写法见 shape.py;`UPLINK=` 指定上联接口名。结果目录里有真实配置的内容,不得进仓库。
 
-  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill] [--back]
+  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill|gr] [--back] [--no-gr 会话]
      全表下换程序:先跑现用的,灌完停稳,停掉它、起另一个;每 0.2 秒记内核路由条数、可用内存,列出各步用时、
-     空档多长、各对端何时断开与重新建立。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
+     空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
+     --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
   --flap 会话        断开再重连这个对端
@@ -176,6 +177,13 @@ def swap(a):
         with open(a.conf + "/shape.json") as f:
             want = json.load(f)
         c = shape.Conf(a.conf, tmp + "/conf")
+        if a.how == "gr":
+            for p in __import__("glob").glob(tmp + "/conf/**/*.conf", recursive=True):
+                with open(p) as f:
+                    s = f.read()
+                s = re.sub(r"^(protocol kernel \w+ \{)", r"\1 graceful restart yes;", s, flags=re.M)
+                with open(p, "w") as f:
+                    f.write(s)
         net = shape.Net(c, tmp)
         roa = shape.Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp") if "protocol rpki" in c.text else None
         for k, s in c.bgp.items():
@@ -184,7 +192,7 @@ def swap(a):
                 o["max"] = min(a.max, o.get("max", a.max))
             at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
             nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
-            feeds[k] = shape.Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, "keep=1", *[f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items()])
+            feeds[k] = shape.Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, "keep=1", *([] if k in a.no_gr else ["gr=1"]), *[f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items()])
         t0, log = time.monotonic(), []
         note = lambda what: log.append((round(time.monotonic() - t0, 2), what))
 
@@ -197,7 +205,7 @@ def swap(a):
                 for x in new:
                     if x in ("connected", "closed"):
                         note(f"{k} {'连上' if x == 'connected' else '断开'}")
-                    if x == "connected" and f.total:
+                    if x == "connected":
                         f.cmd("announce")
 
         for k, f in feeds.items():
@@ -214,12 +222,12 @@ def swap(a):
         threading.Thread(target=watch, daemon=True).start()
         sock = tmp + "/dut.ctl"
 
-        def up(exe, tag):
+        def up(exe, tag, recover=False):
             note(f"{tag} 起动")
             with open(tmp + "/limits", "w") as f:
                 f.write(f"state-dir = {tmp}/state\n")
             extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(exe) else []
-            d = shape.spawn([*net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
+            d = shape.spawn([*net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
             ask = lambda q: shape.ctl(sock, q)
 
             def ready():
@@ -247,7 +255,7 @@ def swap(a):
                 d.kill()
             else:
                 try:
-                    shape.ctl(sock, "down")
+                    shape.ctl(sock, "graceful restart" if a.how == "gr" else "down")
                 except OSError:
                     pass
             d.wait()
@@ -256,11 +264,26 @@ def swap(a):
         dut = up(a.dut, "1-旧")
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
             base, at = size[-1][1], time.monotonic() - t0
+            mon = open(f"{a.out}/{tag}.mon", "wb")
+            m = shape.spawn([*net.d.pre, "ip", "-o", "monitor", "route"], stdout=mon)
+            time.sleep(1)
             down(dut, tag.split("-")[0] + " 之前的")
-            dut = up(exe, tag)
+            dut = up(exe, tag, a.how == "gr")
+            time.sleep(1)
+            m.terminate()
+            m.wait()
+            mon.close()
+            gone = set()
+            key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
+            n_del = 0
+            with open(f"{a.out}/{tag}.mon", "rb") as f:
+                for ln in f:
+                    if ln.startswith(b"Deleted") and b"table 100" in ln:
+                        gone.add(key(ln.split()[1:]))
+                        n_del += 1
             w = [x for x in size if x[0] >= at]
             low = [x for x in w if x[1] < base * 0.99]
-            say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB", shape.rss(dut.pid))
+            say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次、涉及 {len(gone)} 条", shape.rss(dut.pid))
         d = f"{a.out}/steady"
         os.makedirs(d)
         query_raw(sock, "show route table all all", d + "/routes")
@@ -641,8 +664,9 @@ q = s.add_parser("swap")
 for k in ("conf", "feed", "data", "dut", "new", "out"):
     q.add_argument(k)
 q.add_argument("--max", type=int, default=0)
-q.add_argument("--how", choices=["down", "kill"], default="down")
+q.add_argument("--how", choices=["down", "kill", "gr"], default="down")
 q.add_argument("--back", action="store_true")
+q.add_argument("--no-gr", action="append", default=[])
 q = s.add_parser("diff")
 q.add_argument("one")
 q.add_argument("two")
