@@ -1,0 +1,21 @@
+# 事件循环"睡下与叫醒"的穷举检查。单独成一个工作区:只有它用 loom,主程序的依赖和锁文件不变。
+#   cd crates/sys/loom && RUSTFLAGS="--cfg loom" cargo test --release
+[package]
+name = "rbird-sys-loom"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[workspace]
+
+[profile.release]
+debug-assertions = true
