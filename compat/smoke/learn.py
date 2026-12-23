@@ -31,7 +31,7 @@ def run(t):
     r("add 198.51.100.0/24 via 192.0.2.2 proto static metric 20")
     r("add 198.51.100.0/24 via 192.0.2.3 proto boot metric 10")
     r("add 198.51.101.0/24 dev dum0 proto static mtu 1400 src 192.0.2.1")
-    r("add 198.51.102.0/24 proto static nexthop via 192.0.2.2 weight 3 nexthop via 192.0.2.4")
+    a.ip("route add 198.51.102.0/24 table 3100 proto static nexthop via 192.0.2.2 weight 3 nexthop via 192.0.2.4")
     r("add 198.51.103.0/24 via 192.0.2.2 proto static")
     r("add unreachable 198.51.104.0/24 proto static")
     r("add 198.51.105.0/24 dev dum0 proto kernel")

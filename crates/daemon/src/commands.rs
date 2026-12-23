@@ -947,7 +947,9 @@ impl Daemon {
                 .protos
                 .iter()
                 .filter(|p| {
-                    matches!(p.driver, Driver::Bgp) && p.id.index() % n == w && ids.contains(&p.id)
+                    matches!(p.driver, Driver::Bgp)
+                        && self.bgp.thread_of(p.id) == Some(w)
+                        && ids.contains(&p.id)
                 })
                 .map(|p| p.id)
                 .collect();

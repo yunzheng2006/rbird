@@ -211,6 +211,10 @@ impl Pool {
             placed: RefCell::default(),
         })
     }
+    /// 会话在哪个线程;还没建就没有。
+    pub fn thread_of(&self, p: ProtoId) -> Option<usize> {
+        self.placed.borrow().0.get(&p).copied()
+    }
     /// 主线程专用:会话线程从不等主线程,可以等它腾出队列。
     pub fn send(&self, p: ProtoId, m: BgpMsg) {
         let mut placed = self.placed.borrow_mut();
