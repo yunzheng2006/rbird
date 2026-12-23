@@ -25,6 +25,15 @@ fn p6(s: &str, l: u8) -> Net {
     Net::Ip6(Prefix6::new(s.parse().unwrap(), l).unwrap())
 }
 
+/// 只许在实验虚拟机里、独立的网络命名空间里跑:下面会改写路由和网卡。
+fn guard() {
+    let ns = |p: &str| std::fs::read_link(format!("/proc/{p}/ns/net")).ok();
+    assert!(
+        std::path::Path::new("/etc/rbird-lab").exists() && ns("self") != ns("1"),
+        "只能在实验虚拟机的独立网络命名空间里跑"
+    );
+}
+
 struct Rig {
     s: Syncer<NetlinkIo>,
     sock: Socket,
@@ -43,11 +52,11 @@ impl Rig {
     /// 返回扫描到的不是自己写的路由。
     fn finish(&mut self) {
         while self.s.busy() {
-            self.s.step().unwrap();
+            self.s.step();
         }
     }
     fn sync(&mut self, id: KrtId) -> Vec<KRoute> {
-        let q = self.s.begin_scan(id).unwrap().unwrap();
+        let q = self.s.begin_scan(id).unwrap();
         self.seq += 1;
         let mut all = Vec::new();
         let ok = scan(&self.sock, &q, self.seq, &mut vec![0; RX_BUF], 100, |v| {
@@ -56,9 +65,9 @@ impl Rig {
         .unwrap();
         let mut alien = Vec::new();
         for r in all {
-            alien.extend(self.s.scanned(&q, r).unwrap());
+            alien.extend(self.s.scanned(&q, r));
         }
-        self.s.end_scan(&q, ok).unwrap();
+        self.s.end_scan(&q, ok);
         self.finish();
         alien
     }
@@ -67,6 +76,7 @@ impl Rig {
 #[test]
 #[ignore = "需要独立网络命名空间和 CAP_NET_ADMIN"]
 fn real_kernel_round_trip() {
+    guard();
     ip("link add d0 type dummy");
     ip("link set d0 up");
     ip("addr add 192.0.2.1/24 dev d0");
@@ -138,10 +148,10 @@ fn real_kernel_round_trip() {
     // 表还不存在时也能扫
     assert!(r.sync(b).is_empty());
     for (n, k) in &v4 {
-        r.s.set(a, *n, Some(Arc::new(k.clone()))).unwrap();
+        r.s.set(a, *n, Some(Arc::new(k.clone())));
     }
     for (n, k) in &v6 {
-        r.s.set(b, *n, Some(Arc::new(k.clone()))).unwrap();
+        r.s.set(b, *n, Some(Arc::new(k.clone())));
     }
     r.s.feed_end(a);
     r.s.feed_end(b);
@@ -169,7 +179,7 @@ fn real_kernel_round_trip() {
     r.s.add(b, KrtConfig { af: Af::V6, table }).unwrap();
     for (id, v) in [(a, &v4), (b, &v6)] {
         for (n, k) in v {
-            r.s.set(id, *n, Some(Arc::new(k.clone()))).unwrap();
+            r.s.set(id, *n, Some(Arc::new(k.clone())));
         }
         r.s.feed_end(id);
         r.sync(id);
@@ -182,9 +192,8 @@ fn real_kernel_round_trip() {
 
     // IPv6 从带网关换成不可达:要删了重加,不能变成两条
     let n = p6("2001:db8:1::", 48);
-    r.s.set(b, n, Some(Arc::new(KAttrs::new(Dest::Unreachable, 32))))
-        .unwrap();
-    r.s.flush().unwrap();
+    r.s.set(b, n, Some(Arc::new(KAttrs::new(Dest::Unreachable, 32))));
+    r.s.flush();
     let six = ip("-6 route show table 1001 2001:db8:1::/48");
     assert_eq!(six.lines().count(), 1, "{six}");
     assert!(six.starts_with("unreachable"), "{six}");
@@ -192,9 +201,8 @@ fn real_kernel_round_trip() {
     // 内核拒绝的要报出来
     let mut bad = KAttrs::new(via("192.0.2.2"), 32);
     bad.prefsrc = Some("203.0.113.77".parse().unwrap());
-    r.s.set(a, p4("198.51.120.0", 24), Some(Arc::new(bad)))
-        .unwrap();
-    r.s.flush().unwrap();
+    r.s.set(a, p4("198.51.120.0", 24), Some(Arc::new(bad)));
+    r.s.flush();
     assert_eq!(r.s.notices.len(), 1, "{:?}", r.s.notices);
 
     r.s.remove(a, true);
