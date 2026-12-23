@@ -1,4 +1,4 @@
-"""按主单元的方式起停:版本、转后台、pid 文件、默认控制口、syslog、SIGHUP、birdc down、SIGTERM。"""
+"""按转后台式 systemd 单元的方式起停:版本、转后台、pid 文件、默认控制口、syslog、SIGHUP、birdc down、SIGTERM。"""
 import os
 import re
 import signal
@@ -12,7 +12,7 @@ COVERS = ["CMD-003", "CMD-006", "CMD-012", "CMD-072", "LIFE-001", "LIFE-004", "L
 MUTATE = ("log syslog all;", "")
 
 CONF = "log syslog all;\nlog stderr all;\n" + head() + "protocol static s1 { ipv4; route 198.51.100.0/24 unreachable; }\n"
-VERSION = r"^BIRD( version)? 2\.17\.5([ \t]|$)"  # 上层安装脚本用的判断
+VERSION = r"^BIRD( version)? 2\.17\.5([ \t]|$)"  # 安装脚本常用的判断
 
 
 def run(t):

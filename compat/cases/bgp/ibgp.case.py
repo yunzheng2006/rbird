@@ -13,7 +13,7 @@ CH = "ipv4 { import all; export where source = RTS_BGP; next hop keep ibgp; next
 DUT = head(1) + f"""
 protocol direct {{ ipv4; }}
 protocol static igp1 {{ ipv4 {{ preference 150; }}; route 198.18.255.2/32 via 192.0.2.2; route 198.18.255.3/32 via 192.0.2.6; }}
-protocol static igp2 {{ ipv4 {{ preference 140; }}; route 198.18.255.2/32 via 192.0.2.6; }}
+protocol static igp2 {{ ipv4 {{ preference 135; }}; route 198.18.255.2/32 via 192.0.2.6; }}
 protocol bgp cli2 {{ local 198.18.255.1 as 64500; neighbor 198.18.255.2 as 64500; multihop; rr client; {T} {CH} }}
 protocol bgp non3 {{ local 198.18.255.1 as 64500; neighbor 198.18.255.3 as 64500; multihop; {T} {CH} }}
 protocol bgp ext4 {{ local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64510; {T} ipv4 {{ import all; export all; }}; }}
@@ -22,7 +22,7 @@ protocol bgp ext4 {{ local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64510; {T}
 
 def peer(n, gw, asn, local, remote, extra):
     return head(n) + f"""
-protocol static igp {{ ipv4 {{ preference 140; }}; route 198.18.255.0/24 via {gw}; }}
+protocol static igp {{ ipv4 {{ preference 135; }}; route 198.18.255.0/24 via {gw}; }}
 protocol static own {{ ipv4; route 198.51.{n}.0/24 unreachable; route 203.0.113.0/24 unreachable; }}
 protocol bgp dut {{ local {local} as {asn}; neighbor {remote} as 64500; {extra} {T} ipv4 {{ import all; export where proto = "own"; next hop self; }}; }}
 """

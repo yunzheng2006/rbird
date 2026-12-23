@@ -7,23 +7,23 @@ from common import exits, head, link, wait_from  # noqa: E402, F401
 
 COVERS = ["CFG-030", "CFG-032", "CFG-034", "BGP-003", "BGP-025", "BGP-029", "CMD-024", "CMD-025", "CMD-028",
           "CMD-030", "CMD-033", "FLT-001", "FLT-002", "FLT-004", "FLT-011", "FLT-017", "FLT-018", "FLT-019", "FLT-020", "FLT-025", "FLT-027", "EXC-001"]
-MUTATE = ("(MYAS, 6, 201..204)", "(MYAS, 6, 202..204)")
+MUTATE = ("(MYAS, 33, 501..504)", "(MYAS, 33, 502..504)")
 
 DUT = head(1) + """
 define MYAS = 64500;
-define BOGON = [ 10.0.0.0/8+, 192.168.0.0/16+ ];
-function is_my_asn() -> bool { return bgp_path ~ [= * MYAS * =]; }
-function too_long() -> bool { case net.type { NET_IP4: return net.len > 24; NET_IP6: return net.len > 48; } return false; }
-function tag(int n) { bgp_large_community.add((MYAS, 2, n)); }
-function basic() { if net ~ BOGON || too_long() then reject; }
+define MARTIAN = [ 10.0.0.0/8+, 192.168.0.0/16+ ];
+function own_as() -> bool { return bgp_path ~ [= * MYAS * =]; }
+function is_long() -> bool { case net.type { NET_IP4: return net.len > 24; NET_IP6: return net.len > 48; } return false; }
+function tag(int n) { bgp_large_community.add((MYAS, 21, n)); }
+function base_check() { if net ~ MARTIAN || is_long() then reject; }
 filter imp {
-  basic();
-  if is_my_asn() then reject;
+  base_check();
+  if own_as() then reject;
   bgp_large_community.delete([(MYAS, *, *)]);
   bgp_community.delete([(64999, *)]);
   if (64501, 80) ~ bgp_community then bgp_local_pref = 80; else bgp_local_pref = 200;
   tag(1);
-  if net.type = NET_IP4 then bgp_large_community.add((MYAS, 6, 201));
+  if net.type = NET_IP4 then bgp_large_community.add((MYAS, 33, 501));
   accept;
 }
 filter exp {
@@ -31,16 +31,16 @@ filter exp {
   if source = RTS_BGP then reject;
   if net ~ [ 198.18.1.0/24 ] then { bgp_path.prepend(MYAS); bgp_path.prepend(MYAS); bgp_community.add((MYAS, 1)); }
   if net ~ [ 198.18.2.0/24 ] then bgp_next_hop = 192.0.2.77;
-  bgp_large_community.delete([(MYAS, 2, *), (MYAS, 6, 201..204)]);
+  bgp_large_community.delete([(MYAS, 21, *), (MYAS, 33, 501..504)]);
   accept;
 }
-protocol static s4 { ipv4 { preference 250; };
-  route 198.18.0.0/24 unreachable { bgp_large_community.add((MYAS, 6, 201)); bgp_large_community.add((MYAS, 6, 205)); bgp_med = 5; };
+protocol static s4 { ipv4 { preference 245; };
+  route 198.18.0.0/24 unreachable { bgp_large_community.add((MYAS, 33, 501)); bgp_large_community.add((MYAS, 33, 505)); bgp_med = 5; };
   route 198.18.1.0/24 unreachable; route 198.18.2.0/24 via 192.0.2.9 { bgp_path.prepend(64999); bgp_origin = ORIGIN_IGP; }; }
 protocol static s6 { ipv6; route 2001:db8:5::/48 unreachable; }
 protocol direct { ipv4; ipv6; }
-protocol kernel k4 { kernel table 1000; metric 2000; scan time 600; ipv4 { export where source = RTS_BGP; }; }
-protocol kernel k6 { kernel table 1000; metric 2000; scan time 600; ipv6 { export where source = RTS_BGP; }; }
+protocol kernel k4 { kernel table 3100; metric 640; scan time 600; ipv4 { export where source = RTS_BGP; }; }
+protocol kernel k6 { kernel table 3100; metric 640; scan time 600; ipv6 { export where source = RTS_BGP; }; }
 protocol bgp up4 { description "AS64501 — 上游 #1"; local as MYAS; neighbor 192.0.2.2 as 64501; source address 192.0.2.1; error wait time 1, 2; connect retry time 1; connect delay time 1;
   ipv4 { import filter imp; export filter exp; next hop self; }; }
 protocol bgp up6 { local as MYAS; neighbor 2001:db8::2 as 64501; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv6 { import filter imp; export filter exp; next hop self; }; }
@@ -71,13 +71,13 @@ def run(t):
         d.wait_route("2001:db8:100::/48")
         wait_from(p, "d4", "198.18.2.0/24")
         wait_from(p, "d6", "2001:db8:5::/48")
-        lab.wait_until("内核 3 条", lambda: len(a.routes(1000).splitlines()) == 3)
+        lab.wait_until("内核 3 条", lambda: len(a.routes(3100).splitlines()) == 3)
 
     def snap(what):
         t.routes(what + ":本机", d("show route all where source = RTS_BGP").raw)
         t.routes(what + ":对端 v4", p("show route all protocol d4").raw)
         t.routes(what + ":对端 v6", p("show route all protocol d6").raw)
-        t.rec(what + ":内核", a.routes(1000))
+        t.rec(what + ":内核", a.routes(3100))
         t.cmd(d, "show protocols")
 
     up()
@@ -87,7 +87,7 @@ def run(t):
     p.kill()
     lab.wait_until("对端退出", lambda: p.pid() is None)
     lab.wait_until("会话断", lambda: "Established" not in d("show protocols up4").text)
-    lab.wait_until("内核清空", lambda: not a.routes(1000))
+    lab.wait_until("内核清空", lambda: not a.routes(3100))
     lab.wait_until("连接被拒", lambda: "Connection refused" in d("show protocols up4").text)
     t.rec("路由已撤", d("show route where source = RTS_BGP").raw)
     t.rec("错误写法", d("show protocols up4").text.split("\n")[1].split()[-3:])

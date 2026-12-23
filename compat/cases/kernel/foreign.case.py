@@ -17,7 +17,7 @@ protocol static s1 {
   route 198.18.0.0/24 via 192.0.2.9;
 }
 protocol kernel k4 {
-  kernel table 1000; scan time 2; metric 2000;
+  kernel table 3100; scan time 2; metric 640;
   ipv4 { import none; export filter {
     if net = 0.0.0.0/0 then reject;
     if net ~ [ 203.0.113.0/24 ] then dest = RTD_UNREACHABLE;
@@ -34,21 +34,21 @@ def run(t):
     import time
     a = t.lab.node("a")
     a.dummy("eth0", "192.0.2.1/24")
-    for r in ("unreachable default metric 4278198272", "default via 192.0.2.3 metric 100", "throw 198.51.100.0/24 metric 5",
+    for r in ("unreachable default metric 3000000000", "default via 192.0.2.3 metric 90", "throw 198.51.100.0/24 metric 5",
               "198.51.100.0/24 via 192.0.2.4 metric 3000 proto static", "203.0.113.0/24 via 192.0.2.4 metric 7 proto 99"):
-        a.ip(f"route add {r} table 1000")
-    a.ip("route add 198.51.200.0/24 via 192.0.2.4 metric 2000 proto bird table 1000")
+        a.ip(f"route add {r} table 3100")
+    a.ip("route add 198.51.200.0/24 via 192.0.2.4 metric 640 proto bird table 3100")
 
     def snap(what, wait=3.5):
         time.sleep(wait)
-        t.rec(what, a.sh(["ip", "-N", "-d", "route", "show", "table", "1000"]))
+        t.rec(what, a.sh(["ip", "-N", "-d", "route", "show", "table", "3100"]))
 
     d = t.dut(a, CONF)
     snap("装入后(多余的 proto bird 已清)")
     t.cmd(d, "show route")
-    a.ip("route del 198.51.100.0/24 metric 2000 table 1000")
+    a.ip("route del 198.51.100.0/24 metric 640 table 3100")
     snap("外部删掉一条之后")
-    a.ip("route replace 198.18.0.0/24 via 192.0.2.5 metric 2000 proto bird table 1000")
+    a.ip("route replace 198.18.0.0/24 via 192.0.2.5 metric 640 proto bird table 3100")
     snap("外部改掉一条之后")
     d.kill()
     lab.wait_until("退出", lambda: d.pid() is None)
