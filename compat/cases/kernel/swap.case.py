@@ -25,6 +25,7 @@ protocol bgp d {{ local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; {T} ipv
 
 def run(t):
     import lab
+    import routemon
 
     a, b = t.lab.node("a"), t.lab.node("b")
     link(a, b, "eth0", "eth0", ["192.0.2.1/24", "2001:db8::1/64"], ["192.0.2.2/24", "192.0.2.3/24", "2001:db8::2/64"])
@@ -49,18 +50,14 @@ def run(t):
         up(y)
         t.rec(f"正常停,{w}:起来后内核", kern())
     # 强杀再换:停着时路由都在;新程序对账,没变的不许断(v4)
-    a.ask(op="spawn", argv=["ip", "-4", "monitor", "route"], cwd="/", output=f"{a.dir}/mon")
-    time.sleep(0.3)
     for w, x, y in (("官方换成被测", ref, mine), ("被测换回官方", mine, ref)):
         before = kern()
-        n = os.path.getsize(f"{a.dir}/mon")
+        m = routemon.Mon(a)
         x.kill()
         lab.wait_until("没了", lambda: x.pid() is None)
         t.rec(f"强杀,{w}:停着时内核不变", kern() == before)
         up(y)
-        with open(f"{a.dir}/mon") as f:
-            f.seek(n)
-            gone = sorted({re.sub(r"\s+", " ", z).strip() for z in f if z.startswith("Deleted") and "3100" in z and "198.18." in z})
+        gone = sorted(n for n in m.stop().gone(table=3100) if n.startswith("198.18."))
         t.rec(f"强杀,{w}:静态路由被删过吗", gone)
         t.rec(f"强杀,{w}:起来后内核", kern())
     ref.stop()
