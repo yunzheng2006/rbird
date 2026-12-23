@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """完整 rbird 带全表,在路由翻动、抢 CPU、换页下的表现:BFD 与 OSPF 掉不掉、发包迟多少、锁住多少内存。
 
-用法:fullpress.py <v4 千条> <v6 千条> <锁内存 off|critical|all> <加压秒数> <抢 CPU 的进程数> [bird]
+用法:fullpress.py <v4 千条> <v6 千条> <锁内存 off|critical|all> <加压秒数> <抢 CPU 的进程数> [bird] [krt]
 两路 iBGP 各灌一份全表(下一跳经 OSPF 递归解析),一个 eBGP 对端收全表;加压期间其中一路不停撤空、重灌。
 被测进程和抢 CPU、抢内存的程序在同一个 cgroup、同两个核上;灌表的、对端、本脚本不受限。
 内存上限在灌完后定为当时用量加 15%,抢内存的要的比剩下的多 300 MiB,逼出换页(要先备好换页区)。
 末尾加 bird:被测换成官方 bird,作对照。
+末尾加 krt:全表写进内核表 100(在被测自己的命名空间里,随它一起销毁,不逐条删)。两路的下一跳不同,
+每次撤空、重灌都要把内核里的全部路由换一遍下一跳。会长时间占住整机的内核路由锁,只许在独立内核的虚拟机里跑。
 发包迟到在网桥上抓包量:相邻两个报文的间隔超出最大应有间隔的部分,与守护进程自己的统计无关。
 """
 import re, struct, sys, threading, time
@@ -99,6 +101,10 @@ protocol bgp peer0 {
   ipv6 { import all; export all; igp table igp6; next hop address 2001:db8:1::1; };
 }
 """
+KRT = """
+protocol kernel k4 { kernel table 100; metric 2000; scan time 600; ipv4 { import none; export all; }; }
+protocol kernel k6 { kernel table 100; metric 2000; scan time 600; ipv6 { import none; export all; }; }
+"""
 CG = "/sys/fs/cgroup/igp-full"
 
 
@@ -111,7 +117,7 @@ def cg(f, v=None):
 def main():
     n4, n6 = int(sys.argv[1]) * 1000, int(sys.argv[2]) * 1000
     lockm, secs, burn = sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-    kind = "bird" if sys.argv[6:] == ["bird"] else "full"
+    kind, krt = "bird" if "bird" in sys.argv[6:] else "full", "krt" in sys.argv[6:]
     os.makedirs(CG, exist_ok=True)
     cs = ",".join(map(str, sorted(os.sched_getaffinity(0))[:2]))
     pre = ["sh", "-c", f'echo $$ > {CG}/cgroup.procs; exec "$@"', "sh", "taskset", "-c", cs]
@@ -124,25 +130,28 @@ def main():
             b.ip(f"addr add 192.0.2.{i}/32 dev lo")
             a.ip(f"route add 192.0.2.{i} via 10.0.1.2")
         b.ip("route add 192.0.2.1 via 10.0.1.1")
+        b.ip("addr add 10.0.1.3/24 dev l1")
+        b.ip("addr add 2001:db8:1::3/64 dev l1 nodad")
         open(f"{a.d}/rbird.limits", "w").write(f"lock-memory = {lockm}\n")
-        a.start(CONF + BGP)
+        a.start(CONF + BGP + (KRT if krt else ""))
         b.start(re.sub(r"ipv. table igp.;\n|table igp.; ", "", CONF).replace("10.255.0.1", "10.255.0.2"))
         exe = os.environ["FEED"]
         feed = lambda i, asn, n, *nh: Feed("nsenter", "-t", b.ns.pid, "-n", exe, f"192.0.2.10{i}", asn, i - 1, *n, *nh)
-        nh = ("10.0.1.2", "2001:db8:1::2")
-        feeds = [feed(1, 64496, (n4, n6), *nh), feed(2, 64496, (n4, n6), *nh), feed(3, 65001, (0, 0))]
+        nh = lambda i: (f"10.0.1.{i}", f"2001:db8:1::{i}")
+        feeds = [feed(1, 64496, (n4, n6), *nh(2)), feed(2, 64496, (n4, n6), *nh(3)), feed(3, 65001, (0, 0))]
         fa = lambda: sum(a.cmd(f"show ospf neighbors {o}", 60).count("Full/") for o in ("o2", "o3"))
         ok = lambda: fa() == 2 and fulls(b) == 2 and all(x.cmd("show bfd sessions", 60).count(" Up ") == 2 for x in (a, b))
         assert wait(ok, 40) is not None, a.cmd("show ospf neighbors") + open(f"{a.d}/log").read()[-1500:]
         for f in feeds:
             f.want("connected", 60)
         pid = a.p.pid
-        print(f"被测 {kind},锁内存 {lockm},{n4} 条 v4 + {n6} 条 v6 各两份,2 核;内存单位 MiB:总 / VmLck / 实际锁住 / 其中主堆")
+        print(f"被测 {kind},锁内存 {lockm},{n4} 条 v4 + {n6} 条 v6 各两份,{'写' if krt else '不写'}内核,2 核;内存单位 MiB:总 / VmLck / 实际锁住 / 其中主堆")
         print("  刚启动", mem(pid))
+        kernel(a.ns.pid)  # 记下 v6 的底数
         sn = Sniff("p1n1")
         sn.start()
         time.sleep(3)
-        got = lambda: feeds[2].count()[:2] == [n4, n6]
+        got = lambda: feeds[2].count()[:2] == [n4, n6] and (not krt or kernel(a.ns.pid) == [n4, n6])
 
         def phase(name, f):
             base, f0, since = drops(a, b), faults(pid), time.time()
@@ -150,7 +159,8 @@ def main():
             r = f()
             d = [y - x for x, y in zip(base, drops(a, b))]
             x = {k: v - f0.get(k, 0) for k, v in sorted(faults(pid).items())}
-            print(f"  {name}:{time.monotonic() - t:.1f} 秒,掉线 (BFD, OSPF) {d},{late(sn, since)}")
+            took = time.monotonic() - t - (2 if name.startswith("切换") else 0)
+            print(f"  {name}:{took:.1f} 秒,掉线 (BFD, OSPF) {d},{late(sn, since)}")
             print(f"    要读盘的缺页 { {k: v for k, v in x.items() if v} },内存 {mem(pid)}")
             return d, r
 
@@ -161,6 +171,14 @@ def main():
 
         d0, t = phase("灌表", load)
         assert t is not None, f"没灌完:{feeds[2].count()}"
+        if krt:
+            # 一次干净的切换:较优的一路撤空,全部路由换下一跳。被测不再用 CPU、写入计数不再动才算完
+            for c in ("withdraw", "announce"):
+                phase(f"切换({c}),到不再占 CPU", lambda: (feeds[1].cmd(c), quiet(pid)))
+                gw = "10.0.1.2" if c == "withdraw" else "10.0.1.3"
+                k = int(a.run(f"sh -c \"ip route show table 100 | grep -c 'via {gw} '\"", False) or 0)
+                print(f"    内核里 v4 已换到新下一跳的 {k} / {n4}")
+                assert k == n4, "停下来了但没换完"
         rounds = [0]
 
         def churn():
@@ -168,7 +186,7 @@ def main():
                 for c in ("withdraw", "announce"):
                     feeds[1].cmd(c)
                     feeds[1].want("sent", 300)
-                    stop.wait(3)
+                    stop.wait(20 if krt else 3)
                 rounds[0] += 1
         th = threading.Thread(target=churn, daemon=True)
         th.start()
@@ -193,8 +211,9 @@ def main():
             h.kill()
         cg("memory.max", "max")
         th.join(120)
+        quiet(pid)
         t = wait(got, 200, 1)
-        print("  撤压后对端收到的条数", "齐了" if t is not None else f"不齐 {feeds[2].count()}", "会话重连次数", [sum(l[0] == "connected" for l in f.lines) for f in feeds])
+        print("  撤压后对端收到的" + ("、内核里的" if krt else "") + "条数", "齐了" if t is not None else f"不齐 {feeds[2].count()} {kernel(a.ns.pid)}", "会话重连次数", [sum(l[0] == "connected" for l in f.lines) for f in feeds])
         good = d0 == d1 == d2 == [0, 0] and ok() and t is not None
         x = drops(a, b)
         lab.silent(1, False)
@@ -217,6 +236,37 @@ def main():
                 break
             except OSError:
                 time.sleep(0.2)
+
+
+def kernel(pid):
+    """被测命名空间的内核表 100 里有多少条 [v4, v6]。"""
+    n, cur = 0, None
+    for l in open(f"/proc/{pid}/net/fib_triestat"):
+        if not l[0].isspace() and l.rstrip().endswith(":"):
+            cur = l.split()[-1].rstrip(":")
+        elif "Prefixes:" in l and cur == "100":
+            n = int(l.split()[1])
+    # v6 没有分表的计数,减去灌表前就有的
+    v6 = int(open(f"/proc/{pid}/net/rt6_stats").read().split()[3], 16)
+    base6.setdefault(pid, v6)
+    return [n, v6 - base6[pid]]
+
+
+base6 = {}
+
+
+def quiet(pid, still=2, limit=300):
+    """等到进程连续 still 秒几乎不用 CPU。"""
+    cpu = lambda: sum(int(x) for x in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[11:13])
+    t0 = last = time.monotonic()
+    c = cpu()
+    while time.monotonic() - last < still and time.monotonic() - t0 < limit:
+        time.sleep(0.1)
+        n = cpu()
+        if n - c > 3:
+            c, last = n, time.monotonic()
+        elif n - c <= 3 and time.monotonic() - last > 1:
+            c = n
 
 
 def drops(*ns):
