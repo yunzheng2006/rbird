@@ -8,9 +8,9 @@ ospf/garbage            | 对端:邻居与 BFD 掉 | 假通过:对端只开了 s
 commit/rollback.only    | 对端:会话建立次数不变 | 半假:对端只开了 states,次数一直是 0;同一判据另有会话起始时刻作证。已改 events,并要求次数不为 0
 smoke/queryflood.only   | 被测:8009;对端:BFD 掉 | 假:8009 是应答编号,从不进日志(应答本身已逐条看过),删掉;BFD 那半大小写不对,已改,最后真停一次
 bfd/ospf                | 被测:BFD session down | 可靠:两边都写,同一用例前半段真出现过
-bgp/gobgp               | 被测:State changed to stop、down | 可靠:开了 states,两边都写
-bgp/garbage             | 对端:State changed to stop、down | 可靠:对端是官方,开了 states
-load/stress             | 对端:changed state from Full;State changed to stop;> removed | 可靠:对端是官方,events、states、routes 都开了;BFD 掉会带掉邻居
+bgp/gobgp               | 被测:协议状态 | 假通过:双方支持平滑重启,断开时状态变成 start,查的却是 stop、down。已改,对方真死时要求看得到
+bgp/garbage             | 对端:协议状态 | 只读过源码,没有证明。已补:最后真断一次
+load/stress             | 对端:changed state from Full、Up;协议状态;> removed | 只读过源码,没有证明,且没单看 BFD。已补:四种分开数,关闭后必须都看得到
 load/freeze             | 被测:Session to、Inactivity timer expired | 可靠:开了 events,两边都写;会话与邻居另按控制口看
 commit/plan.only        | 对端:什么都没收到 | 可靠:对端是官方,开了 routes,同一用例后半段真收到过
 kernel/follow           | 被测:scan all tables at once | 可靠:两边都写,只在内核不支持严格检查时出现

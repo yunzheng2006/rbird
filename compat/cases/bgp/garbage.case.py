@@ -71,5 +71,9 @@ def run(t):
         lab.wait_until("可以再连", lambda: "Passive" in d("show protocols bad").text or "Active" in d("show protocols bad").text, 20)
         time.sleep(1.2)
     t.rec("进程没换", d.pid() == pid)
-    t.rec("另一条会话没断过", "down" not in p.log()[mark:] and "stop" not in p.log()[mark:])
+    cuts = lambda: re.findall(r"State changed to (?:stop|down|start)", p.log()[mark:])
+    t.rec("另一条会话没断过", not cuts())
     t.routes("最后的路由", d("show route all").raw)
+    # 上面靠"日志里没有"来判:真断了必须看得到
+    d.kill()
+    lab.wait_until("真断了日志里看得到", cuts, 30)

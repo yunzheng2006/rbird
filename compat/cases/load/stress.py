@@ -302,12 +302,17 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             # 墙钟远大于用掉的 CPU:不是在算,是在等(主动放慢或抢不到核)
             extra["重算期间各线程 CPU 秒"] = {"合计": round(sum(used.values()), 1), **dict(sorted(used.items(), key=lambda x: -x[1]))}
         lp, ls = dp.log()[marks["p"]:], ds.log()[marks["s"]:]
+        # 四种都在对端(官方)的日志里数;关闭之后必须都看得到,否则前面的 0 次不算数
+        CUT = {"OSPF 离开 Full": (dp, "changed state from Full"), "BFD 离开 Up": (dp, "changed state from Up"), "普通会话停下": (ds, "a: State changed to (?:stop|start|down)"), "普通会话的路由没了": (ds, r"\ba\.ipv4 > removed")}
+        count = lambda text: {k: len(re.findall(v, text[x is ds])) for k, (x, v) in CUT.items()}
+        cuts = count((lp, ls))
+        extra["压力期间对端日志里"] = cuts
         res = {
             "进程没死": (alive, "OVL-020"),
-            "OSPF/BFD 没断": (alive and "changed state from Full" not in lp, "OVL-021"),
+            "OSPF/BFD 没断": (alive and not cuts["OSPF 离开 Full"] and not cuts["BFD 离开 Up"], "OVL-021"),
             "灌表会话没断": (i.get("drops") == 0 and i.get("notify") is None, "OVL-022"),
-            "普通会话没断": (alive and "State changed to stop" not in ls and "session closed" not in ls, "OVL-022"),
-            "对外宣告没变": (alive and "a.ipv4 > removed" not in ls and i.get("withdraws_in") == 0, "OVL-023"),
+            "普通会话没断": (alive and not cuts["普通会话停下"], "OVL-022"),
+            "对外宣告没变": (alive and not cuts["普通会话的路由没了"] and i.get("withdraws_in") == 0, "OVL-023"),
             "压力过后补全": (bool(n) and n.startswith(f"{o.routes} of "), "OVL-024"),
             **({f"压力撤掉后 {o.back} 秒内与对端发出的逐条相同(实际 {back} 秒)": (back is not None and back <= o.back, "OVL-024")} if o.squeeze and alive else {}),
         }
@@ -315,6 +320,11 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             t1 = time.monotonic()
             rc = d.stop(timeout=120)
             extra["关闭耗时"], extra["退出码"] = round(time.monotonic() - t1, 1), rc
+            end = time.monotonic() + 60
+            while not all((seen := count((dp.log()[marks["p"]:], ds.log()[marks["s"]:]))).values()) and time.monotonic() < end:
+                time.sleep(0.5)
+            extra["关闭后对端日志里"] = seen
+            res["真断了日志里看得到"] = (all(seen.values()), "OVL-021…023")
             res["关闭 ≤ 90 秒"] = (extra["关闭耗时"] <= 90 and rc == 0, "LIFE-018")
             res["客户端走后不再算"] = (extra["客户端走后 3 秒里的 CPU 秒数"] < 0.5, "RIB-009")
         if o.squeeze:

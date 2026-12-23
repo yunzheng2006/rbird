@@ -119,10 +119,14 @@ def run(t):
     d("configure")
     lab.wait_until("刷新后按新过滤器", lambda: "(64500, 7, 8)" in d("show route 203.0.113.0/24 all").text and "(64500, 7, 7)" not in d("show route protocol go all").text, 20)
     snap("我方请求刷新后")
-    t.rec("会话一直没断", len(re.findall(r"go: State changed to (?:stop|down)", d.log())))
+    # 双方都支持平滑重启,断开时状态变成 start,不是 stop
+    cuts = lambda: len(re.findall(r"go: State changed to (?:stop|down|start)", d.log()))
+    n0 = cuts()
+    t.rec("会话一直没断", n0)
     # 对方突然死掉再起来:路由先留着,回来后换成新的
     os.kill(int(b.sh(["pgrep", "-f", f"^{BIN}/gobgpd"]).split()[0]), 9)
     lab.wait_until("发现断开", lambda: not est(), 20)
+    lab.wait_until("真断了日志里看得到", lambda: cuts() > n0, 5)
     time.sleep(1)
     t.rec("对方重启中:路由还留着", sorted(set(re.findall(r"^(\S+/\d+)", d("show route protocol go").text, re.M))))
     start("-r")
