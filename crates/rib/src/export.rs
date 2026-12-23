@@ -509,7 +509,7 @@ impl Exporter {
         self.q.gather(t.export_window as usize * t.export_batch / 2);
     }
     /// 都取完了,歇一会儿再来:歇着时普通变化不叫醒,攒着等下一次 [`poll`](Self::poll)。
-    /// 没有路由可用了、下一跳重算、默认路由、完整下发的收尾,以及攒得多了,照样马上叫。
+    /// 原来的最优没了、下一跳重算、默认路由、完整下发的收尾,以及攒得多了,照样马上叫。
     /// 返回假:没歇成,要接着 `poll`。返回真之后调用者必须自己定时回来。
     pub fn rest(&self) -> bool {
         self.q.rest()
