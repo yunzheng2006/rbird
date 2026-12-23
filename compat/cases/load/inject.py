@@ -1,6 +1,7 @@
 """最小的 BGP 发送端:灌入大量 IPv4 路由,然后不停地改、撤、重发。只为压力用例。
 
-inject.py 本地地址 本地AS 对端地址 路由条数 状态文件
+inject.py 本地地址 本地AS 对端地址 前缀数 状态文件 [每个前缀几条路径]
+路径数大于 1 时用 add-path 发,总条数是两者相乘。
 状态文件(每秒重写,JSON):阶段、已发条数、收到的 UPDATE 数、收到的 NOTIFICATION、断开次数。
 往命令文件(状态文件 + ".cmd")写 quiet / churn 切换是否持续改动。
 """
@@ -14,6 +15,7 @@ import sys
 import time
 
 LOCAL, ASN, PEER, COUNT, STATE = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
+PATHS = int(sys.argv[6]) if len(sys.argv) > 6 else 1
 st = dict(phase="connect", sent=0, updates_in=0, withdraws_in=0, notify=None, drops=0, rounds=0)
 random.seed(1)
 
@@ -51,16 +53,24 @@ def prefixes():
 
 
 NLRI = list(prefixes())
-GROUP = 6
+# 每条 UPDATE 几个前缀;大的共用属性,线上省,存下来不省
+GROUP = int(os.environ.get("INJECT_GROUP", 6))
+
+
+def nlri(i):
+    """第 i 份:一组前缀的某一条路径。"""
+    i, p = divmod(i, PATHS)
+    v = NLRI[i * GROUP:(i + 1) * GROUP]
+    return b"".join(v) if PATHS == 1 else b"".join(struct.pack("!I", p + 1) + x for x in v)
 
 
 def announce(i, rnd=0):
     a = attrs(i, rnd)
-    return msg(2, struct.pack("!HH", 0, len(a)) + a + b"".join(NLRI[i * GROUP:(i + 1) * GROUP]))
+    return msg(2, struct.pack("!HH", 0, len(a)) + a + nlri(i))
 
 
 def withdraw(i):
-    w = b"".join(NLRI[i * GROUP:(i + 1) * GROUP])
+    w = nlri(i)
     return msg(2, struct.pack("!H", len(w)) + w + b"\0\0")
 
 
@@ -70,10 +80,12 @@ def session():
     s.bind((LOCAL, 0))
     s.connect((PEER, 179))
     caps = b"\x01\x04\x00\x01\x00\x01" + b"\x02\x00" + b"\x41\x04" + struct.pack("!I", ASN)
+    if PATHS > 1:
+        caps += b"\x45\x04\x00\x01\x01\x02"
     s.sendall(msg(1, struct.pack("!BHH", 4, ASN if ASN < 65536 else 23456, 90) + socket.inet_aton(LOCAL) + bytes([len(caps) + 2, 2, len(caps)]) + caps))
     s.setblocking(False)
     rx, tx, up, last_ka, last_save = b"", b"", False, time.monotonic(), 0.0
-    n = (len(NLRI) + GROUP - 1) // GROUP
+    n = (len(NLRI) + GROUP - 1) // GROUP * PATHS
     pos, order, out = 0, None, 0
     last = [0] * n  # 每组最后一次宣告的版本:停下来以后,被测的表必须正好是这个样子
     st.update(ann=0, wd=0)  # 发出的宣告、撤销(按前缀计)
@@ -94,7 +106,7 @@ def session():
                         tx += announce(pos, last[pos])
                         st["ann"] += GROUP
                         pos += 1
-                st["sent"] = min(pos * GROUP, len(NLRI))
+                st["sent"] = min(pos * GROUP, len(NLRI) * PATHS)
                 if pos == n:
                     tx += msg(2, b"\0\0\0\0")
             else:
@@ -115,7 +127,7 @@ def session():
                             tx += withdraw(i)
                             st["wd"] += GROUP
                         tx += announce(i, st["rounds"])
-                        last[i] = st["rounds"]
+                        last[i] = st["rounds"] % 10000
                         st["ann"] += GROUP
                 elif not tx and st.get("last_at") != (st["rounds"], st.get("refresh")):
                     with open(STATE + ".last.new", "w") as f:
