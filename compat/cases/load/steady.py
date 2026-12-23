@@ -39,7 +39,8 @@ def once(o, limit):
         d.start()
         pid = d.pid()
         base = d.rss_kb() * 1024
-        rx = lambda: int(a.sh(["cat", "/sys/class/net/f0/statistics/rx_bytes"]))
+        # /sys/class/net 看到的是整台机器的网卡,/proc/net 才是这个命名空间的
+        rx = lambda: int(re.search(r"f0: *(\d+)", a.sh(["cat", "/proc/net/dev"]))[1])
         rx0 = rx()
         states = [f"{f.dir}/inj{i}" for i in range(o.peers)]
         for i, s in enumerate(states):

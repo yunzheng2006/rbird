@@ -61,7 +61,8 @@ def once(o, squeeze):
             with open(s + ".cmd", "w") as fh:
                 fh.write("quiet")
             f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
-        rx = lambda: int(a.sh(["cat", "/sys/class/net/f0/statistics/rx_bytes"]))
+        # /sys/class/net 看到的是整台机器的网卡,/proc/net 才是这个命名空间的
+        rx = lambda: int(re.search(r"f0: *(\d+)", a.sh(["cat", "/proc/net/dev"]))[1])
         got = lambda: [int(d(f"show route protocol s{i} count").text.split(" ")[0]) for i in range(o.sessions)]
         lab.wait_until("都建立", lambda: d("show protocols").text.count("Established") == o.sessions, 60)
         t0, samples, spread = time.monotonic(), [], []
