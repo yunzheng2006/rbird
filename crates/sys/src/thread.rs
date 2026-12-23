@@ -117,11 +117,6 @@ fn reserve(n: usize) -> io::Result<()> {
     }
 }
 
-/// 可用核数(已考虑亲和性与 cgroup 配额)。
-pub fn cpu_count() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
-}
-
 /// 把当前线程的栈锁在内存里,并保证 `depth` 字节以内的栈都已分配。
 /// 堆上的预留缓冲由使用者用 `lock_slice` 锁。
 pub fn lock_stack(depth: usize) -> io::Result<()> {
