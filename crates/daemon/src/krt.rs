@@ -448,7 +448,11 @@ impl Worker {
                 }
                 Notice::Overrun => {
                     resync = true;
-                    log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
+                    log_rl!(
+                        RL,
+                        Warn,
+                        "Kernel dropped some netlink messages, will resync on next scan."
+                    );
                 }
                 Notice::Io(e) => {
                     resync = true;
@@ -696,7 +700,11 @@ impl Worker {
             }
             KrtMsg::Lost => {
                 static RL: RateLimit = RateLimit::new();
-                log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
+                log_rl!(
+                    RL,
+                    Warn,
+                    "Kernel dropped some netlink messages, will resync on next scan."
+                );
                 // 通知还在涌来时别一遍遍地扫
                 self.rescan_learning(1_000_000);
             }

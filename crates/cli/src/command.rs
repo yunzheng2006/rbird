@@ -389,7 +389,9 @@ impl<'a> P<'a> {
             Tok::Ip(IpAddr::V4(_)) => "IP4".into(),
             Tok::Ip(IpAddr::V6(_)) => "IP6".into(),
             Tok::Char(c) => format!("'{c}'"),
-            Tok::Word(w) if KEYWORDS.contains(&w) => w.to_ascii_uppercase(),
+            Tok::Word(w) if KEYWORDS.contains(&w) && self.st.class(w).is_none() => {
+                w.to_ascii_uppercase()
+            }
             Tok::Word(w) | Tok::Quoted(w) => match self.st.class(w) {
                 Some(_) => "CF_SYM_KNOWN".into(),
                 None if self.st.is_keyword(w) && !matches!(t, Tok::Quoted(_)) => {
@@ -413,7 +415,7 @@ impl<'a> P<'a> {
         }
     }
 
-    /// 已定义的符号。关键字优先于同名符号,单引号可以绕开。
+    /// 已定义的符号。
     fn known(&mut self, expecting: &[&str]) -> R<(&'a str, SymClass)> {
         match self.opt_known()? {
             Some(s) => Ok(s),
@@ -423,7 +425,8 @@ impl<'a> P<'a> {
     fn opt_known(&mut self) -> R<Option<(&'a str, SymClass)>> {
         let (t, end) = self.scan()?;
         let name = match t {
-            Tok::Word(w) if !KEYWORDS.contains(&w) => w,
+            // 配置里起了这个名字就是它,哪怕与关键字同名(BIRD 的词法也先认符号)
+            Tok::Word(w) if !KEYWORDS.contains(&w) || self.st.class(w).is_some() => w,
             Tok::Quoted(w) => w,
             _ => return Ok(None),
         };
@@ -1186,7 +1189,7 @@ const LOG: [(&str, u32); 9] = [
     ("bug", 1 << 9),
 ];
 
-/// 命令里用到的关键字。同名的协议或表要用单引号括起来才能指到,与 BIRD 相同。
+/// 命令里用到的关键字。
 const KEYWORDS: &[&str] = &[
     "address",
     "all",

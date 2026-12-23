@@ -46,7 +46,7 @@ pub fn spawn(
                         Event::Io { .. } => match m.handle() {
                             Ok(Poll::Done) => {}
                             Ok(Poll::Overrun) => {
-                                log!(Warn, "Kernel dropped some netlink messages, resyncing");
+                                log!(Warn, "Kernel dropped some netlink messages, will resync on next scan.");
                                 scan = true;
                             }
                             Err(e) => log!(Err, "Netlink recvmsg: {e}"),
