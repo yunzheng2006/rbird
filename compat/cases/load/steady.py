@@ -94,12 +94,23 @@ def once(o, limit):
                     fh.write("churn")
                 a0, t1 = json.load(open(states[0]))["ann"], time.monotonic()
                 series = info["改动期间(秒, 组 MB, 进程 MB, 记账 MB)"] = []
-                while time.monotonic() - t1 < o.churn:
+                swapped = lambda: (json.load(open(states[0]))["ann"] - a0) // o.group
+                # 索引要换掉几十万份属性才翻倍,限速时几十秒到不了:给了 --swaps 就一直改到够数(只在限内存那遍)
+                more = lambda: limit and o.swaps and swapped() < o.swaps and time.monotonic() - t1 < 600
+                while time.monotonic() - t1 < (o.churn if limit else min(o.churn, 20)) or more():
                     # 记账那几项里:分片一项含路由、属性和索引,跳一下就是哪张表翻倍了
                     use = [x.split(":", 1)[1].split() for x in load() if x.startswith("Usage:")]
                     use = {" ".join(x[2:]): round(float(x[0]) / {"kB": 1e3, "B": 1e6}.get(x[1], 1), 1) for x in use}
                     series.append((round(time.monotonic() - t1, 1), round(int(g.get("memory.current")) / 1e6, 1), round(d.rss_kb() / 1e3, 1), {k: v for k, v in use.items() if v >= 1}))
                     time.sleep(1)
+                keep, top = [], 0
+                for x in series:
+                    # 太长就只留每 10 秒一行和涨了 1 MB 以上的
+                    if len(series) <= 30 or not keep or x[0] - keep[-1][0] >= 10 or x[1] >= top + 1:
+                        keep.append(x)
+                    top = max(top, x[1])
+                series[:] = keep
+                info["换掉的属性份数"] = swapped()
                 info["改动期间每秒宣告"] = round((json.load(open(states[0]))["ann"] - a0) / (time.monotonic() - t1))
                 with open(states[0] + ".cmd", "w") as fh:
                     fh.write("quiet")
@@ -155,6 +166,7 @@ def main():
     ap.add_argument("--group", type=int, default=6, help="每条 UPDATE 几个前缀;900 是塞满")
     ap.add_argument("--rest", type=int, default=12, help="收齐后停多少秒算稳定")
     ap.add_argument("--churn", type=int, default=20)
+    ap.add_argument("--swaps", type=int, default=0, help="限内存那遍一直改到换掉这么多份属性,最多 10 分钟")
     ap.add_argument("--watch", type=int, default=30, help="改动之后再看多少秒")
     ap.add_argument("--impl", choices=("rbird", "bird"), default="rbird")
     ap.add_argument("--json")
@@ -170,6 +182,8 @@ def main():
     if free.get("全程切换次数") is not None:
         ok["限速不来回跳"] = got.get("全程切换次数", 99) <= 12 and got.get("改动之后切换次数", 99) <= 2
     ok["实测倍数不超过留的 16 倍"] = free["每收 1 字节多占"] <= 16
+    if o.swaps:
+        ok["换够了份数"] = got.get("换掉的属性份数", 0) >= o.swaps
     ok["100 秒内收齐"] = bool(got["收齐秒数"]) and got["收齐秒数"] <= 100
     ok["逐条与不限时相同"] = free["摘要"] == got.get("摘要")
     print("贴着危急", json.dumps({k: v for k, v in got.items() if k != "摘要"}, ensure_ascii=False))
