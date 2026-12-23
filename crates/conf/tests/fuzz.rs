@@ -33,7 +33,8 @@ fn chunks() -> Vec<String> {
 
 fn mutate(r: &mut Rng, base: &str, tok: &[&str]) -> Vec<u8> {
     let mut b = base.as_bytes().to_vec();
-    for _ in 0..=r.below(4) {
+    // 改动越多越容易在开头就出错,所以多数只改一处
+    for _ in 0..=r.below(4).min(r.below(4)) {
         let at = r.below(b.len() as u64 + 1) as usize;
         let end = (at + r.below(12) as usize).min(b.len());
         match r.below(6) {
@@ -50,6 +51,8 @@ fn mutate(r: &mut Rng, base: &str, tok: &[&str]) -> Vec<u8> {
             _ => b.truncate(at),
         }
     }
+    // 用例本身没有这行;没有任何协议的配置走不到最后的检查
+    b.extend_from_slice(b"\nprotocol device {}\n");
     b
 }
 
@@ -81,4 +84,6 @@ fn never_panics() {
     }
     println!("{n} 份,{ok} 份仍然合法,最慢 {slow:?}");
     assert!(slow.as_secs() < 5);
+    // 太少说明大多卡在开头,后面的代码没测到
+    assert!(ok > n / 50, "{ok}");
 }
