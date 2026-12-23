@@ -479,7 +479,7 @@ def swap(a):
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
             base, at = size[-1][1], time.monotonic() - t0
             mon = open(f"{a.out}/{tag}.mon", "wb")
-            m = shape.spawn([*net.d.pre, "ip", "-o", "monitor", "route"], stdout=mon)
+            m = shape.spawn([*net.d.pre, "ip", "-ts", "-o", "monitor", "route"], stdout=mon)
             time.sleep(1)
             had.clear()
             for f in feeds.values():
@@ -520,17 +520,22 @@ def swap(a):
                 say(f"{tag}:骨干邻居 {i} 看到的(秒):" + ("、".join(ev) or "没掉"))
             no = [x for x in short if x >= at]
             say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
-            gone = set()
+            gone, late, n_del = {}, [], 0
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
-            n_del = 0
+            when = lambda x: __import__("datetime").datetime.fromisoformat(x[1:-1].decode()).timestamp()
             with open(f"{a.out}/{tag}.mon", "rb") as f:
-                for ln in f:
-                    if ln.startswith(b"Deleted") and b"table 100" in ln:
-                        gone.add(key(ln.split()[1:]))
+                for ln in f:  # [时刻] [Deleted] 路由
+                    if b"table 100" not in ln:
+                        continue
+                    x = ln.split()
+                    if x[1] == b"Deleted":
+                        gone[key(x[2:])] = when(x[0])
                         n_del += 1
+                    elif gone and key(x[1:]) in gone:
+                        late.append(when(x[0]) - gone.pop(key(x[1:])))
             w = [x for x in size if x[0] >= at]
             low = [x for x in w if x[1] < base * 0.99]
-            say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次、涉及 {len(gone)} 条", shape.rss(dut.pid))
+            say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次,其中 {len(late)} 次随后补回、最久隔 {max(late, default=0) * 1000:.2f} 毫秒,{len(gone)} 条没有补回", shape.rss(dut.pid))
             for rate in a.churn_rate.split(",") if a.churn else []:
                 if dut.poll() is None:
                     churn(tag, rate)
