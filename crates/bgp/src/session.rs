@@ -321,6 +321,8 @@ pub struct Session {
     log_tokens: i64,
     log_at: BTime,
     message: Option<String>,
+    /// 出方向组属性的缓冲,反复用。
+    build: ExtBuilder,
 }
 
 fn secs(s: u32) -> i64 {
@@ -370,6 +372,7 @@ impl Session {
             log_tokens: 10 * p.log_rate as i64,
             log_at: BTime(0),
             message: None,
+            build: ExtBuilder::new(),
             p,
             cf,
         }
@@ -2177,7 +2180,7 @@ impl Session {
                 next_hop: k.next_hop,
             };
             let peer = r.attrs.bgp.as_deref();
-            match update_attrs(x, &self.cf, cc, &xc, &r.attrs, peer) {
+            match update_attrs(x, &self.cf, cc, &xc, &r.attrs, peer, &mut self.build) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     why = Some(e);

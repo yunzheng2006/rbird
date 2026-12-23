@@ -12,3 +12,4 @@ workspace = true
 rbird-bgp-types.workspace = true
 rbird-core.workspace = true
 hashbrown.workspace = true
+smallvec.workspace = true

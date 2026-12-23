@@ -286,6 +286,7 @@ dependencies = [
  "hashbrown",
  "rbird-bgp-types",
  "rbird-core",
+ "smallvec",
 ]
 
 [[package]]

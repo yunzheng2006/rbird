@@ -128,4 +128,6 @@ loop {
 - `tests/interop/interop.py <relay 程序> [场景…]`:与官方 bird 对拍。同一个 bird 把路由喂给官方 bird 和
   本程序(`examples/relay.rs`),两者配置相同,再各自转给同一个下游,比收到的和发出的属性。
   `malformed` 场景喂坏报文,比日志、留下的路由和回的 NOTIFICATION。
-- `cargo run --release -p rbird-bgp --example bench`:编解码与队列的微基准。
+- `cargo run --release -p rbird-bgp --example bench`:编解码与队列的微基准。20 万条前缀、3 万种属性,单线程,
+  在有其他负载的 40 核机器上多次测得:解析 260–440 万条/秒,生成 110–340 万条/秒,改属性并入队 34–57 万条/秒。
+  入队是最慢的一步,耗在小块分配和随机访存上,还没有专门优化。没有和 BIRD 比过。

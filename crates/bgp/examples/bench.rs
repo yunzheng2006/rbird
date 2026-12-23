@@ -83,6 +83,7 @@ fn main() {
         let t = Instant::now();
         changes.iter().for_each(|c| p.n[A].s.announce(0, c));
         rate("  改属性并入队", t, ROUTES, 0);
+        parts(&changes);
         println!("  队列占 {:.1} MB", p.n[A].s.buffer_bytes() as f64 / 1e6);
 
         let (sa, sb) = (p.n[A].sock.unwrap(), p.n[B].sock.unwrap());
@@ -104,4 +105,46 @@ fn main() {
         rate("  解析报文", t, n, wire.len());
         assert_eq!(n, ROUTES);
     }
+}
+
+/// 把"改属性并入队"拆开计时。
+fn parts(changes: &[RouteChange]) {
+    use rbird_bgp::{export::*, tx::Queue};
+    let mut cf = config(A, [64496, 65551]);
+    cf.finalize(&T).unwrap();
+    let nh = rbird_bgp::attrs::Nh {
+        addr: ip("192.0.2.1"),
+        ll: None,
+    };
+    let x = ExportCtx {
+        proto: ProtoId(1),
+        is_interior: false,
+        public_as: 64496,
+        rr_cluster_id: 0,
+        remote_ip: ip("192.0.2.2"),
+        iface: None,
+        as4: true,
+        peer_llgr_aware: true,
+    };
+    let ch = ExportChan {
+        af: af::Af::IPV4,
+        ext_next_hop: false,
+        next_hop: nh,
+    };
+    let mut b = ExtBuilder::new();
+    let t = Instant::now();
+    let v: Vec<ExtAttrs> = changes
+        .iter()
+        .map(|c| {
+            let r = &c.new.as_ref().unwrap().attrs;
+            update_attrs(&x, &cf, &cf.channels[0], &ch, r, None, &mut b).unwrap()
+        })
+        .collect();
+    rate("    其中改属性", t, ROUTES, 0);
+    let mut q = Queue::new(1 << 20);
+    let t = Instant::now();
+    for (c, a) in changes.iter().zip(v) {
+        q.push(c.net, 0, Some(a));
+    }
+    rate("    其中入队", t, ROUTES, 0);
 }
