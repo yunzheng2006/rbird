@@ -5,7 +5,7 @@
   unshare -n python3 compat/bench/full.py <bgp_feed> <被测程序> [选项]
   (bgp_feed 是 crates/rib 的例子:cargo build --release -p rbird-rib --example bgp_feed)
   --write-kernel   写内核。会长时间占着整个系统共用的内核锁,只许在有独立内核的虚拟机里用
-  --steps 名字,…   load1(总有) load2(没写 one 就有) switch igp empty stop
+  --steps 名字,…   load1(总有) load2(没写 one 就有) query switch igp empty stop
   --cycles 20      撤空、灌满的轮数
   --cores 0-3      绑核    --set 'shards=1,kernel-share=50%'  rbird.limits 的内容
   --perf 文件      用 perf 采样
@@ -156,6 +156,36 @@ class Dut:
                 return None, round(n - c0, 2)
 
 
+class Count:
+    """每一步执行了多少条用户态指令(十亿):受别的负载影响小,比 CPU 秒稳。取不到就一直是空。"""
+
+    def __init__(self, pid):
+        r, w = os.pipe()
+        self.r = os.fdopen(r)
+        self.p = subprocess.Popen(["perf", "stat", "-x", ",", "--per-thread", "-I", "100", "-e", "instructions:u", "-p", str(pid), "--log-fd", str(w)],
+                                  pass_fds=[w], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(w)
+        self.by = {}
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for l in self.r:
+            f = l.split(",")
+            if len(f) > 4 and f[2].strip().isdigit():
+                n = f[1].strip().rsplit("-", 1)[0]
+                self.by[n] = self.by.get(n, 0) + int(f[2])
+
+    def now(self):
+        time.sleep(0.25)  # 每 0.1 秒报一次,等最后一段到
+        return dict(self.by)
+
+    @staticmethod
+    def since(a, b):
+        """(合计, 按线程名分)。"""
+        d = {k: round((v - a.get(k, 0)) / 1e9, 2) for k, v in b.items()}
+        return round(sum(d.values()), 2), {k: v for k, v in sorted(d.items()) if v >= 0.05}
+
+
 class Probe:
     """旁观者:另一个网络命名空间里每 5 毫秒增、删一条路由,看被耽误多久。
 
@@ -267,13 +297,16 @@ def main():
 
         perf = sample() if a.perf and not a.perf_empty else None
         probe = Probe() if a.write_kernel else None
+        count = Count(x.pid)
 
         def step(name, act):
             if probe:
                 probe.take()
+            i = count.now()
             act()
             t, c = x.settle()
-            r[name] = {"s": t, "cpu": c, **x.mem()}
+            g, by = count.since(i, count.now())
+            r[name] = {"s": t, "cpu": c, "ginst": g, "threads_ginst": by, **x.mem()}
             if a.write_kernel:
                 r[name]["wait_ms"] = probe.take()
                 r[name]["krt"] = kernel()
@@ -284,6 +317,17 @@ def main():
         step("load1", lambda: core[0].cmd("announce"))
         if "one" not in steps:
             step("load2", lambda: core[1].cmd("announce"))
+        if "query" in steps:
+            # 全表数一遍、带过滤器数一遍、查一百个前缀
+            q = {}
+            for n, c in (("count", ["show route count"]), ("filter", ["show route where bgp_path.len = 3 count"]),
+                         ("lookup", [f"show route for 240.{k}.1.1 all" for k in range(100)])):
+                i, t = count.now(), time.time()
+                for y in c:
+                    x.ctl(y)
+                q[n] = {"ms": round((time.time() - t) * 1000 / len(c), 1), "ginst": count.since(i, count.now())[0]}
+            r["query"] = q
+            print("query", q, file=sys.stderr, flush=True)
         if "switch" in steps:
             step("withdraw", lambda: core[1].cmd("withdraw"))
             step("again", lambda: core[1].cmd("announce"))

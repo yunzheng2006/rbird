@@ -65,12 +65,14 @@ impl Host {
     /// 当前结果。第一次解析要等一圈各分片的答复;`max` 内没等到就先当不可达,
     /// 之后结果出来会照常通知。
     pub fn state(&self, max: Duration) -> Arc<HostState> {
-        let end = Instant::now() + max;
         let mut g = lock(&self.cur);
+        // 几乎总是已有结果:每条路由都要问一次,没结果才去取时间
+        let mut end = None;
         loop {
             if let Some(s) = &*g {
                 return s.clone();
             }
+            let end = *end.get_or_insert_with(|| Instant::now() + max);
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Arc::new(HostState::unreachable(0));
