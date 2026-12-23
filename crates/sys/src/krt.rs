@@ -9,13 +9,14 @@
 use crate::fd::Af;
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
-use rbird_core::{Dest, Net, NextHops, Prefix4, Prefix6};
+use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// 内核协议的编号,使用者自定(通常是 `ProtoId`)。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -195,11 +196,81 @@ pub struct Syncer<K> {
     slots: Vec<Option<(KrtId, Net)>>,
     base_seq: u32,
     pub notices: Vec<Notice>,
+    /// 整表清空、首次补全这样的大活,由 [`step`](Syncer::step) 一点点做。
+    work: VecDeque<Work>,
+    /// 一批多少条,随实测耗时调整。
+    batch_msgs: usize,
+    /// 写内核花掉的时间(微秒),调用者取走后清零。
+    spent: i64,
+    target: i64,
+}
+
+enum Work {
+    /// 删掉已注销的表留在内核里的路由。
+    Clear {
+        id: KrtId,
+        cfg: KrtConfig,
+        rest: std::vec::IntoIter<(Net, u32)>,
+        /// 真的去删;否则只清账。
+        write: bool,
+    },
+    /// 补上内核里缺的。
+    Fill {
+        id: KrtId,
+        rest: std::vec::IntoIter<Net>,
+    },
+}
+
+/// 写内核的节流:路由表的写入要拿全机共用的内核锁(RTNL),一口气写几十万条会拖住同机的
+/// 所有网络操作。限额和命名空间都管不住它,只能自己让。
+///
+/// 按内核处理耗时算:平均占用不超过 `share`,但积攒了一小段突发额度,所以平常的增减不受影响。
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// 千分之几。
+    pub share: u32,
+    /// 最多攒多少突发(微秒)。
+    pub burst: i64,
+    tokens: i64,
+    at: i64,
+}
+
+impl Pace {
+    pub fn new(share: u32, burst: i64) -> Self {
+        Self {
+            share: share.clamp(10, 1000),
+            burst: burst.max(1000),
+            tokens: burst.max(1000),
+            at: 0,
+        }
+    }
+    fn refill(&mut self, now: BTime) {
+        if self.at != 0 {
+            let dt = (now.0 - self.at).clamp(0, 60_000_000);
+            self.tokens = (self.tokens + dt * i64::from(self.share) / 1000).min(self.burst);
+        }
+        self.at = now.0;
+    }
+    /// 刚写内核花了 `us`。
+    pub fn spend(&mut self, now: BTime, us: i64) {
+        self.refill(now);
+        self.tokens -= us;
+    }
+    /// 现在可以接着写就是 `None`,否则给出到什么时候。
+    pub fn wait(&mut self, now: BTime) -> Option<BTime> {
+        self.refill(now);
+        (self.tokens <= 0).then(|| {
+            // 攒回四分之一突发再动手,免得每次只写几条
+            let need = self.burst / 4 - self.tokens;
+            BTime(now.0 + need * 1000 / i64::from(self.share) + 1)
+        })
+    }
 }
 
 /// 一批的上限。太大时内核要一次分配整块内存。
 const BATCH_BYTES: usize = 48 * 1024;
 const BATCH_MSGS: usize = 512;
+const BATCH_MIN: usize = 16;
 
 impl<K: KernelIo> Syncer<K> {
     pub fn new(io: K) -> Self {
@@ -211,6 +282,10 @@ impl<K: KernelIo> Syncer<K> {
             slots: Vec::with_capacity(BATCH_MSGS),
             base_seq: 1,
             notices: Vec::new(),
+            work: VecDeque::new(),
+            batch_msgs: BATCH_MSGS / 4,
+            spent: 0,
+            target: 2000,
         }
     }
 
@@ -236,25 +311,95 @@ impl<K: KernelIo> Syncer<K> {
         Ok(status)
     }
 
+    /// 每批的目标耗时,微秒。
+    pub fn set_batch_time(&mut self, us: i64) {
+        self.target = us.max(100);
+    }
+    /// 上次取过之后写内核花的时间,微秒。
+    pub fn take_spent(&mut self) -> i64 {
+        std::mem::take(&mut self.spent)
+    }
+
     /// 注销。`flush` 为真时从内核里删掉自己写的;否则原样留着(`persist`、平滑重启、异常退出)。
-    pub fn remove(&mut self, id: KrtId, flush: bool) -> io::Result<()> {
+    /// 只是登记下来,由 [`step`](Self::step) 分步做;做完由它报告。
+    pub fn remove(&mut self, id: KrtId, flush: bool) {
+        // 还没补完的不必补了
+        self.work
+            .retain(|w| !matches!(w, Work::Fill { id: i, .. } if *i == id));
         let Some(t) = self.tables.remove(&id) else {
-            return Ok(());
+            return;
         };
-        let nets =
-            t.v4.iter()
-                .map(|(p, e)| (Net::Ip4(*p), *e))
-                .chain(t.v6.iter().map(|(p, e)| (Net::Ip6(*p), *e)));
-        for (n, e) in nets {
+        let v4 = t.v4.iter().map(|(p, e)| (Net::Ip4(*p), e.attrs));
+        let v6 = t.v6.iter().map(|(p, e)| (Net::Ip6(*p), e.attrs));
+        let all: Vec<_> = v4.chain(v6).collect();
+        self.work.push_back(Work::Clear {
+            id,
+            cfg: t.cfg,
+            rest: all.into_iter(),
             // 第一轮对账之前没写过东西,也就没有可删的
-            if flush && t.initialized {
-                if let Some(a) = self.attrs.get(e.attrs) {
-                    self.push(None, Op::Delete, &n, t.cfg.table, &a)?;
+            write: flush && t.initialized,
+        });
+    }
+
+    /// 还有没做完的大活。
+    pub fn busy(&self) -> bool {
+        !self.work.is_empty()
+    }
+
+    /// 做一小步(约一批)。返回这一步里清完了的内核协议。
+    pub fn step(&mut self) -> io::Result<Option<KrtId>> {
+        let Some(mut w) = self.work.pop_front() else {
+            return Ok(None);
+        };
+        let mut done = true;
+        for _ in 0..self.batch_msgs {
+            done = false;
+            match &mut w {
+                Work::Clear {
+                    cfg, rest, write, ..
+                } => {
+                    let Some((n, i)) = rest.next() else {
+                        done = true;
+                        break;
+                    };
+                    if let Some(a) = self.attrs.get(i).filter(|_| *write) {
+                        self.push(None, Op::Delete, &n, cfg.table, &a)?;
+                    }
+                    self.attrs.release(i);
+                }
+                Work::Fill { id, rest } => {
+                    let Some(n) = rest.next() else {
+                        done = true;
+                        break;
+                    };
+                    let Some(t) = self.tables.get_mut(id) else {
+                        continue;
+                    };
+                    let table = t.cfg.table;
+                    // 排队期间撤销的没有了,改过的已经直接写了
+                    let Some(e) = t.get(&n).filter(|e| !e.synced) else {
+                        continue;
+                    };
+                    if let Some(a) = self.attrs.get(e.attrs) {
+                        self.push(Some((*id, n)), Op::Add, &n, table, &a)?;
+                    }
                 }
             }
-            self.attrs.release(e.attrs);
         }
-        self.flush()
+        self.flush()?;
+        if !done {
+            self.work.push_front(w);
+            return Ok(None);
+        }
+        match w {
+            Work::Clear { id, .. } => Ok(Some(id)),
+            Work::Fill { id, .. } => {
+                if let Some(t) = self.tables.get(&id) {
+                    t.status.synced_once.store(true, Ordering::Release);
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// 某条路由应该是什么样;`None` 是撤销。对账完成之前只记账,不碰内核。
@@ -334,7 +479,7 @@ impl<K: KernelIo> Syncer<K> {
         if put_route(&mut self.batch, seq, op, net, table, a) {
             self.slots.push(who);
         }
-        if self.batch.len() >= BATCH_BYTES || self.slots.len() >= BATCH_MSGS {
+        if self.batch.len() >= BATCH_BYTES || self.slots.len() >= self.batch_msgs {
             self.flush()?;
         }
         Ok(())
@@ -345,7 +490,18 @@ impl<K: KernelIo> Syncer<K> {
         if self.batch.is_empty() {
             return Ok(());
         }
+        let from = Instant::now();
         let r = self.io.exec(&self.batch);
+        let us = from.elapsed().as_micros() as i64;
+        self.spent += us;
+        // 每批控制在目标耗时上下
+        let n = self.slots.len();
+        if us > self.target {
+            let fit = n as i64 * self.target / us.max(1);
+            self.batch_msgs = (fit as usize).clamp(BATCH_MIN, BATCH_MSGS);
+        } else if us < self.target / 2 && n >= self.batch_msgs {
+            self.batch_msgs = (self.batch_msgs * 2).min(BATCH_MSGS);
+        }
         self.batch.clear();
         let slots = std::mem::take(&mut self.slots);
         let base = self.base_seq;
@@ -405,6 +561,15 @@ impl<K: KernelIo> Syncer<K> {
     pub fn begin_scan(&mut self, id: KrtId) -> io::Result<Option<ScanRequest>> {
         // 攒着没发的必须先落地,否则会被当成"内核里没有"
         self.flush()?;
+        // 还在补缺,或者同一张内核表还没清完:现在扫出来的作不得准
+        let cfg = self.tables.get(&id).map(|t| t.cfg);
+        let pending = |w: &Work| match w {
+            Work::Fill { id: i, .. } => *i == id,
+            Work::Clear { cfg: c, .. } => Some(*c) == cfg,
+        };
+        if self.work.iter().any(pending) {
+            return Ok(None);
+        }
         let Some(t) = self.tables.get_mut(&id).filter(|t| !t.scanning) else {
             return Ok(None);
         };
@@ -482,29 +647,31 @@ impl<K: KernelIo> Syncer<K> {
         }
         t.scanning = false;
         if !complete || !t.ready {
-            return Ok(());
+            // 扫描途中攒下的清理照样发出去
+            return self.flush();
         }
-        let (mark, seen, table) = (t.mark(), t.epoch as u8, t.cfg.table);
+        let (mark, seen) = (t.mark(), t.epoch as u8);
         let mut missing = Vec::new();
         let mut check = |n: Net, e: &mut Entry| {
             if e.seen != seen && e.changed != mark {
                 e.changed = mark;
-                missing.push((n, e.attrs));
+                e.synced = false;
+                missing.push(n);
             }
         };
         t.v4.iter_mut().for_each(|(p, e)| check(Net::Ip4(*p), e));
         t.v6.iter_mut().for_each(|(p, e)| check(Net::Ip6(*p), e));
-        for (n, i) in missing {
-            if let Some(a) = self.attrs.get(i) {
-                self.push(Some((req.id, n)), Op::Add, &n, table, &a)?;
-            }
-        }
-        self.flush()?;
-        if let Some(t) = self.tables.get_mut(&req.id) {
-            t.initialized = true;
+        // 从现在起的变化直接写内核;缺的分步补
+        t.initialized = true;
+        if missing.is_empty() {
             t.status.synced_once.store(true, Ordering::Release);
+        } else {
+            self.work.push_back(Work::Fill {
+                id: req.id,
+                rest: missing.into_iter(),
+            });
         }
-        Ok(())
+        self.flush()
     }
 
     /// 某个内核协议现在记着多少条。
@@ -741,12 +908,19 @@ mod tests {
         fn dump(&self) -> Vec<KRoute> {
             self.k.borrow().routes.values().cloned().collect()
         }
+        /// 把大活做完。
+        fn finish(&mut self) {
+            while self.s.busy() {
+                self.s.step().unwrap();
+            }
+        }
         fn sync(&mut self) {
             let r = self.s.begin_scan(ID).unwrap().unwrap();
             for x in self.dump() {
                 self.s.scanned(&r, x).unwrap();
             }
             self.s.end_scan(&r, true).unwrap();
+            self.finish();
         }
         fn set(&mut self, i: u8, a: Option<Arc<KAttrs>>) {
             self.s.set(ID, net(i), a).unwrap();
@@ -804,7 +978,8 @@ mod tests {
         r.sync();
         assert!(r.take_ops().is_empty());
         // 停止:只删自己的
-        r.s.remove(ID, true).unwrap();
+        r.s.remove(ID, true);
+        r.finish();
         let left = r.dump();
         assert!(left.len() == 1 && left[0].protocol == 4);
         assert!(r.s.attrs.index.is_empty());
@@ -816,7 +991,8 @@ mod tests {
         r.s.feed_end(ID);
         r.sync();
         r.set(1, Some(via(1, 32)));
-        r.s.remove(ID, false).unwrap();
+        r.s.remove(ID, false);
+        r.finish();
         assert_eq!(r.dump().len(), 1);
     }
 
@@ -841,6 +1017,7 @@ mod tests {
             r.s.scanned(&q, x).unwrap();
         }
         r.s.end_scan(&q, true).unwrap();
+        r.finish();
         // 只多了一次无害的删除,1 和 6 没被改回去
         assert_eq!(r.take_ops(), [(Op::Delete, net(2))]);
         let want: Vec<_> = r
@@ -863,6 +1040,7 @@ mod tests {
         r.set(1, Some(via(1, 32)));
         let q = r.s.begin_scan(ID).unwrap().unwrap();
         r.s.end_scan(&q, false).unwrap();
+        r.finish();
         assert!(r.take_ops().is_empty() && !r.s.is_initialized(ID));
         r.sync();
         assert_eq!(r.take_ops(), [(Op::Add, net(1))]);
@@ -975,6 +1153,7 @@ mod tests {
                                 r.s.scanned(&q, x).unwrap();
                             }
                             r.s.end_scan(&q, true).unwrap();
+                            r.finish();
                         }
                     }
                 }
@@ -984,6 +1163,7 @@ mod tests {
                     r.s.scanned(&q, x).unwrap();
                 }
                 r.s.end_scan(&q, true).unwrap();
+                r.finish();
             }
             r.sync();
             let got: BTreeMap<_, _> = r
@@ -994,6 +1174,72 @@ mod tests {
             assert_eq!(got, want);
             assert_eq!(r.s.count(ID), want.len());
         }
+    }
+
+    /// 大活分步做:中间来的变化不会被旧内容盖掉,清完才报告。
+    #[test]
+    fn big_jobs_are_done_in_steps() {
+        let mut r = Rig::new();
+        r.s.batch_msgs = 8;
+        r.s.target = i64::MAX;
+        for i in 0..60 {
+            r.set(i, Some(via(1, 0)));
+        }
+        r.s.feed_end(ID);
+        let q = r.s.begin_scan(ID).unwrap().unwrap();
+        r.s.end_scan(&q, true).unwrap();
+        assert!(r.s.busy() && r.dump().is_empty(), "只登记,还没写");
+        r.s.batch_msgs = 8;
+        assert_eq!(r.s.step().unwrap(), None);
+        let n = r.dump().len();
+        assert!((1..=8).contains(&n), "一步最多一批,写了 {n}");
+        // 没补完之前不扫描,否则会把没补的当成又丢了
+        assert!(r.s.begin_scan(ID).unwrap().is_none());
+        for i in 0..60 {
+            r.set(i, (i % 2 == 0).then(|| via(2, 0)));
+        }
+        r.s.flush().unwrap();
+        r.finish();
+        let k = r.dump();
+        assert_eq!(k.len(), 30);
+        let gw = via(2, 0).dest.clone();
+        assert!(k.iter().all(|x| x.attrs.dest == gw), "旧内容盖掉了新的");
+        r.s.remove(ID, true);
+        r.s.batch_msgs = 8;
+        assert_eq!(r.s.step().unwrap(), None);
+        assert!(!r.dump().is_empty());
+        let mut done = None;
+        while r.s.busy() {
+            done = r.s.step().unwrap();
+        }
+        assert_eq!(done, Some(ID));
+        assert!(r.dump().is_empty());
+        assert_eq!(r.s.attrs.index.len(), 0, "属性没有还清");
+    }
+
+    #[test]
+    fn writes_take_only_their_share_of_time() {
+        let mut p = Pace::new(250, 20_000);
+        // 平常的小改动从不等
+        let mut now = 1_000_000;
+        for _ in 0..1000 {
+            assert!(p.wait(BTime(now)).is_none());
+            p.spend(BTime(now), 100);
+            now += 10_000;
+        }
+        // 大批写:每批两毫秒,量一量实际占比
+        let (from, mut busy) = (now, 0);
+        while busy < 2_000_000 {
+            if let Some(t) = p.wait(BTime(now)) {
+                now = t.0;
+                continue;
+            }
+            now += 2000;
+            p.spend(BTime(now), 2000);
+            busy += 2000;
+        }
+        let share = busy * 1000 / (now - from);
+        assert!((200..=280).contains(&share), "占了千分之 {share}");
     }
 
     #[test]

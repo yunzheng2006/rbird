@@ -4,7 +4,9 @@
 use crate::msg::Msg;
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, PreExport};
-use rbird_sys::krt::{scan, KrtConfig, KrtId, NetlinkIo, Notice, ScanRequest, SyncStatus, Syncer};
+use rbird_sys::krt::{
+    scan, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, SyncStatus, Syncer,
+};
 use rbird_sys::log::RateLimit;
 use rbird_sys::nl::route::{KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX};
 use rbird_sys::nl::{Socket, RX_BUF};
@@ -76,14 +78,22 @@ struct Worker {
     protos: HashMap<ProtoId, Proto>,
     slots: HashMap<u32, ProtoId>,
     /// 相同属性只转换一次:全表的路由常常只有几百种内核属性。
+    pace: Pace,
+    /// 额度用完了,等着接着导出的。
+    waiting: Vec<ProtoId>,
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
 }
 
+/// 节流计时器;其余编号是协议号。
+const T_PACE: TimerId = TimerId(u64::MAX);
 const CACHE_MAX: usize = 4096;
 
 /// 起两个线程,返回写入线程的邮箱。
+/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒)。
 pub fn spawn(
     main: Mailbox<Msg>,
+    share: u32,
+    batch: i64,
     policy: rbird_sys::thread::SchedPolicy,
 ) -> io::Result<Mailbox<KrtMsg>> {
     use rbird_sys::thread::{spawn, Class};
@@ -108,15 +118,18 @@ pub fn spawn(
     spawn("krt-scan", Class::Worker, policy, warn, move || {
         scan_loop(sr, sock, back)
     })?;
-    let w = Worker {
+    let mut w = Worker {
         r,
         main,
         s: Syncer::new(NetlinkIo::new()?),
         scanner,
         protos: HashMap::new(),
         slots: HashMap::new(),
+        pace: Pace::new(share, 20_000),
+        waiting: Vec::new(),
         cache: HashMap::new(),
     };
+    w.s.set_batch_time(batch);
     spawn("krt", Class::Worker, policy, warn, move || w.run())?;
     Ok(mb)
 }
@@ -193,13 +206,25 @@ impl Worker {
                         Some(p) => self.export(*p),
                         None => Ok(()),
                     },
+                    Event::Timer(T_PACE) => {
+                        let v = std::mem::take(&mut self.waiting);
+                        v.into_iter().try_for_each(|p| self.export(p))
+                    }
                     Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
                     Event::Io { .. } => Ok(()),
                 };
                 self.check(r);
+                // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
+                if let Some(t) = self.rest() {
+                    let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
+                    if self.pace_debt(t) {
+                        std::thread::sleep(std::time::Duration::from_micros(us));
+                    }
+                }
             }
             let r = self.s.flush();
             self.check(r);
+            self.work();
             self.report();
         }
     }
@@ -234,6 +259,39 @@ impl Worker {
         }
     }
 
+    /// 把写内核的耗时记到账上;额度用完时返回要等到什么时候。
+    fn rest(&mut self) -> Option<BTime> {
+        let now = BTime::now();
+        let us = self.s.take_spent();
+        self.pace.spend(now, us);
+        self.pace.wait(now)
+    }
+
+    /// 欠得多:要等一百毫秒以上。
+    fn pace_debt(&self, until: BTime) -> bool {
+        until.0 - BTime::now().0 > 100_000
+    }
+
+    /// 有额度就做一步大活,然后回去照看别的消息。
+    fn work(&mut self) {
+        let mut until = self.rest();
+        if until.is_none() && self.s.busy() {
+            match self.s.step() {
+                Ok(Some(k)) => {
+                    let m = Msg::KrtStopped(ProtoId(k.0));
+                    let _ = self.main.send_wait(Lane::Control, m);
+                }
+                Ok(None) => {}
+                Err(e) => self.check(Err(e)),
+            }
+            until = self.rest();
+        }
+        if !self.waiting.is_empty() || self.s.busy() {
+            let now = BTime::now();
+            self.r.timers.set(T_PACE, until.unwrap_or(now));
+        }
+    }
+
     fn msg(&mut self, m: KrtMsg) -> io::Result<()> {
         match m {
             KrtMsg::Start(s) => {
@@ -263,9 +321,10 @@ impl Worker {
                     drop(p);
                     self.r.timers.cancel(TimerId(proto.0.into()));
                     self.cache.clear();
-                    let r = self.s.remove(kid(proto), flush);
-                    let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
-                    return r;
+                    self.waiting.retain(|p| *p != proto);
+                    // 清完了由 `work` 报告
+                    self.s.remove(kid(proto), flush);
+                    return Ok(());
                 }
                 let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
             }
@@ -311,15 +370,30 @@ impl Worker {
 
     fn start_scan(&mut self, p: ProtoId) -> io::Result<()> {
         if self.protos.contains_key(&p) {
-            if let Some(q) = self.s.begin_scan(kid(p))? {
+            match self.s.begin_scan(kid(p))? {
                 // 每个协议同时只有一个扫描,队列按协议数留够了
-                let _ = self.scanner.try_send(Lane::Control, q);
+                Some(q) => drop(self.scanner.try_send(Lane::Control, q)),
+                None if self.s.busy() => {
+                    let at = BTime(BTime::now().0 + 200_000);
+                    self.r.timers.set(TimerId(p.0.into()), at);
+                }
+                None => {}
             }
         }
         Ok(())
     }
 
     fn export(&mut self, id: ProtoId) -> io::Result<()> {
+        if !self.protos.contains_key(&id) {
+            return Ok(());
+        }
+        if self.rest().is_some() {
+            // 额度用完:变化留在路由表的导出队列里按前缀合并着,到时再取
+            if !self.waiting.contains(&id) {
+                self.waiting.push(id);
+            }
+            return Ok(());
+        }
         let Some(p) = self.protos.get_mut(&id) else {
             return Ok(());
         };

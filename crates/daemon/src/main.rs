@@ -268,7 +268,7 @@ fn assemble(
     let ifaces = m.table.snapshot();
     let policy = limits.sched;
     let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
-    let krt = krt::spawn(mb.clone(), policy)?;
+    let krt = krt::spawn(mb.clone(), limits.kernel_share, limits.kernel_batch, policy)?;
     let n = pick(limits.bgp_threads, cores.div_ceil(2).min(16));
     let lock = limits.lock_memory != limits::LockMemory::Off;
     let hub = Arc::default();

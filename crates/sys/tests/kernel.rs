@@ -41,6 +41,11 @@ impl Rig {
         }
     }
     /// 返回扫描到的不是自己写的路由。
+    fn finish(&mut self) {
+        while self.s.busy() {
+            self.s.step().unwrap();
+        }
+    }
     fn sync(&mut self, id: KrtId) -> Vec<KRoute> {
         let q = self.s.begin_scan(id).unwrap().unwrap();
         self.seq += 1;
@@ -54,6 +59,7 @@ impl Rig {
             alien.extend(self.s.scanned(&q, r).unwrap());
         }
         self.s.end_scan(&q, ok).unwrap();
+        self.finish();
         alien
     }
 }
@@ -191,8 +197,9 @@ fn real_kernel_round_trip() {
     r.s.flush().unwrap();
     assert_eq!(r.s.notices.len(), 1, "{:?}", r.s.notices);
 
-    r.s.remove(a, true).unwrap();
-    r.s.remove(b, true).unwrap();
+    r.s.remove(a, true);
+    r.s.remove(b, true);
+    r.finish();
     let show = ip("route show table 1001");
     assert_eq!(show.lines().count(), 1, "只剩别人的:{show}");
     assert_eq!(ip("-6 route show table 1001"), "");
