@@ -356,6 +356,8 @@ impl Parser<'_> {
             "start" => {
                 self.kws(&["delay", "time"])?;
                 c.connect_delay_time = self.expr()?;
+                // BIRD 看到后面的分号才报,位置在分号上
+                self.peek()?;
                 self.warn(format!(
                     "{}: Start delay time option is deprecated, use connect delay time",
                     p.name
@@ -397,6 +399,9 @@ impl Parser<'_> {
             "disable" => {
                 if self.kw("rx")? {
                     c.disable_rx = self.bool()?;
+                    if c.disable_rx {
+                        return self.err("Option 'disable rx' is not supported");
+                    }
                 } else {
                     self.expect_kw("after")?;
                     if self.kw("error")? {
@@ -469,7 +474,11 @@ impl Parser<'_> {
             }
             "keys" => c.ao_keys = self.ao_keys()?,
             "password" => c.password = Some(Secret(self.text()?.as_bytes().to_vec())),
-            "setkey" => c.setkey = self.bool()?,
+            "setkey" => {
+                // 只在 BSD 上有意义,Linux 版 BIRD 也不用它
+                c.setkey = self.bool()?;
+                self.no_effect("setkey");
+            }
             "passive" => c.passive = self.bool()?,
             "interpret" => {
                 self.expect_kw("communities")?;

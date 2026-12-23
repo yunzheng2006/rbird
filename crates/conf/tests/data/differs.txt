@@ -1,6 +1,9 @@
-# 与官方有意不同的用例:名字<TAB>原因。两边都拒绝,只是说法不同。
+# 与官方有意不同的用例:名字<TAB>原因。除注明的以外两边都拒绝,只是说法不同。
 lex 73 flow4 { dst 2001:db8::/32; }	我们直接说类型不对
 term 42 [(1,2..3,4)]	语法分析在下一个记号才发现
 term 45 [(*,1,*)]	语法分析在下一个记号才发现
 f method stmt2	我们说的是只读,BIRD 给出内部指令名
 fn accept in define	我们说明是出现了 accept/reject
+top 36 watchdog timeout 5 s	BIRD 接受;我们不支持,报错
+top 38 mrtdump "/tmp/a";	BIRD 接受;我们不支持,报错
+p bgp 77 local as 64500; neighbor 192.0.2.1 as 64501; disable after error; disable after cease; disable after cease { cease, prefix limit hit, administrative shutdown, administrative reset, peer deconfigured, connection rejected, connection collision, configuration change, out of resources }; disable rx;	BIRD 接受;我们不支持,报错

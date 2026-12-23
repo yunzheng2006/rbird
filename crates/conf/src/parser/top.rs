@@ -238,10 +238,14 @@ impl Parser<'_> {
                 self.tok = None;
                 if self.kw("warning")? {
                     self.cfg.watchdog_warning = self.time()?;
+                    self.no_effect("watchdog warning");
                 } else {
                     self.expect_kw("timeout")?;
                     let t = self.time()?.as_micros();
                     self.cfg.watchdog_timeout = t.div_ceil(1_000_000) as u32;
+                    if t > 0 {
+                        return self.err("Option 'watchdog timeout' is not supported");
+                    }
                 }
                 Ok(())
             }
@@ -264,6 +268,7 @@ impl Parser<'_> {
                     self.defaults.mrtdump = self.mrtdump_mask()?;
                 } else {
                     self.cfg.mrtdump_file = Some(self.text()?.to_string());
+                    return self.err("MRT dump ('mrtdump') is not supported");
                 }
                 self.expect_ch(b';')
             }
@@ -444,6 +449,7 @@ impl Parser<'_> {
                 self.expect_kw("gc")?;
                 if self.kw("threshold")? {
                     self.cfg.tables[i].gc_threshold = self.expr()?;
+                    self.no_effect("gc threshold");
                 } else {
                     self.expect_kw("period")?;
                     let t = self.time()?;
@@ -451,6 +457,7 @@ impl Parser<'_> {
                         return self.err("GC period must be at most 3600 s");
                     }
                     self.cfg.tables[i].gc_period = t;
+                    self.no_effect("gc period");
                 }
             }
             self.expect_ch(b';')?;
@@ -748,8 +755,12 @@ impl Parser<'_> {
             self.expect_kw("latency")?;
             if self.kw("limit")? {
                 self.cfg.latency_limit = self.time()?;
+                self.no_effect("debug latency limit");
             } else {
                 self.cfg.latency_debug = self.bool()?;
+                if self.cfg.latency_debug {
+                    self.no_effect("debug latency");
+                }
             }
         }
         Ok(())

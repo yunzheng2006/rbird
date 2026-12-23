@@ -83,6 +83,10 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
   放在 `define` 里的口令,与 BIRD 相同。
 - `print;`(没有参数)打印空行;BIRD 会把上一次的内容再打一遍。
 
+- 接受但不起作用的选项会给一条警告(标准错误,带位置和选项名;`-p` 的退出码不变):表的 `gc threshold` / `gc period`、
+  `debug latency`、`watchdog warning`、`netlink rx buffer`、`setkey`(Linux 版 BIRD 也不用它)。
+- 不支持、写了就报错的选项:`disable rx`、`mrtdump "文件"`、`watchdog timeout`(写 0 可以)。
+
 已知的小差别:
 
 - 密钥的生效时间按 UTC 解释,BIRD 按本地时区。

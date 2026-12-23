@@ -912,6 +912,7 @@ impl Parser<'_> {
         } else {
             self.kws(&["netlink", "rx", "buffer"])?;
             c.netlink_rx_buffer = self.expr()?;
+            self.no_effect("netlink rx buffer");
         }
         Ok(())
     }

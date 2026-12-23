@@ -339,6 +339,11 @@ impl<'c> Parser<'c> {
             msg: msg.into(),
         });
     }
+    /// 接受但不起作用的选项:必须说一声,不能让人以为生效了。
+    /// 只用于不影响路由的;默默不起作用会误导人的要报错。
+    fn no_effect(&self, name: &str) {
+        self.warn(format!("Option '{name}' is accepted but has no effect"));
+    }
     /// 给构造函数的错误补上位置。
     fn at<T>(&self, r: Result<T, String>) -> PResult<T> {
         r.map_err(|e| self.lex.pos.err(e))
