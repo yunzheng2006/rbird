@@ -281,7 +281,7 @@ fn main() {
     );
 
     // 最优:路径短的,平手取靠前的对端
-        let mut blen: HashMap<(bool, Pfx), (usize, u32)> = HashMap::new();
+    let mut blen: HashMap<(bool, Pfx), (usize, u32)> = HashMap::new();
     let lens: Vec<usize> = raws.iter().map(|r| path_len(r)).collect();
     for p in &peers {
         for (x, id) in &p.routes {
@@ -449,5 +449,4 @@ fn main() {
         }
     }
     lz("路由条目(24 字节一条)", &rows);
-
 }

@@ -20,6 +20,13 @@ const HOST_WAIT: Duration = Duration::from_millis(500);
 /// 最近用过的属性,按哈希直接寻址。
 const CACHE: usize = 1024;
 
+struct Done {
+    full: Arc<RouteAttrs>,
+    attrs: Arc<RouteAttrs>,
+    hash: u32,
+    host: Option<Arc<Host>>,
+}
+
 struct Prepared {
     /// 协议给的原件;同一个报文里的前缀共用它。
     given: Arc<RouteAttrs>,
@@ -29,6 +36,9 @@ struct Prepared {
     base: Arc<RouteAttrs>,
     hash: u32,
     host: Option<(Arc<Host>, Arc<HostState>)>,
+    /// 上一条过滤后的结果和由它整理出来的样子。同一份属性的几条路由,过滤器常常给出同一个
+    /// `Arc`,那就不必每条都重新整理、算哈希、去重。留着原件,地址不会被别的属性复用。
+    done: Option<Done>,
 }
 
 pub struct Importer {
@@ -299,21 +309,39 @@ impl Importer {
                 host: p.host.as_ref().map(|h| h.0.clone()),
             };
         }
+        if let Some(d) = p.done.as_ref().filter(|d| Arc::ptr_eq(&d.full, &full)) {
+            return ItemKind::Route {
+                attrs: d.attrs.clone(),
+                hash: d.hash,
+                filtered: !ok,
+                host: d.host.clone(),
+            };
+        }
         let host = full
             .recursive
             .is_some()
             .then(|| p.host.as_ref().map(|h| h.0.clone()))
             .flatten();
-        let a = Arc::make_mut(&mut full);
+        let mut attrs = full.clone();
+        let a = Arc::make_mut(&mut attrs);
         if host.is_some() {
             strip(a);
         } else {
             a.recursive = None;
         }
         a.ext.normalize();
-        let hash = self.rib.attr_hash(&full);
+        let hash = self.rib.attr_hash(&attrs);
+        let attrs = self.dedup(attrs, hash);
+        if let Some(p) = &mut self.last {
+            p.done = Some(Done {
+                full,
+                attrs: attrs.clone(),
+                hash,
+                host: host.clone(),
+            });
+        }
         ItemKind::Route {
-            attrs: self.dedup(full, hash),
+            attrs,
             hash,
             filtered: !ok,
             host,
@@ -371,6 +399,7 @@ impl Importer {
             base,
             hash,
             host,
+            done: None,
         }
     }
 
