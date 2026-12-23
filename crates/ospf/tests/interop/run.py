@@ -118,9 +118,53 @@ class Areas:
 
     def steps(self, lab):
         yield "初次收敛", lambda: None
+        yield "静默断链 2–5", lambda: lab.silent(4, False)
+        yield "恢复", lambda: lab.silent(4, True)
+
+        def restart():
+            lab.n[1].stop(hard=True)
+            time.sleep(1)
+            lab.n[1].start(self.conf(1))
+        yield "区边界 1 号(兼 NSSA 转换)突然重启", restart
 
 
-def ptp(name, v, kind="ptp", opts="", extra="", n=2):
+class Merge:
+    """2、3 号引入同一个外部网段,1 号合并成等价多路;带 ospf_tag 与 rfc1583 选路。"""
+    n = 3
+    insts = ["o2", "o3"]
+    ext = {"o2": "198.51.100.0/24", "o3": "2001:db8:a::/48"}
+
+    def build(self, lab):
+        lab.link([1, 2])
+        lab.link([1, 3])
+        for i in (2, 3):
+            lab.n[i].exports = {(k, a): "20 77" for k, a in self.ext.items()}
+
+    def conf(self, i):
+        s = base(i)
+        if i > 1:
+            s += f"protocol static s4 {{ ipv4; route {self.ext['o2']} blackhole; }}\n"
+            s += f"protocol static s6 {{ ipv6; route {self.ext['o3']} blackhole; }}\n"
+        for v in (2, 3):
+            b = f'area 0 {{ interface "l*" {{ type ptp; cost 10; {H} }}; }};'
+            x = " rfc1583compat yes;" if v == 2 else ""
+            s += proto(v, b, "ospf_metric1 = 20; ospf_tag = 77;" if i > 1 else "none",
+                       "ecmp yes; merge external yes;" + x)
+        return s
+
+    def check(self, k, routes):
+        # 光"一致"不够:确认真的合并出两个下一跳、带上了标记
+        for x in self.ext.items():
+            info, nh = routes[1][x]
+            assert len(nh) == (1 if k == 1 else 2) and "[4d]" in info, (k, info, nh)
+
+    def steps(self, lab):
+        yield "初次收敛", lambda: None
+        yield "断掉 1–3", lambda: lab.silent(2, False)
+        yield "恢复", lambda: lab.silent(2, True)
+
+
+def ptp(name, v, kind="ptp", opts="", extra="", n=2, inst=""):
     """一条链路上几台直接相连的小场景,每次只看一种选项。"""
     class P:
         insts = [f"o{v}"]
@@ -134,7 +178,7 @@ def ptp(name, v, kind="ptp", opts="", extra="", n=2):
             if kind in ("nbma", "ptmp"):
                 a = "10.0.1." if v == 2 else "fe80::1:"
                 nb = "neighbors {" + "".join(f" {a}{j} eligible;" for j in range(1, n + 1) if j != i) + " };"
-            b = f'area 0 {{ stubnet {lo} {{ cost 1; }}; interface "l1" {{ type {kind}; {H} {nb} {opts} }}; }};'
+            b = f'area 0 {{ stubnet {lo} {{ cost 1; }}; interface "l1" {inst} {{ type {kind}; {H} {nb} {opts} }}; }};'
             return base(i) + proto(v, b, extra=extra)
 
         def steps(self, lab):
@@ -157,7 +201,8 @@ SMALL2 = {
     "netmask1": ("ptp", "ptp netmask yes; ptp address yes;"),
 }
 SMALL3 = {"linkoff": ("ptp", "link lsa suppression yes;")}
-CASES = {"mesh": Mesh, "areas": Areas}
+CASES = {"mesh": Mesh, "areas": Areas, "merge": Merge,
+         "inst2": ptp("inst", 2, inst="instance 5"), "inst3": ptp("inst", 3, inst="instance 5")}
 for v, t in ((2, {**SMALL, **SMALL2}), (3, {**SMALL, **SMALL3})):
     for k, (kind, o) in t.items():
         CASES[f"{k}{v}"] = ptp(k, v, kind, o, n=3 if kind != "ptp" else 2)
@@ -230,6 +275,8 @@ def play(case, kinds, want=None):
             time.sleep(2.5)
             got = snap(), {i: shows(lab, n) for i, n in lab.n.items()}
             out.append(got)
+            if hasattr(c, "check"):
+                c.check(k, got[0])
             if not want:
                 print(f"[{case} 基准] {name}:{sum(len(r) for r in got[0].values())} 条路由,邻居 Full {[fulls(n) for n in lab.n.values()]},{t:.1f} 秒")
                 continue

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BFD 与官方 bird 互通:会话建立、认证、多跳、改间隔、断线检测时间、OSPF 随之拆邻居。
 
-用法:bfd.py [detect|auth|multihop|reconf|ospf|source …];缺省全跑。
+用法:bfd.py [detect|auth|multihop|passive|reconf|ospf|source …];缺省全跑。
 """
 import difflib, re, sys, time
 from lab import *
@@ -143,6 +143,27 @@ def multihop(kinds):
     return run(kinds, f)
 
 
+def passive(kinds):
+    """一边 passive,两边轮流;passive 的一边要等对方先发。"""
+    ok = True
+    for who in (1, 2):
+        def f(lab, a, b):
+            for i, n in lab.n.items():
+                n.start(conf(i, "interval 100 ms; multiplier 3;" + (" passive yes;" if i == who else ""), neigh(i)))
+            t = wait(lambda: up(a) == 2 and up(b) == 2, 10)
+            print(f"  {kinds[who - 1]} 为 passive:", "建立" if t is not None else "没建立")
+            return t is not None
+        ok &= run(kinds, f)
+
+    def g(lab, a, b):
+        for i, n in lab.n.items():
+            n.start(conf(i, "interval 100 ms; multiplier 3; passive yes;", neigh(i)))
+        t = wait(lambda: up(a) or up(b), 4)
+        print("  两边都 passive:", "不建立" if t is None else "竟然建立了")
+        return t is None
+    return ok & run(kinds, g)
+
+
 def reconf(kinds):
     def f(lab, a, b):
         for i, n in lab.n.items():
@@ -218,7 +239,7 @@ def source(kinds, mh=False):
 
 
 def main():
-    want = sys.argv[1:] or ["detect", "auth", "multihop", "reconf", "ospf", "source"]
+    want = sys.argv[1:] or ["detect", "auth", "multihop", "passive", "reconf", "ospf", "source"]
     ok = True
     ref = None
     mix = ["rbird", "bird"]

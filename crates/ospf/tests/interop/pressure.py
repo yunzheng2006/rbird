@@ -23,8 +23,8 @@ CONF = """router id 10.255.0.%d;
 log stderr all;
 protocol device { }
 protocol bfd b1 { debug { events }; interface "l*" { interval %d ms; multiplier %d; }; }
-protocol ospf v2 o2 { ipv4 { import all; export none; }; area 0 { %s interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
-protocol ospf v3 o3 { ipv6 { import all; export none; }; area 0 { interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
+protocol ospf v2 o2 { debug { events }; ipv4 { import all; export none; }; area 0 { %s interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
+protocol ospf v3 o3 { debug { events }; ipv6 { import all; export none; }; area 0 { interface "l*" { type ptp; hello 1; dead 4; bfd yes; }; }; }
 """
 
 
@@ -83,8 +83,12 @@ def main():
         st = [n.cmd("stats") for n in (n1, n2)]
         for h in hogs:
             h.kill()
-        logs = [open(f"{n.d}/log").read()[p:] for n, p in zip((n1, n2), pos)]
-        d = sum(len(re.findall(r"changed state from Up to|expired", l)) for l in logs)
+
+        def drops():
+            """加压以来 (BFD, OSPF) 掉线次数。"""
+            l = "".join(open(f"{n.d}/log").read()[p:] for n, p in zip((n1, n2), pos))
+            return [len(re.findall(f"changed state from {x} to", l)) for x in ("Up", "Full")]
+        d = drops()
         for n, s in zip((n1, n2), st):
             print(f"n{n.i}:\n{s}")
         for n in (n1, n2):
@@ -94,8 +98,15 @@ def main():
                 x = open(f"/proc/{n.p.pid}/task/{f}/stat").read().rsplit(") ", 1)[1].split()
                 print(f"n{n.i} {g('Name')[1]}: 调度 {['普通','FIFO','RR'][int(x[38])]} nice {x[16]} 缺页 {x[9]}", end="; ")
             print("锁定", re.search(r"VmLck:\s+(.*)", open(f"/proc/{n.p.pid}/status").read())[1])
-        print(f"BFD 掉线 {d} 次;现在 BFD Up {up()},OSPF Full {[fulls(n1), fulls(n2)]}")
-        sys.exit(d != 0 or not ok())
+        print(f"BFD 掉线 {d[0]} 次,OSPF 掉邻居 {d[1]} 次;现在 BFD Up {up()},OSPF Full {[fulls(n1), fulls(n2)]}")
+        good = d == [0, 0] and ok()
+        # 反证:真断一条链路,上面的计数必须数得到
+        lab.silent(1, False)
+        time.sleep(ms * mult / 1000 + 1)
+        lab.silent(1, True)
+        e = [y - x for x, y in zip(d, drops())]
+        print(f"反证:断一条链路,数到 BFD {e[0]}、OSPF {e[1]}(应为 4、4)")
+        sys.exit(not good or e != [4, 4])
     finally:
         for h in hogs:
             h.kill()

@@ -280,6 +280,7 @@ impl OspfThread {
                         t.rx, t.tx, t.spf_runs, t.spf_max_us, t.lsa_refused
                     ),
                 );
+                self.p.reset_late();
             }
             x => w(0, &format!("不认识:{x}")),
         }
@@ -549,6 +550,7 @@ impl Main {
                 };
                 let r = (w[0] == "export").then(|| ExportRoute {
                     metric1: rest.first().and_then(|m| m.parse().ok()),
+                    tag: rest.get(1).and_then(|m| m.parse().ok()).unwrap_or(0),
                     ..Default::default()
                 });
                 let _ = o.1.send_wait(Lane::Control, OMsg::Export(n, r));
