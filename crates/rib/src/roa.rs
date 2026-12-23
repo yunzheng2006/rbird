@@ -21,62 +21,73 @@ type Addr = [u32; 4];
 /// 一条 ROA:(前缀长度, 地址, AS 号, 最大长度)。桶里按这个次序排。
 type Roa<A> = (u8, A, u32, u8);
 
-/// 一百万条常驻,所以分三列存,v4 每条 10 字节、v6 14 字节,每列只比需要的略长。
+/// 一百万条常驻,所以分三列存,v4 每条 9 字节、v6 13 字节,每列只比需要的略长。
 #[derive(Clone)]
 struct Bucket<A> {
-    /// 出现过哪些前缀长度(只增不减,多查几次无妨)。
-    lens: u128,
+    /// 各种前缀长度到哪儿为止:(长度, 这一段的末尾),按长度升序,没有空段。
+    /// 查的时候只在一段的地址列里二分,不必每种长度都把整桶找一遍。
+    ends: Vec<(u8, u32)>,
     addr: Vec<A>,
     asn: Vec<u32>,
-    /// 高 8 位是前缀长度,低 8 位是最大长度。
-    len: Vec<u16>,
+    max: Vec<u8>,
 }
 impl<A> Default for Bucket<A> {
     fn default() -> Self {
         Self {
-            lens: 0,
+            ends: Vec::new(),
             addr: Vec::new(),
             asn: Vec::new(),
-            len: Vec::new(),
+            max: Vec::new(),
         }
     }
 }
 impl<A: RoaAddr> Bucket<A> {
-    fn get(&self, i: usize) -> Option<Roa<A>> {
-        let l = *self.len.get(i)?;
-        Some(((l >> 8) as u8, self.addr[i], self.asn[i], l as u8))
+    /// 第 `s` 段从哪儿开始。
+    fn start(&self, s: usize) -> usize {
+        s.checked_sub(1).map_or(0, |p| self.ends[p].1 as usize)
     }
-    /// 第一个不小于 `k` 的位置。
-    fn lower(&self, k: &Roa<A>) -> usize {
-        let (mut a, mut b) = (0, self.len.len());
-        while a < b {
-            let m = (a + b) / 2;
-            if self.get(m).is_some_and(|x| x < *k) {
-                a = m + 1;
-            } else {
-                b = m;
-            }
+    fn set(&mut self, (l, a, asn, max): Roa<A>, on: bool) {
+        let seg = self.ends.binary_search_by_key(&l, |e| e.0);
+        let (Ok(s) | Err(s)) = seg;
+        let from = self.start(s);
+        let to = seg.map_or(from, |s| self.ends[s].1 as usize);
+        let mut i = from + self.addr[from..to].partition_point(|x| *x < a);
+        while i < to && self.addr[i] == a && (self.asn[i], self.max[i]) < (asn, max) {
+            i += 1;
         }
-        a
+        let here = i < to && (self.addr[i], self.asn[i], self.max[i]) == (a, asn, max);
+        match (here, on) {
+            (false, true) => {
+                self.insert(i, (l, a, asn, max));
+                if seg.is_err() {
+                    self.ends.insert(s, (l, from as u32));
+                }
+                self.ends[s..].iter_mut().for_each(|e| e.1 += 1);
+            }
+            (true, false) => {
+                self.addr.remove(i);
+                self.asn.remove(i);
+                self.max.remove(i);
+                self.ends[s..].iter_mut().for_each(|e| e.1 -= 1);
+                if to - from == 1 {
+                    self.ends.remove(s);
+                }
+            }
+            _ => {}
+        }
     }
-    fn insert(&mut self, i: usize, (l, a, asn, max): Roa<A>) {
-        let n = self.len.len();
-        if n == self.len.capacity() {
+    fn insert(&mut self, i: usize, (_, a, asn, max): Roa<A>) {
+        let n = self.addr.len();
+        if n == self.addr.capacity() {
             // 逐条加进来也不每次搬家,又不像翻倍那样空出一半
             let more = 8 + n / 16;
             self.addr.reserve_exact(more);
             self.asn.reserve_exact(more);
-            self.len.reserve_exact(more);
+            self.max.reserve_exact(more);
         }
-        self.lens |= 1 << l.min(127);
         self.addr.insert(i, a);
         self.asn.insert(i, asn);
-        self.len.insert(i, (l as u16) << 8 | max as u16);
-    }
-    fn remove(&mut self, i: usize) {
-        self.addr.remove(i);
-        self.asn.remove(i);
-        self.len.remove(i);
+        self.max.insert(i, max);
     }
 }
 
@@ -155,31 +166,22 @@ impl<A: RoaAddr> Set<A> {
         })
     }
     fn set(&mut self, r: Roa<A>, on: bool) {
-        let b = self.slot(r.1, r.0);
-        let i = b.lower(&r);
-        match (b.get(i) == Some(r), on) {
-            (false, true) => b.insert(i, r),
-            (true, false) => b.remove(i),
-            _ => {}
-        }
+        self.slot(r.1, r.0).set(r, on);
     }
     /// `net_roa_check()`
     fn check(&self, a: A, plen: u8, asn: u32) -> RoaResult {
         let mut any = false;
-        let long = &*self.b[bucket(a.top())];
-        for (b, lo, hi) in [(&*self.short, 0, A::SPLIT - 1), (long, A::SPLIT, u8::MAX)] {
-            for l in lo..=hi.min(plen) {
-                if b.lens & (1 << l.min(127)) == 0 {
-                    continue;
-                }
-                let m = a.mask(l);
-                let mut i = b.lower(&(l, m, 0, 0));
-                while let Some((_, _, x, max)) = b.get(i).filter(|r| (r.0, r.1) == (l, m)) {
+        for b in [&*self.short, &*self.b[bucket(a.top())]] {
+            let mut from = 0;
+            for &(l, to) in b.ends.iter().take_while(|e| e.0 <= plen) {
+                let (m, to) = (a.mask(l), to as usize);
+                let at = from + b.addr[from..to].partition_point(|x| *x < m);
+                from = to;
+                for i in (at..to).take_while(|i| b.addr[*i] == m) {
                     any = true;
-                    if asn != 0 && x == asn && max >= plen {
+                    if asn != 0 && b.asn[i] == asn && b.max[i] >= plen {
                         return RoaResult::Valid;
                     }
-                    i += 1;
                 }
             }
         }
