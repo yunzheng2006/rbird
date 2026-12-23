@@ -92,6 +92,8 @@ pub struct Proto {
     pub reconfiguring: Option<Option<Conf>>,
     /// 内核协议、BGP 会话还没报告停下。
     pub waiting: bool,
+    /// OSPF、BFD、RPKI:已经叫它停,还没答复。只叫一次,多叫的那次会多一个答复,被当成新起来的实例停了。
+    pub stopping: bool,
     pub logged: &'static str,
     /// 会话建立时 `vrf` 设备的编号。
     pub vrf: rbird_bgp::neigh::Vrf,
