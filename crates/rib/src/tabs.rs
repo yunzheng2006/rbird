@@ -5,6 +5,7 @@ use crate::host::Host;
 use crate::slab::{Slab, Slot, NONE};
 use hashbrown::HashTable;
 use rbird_core::*;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// 一份属性(24 字节 + 哈希表里约 7 字节)。
@@ -211,6 +212,17 @@ impl SrcTab {
     }
 }
 
+/// 用着某个下一跳的前缀(一张表里的)。
+///
+/// 只加不减的编号列表,每条递归路由约 4 字节,路由条目本身不用变大。路由删掉后编号留着,
+/// 用的时候再核对;作废的超过一半就整理一次。所以列表里可能有多余的,但不会漏。
+pub(crate) struct Users {
+    pub table: TableId,
+    /// 现有路由条数。
+    pub live: u32,
+    pub nets: Vec<u32>,
+}
+
 /// 分片对一个递归下一跳的了解。
 #[derive(Default)]
 pub(crate) struct HostSlot {
@@ -225,4 +237,34 @@ pub(crate) struct HostSlot {
     pub dirty: bool,
     /// 正在重算的这一轮包含它。
     pub active: bool,
+    /// 下一跳 → 前缀的索引,按表分。
+    pub users: SmallVec<[Users; 1]>,
+}
+
+impl HostSlot {
+    /// 多了一条路由。`known`:这个前缀刚才就在列表里(同一来源换了属性)。
+    pub fn link(&mut self, table: TableId, net: u32, known: bool) {
+        match self.users.iter_mut().find(|u| u.table == table) {
+            Some(u) => {
+                u.live += 1;
+                if !known {
+                    u.nets.push(net);
+                }
+            }
+            None => self.users.push(Users {
+                table,
+                live: 1,
+                nets: vec![net],
+            }),
+        }
+    }
+    /// 少了一条。返回真:作废的太多,该整理了。
+    pub fn unlink(&mut self, table: TableId) -> bool {
+        let Some(u) = self.users.iter_mut().find(|u| u.table == table) else {
+            return false;
+        };
+        u.live -= 1;
+        // 正在重算时列表里的位置不能动
+        !self.active && u.nets.len() > 2 * u.live as usize + 64
+    }
 }

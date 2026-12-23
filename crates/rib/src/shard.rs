@@ -158,8 +158,6 @@ struct Table {
     busy: bool,
     /// 有人拿来解析下一跳的地址,有序。
     watched: Vec<IpAddr>,
-    /// 有递归下一跳的路由条数。
-    recursive: usize,
     /// 默认路由的编号,判断"另有去路"用。
     default: u32,
 }
@@ -226,6 +224,15 @@ enum JobKind {
     },
 }
 
+/// 正在进行的一轮下一跳重算。
+#[derive(Default)]
+struct Nhu {
+    /// (下一跳, 表, 索引里走到第几个)
+    todo: Vec<(u32, TableId, usize)>,
+    /// 这一轮处理过的前缀:同一前缀可能有几条路由都受影响,一次就算完。
+    seen: Vec<PagedBits>,
+}
+
 /// 下次该怎么等。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Next {
@@ -250,8 +257,7 @@ pub(crate) struct Shard {
     hosts: Vec<HostSlot>,
     ops: Arc<OpsTable>,
     jobs: VecDeque<Job>,
-    /// 正在进行的下一跳重算:(第几张表, 走到哪)。
-    nhu: Option<(usize, u32)>,
+    nhu: Option<Nhu>,
     nhu_again: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
@@ -261,7 +267,7 @@ pub(crate) struct Shard {
     /// 表还没建好时收到的跟踪请求。
     early_watch: Vec<(TableId, IpAddr)>,
     barriers: Vec<std::sync::mpsc::Sender<()>>,
-    /// 重算过的路由条数,测试用来确认只碰了相关的。
+    /// 因下一跳变化重算过多少个前缀,测试用来确认只碰了相关的。
     pub recomputed: u64,
 }
 
@@ -428,7 +434,6 @@ impl Shard {
                             pipes: Vec::new(),
                             busy: false,
                             watched,
-                            recursive: 0,
                             default: NONE,
                         })
                     }
@@ -1198,12 +1203,15 @@ impl Shard {
                 &st.filt_routes
             });
         }
-        for (r, up) in [(new, true), (old, false)] {
-            if r != NONE && self.attrs.ents.get(self.rtes.get(r).attr).host != NONE {
-                let n = &mut self.tab_mut(t).recursive;
-                *n = if up { *n + 1 } else { *n - 1 };
-            }
+        let host = |s: &Self, r: u32| match r {
+            NONE => NONE,
+            r => s.attrs.ents.get(s.rtes.get(r).attr).host,
+        };
+        let (nh, oh) = (host(self, new), host(self, old));
+        if nh != NONE {
+            self.hosts[nh as usize].link(t, net, nh == oh);
         }
+        let tidy = oh != NONE && self.hosts[oh as usize].unlink(t);
 
         if self.tab(t).cfg.sorted {
             if new != NONE {
@@ -1257,6 +1265,10 @@ impl Shard {
         }
         if old != NONE {
             self.free_rte(old);
+        }
+        // 要等新路由挂上链、旧的摘掉之后:整理时看的是链
+        if tidy {
+            self.tidy_users(oh, t);
         }
     }
 
@@ -1842,51 +1854,86 @@ impl Shard {
             return;
         }
         self.nhu_again = false;
-        for h in &mut self.hosts {
+        let mut n = Nhu::default();
+        for (id, h) in self.hosts.iter_mut().enumerate() {
             if h.dirty {
                 h.dirty = false;
                 h.active = true;
+                n.todo
+                    .extend(h.users.iter().map(|u| (id as u32, u.table, 0)));
             }
         }
-        self.nhu = Some((0, 0));
+        n.seen.resize_with(self.tables.len(), PagedBits::default);
+        self.nhu = Some(n);
     }
 
-    /// `rt_next_hop_update()` 的一步。
+    /// `rt_next_hop_update()` 的一步。BIRD 要走完整张表,这里只走索引里用着它的前缀。
     fn nhu_step(&mut self, quantum: usize) {
-        let Some((mut ti, mut at)) = self.nhu else {
+        let Some(mut n) = self.nhu.take() else {
             return;
         };
         let mut look = quantum;
         while look > 0 {
-            if ti >= self.tables.len() {
-                for h in &mut self.hosts {
-                    if h.active {
-                        h.active = false;
-                        if !h.dirty {
-                            h.prev = None;
-                        }
+            let Some((h, t, at)) = n.todo.last_mut() else {
+                for h in self.hosts.iter_mut().filter(|h| h.active) {
+                    h.active = false;
+                    if !h.dirty {
+                        h.prev = None;
                     }
                 }
-                self.nhu = None;
                 self.nhu_start();
                 return;
-            }
-            let t = TableId(ti as u32);
-            let top = match &self.tables[ti] {
-                Some(x) if x.recursive > 0 => x.nets.top(),
-                _ => 0,
             };
-            if at >= top {
-                (ti, at) = (ti + 1, 0);
+            // 途中没人用它了,或者索引重建过:剩下的都是按新结果算的,不用管
+            let net = self.hosts[*h as usize]
+                .users
+                .iter()
+                .find(|u| u.table == *t)
+                .and_then(|u| u.nets.get(*at))
+                .copied();
+            let Some(net) = net else {
+                n.todo.pop();
                 continue;
-            }
-            if self.tab(t).nets.live(at) {
-                self.nhu_net(t, at);
-            }
-            at += 1;
+            };
+            *at += 1;
             look -= 1;
+            let t = *t;
+            let live = matches!(self.tables.get(t.index()), Some(Some(x)) if x.nets.live(net));
+            if live && n.seen[t.index()].set(net) {
+                self.nhu_net(t, net);
+            }
         }
-        self.nhu = Some((ti, at));
+        self.nhu = Some(n);
+    }
+
+    /// 去掉索引里作废和重复的。
+    fn tidy_users(&mut self, h: u32, t: TableId) {
+        let users = &mut self.hosts[h as usize].users;
+        let Some(i) = users.iter().position(|u| u.table == t) else {
+            return;
+        };
+        if users[i].live == 0 {
+            users.swap_remove(i);
+            return;
+        }
+        let mut nets = std::mem::take(&mut users[i].nets);
+        let mut seen = PagedBits::default();
+        nets.retain(|&n| {
+            if !self.tab(t).nets.live(n) || !seen.set(n) {
+                return false;
+            }
+            let mut r = self.tab(t).nets.head(n);
+            while r != NONE {
+                let e = self.rtes.get(r);
+                if self.attrs.ents.get(e.attr).host == h {
+                    return true;
+                }
+                r = e.next;
+            }
+            false
+        });
+        nets.shrink_to(nets.len() + nets.len() / 4);
+        self.hosts[h as usize].users[i].nets = nets;
     }
 
     /// `rt_next_hop_update_net()`。路由条目不换,变的是共用的解析结果。
@@ -1904,7 +1951,7 @@ impl Shard {
         if hit.is_empty() {
             return;
         }
-        self.recomputed += hit.len() as u64;
+        self.recomputed += 1;
         // pipe 处理途中不会动这张表的这个前缀(`busy` 挡着),编号一直有效
         for &r in &hit {
             self.announce(t, net, Some((r, r)), None, true);
@@ -2280,6 +2327,84 @@ mod tests {
             items,
             at: BTime::now(),
         });
+    }
+
+    fn via(s: &mut Shard, k: u32, h: Option<&Arc<Host>>) {
+        let mut a = RouteAttrs::new(RtsSource::Static, Dest::None, 100);
+        a.recursive = h.map(|h| h.key.clone());
+        let id = h.map_or(0, |h| h.id + 1);
+        let kind = h.map_or(ItemKind::Withdraw, |h| ItemKind::Route {
+            attrs: Arc::new(a),
+            hash: id,
+            filtered: false,
+            host: Some(h.clone()),
+        });
+        let items = vec![Item {
+            net: Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap()),
+            src: RouteSrc {
+                proto: ProtoId(0),
+                private: 0,
+                global: 1,
+            },
+            class: ProtoClass::Static,
+            kind,
+        }];
+        let at = BTime::now();
+        s.message(Msg::Updates { ch: CH, items, at });
+    }
+
+    /// 下一跳变了,只重算用着它的前缀;反复换来换去,索引不漏也不无限长。
+    #[test]
+    fn next_hop_index_touches_only_users() {
+        let mut s = single(16);
+        let hosts: Vec<Arc<Host>> = (0..3u8)
+            .map(|k| {
+                let key = Arc::new(Recursive {
+                    table: TableId(9),
+                    via: std::net::Ipv4Addr::new(203, 0, 113, k).into(),
+                    ll: None,
+                    labels: Default::default(),
+                });
+                let h = s.rib.hosts.get(&key, &s.rib.aux);
+                h.set_for_test(1);
+                h
+            })
+            .collect();
+        let bump = |s: &mut Shard, h: &Arc<Host>, v: u32| {
+            let before = s.recomputed;
+            let st = h.set_for_test(v);
+            s.urgent(Urgent::Hosts([(h.id, st)].into()));
+            while s.step(&mut Taken::default()) != Next::Idle {}
+            s.recomputed - before
+        };
+        for k in 0..5000 {
+            via(&mut s, k, Some(&hosts[(k >= 4990) as usize]));
+        }
+        assert_eq!(bump(&mut s, &hosts[1], 2), 10);
+        assert_eq!(bump(&mut s, &hosts[0], 3), 4990);
+        assert_eq!(bump(&mut s, &hosts[2], 4), 0);
+        // 随机换下一跳、撤销,与直接数出来的比
+        let mut want = vec![0usize; 5000];
+        want[4990..].fill(1);
+        let mut x = 1u64;
+        for step in 0..60_000u32 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let (k, h) = ((x >> 33) as usize % 5000, (x >> 50) as usize % 4);
+            via(&mut s, k as u32, hosts.get(h));
+            want[k] = h;
+            if step % 6000 == 0 {
+                for (i, h) in hosts.iter().enumerate() {
+                    let n = want.iter().filter(|w| **w == i).count() as u64;
+                    let v = 10 + step + i as u32;
+                    assert_eq!(bump(&mut s, h, v), n, "第 {step} 步 {i}");
+                }
+            }
+            for h in &s.hosts {
+                for u in &h.users {
+                    assert!(u.nets.len() <= 2 * u.live as usize + 65);
+                }
+            }
+        }
     }
 
     /// 对端反复触发刷新、LLGR:后台工作不堆积;轮次绕过 8 位也不误删,最后该删的都删掉。

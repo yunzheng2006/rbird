@@ -47,6 +47,16 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub fn set_for_test(&self, version: u32) -> Arc<HostState> {
+        let s = Arc::new(HostState {
+            version,
+            dest: Dest::Blackhole,
+            igp_metric: version,
+        });
+        *lock(&self.cur) = Some(s.clone());
+        s
+    }
     /// 当前结果。第一次解析要等一圈各分片的答复;`max` 内没等到就先当不可达,
     /// 之后结果出来会照常通知。
     pub fn state(&self, max: Duration) -> Arc<HostState> {
