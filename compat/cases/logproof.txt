@@ -20,3 +20,5 @@ static/pin              | 被测:多余的提示 | 可靠:查的是被测不多�
 edge/policy、edge/change、rpki/life、reconf/queue、rpki 的 channel | 被测:<ERR>、<BUG>、<WARN> | 可靠:不受 debug 控制,两边都写
 ospf 互通的 soak、pressure、fullpress | 两头:changed state from | 可靠:开了 events;soak 先要求出现过 to Full
 "Sending UPDATE"        | — | 现有用例都没用到;被测不写这一行
+bench/shape.py 的 drops   | 被测:邻居、BFD 掉 | 假通过:真实配置没开 debug events,OSPF、BFD 那部分永远是 0;BGP 数的是对端看到的断开,有效。待改成数邻居(官方,都开了 events)的日志
+bench/soak.py             | 随 shape.py | 同上
