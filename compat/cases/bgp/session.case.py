@@ -46,7 +46,7 @@ def run(t):
     while time.monotonic() < end:
         seen.add(d("show protocols up").text.split("\n")[1].split()[6])
         time.sleep(0.02)
-    t.rec("没有对端时出现过的状态", sorted(seen))
+    t.rec("没有对端时的状态:只在这几个之间变", (sorted(seen - {"Idle", "Active", "Connect"}), "Connect" in seen or "Active" in seen))
     p = t.peer(b, peer())
     up = lambda w: lab.wait_until(w, lambda: info()[-1] == "Established", 40)
     up("首次建立")

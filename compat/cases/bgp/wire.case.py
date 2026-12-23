@@ -127,7 +127,7 @@ def run(t):
             return fh.read() + r["err"]
 
     def ready():
-        lab.wait_until("等对端", lambda: (d("show protocols up").text.split("\n")[1].split() + [""])[5] in ("Passive", "Active"), 20)
+        lab.wait_until("等对端", lambda: (d("show protocols up").text.split("\n")[1].split() + ["", ""])[6] in ("Passive", "Active"), 20)
 
     ready()
     x = play([["connect"], ["recv", 1], ["open", CAPS], ["recv", 1], ["ka"], ["recv", 2]])
