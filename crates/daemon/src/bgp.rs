@@ -79,6 +79,9 @@ impl ExportPolicy for Rules {
             PreExport::Reject
         }
     }
+    fn never(&self, src: ProtoId, peer: Option<&PeerRef>) -> bool {
+        self.0.never(src, peer)
+    }
 }
 
 struct Conn {
