@@ -466,15 +466,22 @@ impl Session {
 
     /// 最近一个到点时刻。
     pub fn next_timeout(&self) -> Option<BTime> {
-        let c = self
-            .conns
-            .iter()
-            .flat_map(|c| [c.connect, c.hold, c.keepalive, c.send_hold]);
-        let ch = self.chans.iter().flat_map(|c| [c.stale, c.recover]);
-        c.chain(ch)
-            .chain([self.startup, self.gr_timer])
-            .flatten()
-            .min()
+        // 每处理一批都会问,所以写成一路取小,不拼迭代器
+        let mut m = i64::MAX;
+        let mut at = |t: Timer| m = m.min(t.map_or(i64::MAX, |t| t.0));
+        at(self.startup);
+        at(self.gr_timer);
+        for c in &self.conns {
+            at(c.connect);
+            at(c.hold);
+            at(c.keepalive);
+            at(c.send_hold);
+        }
+        for c in &self.chans {
+            at(c.stale);
+            at(c.recover);
+        }
+        (m != i64::MAX).then_some(BTime(m))
     }
 
     /// 计时到点。`rx_pending`:已建立的连接上还有没读走的数据
