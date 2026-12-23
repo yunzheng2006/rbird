@@ -103,7 +103,8 @@ struct Chan {
     /// 平滑重启恢复期间先不导出。
     gr_wait: bool,
     pending: bool,
-    /// 取来了、会话还放不下的。
+    /// 取来了、会话还放不下的。重新下发时也不能清:导出器已经记成送过了,丢了撤销,对端会一直留着
+    /// 旧路由。只有停导出时才清。
     held: VecDeque<ExportEvent>,
     /// 正在从 import table 重放。
     replay: bool,
