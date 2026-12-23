@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 225 | 213 | 4 | 214 | 2 |
+| 1 | 225 | 214 | 4 | 215 | 2 |
 | 2 | 102 | 89 | 1 | 86 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 83 | 7 | 41 | 59 | 3 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 309 (74%) | 50 | 363 | 8 |
-| 全部 | 841 | 310 (37%) | 51 | 365 | 8 |
+| **1–4 合计(替换前必须全绿)** | 415 | 310 (75%) | 50 | 364 | 8 |
+| 全部 | 841 | 311 (37%) | 51 | 366 | 8 |
 
-用例 80 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
+用例 81 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -436,7 +436,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-021 | 3 | 等待的结果能靠退出码区分:写完 0032;到时没写完 8012 并给出 `pending N`;写完但内核拒绝了一些 8013 并给出 `failed N`;同时等待的太多 8014 | 主线定:上层推送后立刻核对内核路由 | 用例:各一 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-022 | 3 | 等待不挡别的客户端;断开即取消;可同时等多个;受限模式下可用;对端持续猛发时也能返回 | 主线定:上层推送后立刻核对内核路由 | 用例 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | — | 未测 |
-| KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | — | 未测 |
+| KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 通过 |
 | KRN-025 | 4 | 主循环里当场写内核这个选项(`kernel-direct-time`)默认关。只有同时满足才许改成默认开:每秒 30、80、500 条零散更新三档,开比关 CPU 秒与周期都省 15% 以上;内核路由锁被别的进程占住 1、3、10 秒时,停顿与延迟不差于官方。达不到就保持默认关,选项保留 | 协调方定 | 整机基准开关交替跑;占锁用例与官方对照;默认值要核对 | sys, bgp | — | 未测 |
 
 ## 11. 进程、信号、日志、systemd

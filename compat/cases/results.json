@@ -55,6 +55,7 @@
   "cases/edge/rov": "pass",
   "cases/filter/eval": "pass",
   "cases/ix/rs": "pass",
+  "cases/kernel/bgprestart": "pass",
   "cases/kernel/follow": "pass",
   "cases/kernel/foreign": "pass",
   "cases/kernel/overrun": "pass",
@@ -82,6 +83,7 @@
   "cases/static/tables": "pass"
  },
  "lane": {
+  "cases/kernel/bgprestart": "共用",
   "cases/kernel/swap": "共用"
  },
  "manual": {
@@ -191,6 +193,7 @@
   "cases/edge/rov": "pass",
   "cases/filter/eval": "pass",
   "cases/ix/rs": "pass",
+  "cases/kernel/bgprestart": "pass",
   "cases/kernel/follow": "pass",
   "cases/kernel/foreign": "pass",
   "cases/kernel/overrun": "pass",
