@@ -25,6 +25,8 @@ const NIL: u32 = u32::MAX;
 const WITHDRAW: u32 = 0;
 
 struct Px {
+    /// 存着,取出时不用重算。
+    hash: u64,
     net: Net,
     id: u32,
     bucket: u32,
@@ -258,6 +260,7 @@ impl Queue {
             }
             None => {
                 let p = Px {
+                    hash: h,
                     net,
                     id,
                     bucket: b,
@@ -277,8 +280,7 @@ impl Queue {
             }
         };
         let px = &self.px;
-        let f = |i: &u32| px_hash(&px[*i as usize].net, px[*i as usize].id);
-        self.px_index.insert_unique(h, i, f);
+        self.px_index.insert_unique(h, i, |i| px[*i as usize].hash);
         self.link(i, b);
         true
     }
@@ -291,9 +293,9 @@ impl Queue {
     }
     /// 同上,但不释放空桶。
     fn forget(&mut self, i: u32) -> (Net, u32) {
-        let (net, id) = (self.px[i as usize].net, self.px[i as usize].id);
+        let Px { hash, net, id, .. } = self.px[i as usize];
         self.unlink(i);
-        if let Ok(e) = self.px_index.find_entry(px_hash(&net, id), |x| *x == i) {
+        if let Ok(e) = self.px_index.find_entry(hash, |x| *x == i) {
             e.remove();
         }
         self.px_free.push(i);

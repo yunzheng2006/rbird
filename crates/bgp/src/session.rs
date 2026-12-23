@@ -2212,7 +2212,7 @@ impl Session {
         let id = c.path.filter(|_| k.add_path_tx).map_or(0, |s| s.global);
         let mut why = None;
         let attrs = c.new.as_ref().and_then(|r| {
-            if let Some((_, out)) = k.memo.as_ref().filter(|m| *m.0 == *r.attrs) {
+            if let Some((_, out)) = k.memo.as_ref().filter(|m| m.0 == r.attrs) {
                 return Some(out.clone());
             }
             let xc = ExportChan {

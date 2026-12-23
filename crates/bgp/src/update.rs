@@ -614,9 +614,9 @@ pub fn put_attrs(
     for e in a.iter() {
         let Some(id) = id(e.code) else { continue };
         let f = e.flags.wire();
-        // 先按 2 字节长度写头,写完再按实际长度收紧
+        // 先按 1 字节长度留头,少见的长属性写完再挪出一格
         let head = o.len();
-        o.extend_from_slice(&[0; 4]);
+        o.extend_from_slice(&[0; 3]);
         match (e.value, id) {
             (v, NEXT_HOP) => {
                 nh = nh_get(v);
@@ -647,16 +647,17 @@ pub fn put_attrs(
             (AttrRef::Lclist(l), _) => o.extend(l.iter().flatten().flat_map(|x| x.to_be_bytes())),
             (AttrRef::Ip(a) | AttrRef::NextHop(a, _), _) => o.extend_from_slice(&oct6(a)),
         }
-        if o.len() - start > max {
+        let n = o.len() - head - 3;
+        let long = n >= 256;
+        if o.len() - start + long as usize > max {
             o.truncate(start);
             return None;
         }
-        let n = o.len() - head - 4;
-        if n < 256 {
-            o[head + 1..head + 4].copy_from_slice(&[f & !EXT_LEN, id, n as u8]);
-            o.remove(head);
+        if !long {
+            o[head..head + 3].copy_from_slice(&[f & !EXT_LEN, id, n as u8]);
         } else {
             let [h, l] = (n as u16).to_be_bytes();
+            o.insert(head, 0);
             o[head..head + 4].copy_from_slice(&[f | EXT_LEN, id, h, l]);
         }
     }
