@@ -7,7 +7,6 @@
 //! 没有 `mpls` 通道的协议不建 [`FecMap`],这里的东西一点都不碰。
 
 use crate::attrs::{AttrCode, Recursive, RouteAttrs};
-use crate::ext::{AttrFlags, AttrRef};
 use crate::ids::IfIndex;
 use crate::net::Net;
 use crate::nexthop::Dest;
@@ -350,8 +349,7 @@ pub struct Assigned {
 impl Assigned {
     /// 写进路由。
     pub fn apply(&self, a: &mut RouteAttrs) {
-        let f = AttrFlags::default();
-        a.ext.set(AttrCode::MPLS_LABEL, f, AttrRef::U32(self.label));
+        a.set_label(Some(self.label));
         if let Some(i) = self.vrf {
             (a.dest, a.recursive) = (Dest::device(i), None);
         }
@@ -578,7 +576,7 @@ impl FecMap {
         let policy = LabelPolicy::from_u32(p).ok_or(LabelError::Policy(p))?;
         let key = match policy {
             LabelPolicy::Static => {
-                let label = a.get_u32(AttrCode::MPLS_LABEL).unwrap_or(0);
+                let label = a.label().unwrap_or(0);
                 if label < LABEL_FIRST {
                     return Ok(None);
                 }
@@ -677,6 +675,7 @@ impl Drop for FecMap {
 mod tests {
     use super::*;
     use crate::attrs::RtsSource;
+    use crate::ext::{AttrFlags, AttrRef};
     use crate::net::Prefix4;
 
     fn spec(name: &str, start: u32, length: u32) -> RangeSpec {
@@ -738,7 +737,7 @@ mod tests {
         let mut set = |c, v| a.ext.set(c, AttrFlags::default(), AttrRef::U32(v));
         set(AttrCode::MPLS_POLICY, policy);
         if label > 0 {
-            set(AttrCode::MPLS_LABEL, label);
+            a.set_label(Some(label));
         }
         a
     }

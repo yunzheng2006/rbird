@@ -1593,8 +1593,8 @@ impl Daemon {
 
     /// 有 `mpls` 通道的协议才有:它手里的标签。
     fn proto_labels(&self, conf: &Conf) -> Option<Arc<ProtoLabels>> {
-        let c = conf.channels.iter().find(|c| c.mpls.is_some())?;
-        let range = self.domains.find(c.mpls.as_ref()?)?;
+        let (c, m) = mpls_channel(conf)?;
+        let range = self.domains.find(m)?;
         let mb = self.r.mailbox();
         Some(Arc::new(ProtoLabels::new(
             conf.name.clone(),
@@ -2540,10 +2540,17 @@ fn bfd_options(b: &rbird_conf::BgpConfig) -> rbird_bfd::RequestOptions {
         .unwrap_or_default()
 }
 
+/// 放标签路由的 `mpls` 通道(`p->mpls_channel`)。协议只有这一个通道时它是主通道,放的是协议自己的
+/// 路由,不分配标签。
+fn mpls_channel(c: &Conf) -> Option<(&rbird_conf::ChannelConfig, &rbird_conf::MplsChannelConfig)> {
+    let main = c.net_type == Some(NetType::Mpls);
+    let mut v = c.channels.iter().filter(|_| !main);
+    v.find_map(|c| Some((c, c.mpls.as_ref()?)))
+}
+
 /// 静态路由没写标签时用的策略(`static_announce_rte` 里的 `mc->label_policy`)。
 fn label_policy(c: &Conf) -> Option<u32> {
-    let m = c.channels.iter().find_map(|c| c.mpls.as_ref())?;
-    Some(m.policy as u32)
+    Some(mpls_channel(c)?.1.policy as u32)
 }
 
 fn plain(change: Change) -> Announce {

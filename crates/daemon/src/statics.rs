@@ -215,8 +215,8 @@ impl Static {
             let mut set = |c, v| a.ext.set(c, AttrFlags::default(), AttrRef::U32(v));
             match r.mpls_label {
                 Some(l) => {
-                    set(AttrCode::MPLS_LABEL, l);
                     set(AttrCode::MPLS_POLICY, mpls::LabelPolicy::Static as u32);
+                    a.set_label(Some(l));
                 }
                 None => set(AttrCode::MPLS_POLICY, p),
             }
