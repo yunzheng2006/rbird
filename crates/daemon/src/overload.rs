@@ -79,7 +79,7 @@ pub fn monitor(
             let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
             let x = s.sample(now, delay);
             let strained = x.mem_some > 50 || x.swap_rate > 0;
-            let eased = ease.step(room(&x), strained);
+            let eased = ease.step(now, room(&x), strained);
             meter.eased.store(eased, Relaxed);
             let changed = mem.update(now, judge_memory(&x, &th), th.hold)
                 | cpu.update(now, judge_cpu(&x, &th), th.hold);
@@ -415,22 +415,24 @@ const STRICT: u32 = 4 << 20;
 /// 所以余量很小时等于不放。平稳以后又少了 [`FELL`],立刻收回到最严,重新等平稳。
 #[derive(Default)]
 pub struct Ease {
-    /// 最近几次的余量,旧的在前。
-    past: VecDeque<u64>,
+    /// 最近 [`CALM`] 里的余量和采样时刻,旧的在前。间隔不固定:监视线程会被提前叫醒,也会抢不到 CPU。
+    past: VecDeque<(BTime, u64)>,
     /// 判为平稳时的余量;之后变多了就跟着抬高。
     calm: Option<u64>,
     all: u64,
-    ticks: u32,
+    /// 上次翻倍的时刻。
+    doubled: BTime,
     /// 真的比最严时快,和切换过几次。
     fast: bool,
     pub flips: u32,
 }
-/// 3 秒。
-const CALM: usize = 15;
+const CALM: i64 = 3_000_000;
+/// 隔这么久没采样,中间涨没涨就不知道了,从头看起。
+const BLIND: i64 = 1_000_000;
 /// 这么久里少掉的不超过这么多,算平稳。
 const STEADY: u64 = 1 << 20;
 const FELL: u64 = 4 << 20;
-/// 一秒几次采样。
+/// 一秒至少几次采样(限速管用时)。
 const HZ: u64 = 5;
 /// 收 1 字节报文最多占多少内存:一条 UPDATE 塞满前缀、共用一份属性时,线上每个 /24 只有 4 字节,
 /// 存下来要几十字节。普通全表约 1 倍,按最坏的算。
@@ -438,45 +440,55 @@ const SWELL: u64 = 16;
 
 impl Ease {
     /// 每次采样调一次。`strained`:正在回收内存或换页。返回放宽后的合计速率,0 是不放宽。
-    pub fn step(&mut self, room: u64, strained: bool) -> u32 {
-        let v = self.rate(room, strained);
+    pub fn step(&mut self, now: BTime, room: u64, strained: bool) -> u32 {
+        let v = self.rate(now, room, strained);
         // 放开了也不比最严快的不算:余量在分界附近来回时,快慢是连着变的
         let fast = v > STRICT;
         self.flips += u32::from(fast != self.fast);
         self.fast = fast;
         v
     }
-    fn rate(&mut self, room: u64, strained: bool) -> u32 {
-        self.past.push_back(room);
-        if self.past.len() > CALM {
+    fn rate(&mut self, now: BTime, room: u64, strained: bool) -> u32 {
+        if self.past.back().is_some_and(|x| now.0 - x.0 .0 > BLIND) {
+            self.past.clear();
+            self.calm = None;
+        }
+        self.past.push_back((now, room));
+        // 留着的第一条要正好盖住整段
+        while self.past.get(1).is_some_and(|x| now.0 - x.0 .0 >= CALM) {
             self.past.pop_front();
         }
         match self.calm {
             Some(at) if strained || room + FELL < at => {
                 self.calm = None;
                 self.past.clear();
+                self.past.push_back((now, room));
             }
             Some(at) => self.calm = Some(at.max(room)),
-            None if strained => self.past.clear(),
+            None if strained => {
+                self.past.clear();
+                self.past.push_back((now, room));
+            }
             None => {
                 // 这段时间里从高处最多往下掉了多少。只比一头一尾的话,来回跳时会碰巧相等
                 let (mut top, mut fell) = (0, 0);
-                for x in &self.past {
+                for (_, x) in &self.past {
                     top = top.max(*x);
                     fell = fell.max(top - x);
                 }
-                if self.past.len() == CALM && fell <= STEADY {
+                let whole = self.past.front().is_some_and(|x| now.0 - x.0 .0 >= CALM);
+                if whole && fell <= STEADY {
                     self.calm = Some(room);
-                    (self.all, self.ticks) = (STRICT.into(), 0);
+                    (self.all, self.doubled) = (STRICT.into(), now);
                 }
             }
         }
         if self.calm.is_none() {
             return 0;
         }
-        self.ticks += 1;
-        if u64::from(self.ticks) % HZ == 0 {
+        if now.0 - self.doubled.0 >= 1_000_000 {
             self.all = self.all.saturating_mul(2);
+            self.doubled = now;
         }
         self.all = self.all.min(room / 4 * HZ / SWELL);
         self.all.min(u32::MAX.into()) as u32
@@ -730,10 +742,50 @@ mod tests {
 
     const MB: u64 = 1 << 20;
 
+    /// 每 0.2 秒采一次。
+    #[derive(Default)]
+    struct Paced {
+        ease: Ease,
+        now: i64,
+    }
+    impl Paced {
+        fn step(&mut self, room: u64, strained: bool) -> u32 {
+            self.after(200, room, strained)
+        }
+        fn after(&mut self, ms: i64, room: u64, strained: bool) -> u32 {
+            self.now += ms * 1000;
+            self.ease.step(BTime(self.now), room, strained)
+        }
+    }
+
+    /// 按过去的时间算,不按采样次数:被连着叫醒不会提前放,隔久了没看就从头等。
+    #[test]
+    fn easing_follows_the_clock() {
+        let room = 2000 * MB;
+        // 每 5 毫秒叫醒一次:3 秒之前一次都不放,之后每秒最多翻一倍
+        let mut e = Paced::default();
+        assert!((0..590).all(|_| e.after(5, room, false) == 0));
+        let v: Vec<u32> = (0..210).map(|_| e.after(5, room, false)).collect();
+        assert!(v.iter().any(|x| *x > 0) && v.iter().all(|x| *x <= 2 * STRICT));
+        // 放开以后有 2 秒没采样:当作没看见,收回,再等满 3 秒
+        let mut e = Paced::default();
+        (0..60).for_each(|_| {
+            e.step(room, false);
+        });
+        assert!(e.step(room, false) > STRICT);
+        assert_eq!(e.after(2000, room, false), 0);
+        assert!((0..14).all(|_| e.step(room, false) == 0));
+        assert!((0..3).map(|_| e.step(room, false)).last() > Some(0));
+        // 抢不到 CPU、间隔拉长到 0.8 秒:照样 3 秒左右放
+        let mut e = Paced::default();
+        assert!((0..4).all(|_| e.after(800, room, false) == 0));
+        assert!((0..2).map(|_| e.after(800, room, false)).last() > Some(0));
+    }
+
     /// 还在涨就一直最严;平稳几秒才放,逐步放;又涨或者开始回收,立刻收回。
     #[test]
     fn eases_only_while_memory_is_steady() {
-        let mut e = Ease::default();
+        let mut e = Paced::default();
         let mut room = 2000 * MB;
         for _ in 0..100 {
             room -= MB / 2;
@@ -761,7 +813,7 @@ mod tests {
     /// 余量在分界(约 51 MB)附近来回:快慢连着变,不跳;大起大落也要隔几秒才切换一次。
     #[test]
     fn hovering_at_the_margin_does_not_flap() {
-        let mut e = Ease::default();
+        let mut e = Paced::default();
         let small: Vec<u32> = (0..3000u64)
             .map(|k| e.step(51 * MB + k * 7919 % (3 * MB), false))
             .collect();
@@ -769,21 +821,21 @@ mod tests {
         assert!(on.windows(2).all(|w| w[0].abs_diff(w[1]) < STRICT / 8));
         assert!(on.iter().all(|v| v.abs_diff(STRICT) < STRICT / 8));
         // 每次采样都在 45 与 60 之间跳十分钟:等不到平稳,一次都不放
-        let mut e = Ease::default();
+        let mut e = Paced::default();
         (0..3000).for_each(|k| assert_eq!(e.step((45 + k % 2 * 15) * MB, false), 0));
-        assert_eq!(e.flips, 0);
+        assert_eq!(e.ease.flips, 0);
         // 半分钟高、半分钟低,差得多:一个来回最多切换两次
-        let mut e = Ease::default();
+        let mut e = Paced::default();
         for k in 0..3000u64 {
             e.step(if k / 150 % 2 == 0 { 200 * MB } else { 100 * MB }, false);
         }
-        assert!(e.flips <= 2 * 20 + 1, "{}", e.flips);
+        assert!(e.ease.flips <= 2 * 20 + 1, "{}", e.ease.flips);
     }
 
     /// 余量小时放不开:哪怕对端发的都是塞满前缀的,两次采样之间也吃不掉四分之一。
     #[test]
     fn a_small_margin_keeps_it_strict() {
-        let mut e = Ease::default();
+        let mut e = Paced::default();
         let v = (0..200).map(|_| e.step(40 * MB, false)).max().unwrap();
         assert!(v < STRICT);
         assert_eq!(
