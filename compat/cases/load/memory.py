@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """限内存的过载:从启动起就关在自己的 cgroup 里灌全表,旁边另有程序抢内存抢 CPU(OVL-020…025、CMT-043)。
 
-  python3 -B compat/cases/load/memory.py [--routes 1000000] [--room 18] [--cpus 0] [--secs 120] [--json 文件]
+  python3 -B compat/cases/load/memory.py [--routes 1000000] [--room 8] [--cpus 0] [--secs 120] [--json 文件]
 
 先不限内存跑一遍,记下峰值和灌完后的全部路由;再把上限定成峰值加 --room MB,同一套配置重来。抢占的程序自己就要十来 MB,
 所以余下的只有几 MB:刚好装得下,又一直停在"危急"(缺省不拒收、不丢弃,真装不下就该被杀,那由别的用例管):
@@ -245,7 +245,7 @@ def rollback(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=1000000)
-    ap.add_argument("--room", type=int, default=18)
+    ap.add_argument("--room", type=int, default=8)
     ap.add_argument("--cpus", type=int, default=0)
     ap.add_argument("--secs", type=int, default=120)
     ap.add_argument("--json")
