@@ -2306,7 +2306,10 @@ impl Shard {
             };
             if take {
                 let mut o = self.route_out(r);
-                o.fresh = feed || o.lastmod > s.clean;
+                let host = o.nh.map_or(NONE, |h| h.id) as usize;
+                // 下一跳的解析结果变了也算这条路由变了,虽然它的修改时间不动
+                let moved = self.hosts.get(host).is_some_and(|h| h.moved > s.clean);
+                o.fresh = feed || o.lastmod > s.clean || moved;
                 routes.push(o);
             }
             if s.mode == ExportMode::Optimal {
@@ -2465,6 +2468,7 @@ impl Shard {
             let h = self.attrs.ents.get(self.rtes.get(r).attr).host;
             if h != NONE && self.hosts[h as usize].active {
                 hit.push(r);
+                self.hosts[h as usize].moved = self.now;
             }
             r = self.rtes.get(r).next;
         }

@@ -1335,6 +1335,27 @@ fn add_path_counters_follow_events() {
     step(2, true, [4, 3, 1, 1, 0]);
     step(1, false, [4, 3, 1, 2, 1]);
     step(1, true, [5, 3, 2, 2, 1]);
+    // 下一跳解析结果变了,用着它的那条算收到一次;同前缀的其余几条不算
+    let mut r = RouteAttrs::new(RtsSource::Static, Dest::None, 1);
+    r.recursive = Some(Arc::new(Recursive {
+        table: T0,
+        via: "203.0.113.7".parse().unwrap(),
+        ll: None,
+        labels: Default::default(),
+    }));
+    send(&mut im[0], "10.0.0.0/24", Some(r));
+    collect(&rib, &mut e);
+    let [a, b, c, ..] = get();
+    assert_eq!([a, b, c], [6, 3, 3]);
+    // 来源 2 的路由被过滤,自己算收到一次、过滤一次
+    send(&mut im[1], "203.0.113.0/24", Some(attrs(2, "198.51.100.1")));
+    collect(&rib, &mut e);
+    let [a, b, c, ..] = get();
+    assert_eq!([a, b, c], [8, 4, 4]);
+    send(&mut im[1], "203.0.113.0/24", None);
+    collect(&rib, &mut e);
+    let [a, b, c, ..] = get();
+    assert_eq!([a, b, c], [9, 4, 5]);
 }
 
 /// 查询可以放到别的线程里跑,中途能取消;期间表照常增删,连表都可以删掉。
