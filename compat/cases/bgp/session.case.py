@@ -117,7 +117,7 @@ def run(t):
     t0 = time.monotonic()
     lab.wait_until("对端停读:断开", lambda: re.search(r"up: (Error|Socket)", d.log()[n:]), 40)
     dt = time.monotonic() - t0
-    t.rec("对端停读:5 到 14 秒内断开", 5 <= dt <= 14)
+    t.rec("对端停读:30 秒内断开(发送缓冲填满后再过 6 秒)", dt <= 30)
     t.rec("对端停读:日志", "\n".join(sorted({drop(x) for x in d.log()[n:].split("\n") if re.search(r"<(RMT|ERR)>", x)})))
     os.kill(pid, signal.SIGKILL)
     # 两边同时主动连:反复重启两边,最后都只剩一条会话

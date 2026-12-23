@@ -1,16 +1,13 @@
-"""报文层:OPEN 里的能力、UPDATE 的编码、未知属性转发、各种出错 UPDATE 的三档处理、各种断会话的代码、乱码。"""
+"""bgp/open、bgp/wire*的公用部分。报文层:OPEN 里的能力、UPDATE 的编码、未知属性转发、各种出错 UPDATE 的三档处理、各种断会话的代码、乱码。"""
 import json
 import os
 import re
 import struct
-import sys
+import time
+
+from common import head, link
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, ".."))
-from common import head, link  # noqa: E402
-
-COVERS = ["BGP-020", "BGP-021", "BGP-022", "BGP-023"]
-MUTATE = ("bgp_med = 5;", "bgp_med = 6;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1; error forget time 1;"
 CONF = head(1) + f"""protocol static own {{ ipv4;
   route 198.18.1.0/24 unreachable {{ bgp_med = 5; bgp_community.add((9, 9)); bgp_large_community.add((3, 2, 1)); bgp_ext_community.add((rt, 64500, 7)); }};
@@ -106,7 +103,8 @@ OPENS = {
 }
 
 
-def run(t):
+def check(t, part):
+    """part:open = 能力与首轮下发;0、1、2 = 出错报文的三分之一。"""
     import lab
 
     a, b, c = t.lab.node("a"), t.lab.node("b"), t.lab.node("c")
@@ -122,22 +120,25 @@ def run(t):
             json.dump([{"as": 64501, "id": "192.0.2.2", "hold": 90, **h}, *steps], fh)
         if os.path.exists(f + ".out"):
             os.unlink(f + ".out")
-        r = b.run(["python3", "-B", os.path.join(HERE, "../rawbgp.py"), "192.0.2.2", "192.0.2.1", f, f + ".out"], timeout=40)
+        r = b.run(["python3", "-B", os.path.join(HERE, "rawbgp.py"), "192.0.2.2", "192.0.2.1", f, f + ".out"], timeout=40)
         with open(f + ".out") as fh:
             return fh.read() + r["err"]
 
     def ready():
         lab.wait_until("等对端", lambda: (d("show protocols up").text.split("\n")[1].split() + ["", ""])[6] in ("Passive", "Active"), 20)
 
-    ready()
-    x = play([["connect"], ["recv", 1], ["open", CAPS], ["recv", 1], ["ka"], ["recv", 2]])
-    t.rec("我方的 OPEN 与首轮下发", x)
-    ready()
-    for name, (caps, h) in OPENS.items():
-        x = play([["connect"], ["open", caps], ["recv", 1.2], ["ka"], ["recv", 1]], **h)
-        t.rec("OPEN:" + name, "\n".join(y for y in x.split("\n") if "UPDATE" not in y and "收 OPEN" not in y))
+    if part == "open":
         ready()
-    for name, m in BAD.items():
+        x = play([["connect"], ["recv", 1], ["open", CAPS], ["recv", 1], ["ka"], ["recv", 2]])
+        t.rec("我方的 OPEN 与首轮下发", x)
+        ready()
+        for name, (caps, h) in OPENS.items():
+            x = play([["connect"], ["open", caps], ["recv", 1.2], ["ka"], ["recv", 1]], **h)
+            t.rec("OPEN:" + name, "\n".join(y for y in x.split("\n") if "UPDATE" not in y and "收 OPEN" not in y))
+            ready()
+        return
+    ready()
+    for name, m in list(BAD.items())[part::3]:
         n = len(d.log())
         play_steps = [["connect"], ["open", CAPS], ["ka"], ["recv", 0.6], ["send", OK], ["wait", 0.3], ["mark", "送出"], ["send", m], ["recv", 1.0]]
         # 趁会话还在时看两边的路由
@@ -147,10 +148,9 @@ def run(t):
         out = f + ".out"
         if os.path.exists(out):
             os.unlink(out)
-        pid = b.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "../rawbgp.py"), "192.0.2.2", "192.0.2.1", f, out], cwd="/", output="/dev/null")["pid"]
+        pid = b.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "rawbgp.py"), "192.0.2.2", "192.0.2.1", f, out], cwd="/", output="/dev/null")["pid"]
         read = lambda: open(out).read() if os.path.exists(out) else ""
         lab.wait_until("送出", lambda: "== 送出" in read() or "完" in read(), 20)
-        import time
         time.sleep(0.7)
         up = "Established" in d("show protocols up").text
         rt = d("show route protocol up all").raw
