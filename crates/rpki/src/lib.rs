@@ -1,1 +1,913 @@
-//! RPKI-RTR 客户端。
+//! RPKI-RTR 客户端(RFC 6810、8210;参照 `proto/rpki/`)。不碰套接字,用法见 `docs/modules/rpki.md`。
+
+pub mod pdu;
+
+use pdu::{ErrorCode, Pdu};
+use rbird_core::*;
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+const SEC: i64 = 1_000_000;
+/// 收发缓冲和单条报文的上限,同 BIRD。
+pub const MAX_PDU: usize = 65536;
+/// BIRD 的发送缓冲,决定 Error 报文里能附带多长的原报文。
+const TX_BUFFER: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Interval {
+    pub secs: u32,
+    /// `keep`:不接受服务器给的值。
+    pub keep: bool,
+}
+
+/// 协议块的配置。默认值与 `config.Y` 相同。SSH 传输没实现,配置阶段必须报错。
+#[derive(Clone, PartialEq, Debug)]
+pub struct RpkiConfig {
+    /// `remote` 后面写的地址或主机名,原样显示。
+    pub host: String,
+    /// 写的是地址时填;主机名由系统侧在每次连接时解析。
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+    pub local_ip: Option<IpAddr>,
+    /// `authentication md5` 的密码。
+    pub password: Option<Secret>,
+    pub refresh: Interval,
+    pub retry: Interval,
+    pub expire: Interval,
+    pub ignore_max_length: bool,
+    pub min_version: u8,
+    pub max_version: u8,
+    pub roa4: bool,
+    pub roa6: bool,
+}
+
+impl Default for RpkiConfig {
+    fn default() -> Self {
+        let i = |secs| Interval { secs, keep: false };
+        RpkiConfig {
+            host: String::new(),
+            ip: None,
+            port: 323,
+            local_ip: None,
+            password: None,
+            refresh: i(3600),
+            retry: i(600),
+            expire: i(7200),
+            ignore_max_length: false,
+            min_version: 0,
+            max_version: 2,
+            roa4: false,
+            roa6: false,
+        }
+    }
+}
+
+/// 三个时间的合法范围,配置和服务器给的值都按它查。文字同 BIRD。
+pub fn check_refresh(s: u32) -> Result<(), &'static str> {
+    match s {
+        0 => Err("Minimum allowed refresh interval is 1 second"),
+        86401.. => Err("Maximum allowed refresh interval is 86400 seconds"),
+        _ => Ok(()),
+    }
+}
+pub fn check_retry(s: u32) -> Result<(), &'static str> {
+    match s {
+        0 => Err("Minimum allowed retry interval is 1 second"),
+        7201.. => Err("Maximum allowed retry interval is 7200 seconds"),
+        _ => Ok(()),
+    }
+}
+pub fn check_expire(s: u32) -> Result<(), &'static str> {
+    match s {
+        ..600 => Err("Minimum allowed expire interval is 600 seconds"),
+        172801.. => Err("Maximum allowed expire interval is 172800 seconds"),
+        _ => Ok(()),
+    }
+}
+
+impl RpkiConfig {
+    /// `rpki_check_config()` 与 `rpki_postconfig()`。
+    pub fn check(&self) -> Result<(), String> {
+        if self.min_version > self.max_version {
+            return Err(format!(
+                "Impossible min/max version for RPKI: {}/{}",
+                self.min_version, self.max_version
+            ));
+        }
+        if self.host.is_empty() {
+            return Err("IP address or hostname of cache server must be set".into());
+        }
+        if !self.roa4 && !self.roa6 {
+            return Err("Channel not specified".into());
+        }
+        check_refresh(self.refresh.secs)?;
+        check_retry(self.retry.secs)?;
+        check_expire(self.expire.secs)?;
+        Ok(())
+    }
+}
+
+/// 缓存连接的状态;字样用在 `show protocols`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Connecting,
+    Established,
+    Reset,
+    SyncStart,
+    SyncRunning,
+    FastReconnect,
+    NoIncrUpdate,
+    NoData,
+    Fatal,
+    Transport,
+    Down,
+}
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Connecting => "Connecting",
+            State::Established => "Established",
+            State::Reset => "Resetting",
+            State::SyncStart => "Sync-Start",
+            State::SyncRunning => "Sync-Running",
+            State::FastReconnect => "Fast-Reconnect",
+            State::NoIncrUpdate => "No-Increment-Update-Available",
+            State::NoData => "Cache-Error-No-Data-Available",
+            State::Fatal => "Fatal-Protocol-Error",
+            State::Transport => "Transport-Error",
+            State::Down => "Down",
+        }
+    }
+}
+
+/// 套接字编号,用过不再用;过期编号的事件会被忽略。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SockId(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogClass {
+    Trace,
+    Warn,
+}
+
+/// 哪个通道。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Chan {
+    Roa4,
+    Roa6,
+}
+
+#[derive(Clone, Debug)]
+pub enum Output {
+    /// 协议状态。`Down` 之后要清掉通道的路由,没被停用就马上再 `start`。
+    State(ProtoState),
+    /// 按当前配置连接(需要时先解析主机名)。
+    Connect(SockId),
+    /// 先尽量把已给的字节写出去,再关。
+    Close(SockId),
+    Send(SockId, Vec<u8>),
+    /// 加(有属性)或撤一条 ROA。来源编号用 0。
+    Route(Chan, Net, Option<Arc<RouteAttrs>>),
+    /// 与 `Route` 保序。
+    Channel(Chan, ChannelOp),
+    Log(LogClass, String),
+}
+
+/// 重配置结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reconfigure {
+    Applied,
+    Restart,
+}
+
+pub const D_ROUTES: u32 = 2;
+pub const D_EVENTS: u32 = 16;
+pub const D_PACKETS: u32 = 32;
+
+pub struct Rpki {
+    name: String,
+    cf: Arc<RpkiConfig>,
+    debug: u32,
+    now: BTime,
+    out: VecDeque<Output>,
+    proto: ProtoState,
+    state: State,
+    sock: Option<SockId>,
+    next_sock: u64,
+    connected: bool,
+    rx: Vec<u8>,
+    attrs: [Arc<RouteAttrs>; 2],
+
+    session_id: u16,
+    /// 还没有会话号:下次要发 Reset Query。
+    need_reset: bool,
+    serial: u32,
+    version: u8,
+    last_update: Option<BTime>,
+    last_rx_prefix: Option<BTime>,
+    refreshing: bool,
+    refresh: u32,
+    retry: u32,
+    expire: u32,
+    t_refresh: Option<BTime>,
+    t_retry: Option<BTime>,
+    t_expire: Option<BTime>,
+    /// 上次因致命错误停下的时刻,防止和坏服务器来回猛连。
+    fatal_at: Option<BTime>,
+    t_open: Option<BTime>,
+}
+
+impl Rpki {
+    /// `preference` 是两个通道的优先级(ROA4、ROA6),默认 100。
+    pub fn new(name: &str, cf: Arc<RpkiConfig>, preference: [u16; 2], debug: u32) -> Self {
+        let a = |p| Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, p));
+        Rpki {
+            name: name.into(),
+            debug,
+            now: BTime(0),
+            out: VecDeque::new(),
+            proto: ProtoState::Down,
+            state: State::Down,
+            sock: None,
+            next_sock: 0,
+            connected: false,
+            rx: vec![],
+            attrs: preference.map(a),
+            session_id: 0,
+            need_reset: true,
+            serial: 0,
+            version: cf.max_version,
+            last_update: None,
+            last_rx_prefix: None,
+            refreshing: false,
+            refresh: cf.refresh.secs,
+            retry: cf.retry.secs,
+            expire: cf.expire.secs,
+            t_refresh: None,
+            t_retry: None,
+            t_expire: None,
+            fatal_at: None,
+            t_open: None,
+            cf,
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<Output> {
+        self.out.pop_front()
+    }
+    pub fn config(&self) -> &Arc<RpkiConfig> {
+        &self.cf
+    }
+    pub fn set_debug(&mut self, debug: u32) {
+        self.debug = debug;
+    }
+
+    fn trace(&mut self, flag: u32, s: impl std::fmt::Display) {
+        if self.debug & flag != 0 {
+            let t = format!("{}: {s}", self.name);
+            self.out.push_back(Output::Log(LogClass::Trace, t));
+        }
+    }
+    fn warn(&mut self, s: impl std::fmt::Display) {
+        let t = format!("{}: {s}", self.name);
+        self.out.push_back(Output::Log(LogClass::Warn, t));
+    }
+    fn set_proto(&mut self, s: ProtoState) {
+        if self.proto != s {
+            self.proto = s;
+            self.out.push_back(Output::State(s));
+        }
+    }
+    fn after(&self, s: u32) -> Option<BTime> {
+        Some(BTime(self.now.0 + s as i64 * SEC))
+    }
+
+    pub fn start(&mut self, now: BTime) {
+        self.now = now;
+        if self.proto != ProtoState::Down {
+            return;
+        }
+        let (cf, fatal) = (self.cf.clone(), self.fatal_at);
+        // 一切从头来,只留下日志开关、套接字编号和还没取走的输出
+        let mut n = Rpki::new(&self.name, cf, [0; 2], self.debug);
+        n.attrs = self.attrs.clone();
+        n.next_sock = self.next_sock;
+        n.out = std::mem::take(&mut self.out);
+        n.now = now;
+        n.fatal_at = fatal;
+        *self = n;
+        self.set_proto(ProtoState::Start);
+        self.go(State::Connecting);
+    }
+
+    pub fn shutdown(&mut self, now: BTime) {
+        self.now = now;
+        self.stop();
+    }
+
+    /// `rpki_force_restart_proto`
+    fn stop(&mut self) {
+        self.drop_sock();
+        self.state = State::Down;
+        self.t_refresh = None;
+        self.t_retry = None;
+        self.t_expire = None;
+        self.t_open = None;
+        self.set_proto(ProtoState::Down);
+    }
+
+    fn drop_sock(&mut self) {
+        self.connected = false;
+        self.rx = vec![];
+        self.t_open = None;
+        if let Some(s) = self.sock.take() {
+            self.out.push_back(Output::Close(s));
+        }
+    }
+
+    fn open(&mut self) {
+        self.trace(D_EVENTS, "Opening a connection");
+        self.next_sock += 1;
+        let s = SockId(self.next_sock);
+        self.sock = Some(s);
+        self.out.push_back(Output::Connect(s));
+    }
+    fn close(&mut self) {
+        self.trace(D_EVENTS, "Closing a connection");
+        self.drop_sock();
+        self.set_proto(ProtoState::Start);
+    }
+
+    /// 状态转移(`rpki_cache_change_state`)。
+    fn go(&mut self, new: State) {
+        let old = self.state;
+        if old == new {
+            return;
+        }
+        self.state = new;
+        self.trace(
+            D_EVENTS,
+            format_args!("Changing from {} to {} state", old.as_str(), new.as_str()),
+        );
+        match new {
+            State::Connecting => {
+                self.t_retry = self.after(self.retry);
+                if self.sock.is_some() {
+                    self.go(State::SyncStart);
+                    return;
+                }
+                match self.fatal_at.take() {
+                    // BIRD 会立刻重连;服务器每次都回坏数据时那是个死循环,这里隔一秒
+                    Some(t) if self.now.0 - t.0 < SEC => self.t_open = self.after(1),
+                    _ => self.open(),
+                }
+            }
+            State::Established => {
+                self.t_refresh = self.after(self.refresh);
+                self.schedule_expire();
+                self.t_retry = None;
+            }
+            State::Reset => {
+                self.need_reset = true;
+                self.serial = 0;
+                self.go(State::SyncStart);
+            }
+            State::SyncStart => {
+                let q = if self.need_reset {
+                    Pdu::ResetQuery
+                } else {
+                    Pdu::SerialQuery {
+                        session: self.session_id,
+                        serial: self.serial,
+                    }
+                };
+                self.send(&q);
+            }
+            State::NoIncrUpdate | State::NoData => {
+                if old == State::Established {
+                    self.go(State::Reset);
+                } else {
+                    self.t_retry = self.after(self.retry);
+                }
+            }
+            State::Fatal => {
+                self.fatal_at = Some(self.now);
+                self.stop();
+            }
+            State::Transport => {
+                self.close();
+                self.t_retry = self.after(self.retry);
+                self.t_refresh = None;
+                self.need_reset = true;
+            }
+            State::FastReconnect => {
+                self.close();
+                self.go(State::Connecting);
+            }
+            State::SyncRunning | State::Down => {}
+        }
+    }
+
+    fn schedule_expire(&mut self) {
+        let end = self.last_update.unwrap_or(self.now).0 + self.expire as i64 * SEC;
+        self.t_expire = Some(BTime(end.max(self.now.0 + SEC)));
+    }
+
+    fn send(&mut self, p: &Pdu<'_>) {
+        if let Some(s) = self.sock.filter(|_| self.connected) {
+            self.trace(D_PACKETS, format_args!("Sending {} packet {p}", p.name()));
+            self.out.push_back(Output::Send(s, p.encode(self.version)));
+        }
+    }
+    /// 回一条 Error 报文。出错的本身就是 Error 时不回。
+    fn send_error(&mut self, code: ErrorCode, raw: &[u8], text: &str) {
+        if raw.get(1) == Some(&pdu::ERROR) {
+            return;
+        }
+        let text = &text[..text.len().min(127)];
+        let room = (TX_BUFFER - 16 - text.len() - 1) & !3;
+        let p = Pdu::Error {
+            code: code as u16,
+            pdu: &raw[..raw.len().min(room)],
+            text: text.as_bytes(),
+        };
+        self.send(&p);
+    }
+
+    /// 连上了。
+    pub fn connected(&mut self, now: BTime, s: SockId) {
+        self.now = now;
+        if self.sock != Some(s) || self.connected {
+            return;
+        }
+        self.connected = true;
+        self.trace(D_EVENTS, "Connected");
+        self.set_proto(ProtoState::Up);
+        self.go(State::SyncStart);
+    }
+
+    /// 连接失败或断开;`why` 为空表示对方正常关闭。主机名解析失败也报到这里。
+    pub fn closed(&mut self, now: BTime, s: SockId, why: &str) {
+        self.now = now;
+        if self.sock != Some(s) {
+            return;
+        }
+        if why.is_empty() {
+            self.trace(D_EVENTS, "The other side closed a connection");
+        } else {
+            self.trace(D_EVENTS, format_args!("Lost connection: {why}"));
+        }
+        self.sock = None;
+        self.go(State::Transport);
+    }
+
+    pub fn next_timeout(&self) -> Option<BTime> {
+        [self.t_refresh, self.t_retry, self.t_expire, self.t_open]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// 计时到点。`rx_pending`:套接字里还有没读的数据。
+    pub fn timeout(&mut self, now: BTime, rx_pending: bool) {
+        self.now = now;
+        let due = |t: &mut Option<BTime>| {
+            let d = t.is_some_and(|t| t <= now);
+            if d {
+                *t = None;
+            }
+            d
+        };
+        let stuck = !rx_pending && self.last_rx_prefix.is_none_or(|t| now.0 - t.0 > 10 * SEC);
+        if due(&mut self.t_open) && self.state == State::Connecting {
+            self.open();
+        }
+        if due(&mut self.t_expire) && self.last_update.is_some() {
+            let left = self
+                .last_update
+                .map_or(0, |t| t.0 + self.expire as i64 * SEC - now.0);
+            if left <= 0 {
+                self.trace(D_EVENTS, "All ROAs expired");
+                self.stop();
+                return;
+            }
+            self.schedule_expire();
+        }
+        if due(&mut self.t_refresh) {
+            match self.state {
+                State::Established => self.go(State::SyncStart),
+                State::SyncStart | State::SyncRunning if stuck => {
+                    let r = self.refresh;
+                    self.trace(
+                        D_EVENTS,
+                        format_args!(
+                            "Sync takes more time than refresh interval {r}s, resetting connection"
+                        ),
+                    );
+                    self.go(State::Transport);
+                }
+                _ => {}
+            }
+            if !matches!(self.state, State::Down | State::Transport) {
+                self.t_refresh = self.after(self.refresh);
+            }
+        }
+        if due(&mut self.t_retry) {
+            match self.state {
+                State::Established | State::Down => {}
+                State::Connecting | State::SyncStart | State::SyncRunning => {
+                    if stuck {
+                        let r = self.retry;
+                        self.trace(D_EVENTS, format_args!("Sync takes more time than retry interval {r}s, resetting connection."));
+                        self.go(State::Transport);
+                    }
+                }
+                State::NoIncrUpdate | State::NoData => self.go(State::Reset),
+                _ => self.go(State::Connecting),
+            }
+            if !matches!(self.state, State::Established | State::Down) {
+                self.t_retry = self.after(self.retry);
+            }
+        }
+    }
+
+    pub fn recv(&mut self, now: BTime, s: SockId, data: &[u8]) {
+        self.now = now;
+        if self.sock != Some(s) || !self.connected {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.rx);
+        buf.extend_from_slice(data);
+        let mut d = &buf[..];
+        while let Some(len) = pdu::length(d) {
+            if !(pdu::HEADER..=MAX_PDU).contains(&len) {
+                // 与 BIRD 相同:丢掉缓冲里的一切,连接留着
+                self.warn(format_args!(
+                    "Received invalid packet length {len}, purge the whole receiving buffer"
+                ));
+                return;
+            }
+            let Some(p) = d.get(..len) else { break };
+            d = &d[len..];
+            self.packet(p);
+            if self.sock != Some(s) {
+                return;
+            }
+        }
+        // 剩下的不足一条,长度已经校验过,不超过 MAX_PDU
+        self.rx = d.to_vec();
+    }
+
+    fn fatal(&mut self, code: ErrorCode, raw: &[u8], text: &str) {
+        self.send_error(code, raw, text);
+        self.go(State::Fatal);
+    }
+
+    fn packet(&mut self, raw: &[u8]) {
+        let (ver, ty) = (raw[0], raw[1]);
+        if ver != self.version && ty != pdu::ERROR && self.need_reset && ty != pdu::SERIAL_NOTIFY {
+            if self.last_update.is_none() && ver < self.version && ver >= self.cf.min_version {
+                let (host, port, v) = (self.cf.host.clone(), self.cf.port, self.version);
+                self.trace(
+                    D_EVENTS,
+                    format_args!("Downgrade session to {host}:{port} from {v} to {ver} version"),
+                );
+                self.version = ver;
+            } else {
+                return self.fatal(
+                    ErrorCode::UnsupportedVersion,
+                    raw,
+                    "PDU with unsupported Protocol version received",
+                );
+            }
+        }
+        let Some(min) = pdu::min_len(ty, ver) else {
+            let t = format!("Unsupported PDU type {ty} received");
+            return self.fatal(ErrorCode::UnsupportedType, raw, &t);
+        };
+        if raw.len() < min {
+            let t = format!(
+                "Received {} packet with {} bytes, but expected at least {min} bytes",
+                pdu::type_name(ty),
+                raw.len()
+            );
+            return self.fatal(ErrorCode::Corrupt, raw, &t);
+        }
+        let Some(p) = Pdu::decode(raw) else { return };
+        self.trace(D_PACKETS, format_args!("Received {} packet {p}", p.name()));
+        match p {
+            Pdu::ResetQuery | Pdu::SerialQuery { .. } => {
+                self.warn(format_args!(
+                    "Received a {} packet that is destined for cache server",
+                    p.name()
+                ));
+            }
+            Pdu::SerialNotify { serial, .. } => {
+                if self.need_reset {
+                    self.trace(
+                        D_PACKETS,
+                        "Ignore a Serial Notify packet during initial start-up period",
+                    );
+                } else if serial != self.serial {
+                    self.go(State::SyncStart);
+                }
+            }
+            Pdu::CacheResponse { session } => self.cache_response(raw, session),
+            Pdu::Prefix {
+                add,
+                ip,
+                len,
+                max_len,
+                asn,
+            } => self.prefix(raw, add, ip, len, max_len, asn),
+            Pdu::EndOfData {
+                session,
+                serial,
+                timers,
+            } => self.end_of_data(raw, session, serial, timers),
+            Pdu::CacheReset => self.go(State::NoIncrUpdate),
+            Pdu::Error { code, .. } => self.rx_error(ver, code),
+            Pdu::Aspa { customer } => {
+                self.trace(
+                    D_ROUTES,
+                    format_args!("Skip AS{customer}, missing aspa channel"),
+                );
+            }
+            Pdu::RouterKey => {}
+        }
+    }
+
+    fn channels(&self) -> impl Iterator<Item = Chan> {
+        let (a, b) = (self.cf.roa4, self.cf.roa6);
+        [(a, Chan::Roa4), (b, Chan::Roa6)]
+            .into_iter()
+            .filter(|c| c.0)
+            .map(|c| c.1)
+    }
+
+    fn cache_response(&mut self, raw: &[u8], session: u16) {
+        if self.need_reset {
+            if self.last_update.is_some() {
+                // 不是第一次全量:收完后要去掉没再出现的
+                for c in self.channels() {
+                    self.out
+                        .push_back(Output::Channel(c, ChannelOp::RefreshBegin));
+                }
+                self.refreshing = true;
+            }
+            self.session_id = session;
+            self.need_reset = false;
+        } else if session != self.session_id {
+            let t = format!("Wrong session_id {session} in Cache Response PDU");
+            return self.fatal(ErrorCode::Corrupt, raw, &t);
+        }
+        self.go(State::SyncRunning);
+    }
+
+    fn prefix(&mut self, raw: &[u8], add: bool, ip: IpAddr, len: u8, max_len: u8, asn: u32) {
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        if len > max_len || max_len > bits {
+            self.warn("Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
+            return self.fatal(
+                ErrorCode::Corrupt,
+                raw,
+                "Corrupted PDU: invalid pxlen or max_pxlen",
+            );
+        }
+        let max_len = if self.cf.ignore_max_length {
+            bits
+        } else {
+            max_len
+        };
+        let (chan, on, net) = match ip {
+            IpAddr::V4(a) => (
+                Chan::Roa4,
+                self.cf.roa4,
+                Prefix4::new(a, len).map(|prefix| Net::Roa4 {
+                    prefix,
+                    max_len,
+                    asn,
+                }),
+            ),
+            IpAddr::V6(a) => (
+                Chan::Roa6,
+                self.cf.roa6,
+                Prefix6::new(a, len).map(|prefix| Net::Roa6 {
+                    prefix,
+                    max_len,
+                    asn,
+                }),
+            ),
+        };
+        if !on {
+            let n = if ip.is_ipv4() { "roa4" } else { "roa6" };
+            return self.trace(
+                D_ROUTES,
+                format_args!("Skip {ip}/{len}-{max_len} AS{asn}, missing {n} channel"),
+            );
+        }
+        self.last_rx_prefix = Some(self.now);
+        let Some(net) = net else {
+            return self.warn(format_args!(
+                "Ignoring bogus route {ip}/{len}-{max_len} AS{asn}"
+            ));
+        };
+        let a = add.then(|| self.attrs[chan as usize].clone());
+        self.out.push_back(Output::Route(chan, net, a));
+    }
+
+    fn end_of_data(&mut self, raw: &[u8], session: u16, serial: u32, timers: Option<[u32; 3]>) {
+        if session != self.session_id {
+            let t = format!(
+                "Received Session ID {session}, but expected {}",
+                self.session_id
+            );
+            return self.fatal(ErrorCode::Corrupt, raw, &t);
+        }
+        if let Some([refresh, retry, expire]) = timers {
+            type Check = fn(u32) -> Result<(), &'static str>;
+            let cf = self.cf.clone();
+            let mut take = |keep: bool, v: u32, check: Check, cur: u32| {
+                if keep {
+                    return cur;
+                }
+                match check(v) {
+                    Ok(()) => v,
+                    Err(e) => {
+                        self.warn(format_args!("{e}, received {v} seconds"));
+                        cur
+                    }
+                }
+            };
+            let (a, b, c) = (
+                take(cf.refresh.keep, refresh, check_refresh, 0),
+                take(cf.retry.keep, retry, check_retry, 0),
+                take(cf.expire.keep, expire, check_expire, 0),
+            );
+            // 0 不是合法值,借它表示"沿用原来的"
+            for (v, cur) in [
+                (a, &mut self.refresh),
+                (b, &mut self.retry),
+                (c, &mut self.expire),
+            ] {
+                if v != 0 {
+                    *cur = v;
+                }
+            }
+            let k = |i: Interval| if i.keep { "keeps " } else { "" };
+            let t = format!(
+                "New interval values: refresh: {}{}s, retry: {}{}s, expire: {}{}s",
+                k(cf.refresh),
+                self.refresh,
+                k(cf.retry),
+                self.retry,
+                k(cf.expire),
+                self.expire
+            );
+            self.trace(D_EVENTS, t);
+        }
+        if std::mem::take(&mut self.refreshing) {
+            for c in self.channels() {
+                self.out
+                    .push_back(Output::Channel(c, ChannelOp::RefreshEnd));
+            }
+        }
+        self.last_update = Some(self.now);
+        self.serial = serial;
+        self.go(State::Established);
+    }
+
+    fn rx_error(&mut self, ver: u8, code: u16) {
+        match code {
+            2 => self.go(State::NoData),
+            4 => {
+                self.trace(D_PACKETS, "Client uses unsupported protocol version");
+                let v = self.version;
+                if ver < v && ver >= self.cf.min_version {
+                    self.trace(
+                        D_EVENTS,
+                        format_args!("Downgrading from protocol version {v} to version {ver}"),
+                    );
+                    self.version = ver;
+                    self.go(State::FastReconnect);
+                } else {
+                    self.trace(D_PACKETS, format_args!("Got UNSUPPORTED_PROTOCOL_VER error PDU with invalid values, current version: {v}, PDU version: {ver}"));
+                    self.go(State::Fatal);
+                }
+            }
+            0 | 1 | 3 | 5 => self.go(State::Fatal),
+            _ => {
+                self.trace(
+                    D_PACKETS,
+                    format_args!("Error unknown, server sent unsupported error code {code}"),
+                );
+                self.go(State::Fatal);
+            }
+        }
+    }
+
+    /// 换新配置(`rpki_reconfigure_cache`)。返回 `Restart` 时没有改动任何东西。
+    pub fn reconfigure(&mut self, now: BTime, new: Arc<RpkiConfig>) -> Reconfigure {
+        self.now = now;
+        let old = self.cf.clone();
+        if old.host != new.host
+            || old.ip != new.ip
+            || old.port != new.port
+            || old.local_ip != new.local_ip
+            || old.password != new.password
+            || (old.roa4, old.roa6) != (new.roa4, new.roa6)
+            || new.min_version > self.version
+        {
+            return Reconfigure::Restart;
+        }
+        let lower = new.max_version < self.version;
+        let reset = lower || old.ignore_max_length != new.ignore_max_length;
+        let timers = (old.refresh, old.retry, old.expire) != (new.refresh, new.retry, new.expire);
+        if (reset || timers) && self.state != State::Established {
+            return Reconfigure::Restart;
+        }
+        if lower {
+            self.version = new.max_version;
+        }
+        for (o, n, cur) in [
+            (old.refresh, new.refresh, &mut self.refresh),
+            (old.retry, new.retry, &mut self.retry),
+            (old.expire, new.expire, &mut self.expire),
+        ] {
+            if o != n {
+                *cur = n.secs;
+            }
+        }
+        self.cf = new;
+        if timers {
+            if reset {
+                self.need_reset = true;
+                self.serial = 0;
+            }
+            self.go(State::FastReconnect);
+        } else if reset {
+            self.go(State::Reset);
+        }
+        Reconfigure::Applied
+    }
+
+    /// `show protocols` 的 info 栏。
+    pub fn status(&self) -> &'static str {
+        match self.proto {
+            ProtoState::Down => "",
+            _ => self.state.as_str(),
+        }
+    }
+
+    /// `show protocols all` 里通道之前的部分,写行闭包收 `(应答编号, 文字)`。
+    /// 之后按次序输出 roa4、roa6 通道;没有的通道输出 `  No roa4 channel`,最后总有
+    /// `  No aspa channel`。协议处于 down 时什么都不显示。
+    pub fn show(&self, now: BTime, out: &mut dyn FnMut(u16, &str)) {
+        if self.proto == ProtoState::Down {
+            return;
+        }
+        let secs = |us: i64| format!("{}.{:03}", us / SEC, us / 1000 % 1000);
+        let mut p = |s: String| out(1006, &s);
+        p(format!("  Cache server:     {}", self.cf.host));
+        if self.cf.port != 323 {
+            p(format!("  Cache port:       {}", self.cf.port));
+        }
+        p(format!("  Status:           {}", self.state.as_str()));
+        let t = if self.cf.password.is_some() {
+            "TCP-MD5"
+        } else {
+            "Unprotected over TCP"
+        };
+        p(format!("  Transport:        {t}"));
+        p(format!("  Protocol version: {}", self.version));
+        if self.need_reset {
+            p("  Session ID:       ---".into());
+        } else {
+            p(format!("  Session ID:       {}", self.session_id));
+        }
+        match self.last_update {
+            Some(t) => {
+                p(format!("  Serial number:    {}", self.serial));
+                p(format!(
+                    "  Last update:      before {} s",
+                    secs(now.0 - t.0)
+                ));
+            }
+            None => {
+                p("  Serial number:    ---".into());
+                p("  Last update:      ---".into());
+            }
+        }
+        for (n, t, total) in [
+            ("Refresh timer", self.t_refresh, self.refresh),
+            ("Retry timer", self.t_retry, self.retry),
+            ("Expire timer", self.t_expire, self.expire),
+        ] {
+            match t {
+                Some(t) => p(format!("  {n:<16}: {}/{total}", secs((t.0 - now.0).max(0)))),
+                None => p(format!("  {n:<16}: ---")),
+            }
+        }
+    }
+}

@@ -292,6 +292,7 @@ dependencies = [
 name = "rbird-bgp-types"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "rbird-core",
 ]
 

@@ -272,6 +272,12 @@ def scenario(name):
         db = parse_birdc(birdc('d', 'show route all'))
         a = compare('收(来自 S)', pick(rb, 's'), pick(ub, 's'))
         b = compare('发(D 看到的)', pick(db, 'r'), as_r(pick(db, 'u')))
+        if name == 'confed-rs':
+            # 官方 bird 发给 rs client 的路径里带着联盟段,D 会拒收;要求我们一模一样
+            log = open(f'{TMP}/d.log').read()
+            n = [log.count(f'<RMT> {p}: Invalid route') for p in 'ru']
+            print(f'  D 因联盟段拒收:来自 bird {n[0]} 条,来自本程序 {n[1]} 条')
+            b = n[0] == n[1] > 0
         ok = up and a and b
         if not ok: diag()
     finally:
