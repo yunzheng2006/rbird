@@ -203,6 +203,56 @@ impl StallRate {
     }
 }
 
+/// 平静时隔多久取一次数(微秒)。
+const SLOW: i64 = 1_000_000;
+/// 离上限不到这么多字节,就每轮都取:别的程序一口气能吃掉这么多。
+const ROOM: u64 = 512 << 20;
+
+/// 每轮都看排队时延,很便宜;读内核的那些文件贵得多,平静时隔一阵才读。
+#[derive(Default)]
+pub struct Pace {
+    last: Option<BTime>,
+    near: bool,
+}
+
+impl Pace {
+    /// 这一轮要不要取数。`busy`:级别不是正常,或者有事没办完。
+    pub fn due(&mut self, now: BTime, busy: bool, queue_delay: i64, t: &Thresholds) -> bool {
+        let old = self.last.is_none_or(|l| now.0 - l.0 >= SLOW);
+        old || busy || self.near || queue_delay >= t.queue_delay[0] / 4
+    }
+    /// 取过一次了。
+    pub fn took(&mut self, now: BTime, s: &Sample) {
+        let short = |used: u64, limit: u64| limit > 0 && limit.saturating_sub(used) < ROOM;
+        self.near = short(s.used, s.limit) || short(s.cg_used, s.cg_limit);
+        self.last = Some(now);
+    }
+}
+
+/// 整个进程停住过(被停、整机被抢占)时,那段时间不算排队:停住不等于忙。
+#[derive(Default)]
+pub struct Frozen {
+    end: i64,
+    len: i64,
+}
+
+impl Frozen {
+    /// `late`:本该醒来的时刻之后过了多久才醒。
+    pub fn woke(&mut self, now: BTime, late: i64) {
+        // 只是抢不到核时晚不了这么久;真晚这么久,排队时延也已经没有意义
+        if late >= 1_000_000 {
+            (self.end, self.len) = (now.0, late);
+        }
+    }
+    /// 停住之前就在排的,扣掉停住的时间。
+    pub fn fix(&self, now: BTime, delay: i64) -> i64 {
+        match now.0 - delay < self.end {
+            true => (delay - self.len).max(0),
+            false => delay,
+        }
+    }
+}
+
 /// 取数。文件只在建立时打开一次,之后反复从头读,不分配内存。
 pub struct Sampler {
     cg_current: Option<File>,
@@ -222,6 +272,8 @@ pub struct Sampler {
     full: StallRate,
     cpu: StallRate,
     swap: Option<u64>,
+    /// `memory.stat` 里有没有换页计数(较新的内核才有);没有就看全机的。
+    cg_swap: bool,
     buf: Box<[u8]>,
 }
 
@@ -251,8 +303,13 @@ impl Sampler {
             full: StallRate::default(),
             cpu: StallRate::default(),
             swap: None,
+            cg_swap: false,
             buf: vec![0; 16384].into_boxed_slice(),
         };
+        s.cg_swap = s
+            .cg_stat
+            .as_ref()
+            .is_some_and(|f| field(read(f, &mut s.buf), "pswpin").is_some());
         s.total_ram = File::open("/proc/meminfo")
             .ok()
             .and_then(|f| field(read(&f, &mut s.buf), "MemTotal:"))
@@ -291,7 +348,9 @@ impl Sampler {
             .unwrap_or(0);
         let mut swapped = None;
         let mut inactive = 0;
-        if let Some(f) = &self.cg_stat {
+        // 文件很长。组没有上限又没有换页计数时,里面没有用得上的
+        let stat = self.cg_stat.as_ref();
+        if let Some(f) = stat.filter(|_| self.cg_swap || cg_limit > 0) {
             let t = read(f, buf);
             inactive = field(t, "inactive_file").unwrap_or(0);
             swapped = field(t, "pswpin").zip(field(t, "pswpout"));
@@ -342,11 +401,16 @@ fn read<'a>(f: &File, buf: &'a mut [u8]) -> &'a str {
     }
 }
 
-/// `名字 数值 …` 形式的一行里的数值。
+/// `名字 数值 …` 形式的一行里的数值。文件有一两百行,逐行拆词太贵,直接找名字。
 fn field(text: &str, name: &str) -> Option<u64> {
-    text.lines().find_map(|l| {
-        let mut w = l.split_ascii_whitespace();
-        (w.next()? == name).then(|| w.next()?.parse().ok())?
+    text.match_indices(name).find_map(|(at, _)| {
+        let head = at == 0 || text.as_bytes().get(at - 1) == Some(&b'\n');
+        let rest = text.get(at + name.len()..)?;
+        if !head || !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let line = rest.split('\n').next()?;
+        line.split_ascii_whitespace().next()?.parse().ok()
     })
 }
 
@@ -445,10 +509,53 @@ mod tests {
         assert_eq!(psi(t), (Some(150), Some(20)));
         assert_eq!(psi("garbage"), (None, None));
         assert_eq!(field("VmRSS:\t  12 kB\nVmSwap: 3 kB", "VmSwap:"), Some(3));
+        // 只认行首的整个名字
+        let t = "zswpin 9\npswpin_x 8\npswpin 7\nlast";
+        assert_eq!((field(t, "pswpin"), field(t, "last")), (Some(7), None));
+        assert_eq!(field("a\nb 1", "a"), None);
         let mut r = StallRate::default();
         assert_eq!(r.step(Some(100), 0), 0);
         assert_eq!(r.step(Some(150), 200), 250);
         assert_eq!(r.step(Some(10), 200), 0);
+    }
+
+    #[test]
+    fn quiet_means_fewer_reads() {
+        const G: u64 = 1 << 30;
+        let at = |ms: i64| BTime(ms * 1000 + 1);
+        let roomy = Sample {
+            used: G,
+            limit: 4 * G,
+            ..Default::default()
+        };
+        let mut p = Pace::default();
+        assert!(p.due(at(0), false, 0, &T));
+        p.took(at(0), &roomy);
+        assert!(!p.due(at(200), false, 49_000, &T));
+        assert!(p.due(at(200), true, 0, &T) && p.due(at(200), false, 50_000, &T));
+        assert!(!p.due(at(800), false, 0, &T) && p.due(at(1000), false, 0, &T));
+        // 本身还宽裕,组快满了
+        let tight = Sample {
+            cg_used: 2 * G - (60 << 20),
+            cg_limit: 2 * G,
+            ..roomy
+        };
+        p.took(at(1000), &tight);
+        assert!(p.due(at(1200), false, 0, &T));
+    }
+
+    #[test]
+    fn being_stopped_is_not_queueing() {
+        let s = |s: i64| BTime::from_secs(s);
+        let mut f = Frozen::default();
+        f.woke(s(10), 300_000);
+        assert_eq!(f.fix(s(10), 2_000_000), 2_000_000);
+        // 停了 120 秒
+        f.woke(s(130), 120_000_000);
+        assert_eq!(f.fix(s(130), 120_050_000), 50_000);
+        assert_eq!(f.fix(s(131), 121_000_000), 1_000_000);
+        // 醒来之后才进队的照算
+        assert_eq!(f.fix(s(135), 3_000_000), 3_000_000);
     }
 
     #[test]

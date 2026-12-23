@@ -6,7 +6,9 @@ use crate::msg::Msg;
 use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
-use rbird_sys::pressure::{judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler};
+use rbird_sys::pressure::{
+    judge_cpu, judge_memory, Frozen, Hysteresis, Pace, Reason, Sample, Sampler,
+};
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,8 +47,20 @@ pub fn monitor(
         let mut unsent = false;
         let mut trim = Trim::default();
         let mut next = lag;
+        let (mut pace, mut frozen) = (Pace::default(), Frozen::default());
         while !main.is_closed() {
+            let before = BTime::now();
             std::thread::sleep(PERIOD);
+            let now = BTime::now();
+            frozen.woke(now, now.0 - before.0 - PERIOD.as_micros() as i64);
+            next = kernel_lag(&backlog, now, lag, next);
+            let queues = gauges.iter().map(|g| g.take_delay(now)).max();
+            let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
+            let delay = frozen.fix(now, delay);
+            let busy = unsent || mem.level.max(cpu.level) > Level::Normal;
+            if !pace.due(now, busy, delay, &th) {
+                continue;
+            }
             if trim.due(p.accounts().iter().map(|a| a.1).sum()) {
                 let t = BTime::now();
                 rbird_sys::process::trim_heap();
@@ -56,11 +70,8 @@ pub fn monitor(
                     log!(Warn, "Returning unused memory took {ms} ms");
                 }
             }
-            let now = BTime::now();
-            next = kernel_lag(&backlog, now, lag, next);
-            let queues = gauges.iter().map(|g| g.take_delay(now)).max();
-            let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
             let x = s.sample(now, delay);
+            pace.took(now, &x);
             let changed = mem.update(now, judge_memory(&x, &th), th.hold)
                 | cpu.update(now, judge_cpu(&x, &th), th.hold);
             if changed {
