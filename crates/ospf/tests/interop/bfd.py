@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BFD 与官方 bird 互通:会话建立、认证、多跳、改间隔、断线检测时间、OSPF 随之拆邻居。
 
-用法:bfd.py [detect|auth|multihop|reconf|ospf …];缺省全跑。
+用法:bfd.py [detect|auth|multihop|reconf|ospf|source …];缺省全跑。
 """
 import difflib, re, sys, time
 from lab import *
@@ -185,8 +185,40 @@ def ospf(kinds):
     return run(kinds, f)
 
 
+def source(kinds, mh=False):
+    """本机有两个地址:对方配的是第一个,本机会话绑的是第二个,应答的源地址与对方配置的不同。
+
+    单跳必须能建立;多跳时 rbird 要拒收并写出两个地址(比 bird 严)。"""
+    def f(lab, a, b):
+        o = "interval 100 ms; multiplier 3;"
+        if mh:
+            for i, n in lab.n.items():
+                n.ip(f"route add 192.0.2.{3 - i} via 10.0.1.{3 - i}")
+            a.ip("addr add 192.0.2.11/32 dev lo")
+            b.ip("route add 192.0.2.11 via 10.0.1.1")
+            na = "neighbor 192.0.2.2 local 192.0.2.11 multihop yes;"
+            nb = "neighbor 192.0.2.1 local 192.0.2.2 multihop yes;"
+        else:
+            a.ip("addr add 10.0.1.11/24 dev l1")
+            na, nb = 'neighbor 10.0.1.2 dev "l1" local 10.0.1.11;', 'neighbor 10.0.1.1 dev "l1";'
+        a.start(conf(1, o, na))
+        b.start(conf(2, o, nb))
+        t = wait(lambda: up(a) == 1 and up(b) == 1, 8)
+        # b 是收到"换了源地址"的报文的一方
+        want = not (mh and b.kind == "rbird")
+        ok = (t is not None) == want
+        if not want:
+            ok &= "192.0.2.11 - wrong source address, session expects 192.0.2.1" in open(f"{b.d}/log").read()
+        print(f"  {'多跳' if mh else '单跳'} {a.kind} → {b.kind}:{'建立' if t is not None else '不建立'}"
+              + ("" if ok else ",与预期不符"))
+        if not ok:
+            print(a.cmd("show bfd sessions"), b.cmd("show bfd sessions"), open(f"{b.d}/log").read()[-800:])
+        return ok
+    return run(kinds, f)
+
+
 def main():
-    want = sys.argv[1:] or ["detect", "auth", "multihop", "reconf", "ospf"]
+    want = sys.argv[1:] or ["detect", "auth", "multihop", "reconf", "ospf", "source"]
     ok = True
     ref = None
     mix = ["rbird", "bird"]
@@ -201,6 +233,10 @@ def main():
                     ok = False
                     print("  show bfd sessions 排版不同:")
                     print("\n".join(difflib.unified_diff(ref[0], lay[0], "bird", "rbird", lineterm="", n=0)))
+        elif w == "source":
+            for k in (["bird", "bird"], ["rbird", "bird"], ["bird", "rbird"]):
+                ok &= source(k)
+                ok &= source(k, True)
         else:
             r = globals()[w](mix)
             print("  通过" if r else "  失败")

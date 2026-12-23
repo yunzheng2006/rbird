@@ -178,6 +178,8 @@ struct Session {
     detect_mult: u8,
     rem_mult: u8,
     last_tx: Option<BTime>,
+    /// 间隔变化时重定发送时刻的时间:新时刻可能已经过去,那不算迟到。
+    tx_set: BTime,
     last_rx: Option<BTime>,
     tx_recur: i64,
     tx_rand: u32,
@@ -341,7 +343,7 @@ impl Bfd {
                 self.timers.stop(id);
                 continue;
             };
-            self.stats.tx_late.add(late);
+            self.stats.tx_late.add(late.min(now.0 - s.tx_set.0));
             // 对照 timers_fire():落后太多时从现在重新算,不补发
             let mut next = when.0 + s.tx_recur;
             if next <= now.0 {
@@ -424,16 +426,36 @@ impl Bfd {
             let Some(&slot) = self.by_addr.get(&(r.src, ix)) else {
                 return Ok(());
             };
-            if let Some(s) = &self.sessions[slot as usize] {
-                if s.loc_state == State::Up && c.snd_id != s.rem_id {
-                    return Err(("mismatched remote id", c.snd_id));
-                }
-            }
             slot
         };
         let Some(s) = self.sessions[slot as usize].as_mut() else {
             return Ok(());
         };
+        // 会话编号是对方报的,不能当作来源的证明:不核对的话,远处的人猜中编号,
+        // 从不查 TTL 的多跳端口就能驱动单跳会话
+        if r.multihop != s.ifindex.is_none() {
+            return Err(("wrong port for session", s.loc_id));
+        }
+        if s.ifindex.is_some_and(|i| i != r.iface) {
+            return Err(("wrong interface for session", r.iface.0));
+        }
+        // 单跳不核对源地址:TTL 与接口已证明对方直连,而对方可能用同一接口上的另一个地址应答。
+        // 多跳没有别的凭据,必须核对;日志写明两个地址,便于看出是配置没对齐
+        if r.multihop && s.addr != r.src {
+            self.stats.rx_bad += 1;
+            let (name, addr) = (&self.cf.name, s.addr);
+            let m = self.tbf.limit(now, || {
+                format!(
+                    "{name}: Bad packet from {} - wrong source address, session expects {addr}",
+                    r.src
+                )
+            });
+            self.out.extend(m.map(|m| Output::Log(Level::Remote, m)));
+            return Ok(());
+        }
+        if c.rcv_id == 0 && s.loc_state == State::Up && c.snd_id != s.rem_id {
+            return Err(("mismatched remote id", c.snd_id));
+        }
         let wall = self.wall_base + now.0;
         if let Err(e) = packet::verify(&p, &s.cf, &mut s.csn, s.detect_mult, wall) {
             self.stats.rx_bad += 1;
@@ -489,7 +511,7 @@ impl Bfd {
             s.poll_scheduled = 0;
         }
         if s.des_min_tx_int != old_tx || s.rem_min_rx != old_rx {
-            Self::update_tx_interval(s, slot, &mut self.timers);
+            Self::update_tx_interval(s, slot, &mut self.timers, now);
         }
         s.last_rx = Some(now);
         Self::update_detection(s, slot, &mut self.timers);
@@ -512,7 +534,7 @@ impl Bfd {
         }
     }
 
-    fn update_tx_interval(s: &mut Session, slot: u32, t: &mut TimerHeap) {
+    fn update_tx_interval(s: &mut Session, slot: u32, t: &mut TimerHeap, now: BTime) {
         let i = s.tx_interval();
         let lo = i - i / 4;
         let hi = i - i / 10;
@@ -520,6 +542,7 @@ impl Bfd {
         s.tx_rand = hi - lo;
         if let Some(l) = s.last_tx {
             t.set(tx_timer(slot), BTime(l.0 + lo as i64));
+            s.tx_set = now;
         }
     }
 
@@ -576,7 +599,7 @@ impl Bfd {
         // 会话已建立时,放慢发送要等对方确认
         if s.loc_state != State::Up || v < s.des_min_tx_int {
             s.des_min_tx_int = v;
-            Self::update_tx_interval(s, slot, &mut self.timers);
+            Self::update_tx_interval(s, slot, &mut self.timers, now);
         }
         self.request_poll(slot, POLL_TX, now);
     }
@@ -872,6 +895,7 @@ impl Bfd {
             detect_mult: cf.multiplier,
             rem_mult: 0,
             last_tx: None,
+            tx_set: now,
             last_rx: None,
             tx_recur: 0,
             tx_rand: 0,
@@ -883,7 +907,7 @@ impl Bfd {
             },
             cf,
         };
-        Self::update_tx_interval(&mut s, slot, &mut self.timers);
+        Self::update_tx_interval(&mut s, slot, &mut self.timers, now);
         self.by_id.insert(id, slot);
         self.by_addr.insert((addr, iface.unwrap_or_default()), slot);
         self.sessions[slot as usize] = Some(s);

@@ -459,7 +459,7 @@ fn check_routes(s: &Sim, m: &Model, what: &str) {
                 continue;
             }
             let got = s.n[i].routes.get(&Sim::loopback(s.v2, j));
-            let want = (dj != u32::MAX && !dead[j]).then_some(dj + 1);
+            let want = (dj != u32::MAX && !dead[j]).then(|| dj + 1);
             assert_eq!(got.map(|r| r.metric1), want, "{what}: {i} → {j}");
             // 每个下一跳都必须落在最短路上
             for h in got.iter().flat_map(|r| &r.nexthops) {
