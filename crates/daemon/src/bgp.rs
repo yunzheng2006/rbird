@@ -144,6 +144,8 @@ struct Worker {
     pressure: Arc<Pressure>,
     buf: Vec<u8>,
     syncs: Vec<Syncing>,
+    /// 从导出器取事件用,反复用。
+    events: Vec<ExportEvent>,
 }
 
 /// 每个线程最多多少个通道。
@@ -208,6 +210,7 @@ impl Pool {
                 pressure: pressure.clone(),
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
+                events: Vec::new(),
             };
             let warn = |w: &str| log!(Warn, "{w}");
             let class = rbird_sys::thread::Class::Worker;
@@ -422,8 +425,14 @@ impl Worker {
             }
             Output::Routes(b) => {
                 if let Some(c) = self.chan(p, b.channel) {
+                    // 不用 add-path 时一批里都是同一个来源,只查一次
+                    let mut last = None;
                     for (net, path) in b.nets {
-                        let src = c.importer.source(path);
+                        let src = match last {
+                            Some((p, s)) if p == path => s,
+                            _ => c.importer.source(path),
+                        };
+                        last = Some((path, src));
                         c.importer.update(RouteUpdate {
                             net,
                             src,
@@ -911,7 +920,6 @@ impl Worker {
     }
 
     fn export(&mut self, p: ProtoId, i: usize) {
-        let now = BTime::now();
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
@@ -923,9 +931,8 @@ impl Worker {
             c.pending = true;
             return;
         }
-        let mut ev = Vec::new();
-        c.pending = c.exporter.poll(room.min(256), &mut ev);
-        for e in ev {
+        c.pending = c.exporter.poll(room.min(256), &mut self.events);
+        for e in self.events.drain(..) {
             match e {
                 ExportEvent::Route(r) => x.s.announce(i, &r),
                 ExportEvent::FeedBegin { initial, .. } => x.s.feed_begin(i, initial),
@@ -936,7 +943,6 @@ impl Worker {
             // 先让别的会话和计时跑一轮,再接着取
             self.r.mailbox().set_flag(c.slot);
         }
-        let _ = now;
     }
 
     // ---- 主线程的命令 ----
