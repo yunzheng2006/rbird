@@ -1,4 +1,4 @@
-"""配置写错时的退出码、文件、行、列。说明文字里的内部记号名不比。"""
+"""配置写错时的退出码、文件、行、列。说明文字里的内部记号名、以及 `, expecting …` 的候选词不比(后者是已接受的差异;控制口命令的候选词照比)。"""
 import os
 import sys
 
@@ -44,4 +44,5 @@ def run(t):
         import subprocess
         r = subprocess.run([d.bin, "-p", "-c", "bird.conf"], cwd=d.dir, capture_output=True, text=True, timeout=20)
         err = re.sub(r"CF_[A-Z_]+", "<记号>", r.stderr).replace(os.path.basename(d.bin) + ": ", "bird: ", 1)
+        err = re.sub(r", expecting .*", "", err)
         t.rec(name, f"[{r.returncode}] 标准输出 {r.stdout!r}\n{err}")

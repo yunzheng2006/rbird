@@ -74,7 +74,8 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             os.sched_setaffinity(int(th), cpus)
         d.wait_proto("small")
         lab.wait_until("OSPF", lambda: "Full/" in d("show ospf neighbors").text, 60)
-        time.sleep(3)
+        # 邻居到 Full 之后路由还要等一轮计算
+        lab.wait_until("OSPF 路由", lambda: d("show route 198.18.255.2/32 protocol core4 primary").code == 0, 30)
         marks = {"p": len(dp.log()), "s": len(ds.log())}
         if o.hog:
             for _ in range(o.cpus):
@@ -154,6 +155,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         if o.json:
             with open(o.json, "w") as fh:
                 json.dump({"info": info, "res": {k: [ok, rid] for k, (ok, rid) in res.items()}}, fh, ensure_ascii=False, indent=1)
+        sys.stdout.flush()
         os._exit(0 if all(ok for ok, _ in res.values()) else 1)
 
 

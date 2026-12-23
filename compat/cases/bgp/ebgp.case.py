@@ -14,7 +14,7 @@ define MYAS = 64500;
 define MARTIAN = [ 10.0.0.0/8+, 192.168.0.0/16+ ];
 function own_as() -> bool { return bgp_path ~ [= * MYAS * =]; }
 function is_long() -> bool { case net.type { NET_IP4: return net.len > 24; NET_IP6: return net.len > 48; } return false; }
-function tag(int n) { bgp_large_community.add((MYAS, 21, n)); }
+function mark(int n) { bgp_large_community.add((MYAS, 21, n)); }
 function base_check() { if net ~ MARTIAN || is_long() then reject; }
 filter imp {
   base_check();
@@ -22,7 +22,7 @@ filter imp {
   bgp_large_community.delete([(MYAS, *, *)]);
   bgp_community.delete([(64999, *)]);
   if (64501, 80) ~ bgp_community then bgp_local_pref = 80; else bgp_local_pref = 200;
-  tag(1);
+  mark(1);
   if net.type = NET_IP4 then bgp_large_community.add((MYAS, 33, 501));
   accept;
 }
