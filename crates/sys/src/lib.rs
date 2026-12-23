@@ -3,6 +3,7 @@
 
 pub mod event;
 pub mod fd;
+mod hash;
 pub mod iface;
 pub mod krt;
 pub mod log;

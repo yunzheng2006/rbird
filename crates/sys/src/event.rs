@@ -3,8 +3,10 @@
 //! 每个工作线程自己有一个 `Reactor`,互不共享;别的线程只拿得到 `Mailbox`。
 
 use crate::fd::{cvt, own};
+use crate::hash::FastHasher;
 use rbird_core::time::BTime;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -246,7 +248,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 计时器集合。也可以脱离 `Reactor` 单独用(协议的纯逻辑测试)。
 #[derive(Default)]
 pub struct Timers {
-    by_id: HashMap<TimerId, BTime>,
+    /// 只按编号存取,从不遍历;到点的先后全由 `by_time` 定。
+    by_id: HashMap<TimerId, BTime, BuildHasherDefault<FastHasher>>,
     by_time: BTreeSet<(BTime, TimerId)>,
 }
 
