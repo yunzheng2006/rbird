@@ -119,6 +119,14 @@ impl Dest {
             Self::Unicast(nhs)
         }
     }
+    /// 每个下一跳的标签栈后面都接上 `extra`;没有标签时就是普通的复制。
+    pub fn labelled(&self, extra: &[Label]) -> Self {
+        let mut d = self.clone();
+        if let (Self::Unicast(v), false) = (&mut d, extra.is_empty()) {
+            v.iter_mut().for_each(|h| h.labels.extend_from_slice(extra));
+        }
+        d
+    }
     pub fn next_hops(&self) -> &[NextHop] {
         match self {
             Self::Unicast(n) => n,

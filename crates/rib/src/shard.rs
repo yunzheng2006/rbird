@@ -2272,7 +2272,8 @@ impl Shard {
         let Some(st) = st else {
             return (base.clone(), None);
         };
-        let g = Some(NhGroup {
+        // 同一组的下一跳必须完全相同;自带标签的各不相同,不能算一组
+        let g = base.own_labels().is_empty().then_some(NhGroup {
             id: host,
             version: st.version,
         });
@@ -2285,7 +2286,7 @@ impl Shard {
                 return (m.full.clone(), g);
             }
         }
-        let full = Arc::new(base.resolved(st.dest.clone(), st.igp_metric));
+        let full = Arc::new(base.resolved(&st.dest, st.igp_metric));
         *slot = Some(Mat {
             base: base.clone(),
             host,
@@ -2586,7 +2587,7 @@ impl Shard {
             };
             if take {
                 let mut o = self.route_out(r, attrs);
-                let host = attrs[o.at as usize].1.map_or(NONE, |h| h.id) as usize;
+                let host = self.attrs.ents.get(self.rtes.get(r).attr).host as usize;
                 // 下一跳的解析结果变了也算这条路由变了,虽然它的修改时间不动
                 let moved = self.hosts.get(host).is_some_and(|h| h.moved > s.clean);
                 o.fresh = feed || o.lastmod > s.clean || moved;
