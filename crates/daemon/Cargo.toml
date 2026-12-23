@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ahash.workspace = true
 rbird-core.workspace = true
 rbird-conf.workspace = true
 rbird-filter.workspace = true

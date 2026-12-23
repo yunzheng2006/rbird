@@ -6,6 +6,7 @@ use crate::dev::{device, ENODEV};
 use crate::listen::{may_claim, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
 use crate::overload::{read_rate, read_turn, Act};
+use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
     Accept, BfdSpec, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure,
@@ -107,7 +108,7 @@ struct Chan {
 struct Sess {
     s: Session,
     templates: Vec<ChannelConfig>,
-    conns: HashMap<SockId, Conn>,
+    conns: AHashMap<SockId, Conn>,
     chans: Vec<Option<Chan>>,
     /// 路由表忙,先不读套接字。
     blocked: bool,
@@ -135,8 +136,9 @@ struct Worker {
     /// 全部会话线程的邮箱,转交没人认领的连接用。
     peers: Vec<Mailbox<BgpMsg>>,
     me: usize,
-    sess: HashMap<ProtoId, Sess>,
-    tokens: HashMap<u64, (ProtoId, SockId)>,
+    /// 每条更新要按编号找会话和连接几十次,不用标准库那种慢而防碰撞的哈希。
+    sess: AHashMap<ProtoId, Sess>,
+    tokens: AHashMap<u64, (ProtoId, SockId)>,
     next_token: u64,
     /// 唤醒标志位 → 会话与通道。
     slots: Vec<Option<(ProtoId, usize)>>,
@@ -203,8 +205,8 @@ impl Pool {
                 rib: rib.clone(),
                 peers: workers.clone(),
                 me,
-                sess: HashMap::new(),
-                tokens: HashMap::new(),
+                sess: AHashMap::new(),
+                tokens: AHashMap::new(),
                 next_token: 0,
                 slots: Vec::new(),
                 bfd_slots: Vec::new(),
@@ -968,7 +970,7 @@ impl Worker {
                 let x = Sess {
                     s: Session::new(params, cfg),
                     templates: Vec::new(),
-                    conns: HashMap::new(),
+                    conns: AHashMap::new(),
                     chans: Vec::new(),
                     blocked: false,
                     throttled: false,
