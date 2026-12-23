@@ -1549,40 +1549,62 @@ fn rpki_defaults() -> RpkiRaw {
     }
 }
 
-/// `tm_parse_time`。BIRD 按本地时区解释;这里按 UTC,服务器通常就是 UTC。
+/// `tm_parse_time`:与 `sscanf("%d-%d-%d %d:%d:%d.%d")` 加 `mktime` 的宽松程度相同,
+/// 超出范围的月、日、时会进位(`2021-13-01` 就是 2022 年 1 月)。
+/// BIRD 按本地时区解释;这里按 UTC,服务器通常就是 UTC。
 fn parse_time(s: &str) -> Option<i64> {
-    let (date, time) = match s.split_once(' ') {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
+    let b = s.as_bytes();
+    let mut at = 0;
+    let num = |at: &mut usize| -> Option<i64> {
+        while b.get(*at).is_some_and(u8::is_ascii_whitespace) {
+            *at += 1;
+        }
+        let start = *at;
+        if matches!(b.get(*at), Some(b'+' | b'-')) {
+            *at += 1;
+        }
+        while b.get(*at).is_some_and(u8::is_ascii_digit) {
+            *at += 1;
+        }
+        s.get(start..*at)?.parse::<i32>().ok().map(i64::from)
     };
-    let nums = |s: &str, sep: char| -> Option<Vec<i64>> {
-        s.split(sep)
-            .map(|x| x.parse::<u32>().ok().map(i64::from))
-            .collect()
-    };
-    let d = nums(date, '-').filter(|d| d.len() == 3)?;
-    let (y, m, day) = (d[0], d[1], d[2]);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || !(1970..=9999).contains(&y) {
-        return None;
-    }
+    let mut v = [0i64; 6];
     let mut us = 0;
-    if let Some(t) = time {
-        let (hms, frac) = match t.split_once('.') {
-            Some((a, b)) => (a, Some(b)),
-            None => (t, None),
-        };
-        let t = nums(hms, ':').filter(|t| t.len() == 3)?;
-        us = (t[0] * 3600 + t[1] * 60 + t[2]) * 1_000_000;
-        if let Some(f) = frac {
-            if f.is_empty() || f.len() > 6 {
+    for i in 0..6 {
+        if i == 3 && at == b.len() {
+            break; // 只有日期
+        }
+        if let Some(sep) = [None, Some(b'-'), Some(b'-'), None, Some(b':'), Some(b':')][i] {
+            if b.get(at) != Some(&sep) {
                 return None;
             }
-            us += f.parse::<u32>().ok()? as i64 * 10i64.pow(6 - f.len() as u32);
+            at += 1;
         }
+        v[i] = num(&mut at)?;
     }
-    // 儒略日算法
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        let f = num(&mut at)?;
+        let digits = at - start;
+        if !(0..=999_999).contains(&f) || digits > 6 {
+            return None;
+        }
+        us = f * 10i64.pow(6 - digits as u32);
+    }
+    if at != b.len() {
+        return None;
+    }
+    let [y, m, day, hour, min, sec] = v;
+    let (y, m) = (y + (m - 1).div_euclid(12), (m - 1).rem_euclid(12) + 1);
+    // 儒略日算法,对很早的年份也成立;负数由下面的检查挡掉
     let a = (14 - m) / 12;
     let (yy, mm) = (y + 4800 - a, m + 12 * a - 3);
-    let days = day + (153 * mm + 2) / 5 + 365 * yy + yy / 4 - yy / 100 + yy / 400 - 32045;
-    Some((days - 2440588) * 86_400_000_000 + us)
+    let days = (153 * mm + 2) / 5 + 365 * yy + yy.div_euclid(4) - yy.div_euclid(100)
+        + yy.div_euclid(400)
+        + day
+        - 32045
+        - 2440588;
+    let ts = days * 86_400 + hour * 3600 + min * 60 + sec;
+    (0..=1i64 << 40).contains(&ts).then(|| ts * 1_000_000 + us)
 }

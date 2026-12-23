@@ -3,6 +3,7 @@
 //! 单词不在这里区分关键字和符号:BIRD 按当时的作用域决定,由解析器在用到时再查。
 
 use super::Pos;
+use crate::sources::Files;
 use crate::ConfigError;
 use rbird_core::Net;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -76,7 +77,7 @@ pub const SYM_MAX_LEN: usize = 64;
 
 struct Source {
     name: Rc<str>,
-    text: Rc<[u8]>,
+    text: Arc<[u8]>,
     at: usize,
     line: u32,
     /// 当前行的起点。
@@ -90,6 +91,7 @@ pub struct Lexer {
     /// 通配包含时排在后面的文件,倒序;先读完当前的再读它们。
     /// 数字是"处理到 `stack` 剩这么多层时取用"。
     queue: Vec<(usize, PathBuf, usize)>,
+    pub(crate) files: Files,
     /// 最近一个记号的位置,报错用。
     pub pos: Pos,
     /// 最近一个记号的起止(相对当前文件),`bt_assert` 取原文用。
@@ -240,7 +242,7 @@ fn parse_rd(s: &str) -> Result<u64, String> {
 
 impl Lexer {
     /// 从内存里的一段文字开始;`name` 只用于报错和相对路径。
-    pub fn new(name: &str, text: Vec<u8>) -> Lexer {
+    pub fn new(name: &str, text: Arc<[u8]>, files: Files) -> Lexer {
         let name: Rc<str> = name.into();
         Lexer {
             pos: Pos {
@@ -250,13 +252,14 @@ impl Lexer {
             },
             stack: vec![Source {
                 name,
-                text: text.into(),
+                text,
                 at: 0,
                 line: 1,
                 bol: 0,
                 depth: 1,
             }],
             queue: Vec::new(),
+            files,
             span: (0, 0),
         }
     }
@@ -283,7 +286,7 @@ impl Lexer {
     }
 
     fn open(&mut self, path: PathBuf, depth: usize) -> LexResult<()> {
-        let text = match std::fs::read(&path) {
+        let text = match self.files.read(&path) {
             Ok(t) => t,
             Err(e) => {
                 return self.err(format!(
@@ -295,7 +298,7 @@ impl Lexer {
         };
         self.stack.push(Source {
             name: path.to_string_lossy().into(),
-            text: text.into(),
+            text,
             at: 0,
             line: 1,
             bol: 0,
@@ -323,7 +326,7 @@ impl Lexer {
         if !arg.contains(['*', '?', '[']) {
             return self.open(patt, depth);
         }
-        let files = match super::glob::glob(&patt) {
+        let files = match self.files.glob(&patt) {
             Ok(f) => f,
             Err(e) => {
                 return self.err(format!(
@@ -471,6 +474,8 @@ impl Lexer {
         match c {
             b'"' => {
                 let n = run(&s[1..], |c| c != b'"' && c != b'\n');
+                // 引号里的内容 BIRD 分几次匹配,位置落在最后一次:收尾的引号,没收尾就是断开处
+                self.pos.col += n as u32 + 1;
                 if s.get(1 + n) != Some(&b'"') {
                     return self.err("Unterminated string");
                 }
@@ -479,6 +484,7 @@ impl Lexer {
             }
             b'\'' => {
                 let n = run(&s[1..], |c| is_alnum(c) || b"-.:".contains(&c));
+                self.pos.col += n as u32 + 1;
                 return match s.get(1 + n) {
                     Some(b'\'') => self.word(&s[1..1 + n]).map(|t| (t, n + 2)),
                     None | Some(b'\n') => self.err("Unterminated symbol"),

@@ -5,6 +5,7 @@ use crate::host::Host;
 use crate::slab::{Slab, Slot, NONE};
 use hashbrown::HashTable;
 use rbird_core::*;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// 一份属性(24 字节 + 哈希表里约 7 字节)。
@@ -27,6 +28,9 @@ impl Slot for AttrEnt {
     }
     fn set_link(&mut self, v: u32) {
         self.hash = v
+    }
+    fn dead(&self) -> bool {
+        self.arc.is_none()
     }
 }
 
@@ -144,6 +148,9 @@ impl Slot for SrcEnt {
     fn set_link(&mut self, v: u32) {
         self.refs = v
     }
+    fn dead(&self) -> bool {
+        self.class == ProtoClass::None
+    }
 }
 
 pub(crate) struct SrcTab {
@@ -205,6 +212,28 @@ impl SrcTab {
     }
 }
 
+/// 用着某个下一跳的前缀(一张表里的)。
+///
+/// 只加不减的编号列表,每条递归路由约 4 字节,路由条目本身不用变大。路由删掉后编号留着,
+/// 用的时候再核对;作废的超过一半就整理一次。所以列表里可能有多余的,但不会漏。
+///
+/// 重算进行中,开头 `pinned` 个是这一轮要走的,位置不能动;之后挂上来的路由用的已经是新结果,
+/// 这一轮不用走,照常整理。对端在重算期间反复增删,列表也不会一直变长。
+pub(crate) struct Users {
+    pub table: TableId,
+    /// 现有路由条数。
+    pub live: u32,
+    pub nets: Vec<u32>,
+    pub pinned: usize,
+}
+
+impl Users {
+    /// 作废的太多,该整理了。
+    pub fn crowded(&self) -> bool {
+        self.nets.len() - self.pinned > 2 * self.live as usize + 64
+    }
+}
+
 /// 分片对一个递归下一跳的了解。
 #[derive(Default)]
 pub(crate) struct HostSlot {
@@ -219,4 +248,34 @@ pub(crate) struct HostSlot {
     pub dirty: bool,
     /// 正在重算的这一轮包含它。
     pub active: bool,
+    /// 下一跳 → 前缀的索引,按表分。
+    pub users: SmallVec<[Users; 1]>,
+}
+
+impl HostSlot {
+    /// 多了一条路由。`known`:这个前缀刚才就在列表里(同一来源换了属性)。
+    pub fn link(&mut self, table: TableId, net: u32, known: bool) {
+        match self.users.iter_mut().find(|u| u.table == table) {
+            Some(u) => {
+                u.live += 1;
+                if !known {
+                    u.nets.push(net);
+                }
+            }
+            None => self.users.push(Users {
+                table,
+                live: 1,
+                nets: vec![net],
+                pinned: 0,
+            }),
+        }
+    }
+    /// 少了一条。返回真:作废的太多,该整理了。
+    pub fn unlink(&mut self, table: TableId) -> bool {
+        let Some(u) = self.users.iter_mut().find(|u| u.table == table) else {
+            return false;
+        };
+        u.live -= 1;
+        u.crowded()
+    }
 }

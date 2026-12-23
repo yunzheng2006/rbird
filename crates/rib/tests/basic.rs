@@ -326,12 +326,12 @@ fn recursive_next_hop() {
     dev.source = RtsSource::Device;
     send(&mut igp, "198.51.100.0/24", Some(dev));
     send(&mut ibgp, "10.0.0.0/8", via("198.51.100.77"));
-    send(&mut ibgp, "11.0.0.0/8", via("198.51.100.254"));
+    send(&mut ibgp, "172.16.0.0/12", via("198.51.100.254"));
     until("直连", || {
         gw_of(&rib, T0, "10.1.1.1").unwrap() == "198.51.100.77"
     });
     until("本机地址", || {
-        gw_of(&rib, T0, "11.1.1.1").unwrap() == "unreachable"
+        gw_of(&rib, T0, "172.16.1.1").unwrap() == "unreachable"
     });
     assert!(log
         .warns
@@ -340,7 +340,7 @@ fn recursive_next_hop() {
         .iter()
         .any(|w| w == "Next hop address 198.51.100.254 is a local address of iface eth0"));
     // 递归路由不能再拿来解析
-    send(&mut ibgp, "12.0.0.0/8", {
+    send(&mut ibgp, "192.168.0.0/16", {
         let mut a = via("10.5.5.5").unwrap();
         a.recursive = Some(Arc::new(Recursive {
             table: T0,
@@ -349,7 +349,7 @@ fn recursive_next_hop() {
         Some(a)
     });
     rib.settle();
-    assert_eq!(gw_of(&rib, T0, "12.0.0.1").unwrap(), "unreachable");
+    assert_eq!(gw_of(&rib, T0, "192.168.0.1").unwrap(), "unreachable");
 }
 
 #[test]
@@ -569,4 +569,264 @@ fn merged_and_accepted_modes() {
     ps.apply(collect(&rib, &mut s));
     assert_eq!(hops(&ps).len(), 1);
     assert_ne!(hops(&ps), ["198.51.100.9"]);
+}
+
+/// 小表按 BIRD 的次序输出:`addr * 2902958171 ^ plen << 26` 升序;有 trie 的表 `in` 查询按前缀。
+#[test]
+fn bird_output_order() {
+    let (rib, _) = rib(4, Tuning::default());
+    let mut c = TableConfig::new("master4", NetType::Ip4);
+    c.trie = true;
+    rib.create_table(T0, c).unwrap();
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    // 次序取自官方 bird 的实际输出
+    let want = [
+        "198.51.100.0/24",
+        "10.0.3.0/24",
+        "10.0.4.0/24",
+        "10.0.0.0/24",
+        "10.0.1.0/24",
+        "10.0.2.0/24",
+    ];
+    for n in want.iter().rev() {
+        send(&mut i, n, Some(attrs(100, "198.51.100.1")));
+    }
+    rib.settle();
+    let list = |pick| -> Vec<String> {
+        let q = Query {
+            bird_order: true,
+            pick,
+            ..Query::all(T0)
+        };
+        rib.query(q).unwrap().map(|n| n.net.to_string()).collect()
+    };
+    assert_eq!(list(Pick::Within(None)), want);
+    assert_eq!(
+        list(Pick::Within(Some(net("10.0.0.0/22")))),
+        ["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
+    );
+}
+
+/// 旧导出句柄晚于通道关闭才释放,不能误停后来占用同一编号的订阅。
+#[test]
+fn late_drop_does_not_stop_successor() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let open = || {
+        let c = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept);
+        let mut e = c.exporter(no_waker());
+        e.start();
+        e
+    };
+    let old = open();
+    rib.close_channel(ChannelId(2)).unwrap();
+    let mut new = open();
+    drop(old);
+    send(&mut i, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+    let mut p = Peer::default();
+    p.apply(collect(&rib, &mut new));
+    assert_eq!(p.have.len(), 1);
+}
+
+/// 有压力时完整下发变慢但做得完,撤销照常。
+#[test]
+fn feed_completes_under_pressure() {
+    for level in [
+        PressureLevel::Elevated,
+        PressureLevel::High,
+        PressureLevel::Critical,
+    ] {
+        let p = Arc::new(Pressure::default());
+        let rib = Rib::new(RibConfig {
+            shards: 2,
+            pressure: p.clone(),
+            ..RibConfig::new(Arc::new(Log::default()))
+        });
+        table(&rib, T0, "master4", NetType::Ip4);
+        let mut i = chan(&rib, 1, T0, |_| {}).importer();
+        for k in 0..300 {
+            let n = format!("10.{}.{}.0/24", k / 200, k % 200);
+            send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+        }
+        rib.settle();
+        p.set(level, PressureLevel::Normal);
+        let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+        e.start();
+        let mut seen = Peer::default();
+        let mut v = Vec::new();
+        send(&mut i, "10.0.7.0/24", None);
+        until("下发完", || {
+            e.poll(50, &mut v);
+            seen.apply(std::mem::take(&mut v));
+            seen.feeds.last().is_some_and(|f| f.1)
+        });
+        send(&mut i, "10.0.8.0/24", None);
+        until("撤销到", || {
+            e.poll(50, &mut v);
+            seen.apply(std::mem::take(&mut v));
+            seen.have.len() == 298
+        });
+        assert_eq!(
+            rib.query(Query::all(T0)).is_err(),
+            level >= PressureLevel::High
+        );
+        assert_eq!(rib.query_count(Query::all(T0)).networks, 298);
+    }
+}
+
+/// `import keep filtered` 存的是过滤器改过的样子。
+#[test]
+fn filtered_routes_keep_modifications() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |c| {
+        c.keep_filtered = true;
+        c.in_filter = filter("mark", |_, r| {
+            Arc::make_mut(&mut r.attrs).preference = 7;
+            false
+        });
+    })
+    .importer();
+    send(&mut i, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    assert!(dump(&rib, T0).is_empty());
+    let q = Query {
+        filtered: true,
+        ..Query::all(T0)
+    };
+    let n: Vec<ShownNet> = rib.query(q).unwrap().collect();
+    assert_eq!(n[0].routes[0].route.attrs.preference, 7);
+}
+
+fn trial(rib: &Rib, new: ChannelConfig, deadline: BTime) -> TrialResult {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs = vec![Trial {
+        channel: new.id,
+        new,
+    }];
+    rib.trial_export(jobs, deadline, Box::new(move |r| tx.send(r).unwrap()));
+    let mut r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // 恰好一次:发送端随闭包释放,再收就是断开
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());
+    r.pop().unwrap()
+}
+
+#[test]
+fn trial_counts_differences_and_changes_nothing() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut im = [1, 3].map(|k| chan(&rib, k, T0, |_| {}).importer());
+    for k in 0..60u16 {
+        let n = format!("10.0.{k}.0/24");
+        send(&mut im[0], &n, Some(attrs(100 + k, "198.51.100.1")));
+        send(&mut im[1], &n, Some(attrs(10, "198.51.100.2")));
+    }
+    for (id, mode, per_net) in [(8, ExportMode::Optimal, 1), (9, ExportMode::Any, 2)] {
+        // 现在宣告 100..140;新规则宣告 130..160,其中 150 以上还改了属性、130..135 也改
+        let c = chan(&rib, id, T0, |c| {
+            c.mode = mode;
+            c.out_filter = filter("old", |_, r| r.attrs.preference < 140);
+        });
+        let mut e = c.exporter(no_waker());
+        e.start();
+        let mut p = Peer::default();
+        p.apply(collect(&rib, &mut e));
+        let before = (rib.channel_stats(ChannelId(id)), p.have.len());
+        let mut new = (*rib.channel_config(ChannelId(id)).unwrap()).clone();
+        new.trace_filters = true;
+        new.out_filter = filter("new", |_, r| {
+            let k = r.attrs.preference;
+            if (130..135).contains(&k) {
+                Arc::make_mut(&mut r.attrs).preference = 1;
+            }
+            k >= 130
+        });
+        let far = BTime(BTime::now().0 + 60_000_000);
+        let r = trial(&rib, new.clone(), far);
+        assert!(r.complete);
+        // Any 模式另有 60 条优先级 10 的,现在宣告、以后不宣告
+        let extra = (per_net - 1) * 60;
+        assert_eq!(
+            (r.now, r.added, r.withdrawn, r.changed),
+            (40 + extra, 20, 30 + extra, 5),
+            "{mode:?}"
+        );
+        assert_eq!(r.sample.len(), 20);
+        assert!(r.sample.iter().all(|s| s.1 == TrialKind::Withdrawn));
+        // 同一套规则:没有差别
+        let same = (*rib.channel_config(ChannelId(id)).unwrap()).clone();
+        let r = trial(&rib, same, far);
+        assert_eq!((r.added, r.withdrawn, r.changed), (0, 0, 0));
+        assert!(!trial(&rib, new.clone(), BTime(0)).complete);
+        assert_eq!((rib.channel_stats(ChannelId(id)), p.have.len()), before);
+        assert!(!e.has_pending());
+        rib.close_channel(ChannelId(id)).unwrap();
+        assert!(!trial(&rib, new, far).complete);
+    }
+    assert!(log.traces.lock().unwrap().is_empty());
+}
+
+/// 退出时没算完的试算也要回调。
+#[test]
+fn trial_answers_on_shutdown() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = chan(&rib, 1, T0, |_| {});
+    let new = (*rib.channel_config(c.id()).unwrap()).clone();
+    let jobs = vec![
+        Trial {
+            channel: new.id,
+            new,
+        };
+        200
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let far = BTime(BTime::now().0 + 60_000_000);
+    rib.trial_export(jobs, far, Box::new(move |r| tx.send(r.len()).unwrap()));
+    drop(rib);
+    assert_eq!(rx.try_recv(), Ok(200));
+}
+
+/// 前缀在,只是不符合条件:总数里要看得出来。
+#[test]
+fn totals_count_routes_that_do_not_match() {
+    let (rib, _) = rib(3, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    let mut b = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut a, "192.0.2.0/24", Some(attrs(100, "198.51.100.1")));
+    send(&mut b, "192.0.2.0/24", Some(attrs(200, "198.51.100.2")));
+    rib.settle();
+    let ask = |pick, primary| {
+        let mut q = rib
+            .query(Query {
+                pick,
+                primary,
+                proto: Some(ProtoId(1)),
+                ..Query::all(T0)
+            })
+            .unwrap();
+        assert_eq!(q.by_ref().count(), !primary as usize, "{pick:?}");
+        let t = q.totals();
+        (t.shown, t.routes, t.networks)
+    };
+    let n = net("192.0.2.0/24");
+    for pick in [
+        Pick::Exact(n),
+        Pick::Longest(net("192.0.2.1/32")),
+        Pick::Within(Some(n)),
+    ] {
+        // 只看最优的,而最优的不是它的
+        assert_eq!(ask(pick, true), (0, 1, 1), "{pick:?}");
+        assert_eq!(ask(pick, false), (1, 2, 1), "{pick:?}");
+    }
+    let mut q = rib
+        .query(Query {
+            pick: Pick::Exact(net("203.0.113.0/24")),
+            ..Query::all(T0)
+        })
+        .unwrap();
+    assert!(q.next().is_none());
+    assert_eq!(q.totals(), Totals::default());
 }

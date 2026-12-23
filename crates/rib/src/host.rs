@@ -47,6 +47,16 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub fn set_for_test(&self, version: u32) -> Arc<HostState> {
+        let s = Arc::new(HostState {
+            version,
+            dest: Dest::Blackhole,
+            igp_metric: version,
+        });
+        *lock(&self.cur) = Some(s.clone());
+        s
+    }
     /// 当前结果。第一次解析要等一圈各分片的答复;`max` 内没等到就先当不可达,
     /// 之后结果出来会照常通知。
     pub fn state(&self, max: Duration) -> Arc<HostState> {
@@ -100,6 +110,7 @@ pub(crate) enum AuxMsg {
     Covers {
         table: TableId,
         ip: IpAddr,
+        shard: usize,
         covers: Vec<(Net, Cover)>,
     },
     /// 覆盖着被跟踪地址的前缀变了。
@@ -224,8 +235,18 @@ impl Aux {
         for m in msgs.drain(..) {
             match m {
                 AuxMsg::Register(h) => self.register(h),
-                AuxMsg::Covers { table, ip, covers } => {
+                AuxMsg::Covers {
+                    table,
+                    ip,
+                    shard,
+                    covers,
+                } => {
                     let t = self.tables.entry(table).or_default();
+                    // 这是该分片里覆盖 `ip` 的全部前缀:没提到的就是没有了。停止跟踪期间的
+                    // 撤销不会报来,只加不减会把旧路由永远留下
+                    let (host, rib) = (Net::host(ip), &self.rib);
+                    t.covers
+                        .retain(|n, _| !n.covers(&host) || rib.shard_of(n) != shard);
                     t.covers.extend(covers);
                     if let Some(w) = t.watched.get_mut(&ip) {
                         w.missing = w.missing.saturating_sub(1);
@@ -237,10 +258,11 @@ impl Aux {
                 AuxMsg::Changed { table, net, cover } => {
                     let t = self.tables.entry(table).or_default();
                     match cover {
-                        Some(c) => {
+                        // 停止跟踪之前发出、之后才到的,不要再放进来
+                        Some(c) if t.watched.keys().any(|ip| net.covers(&Net::host(*ip))) => {
                             t.covers.insert(net, c);
                         }
-                        None => {
+                        _ => {
                             t.covers.remove(&net);
                         }
                     }
@@ -529,5 +551,7 @@ impl Countdown {
 }
 
 pub(crate) fn aux_waker(aux: Arc<Mailbox<AuxMsg, ()>>) -> Waker {
-    Arc::new(move || aux.push_urgent(AuxMsg::Roa))
+    Arc::new(move || {
+        aux.push_urgent(AuxMsg::Roa);
+    })
 }

@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+# 只用配置的类型
+rbird-conf.workspace = true
 # 只用纯算法库(MIT/Apache-2.0):OSPF、BFD 的报文认证
 md-5 = "0.10"
 sha1 = "0.10"

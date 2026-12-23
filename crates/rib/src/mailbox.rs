@@ -61,7 +61,10 @@ impl<U, M> Mailbox<U, M> {
     /// 空队列总是收,所以比上限还大的一批也不会永远进不来。
     pub fn try_push(&self, cost: usize, m: M, who: Option<(u64, &Waker)>) -> Result<(), M> {
         let mut g = lock(&self.inner);
-        if g.load > 0 && g.load + cost > self.limit && !g.closed {
+        if g.closed {
+            return Ok(());
+        }
+        if g.load > 0 && g.load + cost > self.limit {
             if let Some((id, w)) = who {
                 if !g.waiting.iter().any(|x| x.0 == id) {
                     g.waiting.push((id, w.clone()));
@@ -78,14 +81,22 @@ impl<U, M> Mailbox<U, M> {
     /// 控制消息:与主道保序,但不受上限约束(数量只与配置操作次数有关)。
     pub fn push_control(&self, m: M) {
         let mut g = lock(&self.inner);
+        if g.closed {
+            return;
+        }
         g.main.push_back((0, m));
         self.wake(g);
     }
 
-    pub fn push_urgent(&self, u: U) {
+    /// 返回假:已经关闭,消息丢掉了。
+    pub fn push_urgent(&self, u: U) -> bool {
         let mut g = lock(&self.inner);
+        if g.closed {
+            return false;
+        }
         g.urgent.push_back(u);
         self.wake(g);
+        true
     }
 
     fn wake(&self, mut g: crate::sync::MutexGuard<'_, Inner<U, M>>) {
@@ -96,7 +107,8 @@ impl<U, M> Mailbox<U, M> {
         }
     }
 
-    /// 关闭后 `take` 不再等待;剩下的消息仍能取完。
+    /// 关闭后 `take` 不再等待,已经在里面的仍能取完;之后放进来的直接丢掉——
+    /// 消息里带着的答复通道随之断开,提问的一方不会一直等。
     pub fn close(&self) {
         let mut g = lock(&self.inner);
         g.closed = true;

@@ -25,12 +25,12 @@ impl RibHooks for Log {
     fn roa_changed(&self, t: TableId) {
         self.roa.lock().unwrap().push(t);
     }
-    fn trace(&self, c: ChannelId, e: bool, t: &str, n: &Net, _: RouteSrc) {
-        let d = if e { '<' } else { '>' };
-        self.traces
-            .lock()
-            .unwrap()
-            .push(format!("{} {d} {t} {n}", c.0));
+    fn trace(&self, t: &Trace<'_>) {
+        let d = if t.export { '<' } else { '>' };
+        self.traces.lock().unwrap().push(format!(
+            "{} {d} {} {} {}",
+            t.channel.0, t.text, t.net, t.dest
+        ));
     }
 }
 
@@ -116,14 +116,12 @@ pub fn attrs(pref: u16, gw: &str) -> RouteAttrs {
 /// 一直取到没有事件:先让分片把活做完。
 pub fn collect(rib: &Rib, e: &mut Exporter) -> Vec<ExportEvent> {
     let mut v = Vec::new();
-    loop {
-        rib.settle();
-        let n = v.len();
+    rib.settle();
+    while e.has_pending() {
         while e.poll(1000, &mut v) {}
-        if v.len() == n {
-            return v;
-        }
+        rib.settle();
     }
+    v
 }
 
 /// 对端眼里的路由:把事件逐条应用上去,顺便检查事件本身是否自洽。

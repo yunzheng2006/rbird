@@ -1322,6 +1322,14 @@ impl Parser<'_> {
             }
             offset = o as u8;
         }
+        // 报文里不带偏移之前的位,BIRD 存的时候就去掉了
+        let px = match px {
+            Px::V6(p) if offset > 0 => {
+                let bits = p.bits() & u128::MAX.checked_shr(offset.into()).unwrap_or(0);
+                Prefix6::masked(bits.into(), p.plen()).map_or(px, Px::V6)
+            }
+            _ => px,
+        };
         Ok(Part::Prefix { px, offset })
     }
     fn flow_val(&mut self, t: u8, v6: bool) -> PResult<u32> {
@@ -1771,6 +1779,13 @@ impl Parser<'_> {
 
     pub(super) fn function_def(&mut self) -> PResult<()> {
         let name = self.symbol()?;
+        // BIRD 2.17.5 把这种函数的内容记到了关键字的符号上,调用时什么也不做、也不报错
+        // (`function_def` 用了 `$2` 而不是 `this_function`)。这里照常执行,提醒一声。
+        if super::keywords::KEYWORDS.binary_search(&&*name).is_ok() {
+            self.warn(format!(
+                "Function name {name} is a keyword, BIRD 2.17.5 silently ignores its body"
+            ));
+        }
         let unit = self.reserve_unit(&name, Vec::new(), FType::Void);
         self.define(&name, Symbol::Function(unit))?;
         self.push_scope(false);

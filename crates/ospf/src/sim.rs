@@ -1,0 +1,1254 @@
+//! 进程内模拟:多台路由器、虚拟时钟,可以丢包、重复、乱序、断链。几秒钟能跑完几小时。
+
+use crate::config::*;
+use crate::lsa::*;
+use crate::*;
+use rbird_bfd::auth::{Alg, Password};
+use rbird_bfd::ifs::*;
+use rbird_bfd::util::{Level, Rng};
+use rbird_core::time::BTime;
+use rbird_core::{IfIndex, Iface, IfaceAddr, IfaceEvent, IfaceFlags, Net, RouterId, RtsSource};
+use std::collections::{BTreeMap, BinaryHeap};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+const S: i64 = 1_000_000;
+/// 调试版慢很多,随机测试的量减到十分之一上下。
+const SLOW: u64 = if cfg!(debug_assertions) { 6 } else { 1 };
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+pub(crate) fn net(s: &str) -> Net {
+    let (a, l) = s.split_once('/').unwrap();
+    net_of(ip(a), l.parse().unwrap()).unwrap()
+}
+
+struct Port {
+    link: usize,
+    dev: Iface,
+}
+
+struct Node {
+    p: Ospf,
+    ports: Vec<Port>,
+    socks: BTreeMap<IfaceId, SocketSpec>,
+    routes: BTreeMap<Net, OspfRoute>,
+    logs: Vec<(Level, String)>,
+    /// 模拟计算线程被饿着:任务压到这个时刻才还回来。
+    spf_delay: i64,
+    spf: Option<(BTime, Box<SpfJob>)>,
+    dead: bool,
+    updates: usize,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Pkt {
+    at: std::cmp::Reverse<(BTime, u64)>,
+    link: usize,
+    from: usize,
+    src: IpAddr,
+    dst: IpAddr,
+    ttl: u8,
+    data: Vec<u8>,
+}
+
+struct Sim {
+    v2: bool,
+    n: Vec<Node>,
+    now: BTime,
+    q: BinaryHeap<Pkt>,
+    seq: u64,
+    rng: Rng,
+    /// 各条链路通不通。
+    up: Vec<bool>,
+    loss: u32,
+    check: bool,
+}
+
+fn flags(lo: bool) -> IfaceFlags {
+    IfaceFlags {
+        up: true,
+        admin_up: true,
+        link_up: true,
+        loopback: lo,
+        broadcast: !lo,
+        multicast: !lo,
+        multiaccess: true,
+        ..Default::default()
+    }
+}
+
+fn addr(a: IpAddr, plen: u8) -> IfaceAddr {
+    IfaceAddr::new(a, plen, None)
+}
+
+fn base(v2: bool, id: u32) -> OspfConfig {
+    let mut c = OspfConfig::new("ospf1", if v2 { Version::V2 } else { Version::V3 });
+    c.router_id = RouterId(id);
+    c
+}
+
+fn iface_cf(name: &str, kind: IfaceKind, cost: u32) -> IfaceConfig {
+    IfaceConfig {
+        pattern: IfacePattern::name(name),
+        kind: Some(kind),
+        cost,
+        hello: 2,
+        dead: 8,
+        wait: 8,
+        ..IfaceConfig::default()
+    }
+}
+
+impl Sim {
+    fn new(v2: bool, links: usize) -> Self {
+        Sim {
+            v2,
+            n: vec![],
+            now: BTime(0),
+            q: BinaryHeap::new(),
+            seq: 0,
+            rng: Rng(42),
+            up: vec![true; links],
+            loss: 0,
+            check: true,
+        }
+    }
+
+    /// 接口地址:第 `l` 条链路上第 `h` 台。
+    fn link_ip(v2: bool, l: usize, h: usize) -> Vec<IfaceAddr> {
+        if v2 {
+            let a = [10, (l >> 8) as u8, l as u8, h as u8 + 1];
+            vec![addr(IpAddr::from(a), 24)]
+        } else {
+            let ll = format!("fe80::{:x}:{:x}", l + 1, h + 1);
+            let g = format!("2001:db8:{:x}::{:x}", l + 1, h + 1);
+            vec![addr(ip(&ll), 64), addr(ip(&g), 64)]
+        }
+    }
+
+    fn loopback(v2: bool, h: usize) -> Net {
+        if v2 {
+            net(&format!("192.0.2.{}/32", h + 1))
+        } else {
+            net(&format!("2001:db8:ffff::{:x}/128", h + 1))
+        }
+    }
+
+    /// `ports`:(接口名, 链路);接口编号从 2 起。
+    fn add(&mut self, mut cf: OspfConfig, ports: &[(&str, usize)], limits: Limits) {
+        let h = self.n.len();
+        cf.finish(false).unwrap();
+        let mut p = Ospf::new(Arc::new(cf), limits, h as u64 + 1, self.now);
+        p.set_wall_base(1_000_000 * S);
+        let ports: Vec<Port> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, (name, link))| Port {
+                link: *link,
+                dev: Iface {
+                    index: IfIndex(i as u32 + 2),
+                    name: name.to_string(),
+                    mtu: 1500,
+                    flags: flags(false),
+                    addrs: Self::link_ip(self.v2, *link, h),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let lo = Iface {
+            index: IfIndex(1),
+            name: "lo".into(),
+            mtu: 65536,
+            flags: flags(true),
+            addrs: vec![addr(
+                net_addr(&Self::loopback(self.v2, h)),
+                if self.v2 { 32 } else { 128 },
+            )],
+            ..Default::default()
+        };
+        p.handle(self.now, Input::Iface(IfaceEvent::Update(Arc::new(lo))));
+        for x in &ports {
+            let ev = IfaceEvent::Update(Arc::new(x.dev.clone()));
+            p.handle(self.now, Input::Iface(ev));
+        }
+        self.n.push(Node {
+            p,
+            ports,
+            socks: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            logs: vec![],
+            spf_delay: 0,
+            spf: None,
+            dead: false,
+            updates: 0,
+        });
+    }
+
+    fn drain(&mut self, i: usize) {
+        let now = self.now;
+        loop {
+            let n = &mut self.n[i];
+            n.p.poll(now);
+            let mut any = false;
+            while let Some(o) = n.p.pop_output() {
+                any = true;
+                match o {
+                    Output::Open(s) => {
+                        let iface = s.iface;
+                        n.socks.insert(iface, s);
+                        let r = Input::SocketReady {
+                            iface,
+                            result: Ok(()),
+                        };
+                        n.p.handle(now, r);
+                    }
+                    Output::Close(x) => {
+                        n.socks.remove(&x);
+                    }
+                    Output::Send { iface, dst, data } => {
+                        let s = &n.socks[&iface];
+                        let port = n.ports.iter().find(|p| p.dev.index == s.ifindex).unwrap();
+                        let link = port.link;
+                        let copies = match self.rng.below(100) {
+                            x if x < self.loss => 0,
+                            x if x < self.loss * 2 => 2,
+                            _ => 1,
+                        };
+                        for _ in 0..copies {
+                            // 有丢包时延迟也不固定,于是会乱序
+                            let j = if self.loss > 0 {
+                                self.rng.below(30_000)
+                            } else {
+                                0
+                            };
+                            self.seq += 1;
+                            let at = BTime(now.0 + 1000 + j as i64);
+                            self.q.push(Pkt {
+                                at: std::cmp::Reverse((at, self.seq)),
+                                link,
+                                from: i,
+                                src: s.local,
+                                dst,
+                                ttl: s.ttl,
+                                data: data.clone(),
+                            });
+                        }
+                        n.p.recycle(data);
+                    }
+                    Output::RunSpf(mut j) => {
+                        j.run();
+                        n.spf = Some((BTime(now.0 + n.spf_delay), j));
+                    }
+                    Output::Log(l, m) => n.logs.push((l, m)),
+                    _ => {}
+                }
+            }
+            if n.spf.as_ref().is_some_and(|s| s.0 <= now) {
+                let (_, j) = n.spf.take().unwrap();
+                n.p.handle(now, Input::SpfDone(j));
+                any = true;
+            }
+            while let Some((net, r)) = n.p.next_route() {
+                n.updates += 1;
+                match r {
+                    Some(r) => n.routes.insert(net, r),
+                    None => n.routes.remove(&net),
+                };
+            }
+            if self.check {
+                n.p.check_invariants();
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
+    fn deliver(&mut self, k: Pkt) {
+        if !self.up[k.link] {
+            return;
+        }
+        for i in 0..self.n.len() {
+            if i == k.from || self.n[i].dead {
+                continue;
+            }
+            let n = &mut self.n[i];
+            let ix: Vec<IfIndex> = n
+                .ports
+                .iter()
+                .filter(|p| p.link == k.link)
+                .filter(|p| k.dst.is_multicast() || p.dev.addrs.iter().any(|a| a.ip == k.dst))
+                .map(|p| p.dev.index)
+                .collect();
+            let socks: Vec<IfaceId> = n
+                .socks
+                .values()
+                .filter(|s| ix.contains(&s.ifindex))
+                .map(|s| s.iface)
+                .collect();
+            for iface in socks {
+                n.p.rx(
+                    self.now,
+                    Rx {
+                        iface,
+                        src: k.src,
+                        dst: k.dst,
+                        ttl: Some(k.ttl),
+                        data: &k.data,
+                    },
+                );
+            }
+            if !ix.is_empty() {
+                self.drain(i);
+            }
+        }
+    }
+
+    fn run(&mut self, secs: i64) {
+        let end = BTime(self.now.0 + secs * S);
+        for i in 0..self.n.len() {
+            self.drain(i);
+        }
+        loop {
+            let pkt = self.q.peek().map(|p| p.at.0 .0);
+            let t = self
+                .n
+                .iter()
+                .filter(|n| !n.dead)
+                .flat_map(|n| [n.p.next_deadline(), n.spf.as_ref().map(|s| s.0)])
+                .flatten()
+                .min();
+            let Some(next) = [pkt, t].into_iter().flatten().min().filter(|t| *t <= end) else {
+                break;
+            };
+            self.now = self.now.max(next);
+            if pkt.is_some_and(|p| p <= self.now) {
+                let k = self.q.pop().unwrap();
+                self.deliver(k);
+                continue;
+            }
+            for i in 0..self.n.len() {
+                let n = &self.n[i];
+                let due = |t: Option<BTime>| t.is_some_and(|t| t <= self.now);
+                if !n.dead && (due(n.p.next_deadline()) || due(n.spf.as_ref().map(|s| s.0))) {
+                    self.drain(i);
+                }
+            }
+        }
+        self.now = end;
+    }
+
+    fn reconfigure(&mut self, i: usize, f: impl Fn(&mut OspfConfig)) {
+        let mut c = (**self.n[i].p.config()).clone();
+        f(&mut c);
+        assert!(self.n[i].p.reconfigure(self.now, Arc::new(c)));
+        self.drain(i);
+    }
+
+    fn fulls(&self) -> Vec<usize> {
+        self.n.iter().map(|n| n.p.full_neighbors()).collect()
+    }
+
+    fn export(&mut self, i: usize, n: &str, r: Option<ExportRoute>) {
+        let e = Input::Export {
+            net: net(n),
+            route: r,
+        };
+        self.n[i].p.handle(self.now, e);
+        self.drain(i);
+    }
+
+    fn lines(&self, i: usize, f: impl Fn(&Ospf, show::Writer<'_>)) -> String {
+        let mut s = String::new();
+        f(&self.n[i].p, &mut |_, l| {
+            s += l;
+            s.push('\n');
+        });
+        s
+    }
+}
+
+/// 参照模型:只按配置算出每台到每个网段的最小开销,与 OSPF 代码无关。
+struct Model {
+    /// (链路, [(节点, 开销)])
+    links: Vec<Vec<(usize, u32)>>,
+}
+
+impl Model {
+    fn dist(&self, up: &[bool], dead: &[bool], from: usize, n: usize) -> Vec<u32> {
+        let mut d = vec![u32::MAX; n];
+        d[from] = 0;
+        for _ in 0..n {
+            for (l, ends) in self.links.iter().enumerate().filter(|(l, _)| up[*l]) {
+                let _ = l;
+                for (a, c) in ends {
+                    if d[*a] == u32::MAX || dead[*a] {
+                        continue;
+                    }
+                    for (b, _) in ends.iter().filter(|(b, _)| b != a && !dead[*b]) {
+                        d[*b] = d[*b].min(d[*a] + c);
+                    }
+                }
+            }
+        }
+        d
+    }
+}
+
+/// 随机连通图:一条链保证连通,再加若干点对点和一个广播网。
+fn random_net(v2: bool, n: usize, seed: u64) -> (Sim, Model) {
+    let mut r = Rng(seed);
+    let mut links: Vec<Vec<(usize, u32)>> = Vec::new();
+    for i in 1..n {
+        let a = r.below(i as u32) as usize;
+        links.push(vec![(a, 1 + r.below(5)), (i, 1 + r.below(5))]);
+    }
+    for _ in 0..n / 2 {
+        let (a, b) = (r.below(n as u32) as usize, r.below(n as u32) as usize);
+        if a != b {
+            links.push(vec![(a, 1 + r.below(5)), (b, 1 + r.below(5))]);
+        }
+    }
+    let mut lan: Vec<(usize, u32)> = vec![];
+    for i in 0..n {
+        if r.below(2) == 0 {
+            lan.push((i, 1 + r.below(5)));
+        }
+    }
+    if lan.len() > 2 {
+        links.push(lan);
+    }
+    let mut s = Sim::new(v2, links.len());
+    for i in 0..n {
+        let mut c = base(v2, 0x0a00_0001 + i as u32);
+        let mut a = AreaConfig::new(RouterId(0));
+        let names: Vec<String> = (0..links.len()).map(|l| format!("l{l}")).collect();
+        let mut ports = vec![];
+        for (l, ends) in links.iter().enumerate() {
+            if let Some((_, cost)) = ends.iter().find(|e| e.0 == i) {
+                let k = if ends.len() == 2 {
+                    IfaceKind::Ptp
+                } else {
+                    IfaceKind::Broadcast
+                };
+                a.ifaces.push(iface_cf(&names[l], k, *cost));
+                ports.push((names[l].as_str(), l));
+            }
+        }
+        a.stubnets.push(Stubnet {
+            prefix: Sim::loopback(v2, i),
+            cost: 1,
+            hidden: false,
+            summary: false,
+        });
+        c.areas.push(a);
+        s.add(c, &ports, Limits::default());
+    }
+    (s, Model { links })
+}
+
+fn check_routes(s: &Sim, m: &Model, what: &str) {
+    let n = s.n.len();
+    let dead: Vec<bool> = s.n.iter().map(|n| n.dead).collect();
+    for i in (0..n).filter(|i| !dead[*i]) {
+        let d = m.dist(&s.up, &dead, i, n);
+        for (j, &dj) in d.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let got = s.n[i].routes.get(&Sim::loopback(s.v2, j));
+            let want = (dj != u32::MAX && !dead[j]).then(|| dj + 1);
+            assert_eq!(got.map(|r| r.metric1), want, "{what}: {i} → {j}");
+            // 每个下一跳都必须落在最短路上
+            for h in got.iter().flat_map(|r| &r.nexthops) {
+                let port = s.n[i]
+                    .ports
+                    .iter()
+                    .find(|p| p.dev.index == h.iface)
+                    .unwrap();
+                let ends = &m.links[port.link];
+                let via = s.n.iter().enumerate().find(|(k, x)| {
+                    *k != i
+                        && x.ports
+                            .iter()
+                            .any(|p| p.dev.addrs.iter().any(|a| Some(a.ip) == h.gw))
+                });
+                let (k, _) = via.expect("下一跳是某个邻居的地址");
+                let c = ends.iter().find(|e| e.0 == i).unwrap().1;
+                let rest = m.dist(&s.up, &dead, k, n)[j];
+                assert_eq!(c + rest, dj, "{what}: {i} → {j} 经 {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn random_topologies_converge() {
+    for v2 in [true, false] {
+        for seed in 0..12 / SLOW {
+            let (mut s, mut m) = random_net(v2, 7, seed);
+            s.run(60);
+            check_routes(&s, &m, &format!("v2={v2} seed={seed} 初次"));
+            // 断链
+            let l = s.rng.below(m.links.len() as u32) as usize;
+            s.up[l] = false;
+            s.run(40);
+            check_routes(&s, &m, &format!("v2={v2} seed={seed} 断链 {l}"));
+            s.up[l] = true;
+            s.run(60);
+            // 改 cost
+            let l = s.rng.below(m.links.len() as u32) as usize;
+            for (i, c) in m.links[l].iter_mut() {
+                *c += 7;
+                let (name, c) = (format!("l{l}"), *c);
+                s.reconfigure(*i, |x| {
+                    for f in &mut x.areas[0].ifaces {
+                        if f.pattern == IfacePattern::name(&name) {
+                            f.cost = c;
+                        }
+                    }
+                });
+            }
+            s.run(30);
+            check_routes(&s, &m, &format!("v2={v2} seed={seed} 改 cost"));
+        }
+    }
+}
+
+#[test]
+fn converges_under_loss_and_reordering() {
+    for v2 in [true, false] {
+        for seed in 20..24 {
+            let (mut s, m) = random_net(v2, 6, seed);
+            s.loss = 10;
+            s.run(300);
+            s.loss = 0;
+            s.run(60);
+            check_routes(&s, &m, &format!("v2={v2} seed={seed}"));
+        }
+    }
+}
+
+fn pair(v2: bool, kind: IfaceKind, f: impl Fn(&mut OspfConfig)) -> Sim {
+    let mut s = Sim::new(v2, 1);
+    for i in 0..2 {
+        let mut c = base(v2, 0x0a00_0001 + i);
+        let mut a = AreaConfig::new(RouterId(0));
+        a.ifaces.push(iface_cf("eth0", kind, 10));
+        a.ifaces.push(IfaceConfig {
+            pattern: IfacePattern::name("lo"),
+            stub: true,
+            ..IfaceConfig::default()
+        });
+        c.areas.push(a);
+        f(&mut c);
+        s.add(c, &[("eth0", 0)], Limits::default());
+    }
+    s
+}
+
+#[test]
+fn long_run_has_no_leak() {
+    for v2 in [true, false] {
+        let (mut s, m) = random_net(v2, 5, 3);
+        s.export(
+            0,
+            if v2 {
+                "198.51.100.0/24"
+            } else {
+                "2001:db8:aaaa::/48"
+            },
+            Some(ExportRoute::default()),
+        );
+        s.run(120);
+        s.check = false;
+        let before: Vec<_> =
+            s.n.iter()
+                .map(|n| (n.p.db.len(), n.p.stats().spf_runs))
+                .collect();
+        let seqs = |s: &Sim| -> BTreeMap<_, _> {
+            s.n[0].p.db.iter().map(|(_, e)| (e.key, e.hdr.sn)).collect()
+        };
+        let s0 = seqs(&s);
+        s.run(4 * 3600);
+        s.check = true;
+        s.run(2);
+        check_routes(&s, &m, "四小时后");
+        for (n, b) in s.n.iter().zip(before) {
+            assert_eq!(n.p.db.len(), b.0, "LSA 条数不变");
+            assert_eq!(n.p.stats().spf_runs, b.1, "刷新不触发计算");
+        }
+        // 每 30 分钟刷新一次
+        for (k, sn) in seqs(&s) {
+            let d = sn - s0[&k];
+            assert!((7..=9).contains(&d), "{k:?} 刷新了 {d} 次");
+        }
+    }
+}
+
+#[test]
+fn external_routes_come_and_go() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.run(30);
+        let (a, b, c) = if v2 {
+            ("198.51.100.0/24", "198.51.100.0/25", "198.51.100.128/25")
+        } else {
+            ("2001:db8:a::/48", "2001:db8:a::/49", "2001:db8:a:8000::/49")
+        };
+        let r = |m1, m2, tag| {
+            Some(ExportRoute {
+                metric1: m1,
+                metric2: m2,
+                tag,
+                gw: None,
+            })
+        };
+        s.export(0, a, r(None, None, 0));
+        s.export(0, b, r(Some(20), None, 7));
+        s.export(0, c, r(Some(5), Some(30), 0));
+        s.run(10);
+        let get = |s: &Sim, n: &str| s.n[1].routes.get(&net(n)).cloned();
+        let x = get(&s, a).unwrap();
+        assert_eq!(
+            (x.source, x.metric1, x.metric2),
+            (RtsSource::OspfExt2, 10, 10000)
+        );
+        let x = get(&s, b).unwrap();
+        assert_eq!((x.source, x.metric1, x.tag), (RtsSource::OspfExt1, 30, 7));
+        let x = get(&s, c).unwrap();
+        assert_eq!(
+            (x.source, x.metric1, x.metric2),
+            (RtsSource::OspfExt2, 10, 31)
+        );
+        // 完整下发里没再出现的要撤掉
+        s.n[0].p.handle(s.now, Input::FeedBegin);
+        s.export(0, a, r(None, None, 0));
+        s.n[0].p.handle(s.now, Input::FeedEnd);
+        s.run(10);
+        assert!(get(&s, a).is_some() && get(&s, b).is_none() && get(&s, c).is_none());
+        s.export(0, a, None);
+        s.run(3700);
+        for n in &s.n {
+            assert!(
+                n.p.db.iter().all(|(_, e)| !is_external(e.key.ty)),
+                "撤掉的 LSA 要清干净"
+            );
+        }
+    }
+}
+
+#[test]
+fn authentication() {
+    let algs = [
+        None,
+        Some(Alg::Sha1),
+        Some(Alg::HmacSha256),
+        Some(Alg::HmacSha512),
+        Some(Alg::HmacSha1),
+    ];
+    for v2 in [true, false] {
+        for alg in algs {
+            if !v2 && alg == Some(Alg::Sha1) {
+                continue;
+            }
+            let pw = move |k: &str| -> Arc<[Password]> { Arc::new([Password::new(3, k, alg)]) };
+            let set = move |c: &mut OspfConfig, k: &str| {
+                c.areas[0].ifaces[0].auth = AuthType::Cryptographic;
+                c.areas[0].ifaces[0].passwords = pw(k);
+            };
+            let mut s = pair(v2, IfaceKind::Ptp, |c| set(c, "one"));
+            s.run(30);
+            assert_eq!(s.fulls(), [1, 1], "v2={v2} {alg:?}");
+            s.reconfigure(0, |c| {
+                set(c, "two");
+                c.finish(false).unwrap();
+            });
+            s.run(30);
+            assert_eq!(s.fulls(), [0, 0], "v2={v2} {alg:?} 口令不同");
+            assert!(s.n[1].logs.iter().any(|l| l.0 == Level::Auth));
+        }
+    }
+    let simple = |c: &mut OspfConfig| {
+        c.areas[0].ifaces[0].auth = AuthType::Simple;
+        c.areas[0].ifaces[0].passwords = Arc::new([Password::new(1, "abc", None)]);
+    };
+    let mut s = pair(true, IfaceKind::Ptp, simple);
+    s.run(30);
+    assert_eq!(s.fulls(), [1, 1]);
+}
+
+#[test]
+fn broadcast_election() {
+    for v2 in [true, false] {
+        let mut s = Sim::new(v2, 1);
+        for i in 0..5 {
+            let mut c = base(v2, 1 + i);
+            let mut a = AreaConfig::new(RouterId(0));
+            let mut f = iface_cf("eth0", IfaceKind::Broadcast, 10);
+            f.priority = [1, 10, 5, 0, 1][i as usize];
+            a.ifaces.push(f);
+            c.areas.push(a);
+            s.add(c, &[("eth0", 0)], Limits::default());
+        }
+        s.run(40);
+        let st = |s: &Sim| -> Vec<_> {
+            s.n.iter()
+                .map(|n| n.p.iface_state_of("eth0").unwrap())
+                .collect()
+        };
+        assert_eq!(st(&s), ["DROther", "DR", "Backup", "DROther", "DROther"]);
+        assert_eq!(s.fulls(), [2, 4, 4, 2, 2]);
+        // DR 没了,BDR 接手,其余里再选一个 BDR
+        s.n[1].dead = true;
+        s.run(40);
+        assert_eq!(st(&s)[2], "DR");
+        assert_eq!(st(&s)[4], "Backup");
+        assert_eq!(s.n[0].p.full_neighbors(), 2);
+    }
+}
+
+#[test]
+fn nbma_and_ptmp() {
+    for kind in [IfaceKind::Nbma, IfaceKind::Ptmp] {
+        for v2 in [true, false] {
+            let mut s = Sim::new(v2, 1);
+            for i in 0..3usize {
+                let mut c = base(v2, 1 + i as u32);
+                let mut a = AreaConfig::new(RouterId(0));
+                let mut f = iface_cf("eth0", kind, 10);
+                f.poll = 5;
+                f.neighbors = (0..3)
+                    .filter(|j| *j != i)
+                    .map(|j| NbmaNeighbor {
+                        ip: Sim::link_ip(v2, 0, j)[0].ip,
+                        eligible: true,
+                    })
+                    .collect();
+                a.ifaces.push(f);
+                a.stubnets.push(Stubnet {
+                    prefix: Sim::loopback(v2, i),
+                    cost: 1,
+                    hidden: false,
+                    summary: false,
+                });
+                c.areas.push(a);
+                s.add(c, &[("eth0", 0)], Limits::default());
+            }
+            s.run(90);
+            assert_eq!(s.fulls(), [2, 2, 2], "{kind:?} v2={v2}");
+            let r = &s.n[0].routes[&Sim::loopback(v2, 2)];
+            assert_eq!(r.metric1, 11);
+        }
+    }
+}
+
+/// 三个区:骨干 — 普通区、stub、NSSA。
+#[test]
+fn areas() {
+    for v2 in [true, false] {
+        // 0 –(区 0)– 1 –(区 1:stub)– 2;0 –(区 2:NSSA)– 3;0 –(区 3:普通)– 4
+        let mut s = Sim::new(v2, 4);
+        let areas: [&[(u32, usize)]; 5] = [
+            &[(0, 0), (2, 2), (3, 3)],
+            &[(0, 0), (1, 1)],
+            &[(1, 1)],
+            &[(2, 2)],
+            &[(3, 3)],
+        ];
+        for (i, l) in areas.iter().enumerate() {
+            let mut c = base(v2, 1 + i as u32);
+            let names: Vec<(String, usize)> =
+                l.iter().map(|x| (format!("l{}", x.1), x.1)).collect();
+            for (id, link) in *l {
+                let mut a = AreaConfig::new(RouterId(*id));
+                a.kind = [
+                    AreaKind::Normal,
+                    AreaKind::Stub,
+                    AreaKind::Nssa,
+                    AreaKind::Normal,
+                ][*id as usize];
+                a.ifaces
+                    .push(iface_cf(&format!("l{link}"), IfaceKind::Ptp, 10));
+                if *id == 3 && i == 0 {
+                    // 区 3 的前缀汇总后再给别的区
+                    let p = if v2 { "10.0.3.0/24" } else { "2001:db8:4::/48" };
+                    a.networks.push(AreaNet {
+                        prefix: net(p),
+                        hidden: false,
+                        tag: 0,
+                    });
+                }
+                c.areas.push(a);
+            }
+            c.areas[0].stubnets.push(Stubnet {
+                prefix: Sim::loopback(v2, i),
+                cost: 1,
+                hidden: false,
+                summary: false,
+            });
+            let ports: Vec<(&str, usize)> = names.iter().map(|x| (x.0.as_str(), x.1)).collect();
+            let none = i == 2;
+            // stub 区里不能引入外部路由
+            if none {
+                c.finish(true).unwrap();
+                let c = Arc::new(c);
+                let mut p = (*c).clone();
+                p.asbr = false;
+                s.add_ready(p, &ports);
+            } else {
+                s.add(c, &ports, Limits::default());
+            }
+        }
+        s.run(60);
+        let x = if v2 {
+            "198.51.100.0/24"
+        } else {
+            "2001:db8:a::/48"
+        };
+        s.export(
+            3,
+            x,
+            Some(ExportRoute {
+                metric1: Some(5),
+                ..Default::default()
+            }),
+        );
+        s.run(30);
+        let at = |i: usize, n: Net| s.n[i].routes.get(&n).map(|r| (r.source, r.metric1));
+        let lo = |i| Sim::loopback(v2, i);
+        // 骨干到 NSSA 内部是区间路由
+        assert_eq!(at(1, lo(3)), Some((RtsSource::OspfIa, 21)));
+        assert_eq!(at(4, lo(3)), Some((RtsSource::OspfIa, 21)));
+        // 7 类转成 5 类
+        assert_eq!(at(0, net(x)).unwrap().0, RtsSource::OspfExt1);
+        assert_eq!(at(1, net(x)).unwrap().0, RtsSource::OspfExt1);
+        assert_eq!(at(4, net(x)).unwrap().0, RtsSource::OspfExt1);
+        // stub 区只有默认路由,既没有外部也没有(未开 summary 时)区间路由
+        let d = net(if v2 { "0.0.0.0/0" } else { "::/0" });
+        assert_eq!(at(2, d), Some((RtsSource::OspfIa, 1010)));
+        assert_eq!(at(2, net(x)), None);
+        assert_eq!(at(2, lo(3)), None);
+        // 汇总
+        let sum = net(if v2 { "10.0.3.0/24" } else { "2001:db8:4::/48" });
+        assert_eq!(at(1, sum).unwrap().0, RtsSource::OspfIa);
+        let sh = s.lines(0, |p, w| p.show(w));
+        assert!(
+            sh.contains("Area networks:") && sh.contains("Active"),
+            "{sh}"
+        );
+        s.export(3, x, None);
+        s.run(30);
+        assert!(!s.n[4].routes.contains_key(&net(x)));
+    }
+}
+
+impl Sim {
+    /// 已经 finish 过的配置。
+    fn add_ready(&mut self, c: OspfConfig, ports: &[(&str, usize)]) {
+        let id = c.router_id;
+        let mut x = base(self.v2, id.0);
+        x.areas = vec![AreaConfig::new(RouterId(0))];
+        self.add(x, ports, Limits::default());
+        let h = self.n.len() - 1;
+        let now = self.now;
+        let n = &mut self.n[h];
+        n.p = Ospf::new(Arc::new(c), Limits::default(), h as u64 + 1, now);
+        for p in &n.ports {
+            let ev = IfaceEvent::Update(Arc::new(p.dev.clone()));
+            n.p.handle(now, Input::Iface(ev));
+        }
+    }
+}
+
+#[test]
+fn restart_recovers_own_lsas() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.run(30);
+        s.export(
+            0,
+            if v2 {
+                "198.51.100.0/24"
+            } else {
+                "2001:db8:a::/48"
+            },
+            Some(ExportRoute::default()),
+        );
+        // 让序号涨上去
+        s.run(3700);
+        let old = s.n[1].p.db.iter().map(|(_, e)| e.hdr.sn).max().unwrap();
+        // 突然重启:没有打招呼,邻居手里还有旧的 LSA
+        let c = s.n[0].p.config().clone();
+        s.n[0].p = Ospf::new(c, Limits::default(), 99, s.now);
+        s.n[0].socks.clear();
+        let ev = IfaceEvent::Update(Arc::new(s.n[0].ports[0].dev.clone()));
+        s.n[0].p.handle(s.now, Input::Iface(ev));
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1]);
+        let rid = 0x0a00_0001;
+        let own = |i: usize| -> BTreeMap<Key, i32> {
+            let l = s.n[i].p.db.iter();
+            l.filter(|(_, e)| e.key.rt == rid && e.body.is_some() && lsa_scope(e.key.ty) != S_LINK)
+                .map(|(_, e)| (e.key, e.hdr.sn))
+                .collect()
+        };
+        assert_eq!(own(0), own(1));
+        assert!(own(0).values().any(|x| *x > old), "序号要接着旧的往上走");
+        assert!(
+            own(0).keys().all(|k| !is_external(k.ty)),
+            "重启前引入的要撤掉"
+        );
+    }
+}
+
+#[test]
+fn sequence_number_wraps() {
+    let mut s = pair(true, IfaceKind::Ptp, |_| {});
+    s.run(30);
+    let rid = 0x0a00_0001;
+    let find = |s: &Sim, i: usize| {
+        let d = &s.n[i].p.db;
+        let l = d.iter().find(|(_, e)| e.key.ty == T_RT && e.key.rt == rid);
+        l.map(|(i, e)| (i, e.hdr)).unwrap()
+    };
+    for i in 0..2 {
+        let (l, _) = find(&s, i);
+        let e = s.n[i].p.db.get_mut(l);
+        e.hdr.sn = MAXSEQ;
+        e.hdr.checksum = checksum(&e.hdr, e.body.as_ref().unwrap());
+    }
+    s.reconfigure(0, |c| c.areas[0].ifaces[0].cost = 33);
+    s.run(30);
+    for i in 0..2 {
+        let (_, h) = find(&s, i);
+        assert!(h.sn < ZEROSEQ + 10 && h.age < MAXAGE, "从头编号:{h:?}");
+    }
+    assert_eq!(s.fulls(), [1, 1]);
+    assert_eq!(s.n[0].routes[&Sim::loopback(true, 1)].metric1, 33);
+}
+
+/// 计算线程被饿 60 秒:邻居不能掉,结果迟到但正确。
+#[test]
+fn slow_spf_does_not_delay_hello() {
+    let (mut s, m) = random_net(true, 5, 2);
+    s.run(60);
+    for n in &mut s.n {
+        n.spf_delay = 60 * S;
+    }
+    let f = s.fulls();
+    let l = m.links.len() - 1;
+    s.reconfigure(0, |c| c.areas[0].stubnets[0].cost = 2);
+    for _ in 0..5 {
+        s.run(10);
+        assert_eq!(s.fulls(), f);
+        assert!(s.n.iter().all(|n| n.p.stats().hello_late.max_us == 0));
+    }
+    s.reconfigure(0, |c| c.areas[0].stubnets[0].cost = 1);
+    s.run(200);
+    let _ = l;
+    check_routes(&s, &m, "迟到的计算");
+}
+
+#[test]
+fn shutdown_tells_neighbours() {
+    let mut s = pair(true, IfaceKind::Ptp, |_| {});
+    s.run(30);
+    s.n[0].p.shutdown(s.now);
+    let mut sent = false;
+    while let Some(o) = s.n[0].p.pop_output() {
+        if let Output::Send { iface, dst, data } = o {
+            let src = s.n[0].socks[&iface].local;
+            sent = true;
+            let r = Rx {
+                iface: IfaceId(1),
+                src,
+                dst,
+                ttl: Some(1),
+                data: &data,
+            };
+            s.n[1].p.rx(s.now, r);
+        }
+    }
+    s.n[0].dead = true;
+    assert!(sent);
+    assert_eq!(s.n[1].p.full_neighbors(), 0);
+    s.run(8);
+    assert!(s.n[1].routes.is_empty() || !s.n[1].routes.contains_key(&Sim::loopback(true, 0)));
+}
+
+#[test]
+fn bfd_down_drops_neighbour() {
+    let mut s = pair(true, IfaceKind::Ptp, |c| c.areas[0].ifaces[0].bfd = true);
+    s.run(30);
+    let id = *s.n[0].p.neighs.keys().next().unwrap();
+    s.n[0].p.handle(s.now, Input::BfdDown(id));
+    assert!(s.n[0].p.neighs.is_empty());
+    assert!(matches!(s.n[0].p.pop_output(), Some(Output::BfdDel(x)) if x == id));
+    s.run(30);
+    assert_eq!(s.fulls(), [1, 1]);
+}
+
+/// 内核不替原始套接字拦 TTL。
+#[test]
+fn ttl_security() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            if c.router_id.0 == 0x0a00_0001 {
+                c.areas[0].ifaces[0].ttl_security = TtlSecurity::On;
+            }
+        });
+        s.run(30);
+        assert_eq!(s.n[0].p.neighs.len(), 0, "对方 TTL 是 1,全部丢弃");
+        assert!(s.n[0].logs.iter().any(|l| l.1.contains("wrong TTL (1)")));
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            c.areas[0].ifaces[0].ttl_security = TtlSecurity::On;
+        });
+        s.run(30);
+        assert_eq!(s.fulls(), [1, 1]);
+        // 建立之后来的 254、1、取不到 TTL 的都不算数:连失联计时也不能续
+        let k = s.n[1].p.config().router_id;
+        let left = s.n[0].p.neighbors(None, s.now)[0].dead_left;
+        s.up[0] = false;
+        s.q.clear();
+        s.now.0 += 1000;
+        let mut hello = vec![];
+        let peer = *s.n[1].socks.keys().next().unwrap();
+        s.n[1]
+            .p
+            .send_hello(peer, crate::packet::Hello::Normal, None, s.now);
+        while let Some(o) = s.n[1].p.pop_output() {
+            if let Output::Send { dst, data, .. } = o {
+                hello.push((dst, data));
+            }
+        }
+        let src = Sim::link_ip(v2, 0, 1)[0].ip;
+        let iface = *s.n[0].socks.keys().next().unwrap();
+        for ttl in [Some(254), Some(1), None] {
+            for (dst, data) in &hello {
+                s.n[0].p.rx(
+                    s.now,
+                    Rx {
+                        iface,
+                        src,
+                        dst: *dst,
+                        ttl,
+                        data,
+                    },
+                );
+            }
+            assert_eq!(s.n[0].p.neighbors(None, s.now)[0].dead_left, left - 1000);
+        }
+        let (dst, data) = &hello[0];
+        s.n[0].p.rx(
+            s.now,
+            Rx {
+                iface,
+                src,
+                dst: *dst,
+                ttl: Some(255),
+                data,
+            },
+        );
+        let n = &s.n[0].p.neighbors(None, s.now)[0];
+        assert_eq!((n.router_id, n.dead_left), (k, 8 * S));
+    }
+}
+
+#[test]
+fn fast_spf_reacts_sooner() {
+    let time = |fast| {
+        let mut s = pair(true, IfaceKind::Ptp, |c| {
+            c.fast_spf = fast;
+            c.tick = 5;
+        });
+        s.run(60);
+        s.reconfigure(0, |c| c.tick = 5);
+        s.run(11);
+        s.n[1].updates = 0;
+        s.export(0, "198.51.100.0/24", Some(ExportRoute::default()));
+        let t = s.now;
+        while s.n[1].updates == 0 {
+            s.up[0] = true;
+            let e = s.now.0 + 10_000;
+            s.run(0);
+            s.now = BTime(e);
+        }
+        s.now.0 - t.0
+    };
+    // 一直抖动时调度次数要被加倍的间隔压住:20 秒里每 50 毫秒变一次
+    let mut s = pair(true, IfaceKind::Ptp, |c| {
+        c.fast_spf = Some(FastSpf::default())
+    });
+    s.run(30);
+    let before = s.n[1].p.stats().spf_runs;
+    for i in 0..400 {
+        s.reconfigure(0, |c| {
+            c.areas[0].stubnets = vec![Stubnet {
+                prefix: net("203.0.113.0/24"),
+                cost: 1 + i,
+                hidden: false,
+                summary: false,
+            }]
+        });
+        let e = s.now.0 + 50_000;
+        s.run(0);
+        s.now = BTime(e);
+    }
+    let n = s.n[1].p.stats().spf_runs - before;
+    assert!(n <= 40, "抖动时算了 {n} 次");
+    let (slow, fast) = (time(None), time(Some(FastSpf::default())));
+    assert!(fast <= 60_000, "{fast}");
+    assert!(slow > fast * 10, "{slow} {fast}");
+}
+
+/// 外部 LSA 太多:多出的确认后丢弃,邻居照常 Full,拓扑 LSA 不受影响。
+#[test]
+fn full_database_keeps_adjacency() {
+    let mut s = Sim::new(true, 1);
+    let small = Limits {
+        lsas: 50,
+        ..Limits::default()
+    };
+    for (i, l) in [Limits::default(), small].into_iter().enumerate() {
+        let mut c = base(true, 1 + i as u32);
+        let mut a = AreaConfig::new(RouterId(0));
+        a.ifaces.push(iface_cf("eth0", IfaceKind::Ptp, 10));
+        c.areas.push(a);
+        s.add(c, &[("eth0", 0)], l);
+    }
+    for i in 0..200 {
+        s.export(
+            0,
+            &format!("198.51.{}.{}/30", i / 64, i % 64 * 4),
+            Some(ExportRoute::default()),
+        );
+    }
+    s.run(60);
+    assert_eq!(s.fulls(), [1, 1]);
+    assert_eq!(s.n[1].p.db.external, 40);
+    assert!(s.n[1].p.stats().lsa_refused > 0);
+    assert!(
+        s.n[1].routes.contains_key(&net("10.0.0.0/24")),
+        "拓扑 LSA 照收"
+    );
+    let n: u32 = s.n[0].p.db.iter().map(|(_, e)| e.ret_count).sum();
+    assert_eq!(n, 0, "没有一直重传的");
+    // 空出位置后,最迟下次刷新时补上
+    for i in 0..170 {
+        s.export(0, &format!("198.51.{}.{}/30", i / 64, i % 64 * 4), None);
+    }
+    s.run(4000);
+    assert_eq!(s.n[1].p.db.external, 30);
+}
+
+/// 任意报文都不能 panic,也不能破坏内部计数。
+#[test]
+fn random_packets() {
+    for v2 in [true, false] {
+        for kind in [IfaceKind::Ptp, IfaceKind::Broadcast] {
+            let mut s = pair(v2, kind, |_| {});
+            s.run(20);
+            // 收集正常报文当种子
+            let mut seeds: Vec<Vec<u8>> = vec![];
+            s.reconfigure(1, |c| c.areas[0].ifaces[0].cost = 5);
+            for _ in 0..40 {
+                s.run(1);
+                seeds.extend(s.q.iter().map(|p| p.data.clone()));
+                if s.now.0 % (7 * S) == 0 {
+                    s.reconfigure(1, |c| c.areas[0].ifaces[0].cost += 1);
+                }
+            }
+            let (l, _) = s.n[1].p.db.iter().next().unwrap();
+            let ne = *s.n[1].p.neighs.keys().next().unwrap();
+            for _ in 0..3 {
+                s.n[1].p.retransmit(ne, s.now);
+                s.n[1].p.send_lsreq(ne, s.now);
+                s.n[1].p.flood_lsa(l, None, s.now);
+                s.n[1].p.flood_event(s.now);
+                s.n[1].p.send_dbdes(ne, s.now);
+            }
+            while let Some(o) = s.n[1].p.pop_output() {
+                if let Output::Send { data, .. } = o {
+                    seeds.push(data);
+                }
+            }
+            assert!(seeds.len() > 5);
+            let iface = *s.n[0].socks.keys().next().unwrap();
+            let me = Sim::link_ip(v2, 0, 0)[0].ip;
+            let src = Sim::link_ip(v2, 0, 1)[0].ip;
+            let all = s.n[0].p.ifaces[&iface].all_routers.unwrap();
+            let mut r = Rng(9);
+            for k in 0..60_000 / SLOW {
+                let mut d = seeds[r.below(seeds.len() as u32) as usize].clone();
+                for _ in 0..r.below(6) {
+                    let i = r.below(d.len() as u32) as usize;
+                    d[i] = match r.below(3) {
+                        0 => 0,
+                        1 => d[i] ^ (1 << r.below(8)),
+                        _ => r.next_u32() as u8,
+                    };
+                }
+                match r.below(6) {
+                    0 => d.truncate(r.below(d.len() as u32) as usize),
+                    1 => d[1] = 1 + r.below(5) as u8,
+                    2 => d.extend((0..r.below(200)).map(|_| r.next_u32() as u8)),
+                    _ => {}
+                }
+                fix(v2, &mut d);
+                let dst = if k % 2 == 0 { me } else { all };
+                let x = Rx {
+                    iface,
+                    src,
+                    dst,
+                    ttl: Some(1),
+                    data: &d,
+                };
+                s.n[0].p.rx(s.now, x);
+                s.now.0 += r.below(200_000) as i64;
+                s.q.clear();
+                s.drain(0);
+            }
+        }
+    }
+}
+
+/// 把长度、LSA 校验和、报文检验和改对,让变异后的报文走得更深。
+fn fix(v2: bool, d: &mut Vec<u8>) {
+    while !d.len().is_multiple_of(4) {
+        d.pop();
+    }
+    let h = if v2 { 24 } else { 16 };
+    if d.len() < h {
+        return;
+    }
+    let l = d.len() as u16;
+    d[2..4].copy_from_slice(&l.to_be_bytes());
+    if d[1] == 4 {
+        let mut o = h + 4;
+        while o + HDR <= d.len() {
+            let mut x = LsaHdr::parse(&d[o..]).unwrap();
+            let n = (x.length as usize).clamp(HDR, d.len() - o) & !3;
+            x.length = n as u16;
+            x.checksum = checksum(&x, &d[o + HDR..o + n]);
+            d[o..o + HDR].copy_from_slice(&x.bytes());
+            o += n;
+        }
+    }
+    if v2 {
+        d[12] = 0;
+        d[13] = 0;
+        let mut s: u32 = 0;
+        for (i, c) in d.chunks(2).enumerate() {
+            if !(8..12).contains(&i) {
+                s += (c[0] as u32) << 8 | c[1] as u32;
+            }
+        }
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        d[12..14].copy_from_slice(&(!(s as u16)).to_be_bytes());
+    }
+}

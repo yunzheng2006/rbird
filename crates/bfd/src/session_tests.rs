@@ -14,6 +14,7 @@ fn iface_event(ix: u32, name: &str, a: &str) -> IfaceEvent {
         name: name.into(),
         mtu: 1500,
         flags: IfaceFlags {
+            up: true,
             admin_up: true,
             link_up: true,
             broadcast: true,
@@ -152,8 +153,10 @@ fn comes_up_and_detects_loss_in_time() {
         let s = p.info(i);
         assert_eq!((s.state, s.remote_state), (State::Up, State::Up));
         assert_eq!((s.interval, s.timeout), (50 * MS, 150 * MS));
-        assert_eq!(s.iface.as_deref(), Some("eth0"));
+        assert_eq!(s.iface, Some(IfIndex(1)));
     }
+    // 虚拟时钟下从不迟到;建立时间隔由 1 秒缩短,不能算成迟到
+    assert_eq!(p.n[0].stats().tx_late.max_us, 0);
     p.events.clear();
     p.sent = [vec![], vec![]];
     p.run(1_000 * MS);
@@ -248,27 +251,180 @@ fn passive_side_waits() {
     assert!(p.sent[0].is_empty() && p.sent[1].is_empty());
 }
 
+/// 内核不会替 UDP 拦 TTL,只有这里一道检查:TTL 不是 255 的单跳报文不得影响会话。
 #[test]
-fn wrong_ttl_rejected() {
+fn single_hop_needs_ttl_255() {
     let mut p = Pair::new(opts());
-    let pkt = packet::encode(&Ctl {
+    p.run(5_000 * MS);
+    let (loc, rem) = (p.info(0).loc_id, p.info(0).rem_id);
+    let down = packet::encode(&Ctl {
+        state: State::Down as u8,
+        mult: 3,
+        snd_id: rem,
+        rcv_id: loc,
+        ..Default::default()
+    });
+    let before = p.info(0);
+    p.now.0 += 5 * MS;
+    let left = p.info(0).detect_left;
+    let mut r = Rx {
+        multihop: false,
+        iface: IfIndex(1),
+        src: ip(A[1]),
+        ttl: None,
+        data: down.bytes(),
+    };
+    for ttl in [Some(254), Some(1), None] {
+        r.ttl = ttl;
+        p.n[0].rx(p.now, r);
+        assert_eq!(p.info(0).state, State::Up);
+        assert_eq!(p.info(0).detect_left, left, "检测计时不得被推后");
+        assert_eq!(p.info(0).since, before.since);
+    }
+    assert_eq!(p.n[0].stats().rx_bad, 3);
+    // 同一个报文 TTL 对了就生效
+    r.ttl = Some(255);
+    p.n[0].rx(p.now, r);
+    assert_eq!(p.info(0).state, State::Down);
+}
+
+#[test]
+fn multihop_ignores_ttl() {
+    let mut b = node(opts(), 1, A[0]);
+    b.command(
+        BTime(0),
+        Command::Request {
+            id: ReqId(1),
+            addr: ip("203.0.113.9"),
+            local: ip(A[0]),
+            iface: None,
+            opts: RequestOptions::default(),
+        },
+    );
+    let d = Ctl {
         state: 1,
         mult: 3,
         snd_id: 9,
+        min_rx: 1,
         ..Default::default()
-    });
-    for ttl in [Some(254), None] {
-        let r = Rx {
-            multihop: false,
-            iface: IfIndex(1),
-            src: ip(A[1]),
-            ttl,
-            data: pkt.bytes(),
-        };
-        p.n[0].rx(BTime(0), r);
+    };
+    let pkt = packet::encode(&d);
+    for ttl in [Some(3), None] {
+        b.rx(
+            BTime(1),
+            Rx {
+                multihop: true,
+                iface: IfIndex(1),
+                src: ip("203.0.113.9"),
+                ttl,
+                data: pkt.bytes(),
+            },
+        );
     }
-    assert_eq!(p.n[0].stats().rx_bad, 2);
-    assert_eq!(p.info(0).state, State::Down);
+    let s = b.sessions(&SessionQuery::default(), BTime(1)).remove(0);
+    assert_eq!(s.state, State::Init);
+    assert_eq!(b.stats().rx_bad, 0);
+}
+
+/// 会话编号猜中了也没用:端口、接口(多跳还有源地址)不符就丢,会话和检测计时都不受影响。
+#[test]
+fn session_id_does_not_prove_origin() {
+    let mut b = node(opts(), 1, A[0]);
+    b.command(BTime(0), Command::Iface(iface_event(2, "eth1", "10.0.0.1")));
+    let far = "203.0.113.9";
+    for (id, addr, iface) in [(1, A[1], Some(IfIndex(1))), (2, far, None)] {
+        b.command(
+            BTime(0),
+            Command::Request {
+                id: ReqId(id),
+                addr: ip(addr),
+                local: ip(A[0]),
+                iface,
+                opts: RequestOptions::default(),
+            },
+        );
+    }
+    let get = |b: &Bfd, a: &str| {
+        let mut v = b.sessions(&SessionQuery::default(), BTime(9));
+        v.retain(|s| s.addr == ip(a));
+        v.remove(0)
+    };
+    let send = |b: &mut Bfd, st: State, to: u32, multihop, ix, src: &str| {
+        let d = packet::encode(&Ctl {
+            state: st as u8,
+            mult: 3,
+            snd_id: 77,
+            rcv_id: to,
+            min_tx: 50_000,
+            min_rx: 50_000,
+            ..Default::default()
+        });
+        let r = Rx {
+            multihop,
+            iface: IfIndex(ix),
+            src: ip(src),
+            ttl: Some(255),
+            data: d.bytes(),
+        };
+        b.rx(BTime(9), r);
+    };
+    let (one, multi) = (get(&b, A[1]).loc_id, get(&b, far).loc_id);
+    // (会话, 对端, 多跳端口, 接口, 源地址)
+    let bad = [
+        (multi, far, true, 1, A[1]),
+        (one, A[1], true, 1, A[1]),
+        (one, A[1], true, 1, far),
+        (one, A[1], false, 2, A[1]),
+        (one, A[1], false, 0, A[1]),
+        (multi, far, false, 1, far),
+        (multi, far, false, 0, far),
+    ];
+    for up in [false, true] {
+        for (k, (id, peer, mh, ix, src)) in bad.into_iter().enumerate() {
+            let old = get(&b, peer);
+            let n = b.stats().rx_bad;
+            // 掉线的会话用 Init 去推,已建立的用 Down 去拆
+            let st = if up { State::Down } else { State::Init };
+            send(&mut b, st, id, mh, ix, src);
+            let new = get(&b, peer);
+            assert_eq!(b.stats().rx_bad, n + 1, "{up} {k}");
+            assert_eq!((new.state, new.rem_id), (old.state, old.rem_id), "{up} {k}");
+            assert_eq!(new.detect_left, old.detect_left, "{up} {k}");
+        }
+        if !up {
+            let mut l = vec![];
+            while let Some(o) = b.pop_output() {
+                if let Output::Log(Level::Remote, m) = o {
+                    l.push(m);
+                }
+            }
+            let want = format!(
+                "from {} - wrong source address, session expects {far}",
+                A[1]
+            );
+            assert!(l.iter().any(|m| m.contains(&want)), "{l:?}");
+            // 来源对的照常建立:单跳时对方可以换同一链路上的地址,多跳不管从哪个接口进来
+            send(&mut b, State::Init, one, false, 1, "192.0.2.3");
+            send(&mut b, State::Init, multi, true, 2, far);
+            assert_eq!(get(&b, A[1]).state, State::Up);
+            assert_eq!(get(&b, far).state, State::Up);
+        }
+    }
+    // 不带编号、按地址找的那条路:端口不对也不行
+    let mut b = node(opts(), 1, A[0]);
+    b.command(
+        BTime(0),
+        Command::Request {
+            id: ReqId(1),
+            addr: ip(far),
+            local: ip(A[0]),
+            iface: None,
+            opts: RequestOptions::default(),
+        },
+    );
+    send(&mut b, State::Down, 0, false, 0, far);
+    assert_eq!(get(&b, far).state, State::Down);
+    assert_eq!(b.stats().rx_bad, 1);
 }
 
 #[test]
@@ -376,8 +532,8 @@ fn show_layout() {
     p.run(5_000 * MS);
     let s = p.info(0);
     assert_eq!(
-        s.line("12:00:00.000"),
+        s.line("eth0", "12:00:00.000"),
         "192.0.2.2                 eth0       Up         12:00:00.000    0.050    0.150"
     );
-    assert_eq!(s.detail("x").last().map(String::as_str), Some(""));
+    assert_eq!(s.detail("eth0", "x").last().map(String::as_str), Some(""));
 }

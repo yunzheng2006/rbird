@@ -51,9 +51,25 @@ pub struct Config {
     pub symbols: Arc<HashMap<Arc<str>, Symbol>>,
     /// 顶层符号的定义顺序。
     pub symbol_order: Vec<Arc<str>>,
+    /// 这次解析读过的全部文件。可能含口令,不要整份打进日志。
+    pub sources: crate::Sources,
     pub(crate) ids: Ids,
     #[doc(hidden)]
     pub tests: crate::testing::TestData,
+}
+
+/// 不列符号和解析期输出:`define` 的常量可能就是口令。
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("file_name", &self.file_name)
+            .field("router_id", &self.router_id)
+            .field("tables", &self.tables)
+            .field("protos", &self.protos)
+            .field("warnings", &self.warnings)
+            .field("sources", &self.sources)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 名字 → 编号,换配置时沿用。

@@ -43,7 +43,7 @@ Output::Notify(Event { id, state, diag, down })
 
 ### 查看
 
-`sessions(&SessionQuery, now)` 返回 `SessionInfo`。`TABLE_HEADER`、`SessionInfo::line()`、`SessionInfo::detail()` 直接给出 bird 的排版(应答编号 1020)。例:
+`sessions_into(&SessionQuery, now, &mut 数组)` 写出 `SessionInfo`(不含堆内存)。数组由控制口线程预先分配、随请求带来,BFD 线程只往里填。排版在控制口线程做:`TABLE_HEADER`、`SessionInfo::line(接口名, 时间)`、`detail(接口名, 时间)`(应答编号 1020)。例:
 
 ```text
 1020-bfd1:
@@ -57,9 +57,10 @@ Output::Notify(Event { id, state, diag, down })
 
 - 单独一个线程,**`SCHED_FIFO` 优先级 50**(要 `CAP_SYS_NICE` 或 `RLIMIT_RTPRIO` ≥ 50);拿不到时用 nice -20,再不行照常运行并记警告。它每次醒来只做几微秒,不会占住 CPU。
 - 栈 256 KiB 足够。建好线程后先碰一遍整个栈,再 `mlock2`/`mlockall(MCL_CURRENT)` 锁住。所需锁定量:栈 + 约 `会话上限 × 0.5 KiB + 请求上限 × 0.2 KiB`,缺省上限下约 2 MiB。要 `CAP_IPC_LOCK` 或 `RLIMIT_MEMLOCK`(systemd:`LimitMEMLOCK=infinity`)。程序的代码页也要锁住,否则换出后第一次执行要等磁盘。
-- 与别的线程之间只用有界的无锁队列加 eventfd。放不进对方队列时不等:通知留在本地待发表里,下一轮再试(同一请求只留最新状态,`down` 要保留)。
+- 不等别的线程:取命令用 `try_lock` 一类取不到就走的办法;往外只置标志位(`Mailbox::set_flag`),不用要拿对方锁的 `try_send`。通知留在本地待发表里(同一请求只留最新状态,`down` 要保留到对方取走)。
+- 不分配也不释放:收到的命令里带堆内存的(接口事件、选项、换下来的旧配置)用完后不在本线程释放,交回发送方;日志字符串也交给日志线程去释放。
 - 日志不得在本线程里写文件,交给日志线程;放不下就丢并计数。
-- 会话稳定后,收包、发包、计时都不分配堆内存(`tests/no_alloc.rs` 用计数分配器守着)。表在启动时按 `Limits` 一次分配;会话满了拒绝新请求(AdminDown 通知 + 错误日志),已有会话不受影响。
+- 会话稳定后,收包、发包、计时、断线、重新建立、查看都不分配也不释放堆内存(`tests/no_alloc.rs` 用计数分配器守着)。会分配的只有:建新会话、重配置、打开 `debug` 时、坏报文的限速日志。表在启动时按 `Limits` 一次分配;会话满了拒绝新请求(AdminDown 通知 + 错误日志),已有会话不受影响。
 - 坏报文的日志限速为每秒 1 条、突发 5 条(bird 不限)。
 
 ## 检测抖动怎么量
@@ -71,6 +72,9 @@ Output::Notify(Event { id, state, diag, down })
 
 - 状态通知逐次送出;bird 用管道唤醒主线程,连着变几次时只看到最后一次。
 - 单跳报文取不到 TTL 时拒绝。
+- 报文带来的会话编号不当作来源的证明:找到会话后(按编号、按地址都一样)、验认证和使用内容之前,先核对来源,不符就丢弃,计入 `rx_bad`,日志限速。bird 按编号找到后不核对,猜中编号就能从不查 TTL 的 4784 端口驱动单跳会话。
+  - 单跳会话:只认 3784 端口、TTL 255、入接口一致的报文。源地址不核对:对方可能用同一接口上的另一个地址应答(相同对端、接口的请求会合并,只用最早那个的本端地址),RFC 5880 第 6.3 节也允许。
+  - 多跳会话:只认 4784 端口、源地址等于会话对端地址的报文。代价:对方的会话若绑在另一个本端地址上,bird 能建立,这里建不起来,日志是 `Bad packet from <收到的> - wrong source address, session expects <配置的>`。绕开办法:两端的多跳会话都写明 `local`,并与对方配的邻居地址一致。
 - 日志限速、会话数上限(见上)。
 
 ## 没做

@@ -54,7 +54,9 @@ pub struct FilterCtx<'a> {
 /// 必须能被多个线程同时调用,不得阻塞、不得做 I/O。
 pub trait RouteFilter: Send + Sync {
     /// 可以改 `route.attrs`(`Arc::make_mut`,写时复制);其余字段不得改。
-    /// 返回 `Reject` / `Error` 时,调用方必须丢弃改动。
+    /// 返回 `Reject` 时也要把已经做的改动留在 `route` 里:`import keep filtered` 存的就是
+    /// 改过的样子(`rte_update2()` 把 `&new` 交给 `f_run()`,之后只加 `REF_FILTERED`)。
+    /// 其余场合由调用方丢弃。
     fn run(&self, ctx: &FilterCtx<'_>, route: &mut Route) -> Verdict;
     /// 两个过滤器是否等价:重配置时等价就不重载。
     fn same(&self, other: &dyn RouteFilter) -> bool;

@@ -225,6 +225,9 @@ impl<K: Key> Slot for Ent<K> {
     fn set_link(&mut self, v: u32) {
         self.head = v
     }
+    fn dead(&self) -> bool {
+        self.refs == DEAD
+    }
 }
 
 pub(crate) struct Nets<K: Key> {
@@ -333,7 +336,7 @@ impl NetTab {
     }
     #[inline]
     pub fn live(&self, i: u32) -> bool {
-        each!(self, t => i < t.ents.top() && t.ents.get(i).refs != DEAD)
+        each!(self, t => t.ents.present(i) && t.ents.get(i).refs != DEAD)
     }
     pub fn refs(&self, i: u32) -> u32 {
         each!(self, t => t.ents.get(i).refs)
@@ -348,6 +351,9 @@ impl NetTab {
     }
     pub fn top(&self) -> u32 {
         each!(self, t => t.ents.top())
+    }
+    pub fn compact(&mut self) {
+        each!(self, t => t.ents.compact())
     }
     pub fn len(&self) -> usize {
         each!(self, t => t.ents.len())

@@ -37,6 +37,8 @@ pub struct Update<'a> {
     pub attrs: Option<ExtAttrs>,
     /// 因为错误而转成撤销(要记日志);因环路而撤销时为假。
     pub err_withdraw: bool,
+    /// 出现过 AIGP,哪怕因为格式不对已经丢掉。
+    pub aigp_seen: bool,
     pub ip_unreach: &'a [u8],
     pub ip_reach: &'a [u8],
     pub ip_next_hop: &'a [u8],
@@ -151,6 +153,7 @@ impl<'a> Decoder<'_, 'a, '_> {
             }
             d = &d[h + len..];
         }
+        self.u.aigp_seen = self.seen(AIGP);
         if self.u.err_withdraw {
             return self.withdraw();
         }

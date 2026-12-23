@@ -87,13 +87,13 @@ fn hold_timer_and_error_wait() {
 #[test]
 fn wrong_as_is_refused() {
     let (a, mut b) = (config(A, E), config(B, E));
-    b.local_as = 64999;
+    b.local_as = 64511;
     let mut p = Pair::new(a, b);
     p.run(10);
     assert!(!p.is_up());
-    assert!(p.logged(A, "Error: Bad peer AS: 64999"), "{:?}", p.n[A].log);
+    assert!(p.logged(A, "Error: Bad peer AS: 64511"), "{:?}", p.n[A].log);
     assert!(
-        p.logged(B, "Received: Bad peer AS: 64999"),
+        p.logged(B, "Received: Bad peer AS: 64511"),
         "{:?}",
         p.n[B].log
     );
@@ -474,6 +474,326 @@ fn shed_and_recover() {
     let (a, b) = (config(A, [64496; 2]), config(B, [64496; 2]));
     let mut p = Pair::establish(a, b);
     assert_eq!(p.n[B].s.shed(now, 0), Err(ShedRefused::Internal));
+}
+
+/// 发送队列装不下整张表:先丢下的靠补发补齐,End-of-RIB 最后才发。
+#[test]
+fn overflow_is_fed_again() {
+    let mut p = Pair::new(config(A, E), config(B, E));
+    p.n[A].s = session_with(A, config(A, E), |x| x.tx_cap = 300);
+    p.up(A, false);
+    p.run(5);
+    assert!(p.is_up());
+    let feed = |p: &mut Pair, initial| {
+        p.n[A].s.feed_begin(0, initial);
+        for i in 0..1000u32 {
+            let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
+            p.announce(A, 0, &n, Some(static_route()), 0);
+            // 不看 room 硬塞,偶尔才发一点
+            if i % 100 == 99 {
+                p.step();
+            }
+        }
+        p.n[A].s.feed_end(0);
+        p.drain(A);
+    };
+    feed(&mut p, true);
+    p.run(1);
+    let mut rounds = 0;
+    while !p.logged(B, "Got END-OF-RIB") {
+        rounds += 1;
+        assert!(rounds < 20, "补发没有收敛");
+        assert_eq!(p.n[A].feeds.len(), rounds, "丢下过就要求补发");
+        feed(&mut p, false);
+        p.run(1);
+    }
+    assert_eq!(p.n[B].rib.len(), 1000);
+}
+
+/// 对端狂发刷新请求:一次下发期间不管来多少,只再补一遍。
+#[test]
+fn refresh_requests_are_merged() {
+    let mut p = pair(|_| {});
+    let s = p.n[A].sock.unwrap();
+    let mut m = vec![0xff; 16];
+    m.extend_from_slice(&[0, 23, 5, 0, 1, 0, 1]);
+    let now = p.now;
+    for _ in 0..1000 {
+        p.n[A].s.recv(now, s, &m);
+    }
+    p.drain(A);
+    assert_eq!(p.n[A].feeds.len(), 1);
+    sync(&mut p, A, 10, false);
+    assert_eq!(p.n[A].feeds.len(), 2);
+    sync(&mut p, A, 10, false);
+    assert_eq!(p.n[A].feeds.len(), 2);
+}
+
+fn message(ty: u8, body: &[u8]) -> Vec<u8> {
+    let mut m = vec![0xff; 16];
+    m.extend_from_slice(&(19 + body.len() as u16).to_be_bytes());
+    m.push(ty);
+    m.extend_from_slice(body);
+    m
+}
+fn open(asn: u32, id: u32) -> Vec<u8> {
+    let mut caps = msg::Caps {
+        as4: Some(asn),
+        ..Default::default()
+    };
+    let mut af = msg::AfCaps::new(Af::IPV4);
+    af.ready = true;
+    caps.afs.push(af);
+    let mut b = vec![];
+    msg::put_open(&mut b, asn, 90, id, Some(&mut caps));
+    message(1, &b)
+}
+
+/// 坏报文的日志次序和条数与官方 bird 对过(互通脚本 `malformed`),这里留住两处容易弄错的。
+#[test]
+fn error_logs_follow_bird() {
+    let mut p = pair(|_| {});
+    let s = p.n[A].sock.unwrap();
+    let update = |nh: [u8; 4], extra: &[u8]| {
+        let mut a = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 1, 0, 15, 0x40, 3, 4];
+        a.extend_from_slice(&nh);
+        a.extend_from_slice(extra);
+        let mut b = vec![0, 0, 0, a.len() as u8];
+        b.extend(a);
+        b.extend_from_slice(&[24, 198, 51, 100]);
+        message(2, &b)
+    };
+    let mut run = |m: Vec<u8>| {
+        p.n[A].log.clear();
+        let now = p.now;
+        p.n[A].s.recv(now, s, &m);
+        p.drain(A);
+        let keep = |l: &&String| !l.contains("Got ") && !l.contains("Sending ");
+        p.n[A].log.iter().filter(keep).cloned().collect::<Vec<_>>()
+    };
+    // AIGP 坏了已经丢掉,仍会再报一次"这个会话不收 AIGP"
+    assert_eq!(
+        run(update([192, 0, 2, 2], &[0x80, 26, 1, 1])),
+        [
+            "a: Malformed AIGP attribute - TLV framing error (1) at 0",
+            "a: Discarding AIGP attribute received on non-AIGP session",
+        ]
+    );
+    // 下一跳有问题也接着查 AIGP
+    assert_eq!(
+        run(update(
+            [203, 0, 113, 1],
+            &[0x80, 26, 11, 1, 0, 11, 0, 0, 0, 0, 0, 0, 0, 1]
+        )),
+        [
+            "a: Invalid NEXT_HOP attribute - address 203.0.113.1 not directly reachable",
+            "a: Discarding AIGP attribute received on non-AIGP session",
+            "a: Invalid route 198.51.100.0/24 withdrawn",
+        ]
+    );
+    assert!(p.is_up());
+}
+
+/// 两边同时连上:留下路由器号大的那一方发起的(RFC 4271 6.8)。
+#[test]
+fn connection_collision() {
+    // 对端的号比本机(10.0.0.1)大、小各一次
+    for (peer_id, keep_incoming) in [(0x0a000002, true), (0x09000001, false)] {
+        for incoming_first in [true, false] {
+            let mut s = session(A, config(A, E));
+            let mut now = BTime(1);
+            s.start(now, iface(A, true), false);
+            s.acquired(now);
+            let mut out = None;
+            while out.is_none() {
+                now = s.next_timeout().unwrap();
+                s.timeout(now, false);
+                while let Some(o) = s.poll() {
+                    if let Output::Connect(id, _) = o {
+                        out = Some(id);
+                    }
+                }
+            }
+            let out = out.unwrap();
+            let i = Incoming {
+                remote: ip("192.0.2.2"),
+                remote_port: 1,
+                local: ip("192.0.2.1"),
+                local_port: 179,
+                iface: IfIndex(1),
+                vrf: IfIndex(0),
+            };
+            assert_eq!(s.matches(&i), Some(false));
+            let Accept::Yes(inc, _) = s.accept(now, &i) else {
+                panic!()
+            };
+            s.connected(now, out, ip("192.0.2.1"));
+            for k in [out, inc] {
+                s.transmit(now, k, &mut vec![], 100);
+            }
+            let (a, b) = if incoming_first {
+                (inc, out)
+            } else {
+                (out, inc)
+            };
+            s.recv(now, a, &open(65551, peer_id));
+            s.recv(now, b, &open(65551, peer_id));
+            // 被放弃的那条发 Cease / 7,发完关掉
+            let (keep, lose) = if keep_incoming {
+                (inc, out)
+            } else {
+                (out, inc)
+            };
+            let mut d = vec![];
+            s.transmit(now, lose, &mut d, 4096);
+            assert_eq!(d[18..21], [3, 6, 7], "{peer_id:x} {incoming_first}");
+            s.transmit(now, lose, &mut d, 4096);
+            s.recv(now, keep, &message(4, &[]));
+            assert_eq!(s.state(), ProtoState::Up);
+            let mut closed = vec![];
+            while let Some(o) = s.poll() {
+                if let Output::Close(x) = o {
+                    closed.push(x);
+                }
+            }
+            assert_eq!(closed, [lose]);
+        }
+    }
+}
+
+#[test]
+fn dynamic_neighbor() {
+    let mut cf = config(A, E);
+    cf.remote_ip = None;
+    cf.remote_range = Some(IpRange {
+        addr: ip("192.0.2.0"),
+        len: 25,
+    });
+    cf.multihop = Some(1);
+    cf.check_link = Some(false);
+    let now = BTime(1);
+    let mut parent = session(A, cf.clone());
+    parent.start(now, iface(A, true), false);
+    parent.acquired(now);
+    assert_eq!(parent.status().trim_end(), "Passive");
+    let mut i = Incoming {
+        remote: ip("192.0.2.200"),
+        remote_port: 1,
+        local: ip("192.0.2.1"),
+        local_port: 179,
+        iface: IfIndex(1),
+        vrf: IfIndex(0),
+    };
+    assert_eq!(parent.matches(&i), None);
+    i.remote = ip("192.0.2.2");
+    assert_eq!(parent.matches(&i), Some(true));
+    assert!(matches!(parent.accept(now, &i), Accept::Spawn(_)));
+    let mut child = session_with(A, cf, |p| p.dynamic_ip = Some(ip("192.0.2.2")));
+    child.start(now, iface(A, true), false);
+    child.acquired(now);
+    assert_eq!(child.matches(&i), Some(false));
+    let Accept::Yes(s, _) = child.accept(now, &i) else {
+        panic!()
+    };
+    child.recv(now, s, &open(65551, 0x0a000002));
+    child.recv(now, s, &message(4, &[]));
+    assert_eq!(child.state(), ProtoState::Up);
+}
+
+/// 结构基本正确、细节随机的 UPDATE:解析不 panic,吃下的都能原样编回去。
+#[test]
+fn update_decoder_fuzz() {
+    let mut r = util::Rng::new(5);
+    let cf = config(A, E);
+    let c = update::Ctx {
+        as4: true,
+        local_as: E[0],
+        public_as: E[0],
+        remote_as: E[1],
+        local_id: 1,
+        rr_cluster_id: 0,
+    };
+    let mut accepted = 0;
+    for _ in 0..200_000 {
+        let mut attrs = vec![];
+        if r.below(4) > 0 {
+            // 多数样本带齐必有属性,才走得到后面的检查;随机部分里再出现就是重复属性
+            attrs.extend_from_slice(&[0x40, 1, 1, r.below(3) as u8]);
+            attrs.extend_from_slice(&[0x40, 2, 6, 2, 1, 0, 0, 0, 9]);
+            attrs.extend_from_slice(&[0x40, 3, 4, 192, 0, 2, 1]);
+        }
+        for _ in 0..r.below(8) {
+            let t =
+                [1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 26, 32, 35, 77][r.below(17) as usize];
+            let std = attr::known(t).map_or(0xc0, |k| k.1);
+            let flags = if r.below(20) == 0 {
+                r.next() as u8
+            } else {
+                std
+            };
+            let mut d: Vec<u8> = (0..[0, 1, 4, 8, 12, 24][r.below(6) as usize])
+                .map(|_| r.below(4) as u8)
+                .collect();
+            if t == attr::AS_PATH && r.below(4) > 0 {
+                d = vec![2, 1, 0, 0, 0, 9];
+            }
+            if t == attr::ORIGIN && r.below(4) > 0 {
+                d = vec![r.below(3) as u8];
+            }
+            let wrong = r.below(30) == 0;
+            let len = if wrong {
+                r.below(40) as u8
+            } else {
+                d.len() as u8
+            };
+            if flags & attr::EXT_LEN != 0 {
+                attrs.extend_from_slice(&[flags, t, 0, len]);
+            } else {
+                attrs.extend_from_slice(&[flags, t, len]);
+            }
+            attrs.extend(d);
+        }
+        let mut b = vec![0, 0];
+        b.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        b.extend(&attrs);
+        b.extend((0..r.below(12)).map(|_| r.below(26) as u8));
+        let mut log = vec![];
+        let Ok(u) = update::decode(&c, &cf, &b, &mut log) else {
+            continue;
+        };
+        for (mut d, v4) in [(u.ip_reach, true), (u.ip_reach, false)] {
+            while !d.is_empty() {
+                let whole = d;
+                let Ok((id, n)) = update::next_nlri(&mut d, v4, false) else {
+                    break;
+                };
+                let mut o = vec![];
+                update::put_nlri(&mut o, None, &n);
+                assert_eq!((id, o.len()), (0, whole.len() - d.len()));
+            }
+        }
+        let Some(a) = u.attrs else { continue };
+        accepted += 1;
+        let mut o = vec![];
+        update::put_attrs(&mut o, &a, true, true, 4000).unwrap();
+        let mut again = vec![0, 0];
+        // MP 模式不带 NEXT_HOP,补一个才过得了必有属性检查
+        o.extend_from_slice(&[0x40, attr::NEXT_HOP, 4, 192, 0, 2, 1]);
+        again.extend_from_slice(&(o.len() as u16).to_be_bytes());
+        again.extend(&o);
+        again.push(0);
+        let mut c2 = cf.clone();
+        c2.allow_local_pref = true;
+        let u2 = update::decode(&c, &c2, &again, &mut vec![]).unwrap();
+        let mut a2 = u2.attrs.unwrap();
+        if !a.has(attr::LOCAL_PREF) {
+            // 第一遍丢弃了外部邻居给的 LOCAL_PREF 又不补默认值(同 BIRD),第二遍没见过就会补
+            a2.unset(AttrCode::BGP_LOCAL_PREF);
+            a2.normalize();
+        }
+        assert_eq!(a2, a, "{log:?}");
+    }
+    assert!(accepted > 10_000, "用例太偏:只有 {accepted} 条被接受");
 }
 
 /// 会话里任意改动字节:不 panic,状态仍然自洽。

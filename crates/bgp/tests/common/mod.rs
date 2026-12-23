@@ -119,9 +119,12 @@ pub struct Pair {
     pub auto_restart: bool,
 }
 
-pub fn session(host: usize, mut cf: BgpConfig) -> Session {
+pub fn session(host: usize, cf: BgpConfig) -> Session {
+    session_with(host, cf, |_| {})
+}
+pub fn session_with(host: usize, mut cf: BgpConfig, f: impl Fn(&mut SessionParams)) -> Session {
     cf.finalize(&T).unwrap();
-    let p = SessionParams {
+    let mut p = SessionParams {
         proto: ProtoId(host as u32 + 1),
         name: ["a", "b"][host].into(),
         router_id: RouterId(0x0a000001 + host as u32),
@@ -131,7 +134,9 @@ pub fn session(host: usize, mut cf: BgpConfig) -> Session {
         seed: host as u64 + 7,
         debug: 0xff,
         tx_cap: 200_000,
+        log_rate: session::DEFAULT_LOG_RATE,
     };
+    f(&mut p);
     Session::new(p, Arc::new(cf))
 }
 

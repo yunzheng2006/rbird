@@ -106,6 +106,12 @@ impl AddrExt for IfaceAddr {
     }
 }
 
+/// 地址有没有变(`ifa_update()`);是不是首选不算。
+fn same_addr(a: &IfaceAddr, b: &IfaceAddr) -> bool {
+    let k = |a: &IfaceAddr| (a.ip, a.plen, a.prefix, a.peer, a.brd, a.secondary);
+    k(a) == k(b)
+}
+
 /// 一次接口事件拆成的单步变化,次序与 bird 的 `if_notify_change` 一致。
 #[derive(Clone, Debug)]
 pub enum IfChange {
@@ -170,6 +176,7 @@ impl IfTable {
             return out;
         };
         let mut f = old.flags;
+        f.up = new.flags.up;
         f.admin_up = new.flags.admin_up;
         f.link_up = new.flags.link_up;
         if f != new.flags || old.name != new.name || old.master != new.master {
@@ -178,7 +185,7 @@ impl IfTable {
             Self::up(new, &mut out);
             return out;
         }
-        match (old.flags.admin_up, new.flags.admin_up) {
+        match (old.flags.up, new.flags.up) {
             (true, false) => {
                 Self::down(&old, &mut out);
                 return out;
@@ -196,17 +203,19 @@ impl IfTable {
         if old.flags.link_up != new.flags.link_up {
             out.push(IfChange::Link(ix));
         }
-        for a in old.addrs.iter().filter(|a| !new.addrs.contains(a)) {
+        let gone = |a: &&IfaceAddr| !new.addrs.iter().any(|b| same_addr(a, b));
+        for a in old.addrs.iter().filter(gone) {
             out.push(IfChange::AddrDown(ix, a.clone()));
         }
-        for a in new.addrs.iter().filter(|a| !old.addrs.contains(a)) {
+        let fresh = |a: &&IfaceAddr| !old.addrs.iter().any(|b| same_addr(a, b));
+        for a in new.addrs.iter().filter(fresh) {
             out.push(IfChange::AddrUp(ix, a.clone()));
         }
         out
     }
 
     fn down(i: &Iface, out: &mut Vec<IfChange>) {
-        if i.flags.admin_up {
+        if i.flags.up {
             out.extend(
                 i.addrs
                     .iter()
@@ -217,7 +226,7 @@ impl IfTable {
     }
 
     fn up(i: &Iface, out: &mut Vec<IfChange>) {
-        if i.flags.admin_up {
+        if i.flags.up {
             out.push(IfChange::Up(i.index));
             out.extend(i.addrs.iter().map(|a| IfChange::AddrUp(i.index, a.clone())));
         }
@@ -234,7 +243,7 @@ impl IfTable {
         if let Some(b) = i.addrs.iter().find(|b| b.ip == a) {
             return Some((SCOPE_HOST, Some(b.clone())));
         }
-        if !i.flags.admin_up {
+        if !i.flags.up {
             return None;
         }
         let mut best: Option<&IfaceAddr> = None;
@@ -251,8 +260,7 @@ impl IfTable {
                 // 网络号和广播地址不能当邻居
                 let bits = u32::from(x);
                 let host = !(u32::MAX.checked_shl(32 - p.plen() as u32).unwrap_or(0));
-                if p.plen() < 31 && (bits & host == 0 || (i.flags.broadcast && bits & host == host))
-                {
+                if p.plen() < 31 && (bits & host == 0 || b.brd == Some(a)) {
                     return None;
                 }
             }
@@ -393,7 +401,11 @@ mod tests {
     use rbird_core::IfaceFlags;
 
     fn addr(s: &str, plen: u8, peer: Option<&str>) -> IfaceAddr {
-        IfaceAddr::new(s.parse().unwrap(), plen, peer.map(|p| p.parse().unwrap()))
+        let mut a = IfaceAddr::new(s.parse().unwrap(), plen, peer.map(|p| p.parse().unwrap()));
+        if plen == 24 {
+            a.brd = Some("192.0.2.255".parse().unwrap());
+        }
+        a
     }
     fn iface(ix: u32, name: &str, addrs: Vec<IfaceAddr>) -> Arc<Iface> {
         Arc::new(Iface {
@@ -401,6 +413,7 @@ mod tests {
             name: name.into(),
             mtu: 1500,
             flags: IfaceFlags {
+                up: true,
                 admin_up: true,
                 link_up: true,
                 broadcast: true,

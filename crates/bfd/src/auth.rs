@@ -3,6 +3,7 @@
 use blake2::digest::consts::{U16, U32};
 use blake2::digest::{Digest, Mac};
 use hmac::Hmac;
+use rbird_core::Secret;
 
 /// 算法编号与 bird 的 `ALG_*` 相同。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,9 +91,9 @@ pub fn mac_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 一条 `password`。时间是墙上时间的微秒数(UNIX 纪元)。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Password {
-    pub password: Vec<u8>,
+    pub password: Secret,
     pub id: u8,
     /// OSPF 必填(配置层按 v2 → MD5、v3 → HMAC-SHA256 补默认值);BFD 不用这一项。
     pub alg: Option<Alg>,
@@ -102,17 +103,10 @@ pub struct Password {
     pub generate_to: i64,
 }
 
-impl std::fmt::Debug for Password {
-    /// 口令不得进日志。
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Password(id {}, alg {:?})", self.id, self.alg)
-    }
-}
-
 impl Password {
     pub fn new(id: u8, password: impl Into<Vec<u8>>, alg: Option<Alg>) -> Self {
         Password {
-            password: password.into(),
+            password: Secret::new(password),
             id,
             alg,
             accept_from: 0,
@@ -124,9 +118,10 @@ impl Password {
 
     /// 等价于 C 的 `strncpy(out, password, out.len())`:遇 0 停,不足补 0。
     pub fn strncpy(&self, out: &mut [u8]) {
-        let n = self.password.iter().take_while(|b| **b != 0).count();
+        let p = self.password.expose();
+        let n = p.iter().take_while(|b| **b != 0).count();
         for (i, o) in out.iter_mut().enumerate() {
-            *o = if i < n { self.password[i] } else { 0 };
+            *o = if i < n { p[i] } else { 0 };
         }
     }
 }

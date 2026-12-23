@@ -16,6 +16,10 @@ rbird_filter::set_logger(f)                                         // print 与
 - 静态路由后面 `{ … }` 里的语句也是过滤器(`StaticRoute::cmds`),执行后总是 `Accept`,改动总是保留。
 - `rbird_conf::diff::proto_diff(旧配置, 旧协议, 新配置, 新协议)` 给出 相同 / 原地换(每个通道要不要重载入、出方向)/ 重启。
 - `rbird_conf::iface::iface_match`:接口匹配,direct / device / OSPF / BFD / `router id from` 共用。
+- `Config::sources`:这次解析实际读到的全部文件和通配的展开结果;`parse_sources(&s, prev)` 只凭它重新解析,
+  不碰磁盘;`Sources::changed_on_disk()` 找出之后改过的。内容可能含口令,`Debug` 只写文件名和字节数。
+- `diff::filter_same(新配置, 新编号, 旧配置, 旧编号)`:常量和集合按值比(编译时已代入),被调函数一层层比进去;
+  具名过滤器或函数改名算变化,与 BIRD 相同;引用的 ROA 表只比表名,不看表里的内容。
 - 控制口:`rbird_conf::cli::{parse_filter, eval, symbols}`。
 
 ## 过滤器的执行上限
@@ -26,11 +30,62 @@ rbird_filter::set_logger(f)                                         // print 与
 |---|---|---|
 | 调用深度 | 4096 | 执行栈 4096 层但不检查;`1 + f(x-1)` 递归 1360 层可用,2000 层段错误 |
 | 值栈 | 8192 | 4096,同样不检查 |
-| 工作量(调用、循环各算 1,整条列表的操作按元素数算) | 1 亿 | 无,会一直算下去 |
+| 工作量(每条指令算 1,整条列表的操作再按元素数加) | 2000 万 | 无,会一直算下去 |
 | 单个路径 / 团体列表 | 1 MiB | 无 |
 
 凡是 BIRD 能跑完的递归这里都能跑完。
 
-工作量上限不会碰到正常配置:普通 BGP 报文(4 KB)最多约一千个 ASN 或团体,扩展报文(64 KB)约一万六千个;
-就算过滤器里有五千处对整条列表的检查,乘起来也只有 8000 万。`case`、前缀集合、团体集合是二分或查树,
-多大都不计入。`for` 遍历每步常数时间;BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方级。
+工作量上限的依据(正式构建,构建机上实测;`bench runaway`、`check` 两个例子可重跑):
+
+- 失控的过滤器(三重循环套各种循环体,路径和团体各 16000 个):最慢 0.48 秒停下,多数在 0.4 秒内。慢一半的机器约 1 秒。
+- 没有循环和递归的过滤器可以静态算出上界(`Program::worst_steps`):所有分支都当作会走到,每个列表都当作占满整个报文。
+  手头十份在用的配置都没有循环,上界最大是普通报文(4 KB)31 万、扩展报文(64 KB)479 万,离上限分别有 65 倍和 4 倍。
+- 自己写循环的过滤器没有静态保证,但普通报文最多约一千个元素:两重循环、每次执行十几条指令也在上限以内。
+  只有三重循环或在循环里反复处理长列表才会超。超限的路由按过滤器出错处理(拒绝),不影响别的路由。
+
+`case`、前缀集合、团体集合是二分或查树,几乎与大小无关,只算一条指令。`for` 遍历每步常数时间;
+BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方级。
+
+内存:五十万条前缀的集合(10 MB 文本)解析后峰值 31 MB,新旧两份同在 52 MB;官方 `bird -p` 是 89 MB。
+
+## 与 BIRD 2.17.5 不一样的地方
+
+有意不同:
+
+- **名字恰好是关键字的函数照常执行。** 例如 `function show(…)`、`function info(…)`:BIRD 把函数体记到了
+  关键字的符号上,调用时什么也不做、也不报错(OSPF 的 `tag` 也是关键字,`function tag(…)` 很容易写到;`filter/config.Y` 的 `function_def` 用了 `$2`,
+  应为 `this_function`)。我们执行函数体,并给一条警告。
+- 控制口的片段里不能 `include` 文件。
+- 执行上限见上一节。
+- 语法错误只说 `unexpected X`,不列 `expecting …`(那是 BIRD 语法分析表的副产品);语义错误的列号有时比 BIRD 靠前几列。行号一致。
+- 解析期求值的运行时错误,除了 BIRD 的那句话,还带上具体原因。
+- 口令、密钥不进错误信息、警告和 `Debug` 输出(`tests/secret.rs`)。控制口的 `eval` 仍能打印
+  放在 `define` 里的口令,与 BIRD 相同。
+- `print;`(没有参数)打印空行;BIRD 会把上一次的内容再打一遍。
+
+已知的小差别:
+
+- 密钥的生效时间按 UTC 解释,BIRD 按本地时区。
+- 静态路由后面的语句把列表设成空的,随后在同一通道的入方向过滤器里 `defined()` 为真,BIRD 为假
+  (它看的是指针;路由进表再出来后也变成真)。
+- `show symbols` 的次序:符号很多、BIRD 的哈希表扩容过之后,同一个桶里的先后不保证相同。
+
+不支持,遇到会报错并给出行号:rip、babel、radv、mrt、perf、bmp、l3vpn、aggregator 协议,
+flowspec / SADR / ASPA 的表和通道(这些类型的字面量和运算在过滤器里可用),RPKI 的 SSH 传输。
+
+## 测试
+
+| 位置 | 内容 |
+|---|---|
+| `crates/conf/tests/cases.rs` | 829 份小配置,逐份与官方对比接受与否、行号、说明 |
+| `crates/conf/tests/secret.rs` | 口令不外泄 |
+| `crates/conf/tests/sources.rs` | 存档重新解析、发现磁盘上的改动 |
+| `crates/conf/tests/diff.rs` | 重配置的判断、编号沿用 |
+| `crates/conf/tests/fuzz.rs` | 随机改坏的配置不得 panic;`RBIRD_FUZZ=次数` 多跑 |
+| `crates/filter/tests/suite.rs` | 语言求值与官方逐行对比;`RBIRD_TEST_CONF` 指向 BIRD 自带的 `filter/test.conf` 时一并跑 |
+| `crates/filter/tests/route.rs` | 过滤器读写路由属性,与官方实际运行的日志逐行对比 |
+| `crates/filter/tests/limits.rs` | 执行上限、耗时随长度线性增长 |
+| `crates/filter/tests/configs.rs` | `compat/configs` 的样例 |
+
+官方结果用 `crates/conf/tests/data/golden.sh`、`compat/filter/golden.sh` 重新生成,不手改。
+速度:`cargo run --release -p rbird-filter --example bench [线程数]`。

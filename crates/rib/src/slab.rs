@@ -8,12 +8,16 @@ const CHUNK: usize = 1 << SHIFT;
 pub(crate) trait Slot: Default {
     fn link(&self) -> u32;
     fn set_link(&mut self, v: u32);
+    /// 是不是空闲项。
+    fn dead(&self) -> bool;
 }
 
 #[derive(Debug)]
 pub(crate) struct Slab<T> {
     chunks: Vec<Box<[T]>>,
     free: u32,
+    /// 已归还内存的块(长度为 0 的占位)。
+    holes: Vec<u32>,
     /// 用过的最大编号 + 1。
     top: u32,
     len: u32,
@@ -24,6 +28,7 @@ impl<T: Slot> Default for Slab<T> {
         Self {
             chunks: Vec::new(),
             free: NONE,
+            holes: Vec::new(),
             top: 0,
             len: 0,
         }
@@ -31,6 +36,51 @@ impl<T: Slot> Default for Slab<T> {
 }
 
 impl<T: Slot> Slab<T> {
+    /// 编号所在的块还在。
+    pub fn present(&self, i: u32) -> bool {
+        i < self.top && !self.chunks[(i >> SHIFT) as usize].is_empty()
+    }
+    /// 空了四分之一以上时,把整块空着的归还,其余空闲项重新串起来。编号不变。
+    pub fn compact(&mut self) {
+        if self.len as usize >= self.top as usize / 4 * 3 {
+            return;
+        }
+        self.free = NONE;
+        for c in (0..self.chunks.len()).rev() {
+            if self.chunks[c].is_empty() {
+                continue;
+            }
+            let base = (c as u32) << SHIFT;
+            // 最后一块里还没用过的部分不进空闲链
+            let used = ((self.top - base) as usize).min(CHUNK);
+            // 最后一块留着:`top` 还指着它
+            if used == CHUNK && self.chunks[c].iter().all(T::dead) {
+                self.chunks[c] = Box::default();
+                self.holes.push(c as u32);
+                continue;
+            }
+            for k in (0..used).rev() {
+                if self.chunks[c][k].dead() {
+                    self.chunks[c][k].set_link(self.free);
+                    self.free = base | k as u32;
+                }
+            }
+        }
+    }
+    /// 重新分配一块归还过的,全部串进空闲链。
+    fn refill(&mut self) {
+        let Some(c) = self.holes.pop() else {
+            return;
+        };
+        let base = c << SHIFT;
+        let mut v: Box<[T]> = (0..CHUNK).map(|_| T::default()).collect();
+        for (k, x) in v.iter_mut().enumerate().rev() {
+            x.set_link(self.free);
+            self.free = base | k as u32;
+        }
+        self.chunks[c as usize] = v;
+    }
+
     #[inline]
     pub fn get(&self, i: u32) -> &T {
         &self.chunks[(i >> SHIFT) as usize][i as usize & (CHUNK - 1)]
@@ -41,6 +91,9 @@ impl<T: Slot> Slab<T> {
     }
     pub fn insert(&mut self, v: T) -> u32 {
         self.len += 1;
+        if self.free == NONE {
+            self.refill();
+        }
         if self.free != NONE {
             let i = self.free;
             self.free = self.get(i).link();
@@ -75,7 +128,7 @@ impl<T: Slot> Slab<T> {
         self.top
     }
     pub fn bytes(&self) -> usize {
-        self.chunks.len() * CHUNK * std::mem::size_of::<T>()
+        (self.chunks.len() - self.holes.len()) * CHUNK * std::mem::size_of::<T>()
     }
 }
 
@@ -160,8 +213,13 @@ impl PagedBits {
 mod tests {
     use super::*;
 
-    #[derive(Default, Debug, PartialEq)]
-    struct V(u32);
+    #[derive(Debug, PartialEq)]
+    struct V(u32, bool);
+    impl Default for V {
+        fn default() -> Self {
+            V(0, true)
+        }
+    }
     impl Slot for V {
         fn link(&self) -> u32 {
             self.0
@@ -169,17 +227,52 @@ mod tests {
         fn set_link(&mut self, v: u32) {
             self.0 = v
         }
+        fn dead(&self) -> bool {
+            self.1
+        }
+    }
+    #[allow(non_snake_case)]
+    fn L(v: u32) -> V {
+        V(v, false)
+    }
+
+    /// 归还之后:活着的不动,归还过的编号能重新用上,互不重复。
+    #[test]
+    fn compact_returns_whole_chunks() {
+        let mut s = Slab::default();
+        for i in 0..5 * CHUNK as u32 {
+            assert_eq!(s.insert(L(i)), i);
+        }
+        let keep = |i: u32| i < 10 || i % 1500 == 7;
+        let full = s.bytes();
+        (0..s.top()).filter(|i| !keep(*i)).for_each(|i| {
+            s.remove(i);
+        });
+        s.compact();
+        assert!(s.bytes() < full);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in (0..5 * CHUNK as u32).filter(|i| keep(*i)) {
+            assert!(s.present(i));
+            assert_eq!(*s.get(i), L(i));
+            seen.insert(i);
+        }
+        let n = 5 * CHUNK - seen.len();
+        for _ in 0..n {
+            assert!(seen.insert(s.insert(L(1))));
+        }
+        assert_eq!((seen.len(), s.top() as usize), (5 * CHUNK, 5 * CHUNK));
+        assert_eq!(s.insert(L(1)) as usize, 5 * CHUNK);
     }
 
     #[test]
     fn slab_reuses_and_returns_memory() {
         let mut s = Slab::default();
-        let ids: Vec<u32> = (0..3000).map(|i| s.insert(V(i))).collect();
+        let ids: Vec<u32> = (0..3000).map(|i| s.insert(L(i))).collect();
         assert_eq!(s.top(), 3000);
-        assert_eq!(s.remove(ids[7]), V(7));
-        assert_eq!(s.remove(ids[9]), V(9));
+        assert_eq!(s.remove(ids[7]), L(7));
+        assert_eq!(s.remove(ids[9]), L(9));
         assert_eq!(
-            (s.insert(V(1)), s.insert(V(2)), s.insert(V(3))),
+            (s.insert(L(1)), s.insert(L(2)), s.insert(L(3))),
             (9, 7, 3000)
         );
         for i in 0..3001 {

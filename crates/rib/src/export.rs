@@ -142,6 +142,15 @@ impl Exported {
             _ => best && self.bits.get(shard as usize).is_some_and(|b| b.test(id)),
         }
     }
+    /// `Any` / `Accepted` 模式下这个前缀宣告着哪几条的来源。
+    pub fn sources(&self, shard: u16, id: u32) -> SmallVec<[RouteSrc; 2]> {
+        let v = self.many.get(&(shard, id));
+        v.into_iter().flatten().map(|x| x.0).collect()
+    }
+    /// `Optimal` / `Merged` 模式下这个前缀宣告着没有。
+    pub fn single(&self, shard: u16, id: u32) -> bool {
+        self.bits.get(shard as usize).is_some_and(|b| b.test(id))
+    }
     fn any(&self) -> bool {
         !self.many.is_empty() || self.bits.iter().any(|b| b.iter().next().is_some())
     }
@@ -321,11 +330,12 @@ impl Exporter {
             return;
         }
         self.running = false;
+        let old = self.gen;
         self.gen = self.rib.next_gen();
         self.begin = None;
         self.feed_left = 0;
         for s in &self.rib.shards {
-            s.push_control(Msg::SubStop(self.ch.sub));
+            s.push_control(Msg::SubStop(self.ch.sub, Some(old)));
         }
         while self.q.pop().is_some() {}
         let mut g = lock(&self.sent);
@@ -339,6 +349,11 @@ impl Exporter {
     /// 正在完整下发。
     pub fn is_feeding(&self) -> bool {
         self.feed_left > 0
+    }
+
+    /// 有事件等着取(取出来过滤之后可能一条也不剩)。
+    pub fn has_pending(&self) -> bool {
+        self.begin.is_some() || !self.q.is_empty()
     }
 
     /// 取事件追加到 `out`,凑到 `max` 条左右为止(按批取,可能略多)。返回真表示还有,应再调。
@@ -495,7 +510,7 @@ impl Exporter {
     /// `export_filter()`
     fn filter(&self, r: Route) -> Option<Route> {
         let st = self.ch.exp();
-        let (net, src) = (r.net, r.src);
+        let (net, src, dest) = (r.net, r.src, r.attrs.dest.as_str());
         let text = match self.rules().run(r) {
             OutVerdict::Pass(r) => return Some(r),
             OutVerdict::Rejected(trace) => {
@@ -508,7 +523,7 @@ impl Exporter {
             }
         };
         if let (Some(t), true) = (text, self.cfg.trace_filters) {
-            self.rib.hooks.trace(self.ch.id, true, t, &net, src);
+            self.trace(t, &net, src, dest);
         }
         None
     }
@@ -533,9 +548,7 @@ impl Exporter {
             if self.ch.export.check(l, n, hit) {
                 inc(&st.exp_updates_rejected);
                 if self.cfg.trace_filters {
-                    self.rib
-                        .hooks
-                        .trace(self.ch.id, true, "rejected [limit]", &net, r.src);
+                    self.trace("rejected [limit]", &net, r.src, r.attrs.dest.as_str());
                 }
                 return None;
             }
@@ -553,7 +566,7 @@ impl Exporter {
         }
         if let (true, Some(r)) = (self.cfg.trace_routes, &new) {
             let t = if had { "replaced" } else { "added" };
-            self.rib.hooks.trace(self.ch.id, true, t, &net, r.src);
+            self.trace(t, &net, r.src, r.attrs.dest.as_str());
         }
         let up = new.is_some();
         out.push(ExportEvent::Route(RouteChange {
@@ -564,6 +577,17 @@ impl Exporter {
             nh_group,
         }));
         Some(up)
+    }
+
+    fn trace(&self, text: &str, net: &Net, src: RouteSrc, dest: &'static str) {
+        self.rib.hooks.trace(&Trace {
+            channel: self.ch.id,
+            export: true,
+            text,
+            net,
+            src,
+            dest,
+        });
     }
 
     /// 宣告着任何东西没有。

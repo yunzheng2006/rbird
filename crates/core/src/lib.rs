@@ -36,6 +36,6 @@ mod tests {
     /// 每份属性都要付的固定开销;变大要有理由。
     #[test]
     fn attrs_stay_small() {
-        assert!(std::mem::size_of::<super::RouteAttrs>() <= 144);
+        assert!(std::mem::size_of::<super::RouteAttrs>() <= 128);
     }
 }

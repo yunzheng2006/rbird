@@ -50,7 +50,7 @@ pub struct Query {
     /// `where` / `filter`。
     pub filter: Option<Arc<dyn RouteFilter>>,
     pub router_id: RouterId,
-    /// 前缀之间按 BIRD 的次序(固定哈希升序)给出。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
+    /// 前缀之间按 BIRD 的次序给出:固定哈希升序;`in` 查询在有 `trie` 的表里按前缀次序。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
     /// 有效;更大的表次序不定——要先收齐再排,太占内存。
     pub bird_order: bool,
 }
@@ -164,6 +164,8 @@ pub struct QueryIter {
     totals: Totals,
     done: bool,
     sort: bool,
+    /// `show route in` 在有 `trie` 的表里按前缀次序走。
+    by_prefix: bool,
 }
 
 /// BIRD 的 `net_hash()`(`lib/net.h`)。只用来排输出次序,不用来建表。
@@ -206,8 +208,13 @@ impl QueryIter {
         let sort = q.bird_order
             && matches!(q.pick, Pick::Within(_))
             && rib.table_len(q.table) <= BIRD_ORDER_MAX;
+        let by_prefix = matches!(q.pick, Pick::Within(Some(_)))
+            && rib
+                .table(q.table)
+                .is_some_and(|t| t.trie && matches!(t.net_type, NetType::Ip4 | NetType::Ip6));
         Self {
             sort,
+            by_prefix,
             env: RibEnv::new(rib.clone()),
             // 指定了通道而通道不在,就什么也不显示
             done: q.export.is_some() && export.is_none(),
@@ -226,7 +233,7 @@ impl QueryIter {
         self.totals
     }
 
-    fn request(&self, shard: usize, at: u32, to: Sender<ScanReply>, count_only: bool) {
+    fn request(&self, shard: usize, at: u32, to: Sender<ScanReply>, count_only: bool) -> bool {
         self.rib.shards[shard].push_urgent(Urgent::Scan(Scan {
             table: self.q.table,
             pick: self.q.pick,
@@ -242,7 +249,16 @@ impl QueryIter {
             filtered: self.q.filtered,
             count_only,
             to,
-        }));
+        }))
+    }
+
+    /// 收下一批。整个被分片按协议滤掉的前缀不会带回来,但要算进总数:`show route` 靠
+    /// "看过几条"区分"没有这个前缀"和"有,只是不符合条件"。
+    fn absorb(&mut self, r: ScanReply) {
+        let sent: u64 = r.nets.iter().map(|n| n.total as u64).sum();
+        self.totals.routes += r.routes - sent;
+        self.totals.networks += r.networks - r.nets.len() as u64;
+        self.ready.extend(r.nets);
     }
 
     fn fetch(&mut self) {
@@ -252,7 +268,7 @@ impl QueryIter {
                 self.done = true;
                 self.request(self.rib.shard_of(&n), 0, tx, false);
                 if let Ok(r) = rx.recv() {
-                    self.ready.extend(r.nets);
+                    self.absorb(r);
                 }
             }
             Pick::Longest(_) => {
@@ -268,13 +284,9 @@ impl QueryIter {
                 self.request(self.shard, self.at, tx, false);
                 let next = match rx.recv() {
                     Ok(r) => {
-                        let nets = r.nets.len() as u64;
-                        let sent: u64 = r.nets.iter().map(|n| n.total as u64).sum();
-                        self.ready.extend(r.nets);
-                        // 一条都没带回来的前缀,也要算进总数
-                        self.totals.routes += r.routes - sent;
-                        self.totals.networks += r.networks - nets;
-                        r.next
+                        let next = r.next;
+                        self.absorb(r);
+                        next
                     }
                     Err(_) => {
                         self.done = true;
@@ -305,8 +317,8 @@ impl QueryIter {
         let (tx, rx) = channel();
         let mut left = self.rib.shards.len();
         // 各分片同时数,每个同一时刻只有一个请求
-        for s in 0..left {
-            self.request(s, 0, tx.clone(), true);
+        for s in 0..self.rib.shards.len() {
+            left -= !self.request(s, 0, tx.clone(), true) as usize;
         }
         let mut t = Totals::default();
         while left > 0 {
@@ -317,8 +329,8 @@ impl QueryIter {
             t.routes += r.routes;
             t.networks += r.networks;
             match r.next {
-                Some(at) => self.request(r.shard, at, tx.clone(), true),
-                None => left -= 1,
+                Some(at) if self.request(r.shard, at, tx.clone(), true) => {}
+                _ => left -= 1,
             }
         }
         t
@@ -437,9 +449,12 @@ impl Iterator for QueryIter {
                 while !self.done {
                     self.fetch();
                 }
-                self.ready
-                    .make_contiguous()
-                    .sort_by_cached_key(|n| bird_hash(&n.net));
+                let nets = self.ready.make_contiguous();
+                if self.by_prefix {
+                    nets.sort_by_key(|n| n.net);
+                } else {
+                    nets.sort_by_cached_key(|n| bird_hash(&n.net));
+                }
             }
         }
     }

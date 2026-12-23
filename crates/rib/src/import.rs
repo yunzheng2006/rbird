@@ -157,7 +157,7 @@ impl Importer {
                     .map_or_else(|| "?".into(), |p| p.name)
             ));
             st.imp_updates_invalid.fetch_add(1, Relaxed);
-            self.trace("invalid", &net, src);
+            self.trace("invalid", &net, src, p.full.dest.as_str());
             return ItemKind::Drop;
         }
         let mut full = p.full.clone();
@@ -180,15 +180,14 @@ impl Importer {
                     env: &self.env,
                 };
                 let ok = f.run(&ctx, &mut r) == Verdict::Accept;
-                if ok {
-                    full = r.attrs;
-                }
+                // 被拒绝的也留下改动:`import keep filtered` 存的是改过的
+                full = r.attrs;
                 ok
             }
         };
         if !ok {
             st.imp_updates_filtered.fetch_add(1, Relaxed);
-            self.trace("filtered out", &net, src);
+            self.trace("filtered out", &net, src, full.dest.as_str());
             if !self.cfg.keep_filtered {
                 return ItemKind::Drop;
             }
@@ -276,20 +275,29 @@ impl Importer {
         }
     }
 
-    fn trace(&self, m: &str, net: &Net, src: RouteSrc) {
+    fn trace(&self, text: &str, net: &Net, src: RouteSrc, dest: &'static str) {
         if self.cfg.trace_filters {
-            self.rib.hooks.trace(self.ch.id, false, m, net, src);
+            self.rib.hooks.trace(&Trace {
+                channel: self.ch.id,
+                export: false,
+                text,
+                net,
+                src,
+                dest,
+            });
         }
     }
 
-    /// 对通道全部路由的操作,与之前提交的更新保序。
+    /// 对通道全部路由的操作,与之前提交的更新保序。分片忙时会先留在句柄里,
+    /// 和更新一样要看 [`is_blocked`](Self::is_blocked) 再调 [`flush`](Self::flush)。
     pub fn op(&mut self, op: ChannelOp) {
         let done = Arc::new(Countdown::new(self.batch.len()));
         for s in 0..self.batch.len() {
             self.seal(s);
             let ch = self.ch.id;
+            // 按一条更新计:对端可以不停地触发刷新,不能绕过收件箱上限
             self.backlog[s].push_back((
-                0,
+                1,
                 match op {
                     ChannelOp::Flush => Msg::Flush(ch, done.clone()),
                     _ => Msg::Op { ch, op },
@@ -324,9 +332,7 @@ impl Importer {
     fn send(&mut self, s: usize) -> bool {
         let who = self.waker.as_ref().map(|w| (self.id, w));
         while let Some((n, m)) = self.backlog[s].pop_front() {
-            if n == 0 {
-                self.rib.shards[s].push_control(m);
-            } else if let Err(m) = self.rib.shards[s].try_push(n, m, who) {
+            if let Err(m) = self.rib.shards[s].try_push(n, m, who) {
                 self.backlog[s].push_front((n, m));
                 return false;
             }

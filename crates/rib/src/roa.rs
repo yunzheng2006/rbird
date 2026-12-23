@@ -365,7 +365,7 @@ mod tests {
             assert_eq!(s.check(&net(n, l), asn), want, "{n}/{l} {asn}");
         }
         s.set(&roa("192.0.0.0", 8, 24, 64496), false);
-        assert_eq!(s.check(&net("192.0.3.0", 24), 1), Unknown);
+        assert_eq!(s.check(&net("192.168.3.0", 24), 1), Unknown);
 
         let mut s = RoaSnap::new(NetType::Roa6);
         s.set(&roa("2001:db8::", 32, 48, 64496), true);

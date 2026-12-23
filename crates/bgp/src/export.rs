@@ -7,9 +7,9 @@ use crate::community as com;
 use crate::config::*;
 use rbird_bgp_types::attr::{self, *};
 use rbird_core::*;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 /// 出方向要用到的会话状态。会话建立时算好,之后只读。
 #[derive(Clone, Debug)]
@@ -108,7 +108,36 @@ fn set_aigp(old: &[u8], metric: u64) -> Vec<u8> {
     o
 }
 
+/// 对原属性的改动。先收集、最后一次写成:逐个改的话,每改一个都要重建整块属性表。
+#[derive(Default)]
+struct Edits<'a> {
+    list: SmallVec<[(u8, AttrFlags, Edit<'a>); 8]>,
+}
+enum Edit<'a> {
+    Drop,
+    U32(u32),
+    RouterId(RouterId),
+    NextHop(Nh),
+    Path(Cow<'a, [u8]>),
+    Clist(Vec<u32>),
+    Opaque(Vec<u8>),
+}
+impl<'a> Edits<'a> {
+    fn set(&mut self, id: u8, e: Edit<'a>) {
+        self.set_flags(id, flags(id, 0), e);
+    }
+    fn set_flags(&mut self, id: u8, f: AttrFlags, e: Edit<'a>) {
+        self.list.retain(|x| x.0 != id);
+        self.list.push((id, f, e));
+    }
+    fn has(&self, id: u8) -> bool {
+        self.list.iter().any(|x| x.0 == id)
+    }
+}
+
 /// 算出要发的属性。`Err` 是写日志的原因,此时这条路由改为撤销。
+/// `out` 只是可以反复用的缓冲。
+#[allow(clippy::too_many_arguments)]
 pub fn update_attrs(
     x: &ExportCtx,
     cf: &BgpConfig,
@@ -116,46 +145,50 @@ pub fn update_attrs(
     ch: &ExportChan,
     r: &RouteAttrs,
     src: Option<&BgpPeer>,
+    out: &mut ExtBuilder,
 ) -> Result<ExtAttrs, String> {
     let a0 = &r.ext;
-    let mut a = a0.clone();
+    let mut ed = Edits::default();
     let internal = cf.is_internal();
     let interior = cf.is_interior();
 
-    if a0.find(ORIGIN).is_none() {
+    if !a0.has(ORIGIN) {
         let v = if src.is_some() { ORIGIN_INCOMPLETE } else { 0 };
-        a.put_bgp(ORIGIN, AttrRef::U32(v));
+        ed.set(ORIGIN, Edit::U32(v));
     }
 
     let mut path = Cow::Borrowed(a0.path().unwrap_or(&[]));
-    if (cf.confederation == 0 || !interior) && aspath::contains_confed(&path) {
-        path = aspath::strip_confed(&path).into();
-    }
     if internal || cf.rs_client {
+        // 联盟段在这里不剥:BIRD 算了但没写回,见 docs/modules/bgp.md
         if a0.path().is_none() {
-            a.put_bgp(AS_PATH, AttrRef::AsPath(&[]));
+            ed.set(AS_PATH, Edit::Path(Cow::Borrowed(&[])));
         }
     } else {
+        if (cf.confederation == 0 || !interior) && aspath::contains_confed(&path) {
+            path = aspath::strip_confed(&path).into();
+        }
         let kind = if interior {
             aspath::CONFED_SEQUENCE
         } else {
             aspath::SEQUENCE
         };
-        let p = aspath::prepend_kind(&path, kind, x.public_as);
-        a.put_bgp(AS_PATH, AttrRef::AsPath(&p));
+        path = aspath::prepend_kind(&path, kind, x.public_as).into();
+        ed.set(AS_PATH, Edit::Path(path.clone()));
         // 别人给的 MED 不往外传,出方向过滤器刚设的除外
-        let fresh = a0
-            .find(MED)
-            .is_some_and(|e| e.flags.contains(AttrFlags::FRESH));
-        if !interior && !fresh && !cf.allow_med {
-            a.unset(code(MED));
+        let fresh = |e: ExtAttr<'_>| e.flags.contains(AttrFlags::FRESH);
+        if !interior && !cf.allow_med && !a0.find(MED).is_some_and(fresh) {
+            ed.set(MED, Edit::Drop);
         }
     }
 
-    let local_nh = next_hop(x, cc, ch, r, src, a0, &mut a)?;
+    let nh = next_hop(x, cc, ch, r, src)?;
+    let local_nh = matches!(nh, NextHopChoice::Local(_));
+    if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
+        ed.set(NEXT_HOP, Edit::NextHop(n));
+    }
 
-    if interior && a0.find(LOCAL_PREF).is_none() {
-        a.put_bgp(LOCAL_PREF, AttrRef::U32(cf.default_local_pref));
+    if interior && !a0.has(LOCAL_PREF) {
+        ed.set(LOCAL_PREF, Edit::U32(cf.default_local_pref));
     }
 
     if local_nh {
@@ -175,41 +208,44 @@ pub fn update_attrs(
         };
         if let Some(m) = m {
             let old = old.filter(|_| base.is_some()).unwrap_or(&[]);
-            a.put_bgp(AIGP, AttrRef::Opaque(&set_aigp(old, m)));
+            ed.set(AIGP, Edit::Opaque(set_aigp(old, m)));
         }
     }
 
     if let Some(s) = src.filter(|s| s.is_internal && internal && s.local_as == cf.local_as) {
-        if a0.find(ORIGINATOR_ID).is_none() {
-            a.put_bgp(ORIGINATOR_ID, AttrRef::RouterId(s.remote_id));
+        if !a0.has(ORIGINATOR_ID) {
+            ed.set(ORIGINATOR_ID, Edit::RouterId(s.remote_id));
         }
-        let mut l: Arc<[u32]> = a0.clist(CLUSTER_LIST).unwrap_or(&[]).into();
-        if s.rr_cluster_id != 0 {
-            l = com::prepend(&l, s.rr_cluster_id);
+        let mut l = a0.clist(CLUSTER_LIST).unwrap_or(&[]).to_vec();
+        let mut front = |id: u32| {
+            if id != 0 && !l.contains(&id) {
+                l.insert(0, id);
+            }
+        };
+        front(s.rr_cluster_id);
+        if s.rr_cluster_id != x.rr_cluster_id {
+            front(x.rr_cluster_id);
         }
-        if x.rr_cluster_id != 0 && s.rr_cluster_id != x.rr_cluster_id {
-            l = com::prepend(&l, x.rr_cluster_id);
-        }
-        a.put_bgp(CLUSTER_LIST, AttrRef::Clist(&l));
+        ed.set(CLUSTER_LIST, Edit::Clist(l));
     }
 
     if !x.as4 {
-        if let Some(p) = a
-            .path()
-            .filter(|p| aspath::contains_as4(p))
-            .map(<[u8]>::to_vec)
-        {
-            a.put_bgp(AS_PATH, AttrRef::AsPath(&aspath::to_old(&p)));
-            a.put_bgp(AS4_PATH, AttrRef::AsPath(&aspath::strip_confed(&p)));
+        if aspath::contains_as4(&path) {
+            ed.set(AS_PATH, Edit::Path(aspath::to_old(&path).into()));
+            ed.set(AS4_PATH, Edit::Path(aspath::strip_confed(&path).into()));
         }
-        let agg = a
-            .opaque(AGGREGATOR)
-            .filter(|g| g.len() == 8 && g[..2] != [0, 0]);
-        if let Some(g) = agg.map(<[u8]>::to_vec) {
-            let mut old = g.clone();
+        let agg = a0.find(AGGREGATOR).and_then(|e| match e.value {
+            AttrRef::Opaque(g) if g.len() == 8 && g[..2] != [0, 0] => Some((e.flags, g)),
+            _ => None,
+        });
+        if let Some((f, g)) = agg {
+            let mut old = g.to_vec();
             old[..4].copy_from_slice(&aspath::AS_TRANS.to_be_bytes());
-            a.put_bgp(AGGREGATOR, AttrRef::Opaque(&old));
-            a.put_bgp(AS4_AGGREGATOR, AttrRef::Opaque(&g));
+            // 改写原有属性:沿用它的 ORIGINATED
+            let orig = AttrFlags(f.0 & AttrFlags::ORIGINATED.0);
+            let f = flags(AGGREGATOR, 0).with(orig);
+            ed.set_flags(AGGREGATOR, f, Edit::Opaque(old));
+            ed.set(AS4_AGGREGATOR, Edit::Opaque(g.to_vec()));
         }
     }
 
@@ -217,46 +253,78 @@ pub fn update_attrs(
         cf.local_role,
         Some(Role::Provider | Role::Peer | Role::RsServer)
     );
-    if ch.af.role_applicable() && downstream && a.find(OTC).is_none() {
-        a.put_bgp(OTC, AttrRef::U32(x.public_as));
+    if ch.af.role_applicable() && downstream && !a0.has(OTC) {
+        ed.set(OTC, Edit::U32(x.public_as));
     }
 
-    normalize(cf, cc, src.is_some(), &a)
+    // 上次中途出错可能留了东西
+    let _ = out.finish();
+    let mut w = Normalize {
+        cf,
+        aigp: cc.aigp == Some(true),
+        from_bgp: src.is_some(),
+        out,
+    };
+    for e in a0.iter() {
+        if attr::id(e.code).is_some_and(|id| !ed.has(id)) {
+            w.put(e)?;
+        }
+    }
+    for (id, flags, e) in &ed.list {
+        let value = match e {
+            Edit::Drop => continue,
+            Edit::U32(v) => AttrRef::U32(*v),
+            Edit::RouterId(v) => AttrRef::RouterId(*v),
+            Edit::NextHop(n) => (*n).into(),
+            Edit::Path(p) => AttrRef::AsPath(p),
+            Edit::Clist(l) => AttrRef::Clist(l),
+            Edit::Opaque(b) => AttrRef::Opaque(b),
+        };
+        w.put(ExtAttr {
+            code: code(*id),
+            flags: *flags,
+            value,
+        })?;
+    }
+    Ok(w.out.finish())
 }
 
 /// 逐个属性的检查、排序和取舍(`bgp_export_attrs`)。
-fn normalize(
-    cf: &BgpConfig,
-    cc: &BgpChannelConfig,
+struct Normalize<'c> {
+    cf: &'c BgpConfig,
+    aigp: bool,
     from_bgp: bool,
-    a: &ExtAttrs,
-) -> Result<ExtAttrs, String> {
-    const OT: u8 = OPTIONAL | TRANSITIVE;
-    let internal = cf.is_internal();
-    let interior = cf.is_interior();
-    let mut out = ExtBuilder::new();
-    for e in a.iter() {
-        let Some(id) = attr::id(e.code) else { continue };
+    out: &'c mut ExtBuilder,
+}
+
+impl Normalize<'_> {
+    fn put(&mut self, e: ExtAttr<'_>) -> Result<(), String> {
+        const OT: u8 = OPTIONAL | TRANSITIVE;
+        let internal = self.cf.is_internal();
+        let interior = self.cf.is_interior();
+        let Some(id) = attr::id(e.code) else {
+            return Ok(());
+        };
         let mut f = e.flags.wire();
         if let Some((_, std)) = attr::known(id) {
             f = std | f & PARTIAL;
-            if from_bgp && e.flags.contains(AttrFlags::ORIGINATED) && std & OT == OT {
+            if self.from_bgp && e.flags.contains(AttrFlags::ORIGINATED) && std & OT == OT {
                 f |= PARTIAL;
             }
         } else if f & TRANSITIVE == 0 {
-            continue;
+            return Ok(());
         } else {
             f |= PARTIAL;
         }
         let f = AttrFlags(f as u16);
-        let mut put = |v: AttrRef<'_>| out.push(e.code, f, v);
+        let mut put = |v: AttrRef<'_>| self.out.push(e.code, f, v);
         match (e.value, id) {
             (AttrRef::U32(v), ORIGIN) if v > 2 => {
                 return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
             }
-            (_, LOCAL_PREF) if !interior && !cf.allow_local_pref => {}
+            (_, LOCAL_PREF) if !interior && !self.cf.allow_local_pref => {}
             (_, ORIGINATOR_ID | CLUSTER_LIST) if !internal => {}
-            (_, AIGP) if cc.aigp != Some(true) => {}
+            (_, AIGP) if !self.aigp => {}
             (AttrRef::Clist([]) | AttrRef::Lclist([]), _) => {}
             (AttrRef::Clist(l), COMMUNITY) if !l.is_sorted() => {
                 let mut v = l.to_vec();
@@ -278,25 +346,33 @@ fn normalize(
             }
             (v, _) => put(v),
         }
+        Ok(())
     }
-    Ok(out.finish())
 }
 
-/// 决定下一跳。返回真表示用了本机地址。
+/// 下一跳怎么来。
+enum NextHopChoice {
+    /// 用路由上现成的属性。
+    Keep,
+    /// 用路由的网关。
+    Gateway(Nh),
+    /// 用本机地址。
+    Local(Nh),
+}
+
+/// 决定下一跳,并检查合不合法。
 fn next_hop(
     x: &ExportCtx,
     cc: &BgpChannelConfig,
     ch: &ExportChan,
     r: &RouteAttrs,
     src: Option<&BgpPeer>,
-    a0: &ExtAttrs,
-    a: &mut ExtAttrs,
-) -> Result<bool, String> {
+) -> Result<NextHopChoice, String> {
     let v4 = ch.af.is_ipv4();
     let force_self = mode_matches(cc.next_hop_self, src);
     let af_ok = |ip: IpAddr| ip.is_ipv4() == v4 || ch.ext_next_hop;
     let same_iface = |i: IfIndex| x.iface == Some(i) && i != IfIndex(0);
-    let cur = a0.find(NEXT_HOP);
+    let cur = r.ext.find(NEXT_HOP);
     let use_attr = cur.is_some_and(|e| {
         let Some(nh) = nh_get(e.value) else {
             return false;
@@ -315,8 +391,11 @@ fn next_hop(
         // 和 BIRD 一样只看主地址:只有本地链路的下一跳不传给内部邻居
         (x.is_interior && nh.addr != ZERO6) || src.is_some_and(|s| same_iface(s.iface))
     });
-    let mut local = false;
-    if !use_attr {
+    let (choice, nh) = if use_attr {
+        let nh = r.ext.next_hop();
+        let nh = nh.ok_or_else(|| "Missing NEXT_HOP attribute".to_string())?;
+        (NextHopChoice::Keep, nh)
+    } else {
         let gw = match &r.dest {
             Dest::Unicast(n) if n.len() == 1 && !force_self => n[0]
                 .gw
@@ -324,13 +403,10 @@ fn next_hop(
                 .filter(|_| x.is_interior || same_iface(n[0].iface)),
             _ => None,
         };
-        local = gw.is_none();
-        let nh = gw.map_or(ch.next_hop, |addr| Nh { addr, ll: None });
-        a.put_bgp(NEXT_HOP, nh.into());
-    }
-
-    let Some(nh) = a.next_hop() else {
-        return Err("Missing NEXT_HOP attribute".into());
+        match gw.map(|addr| Nh { addr, ll: None }) {
+            Some(n) => (NextHopChoice::Gateway(n), n),
+            None => (NextHopChoice::Local(ch.next_hop), ch.next_hop),
+        }
     };
     let bad = |s: String| Err(format!("Invalid NEXT_HOP attribute - {s}"));
     if nh.addr.is_unspecified() && nh.ll.is_none() {
@@ -346,7 +422,7 @@ fn next_hop(
             nh.addr
         ));
     }
-    Ok(local)
+    Ok(choice)
 }
 
 #[cfg(test)]
@@ -382,7 +458,16 @@ mod tests {
             AttrFlags(0x40),
             AttrRef::AsPath(path),
         );
-        let a = update_attrs(&x, cf, &cf.channels[0], &ch, &r, None).unwrap();
+        let a = update_attrs(
+            &x,
+            cf,
+            &cf.channels[0],
+            &ch,
+            &r,
+            None,
+            &mut ExtBuilder::new(),
+        )
+        .unwrap();
         aspath::format(a.path().unwrap())
     }
 
@@ -390,20 +475,20 @@ mod tests {
     #[test]
     fn confederation_segments() {
         let p = aspath::prepend_kind(&[], SEQUENCE, 64510);
-        let p = aspath::prepend_kind(&p, CONFED_SEQUENCE, 65001);
+        let p = aspath::prepend_kind(&p, CONFED_SEQUENCE, 64505);
         assert_eq!(
             export(&mut base(64496, 64497), &p),
             "64496 64510",
             "普通 eBGP 去掉"
         );
-        let mut member = base(65002, 65003);
+        let mut member = base(64506, 64507);
         member.confederation = 64496;
         member.confederation_member = true;
-        assert_eq!(export(&mut member, &p), "(64496 65001) 64510");
+        assert_eq!(export(&mut member, &p), "(64496 64505) 64510");
         // BIRD 2.17.5 算出了剥掉联盟段的路径却没写回属性(attrs.c 的 bgp_update_attrs),
         // 所以发给 rs client 的路径里带着联盟内部的 AS。以 BIRD 为准,见 docs/modules/bgp.md
         let mut rs = base(64496, 64497);
         rs.rs_client = true;
-        assert_eq!(export(&mut rs, &p), "(65001) 64510");
+        assert_eq!(export(&mut rs, &p), "(64505) 64510");
     }
 }

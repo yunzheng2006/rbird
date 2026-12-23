@@ -11,6 +11,8 @@ pub struct TableConfig {
     pub net_type: NetType,
     /// 同一前缀的路由全部按优劣排好(配置里的 `sorted`)。`ExportMode::Accepted` 要求它。
     pub sorted: bool,
+    /// 配置里的 `trie`(BIRD 默认关)。这里不建前缀树,只影响 `show route in` 的输出次序。
+    pub trie: bool,
     /// ROA 表变化后,安静多久才通知(`min settle time`),以及最多拖多久(`max settle time`)。
     pub min_settle: BTime,
     pub max_settle: BTime,
@@ -22,6 +24,7 @@ impl TableConfig {
             name: name.into(),
             net_type,
             sorted: false,
+            trie: false,
             min_settle: BTime::from_secs(1),
             max_settle: BTime::from_secs(20),
         }
@@ -211,8 +214,22 @@ pub trait RibHooks: Send + Sync {
     fn flushed(&self, channel: ChannelId);
     /// ROA 表有变化并且已经安静下来(`rpki reload`)。
     fn roa_changed(&self, table: TableId);
-    /// `debug routes / filters` 的逐条跟踪,`text` 如 `added [best]`、`filtered out`。
-    fn trace(&self, _channel: ChannelId, _export: bool, _text: &str, _net: &Net, _src: RouteSrc) {}
+    /// `debug routes / filters` 的逐条跟踪。
+    fn trace(&self, _t: &Trace<'_>) {}
+}
+
+/// 一行路由跟踪。官方的写法是 `%s.%s %c %s %N %luL %uG %s`:协议、通道、`>` 导入或 `<` 导出、
+/// `text`、前缀、`src.private`、`src.global`、`dest`。
+#[derive(Clone, Copy, Debug)]
+pub struct Trace<'a> {
+    pub channel: ChannelId,
+    pub export: bool,
+    /// 如 `added [best]`、`filtered out`。
+    pub text: &'a str,
+    pub net: &'a Net,
+    pub src: RouteSrc,
+    /// 目的类型(`unicast`、`unreachable` ……)。
+    pub dest: &'static str,
 }
 
 macro_rules! stats {

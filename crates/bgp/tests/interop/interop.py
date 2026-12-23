@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""与官方 bird 对拍。要在有网络权限的独立命名空间里跑(rbx.sh 加 CAPS=1)。
+"""与官方 bird 对拍。要在独立的网络命名空间里、有 CAP_NET_ADMIN 和 CAP_SYS_ADMIN 时跑。
 
     S(bird) ──┬── R(bird)  ──┬── D(bird)
               └── U(relay) ──┘
@@ -82,7 +82,9 @@ def relay_session(me, peer, o):
     a = ip6 if o.get('v6') else ip4
     l = [f'[{peer}]', f'local={a(me)}', f'remote={a(peer)}']
     chan = {k: v for k, v in o.items() if k in ('nh_self', 'nh_keep', 'add_path', 'ext_nh', 'aigp')}
-    yes = lambda v: {'on': 1, 'off': 0}.get(v, v)
+    def yes(v):
+        if isinstance(v, str) and re.fullmatch(r'[\d.]+\.\d+', v): return int.from_bytes(bytes(map(int, v.split('.'))), 'big')
+        return {'on': 1, 'off': 0}.get(v, v)
     for k, v in o.items():
         if k in chan or k in ('af', 'v6', 'export'): continue
         l.append(f'{k}={yes(v)}')
@@ -227,12 +229,12 @@ SCEN = {
     'ipv6': (dict(E1, af=['ipv4', 'ipv6'], v6=1, ext_nh=1), dict(E2, af=['ipv4', 'ipv6'], v6=1, ext_nh=1), {}, {}, dict(v6=1)),
     'extmsg': (dict(E1, ext_messages=1), dict(E2, ext_messages=1), {}, {}, dict(big=1)),
     'roles': (dict(E1, role='customer'), dict(E2, role='provider'), dict(role='provider'), dict(role='customer'), {}),
-    'confed': (dict(local_as=65002, remote_as=65001, confederation=64500, confederation_member=1, direct=1),
-               dict(local_as=65002, remote_as=65003, confederation=64500, confederation_member=1, direct=1), {}, {}, {}),
-    'confed-out': (dict(local_as=65002, remote_as=65001, confederation=64500, confederation_member=1, direct=1),
-                   dict(local_as=65002, remote_as=64510, confederation=64500), {}, dict(remote_as=64500, confederation=None), {}),
-    'confed-rs': (dict(local_as=65002, remote_as=65001, confederation=64500, confederation_member=1, direct=1),
-                  dict(local_as=65002, remote_as=64510, confederation=64500, rs_client=1), {}, dict(remote_as=64500, confederation=None), {}),
+    'confed': (dict(local_as=64506, remote_as=64505, confederation=64500, confederation_member=1, direct=1),
+               dict(local_as=64506, remote_as=64507, confederation=64500, confederation_member=1, direct=1), {}, {}, {}),
+    'confed-out': (dict(local_as=64506, remote_as=64505, confederation=64500, confederation_member=1, direct=1),
+                   dict(local_as=64506, remote_as=64510, confederation=64500), {}, dict(remote_as=64500, confederation=None), {}),
+    'confed-rs': (dict(local_as=64506, remote_as=64505, confederation=64500, confederation_member=1, direct=1),
+                  dict(local_as=64506, remote_as=64510, confederation=64500, rs_client=1), {}, dict(remote_as=64500, confederation=None), {}),
 }
 
 
@@ -287,14 +289,118 @@ def scenario(name):
     return ok
 
 
+def pair_up(os_, od, s_extra='', s_opts={}):
+    """S、R、U、D 都起好,返回 (进程表, relay)。"""
+    bgp = 'where source = RTS_BGP'
+    s_side = flip(os_, **{**no, **s_opts})
+    procs = {'s': node('s', [(p, dict(s_side, export='where source = RTS_STATIC')) for p in 'ru'], s_extra),
+             'r': node('r', [('s', dict(os_, export=bgp)), ('d', dict(od, export=bgp))]),
+             'd': node('d', [(p, dict(flip(od, **no), export='none')) for p in 'ru'])}
+    return procs, Relay([('s', os_), ('d', od)])
+
+
+def finish(procs, u):
+    try: u.cmd('quit')
+    except OSError: pass
+    for p in procs.values(): p.kill()
+    for p in list(procs.values()) + [u.p]: p.wait()
+
+
+def have(u, n):
+    """R、U、D 是否都正好有 n 条来自 S 的路由。"""
+    return (len(pick(parse_birdc(birdc('r', 'show route all')), 's')) == n and len(pick(u.dump(), 's')) == n)
+
+
+def refresh():
+    """两个方向的路由刷新(增强刷新带 BoRR / EoRR)。"""
+    procs, u = pair_up(E1, E2, static({}, 300))
+    try:
+        ok = wait(lambda: have(u, 300))
+        u.cmd('refresh s'); birdc('d', 'reload in u'); time.sleep(2)
+        t = open(f'{TMP}/u.log').read()
+        ok &= 'refresh true' in t and 'refresh end: 0 stale routes' in t and have(u, 300)
+        # 收过滤器变了:D 会要求 U 重发,收完后只剩符合的
+        c = open(f'{TMP}/d.conf').read().replace('import all', 'import where net.len > 24')
+        open(f'{TMP}/d.conf', 'w').write(c); birdc('d', 'configure'); time.sleep(2)
+        d = parse_birdc(birdc('d', 'show route all'))
+        a, b = pick(d, 'r'), as_r(pick(d, 'u'))
+        return compare('刷新后 D 看到的', a, b) and len(a) < 200 and ok
+    finally: finish(procs, u)
+
+
+def graceful():
+    """S 平滑重启:路由先留着,回来后收完 End-of-RIB 再去掉少了的。"""
+    os_ = dict(E1, gr=1)
+    procs, u = pair_up(os_, E2, static({}, 300))
+    try:
+        ok = wait(lambda: have(u, 300))
+        procs['s'].kill(); procs['s'].wait(); time.sleep(1.5)
+        kept = have(u, 300)
+        print('  S 被杀后两边都还有 300 条:', kept)
+        random.seed(5)
+        side = dict(flip(os_, **no), export='where source = RTS_STATIC')
+        procs['s'] = node('s', [(p, side) for p in 'ru'], static({}, 200))
+        back = wait(lambda: have(u, 200))
+        print('  S 回来后两边都只剩 200 条:', back)
+        t = open(f'{TMP}/u.log').read()
+        d = parse_birdc(birdc('d', 'show route all'))
+        return compare('D 看到的', pick(d, 'r'), as_r(pick(d, 'u'))) and ok and kept and back and 'graceful restart done' in t
+    finally: finish(procs, u)
+
+
+def malformed():
+    """同样的坏报文喂给官方 bird 和本程序:日志、留下的路由、回的 NOTIFICATION 都要一样。"""
+    procs = {n: node(n, s) for n, s in (('r', [('s', dict(E1, af=['ipv4', 'ipv6'], export='none'))]), )}
+    u = Relay([('s', dict(E1, af=['ipv4', 'ipv6']))])
+    try:
+        time.sleep(1)
+        ok = True
+        for seed in range(16):
+            for f in 'ru':
+                if os.path.exists(f'{TMP}/inj.{f}'): os.unlink(f'{TMP}/inj.{f}')
+            marks = {n: len(rmt(n)) for n in 'ru'}
+            x = ['nsenter', '-t', str(NS['s'].pid), '-n', sys.executable, os.path.join(os.path.dirname(__file__), 'inject.py')]
+            js = {n: subprocess.Popen(x + [ip4('s'), ip4(n), str(seed), f'{TMP}/inj.{n}', f'{TMP}/go']) for n in 'ru'}
+            wait(lambda: all(os.path.exists(f'{TMP}/inj.{n}') for n in 'ru'), 12)
+            time.sleep(.3)
+            rr = pick(parse_birdc(birdc('r', 'show route all')), 's'); ur = pick(u.dump(), 's')
+            logs = {n: rmt(n)[marks[n]:] for n in 'ru'}
+            note = {n: open(f'{TMP}/inj.{n}').read() for n in 'ru'}
+            open(f'{TMP}/go', 'w').close()
+            for j in js.values(): j.wait()
+            os.unlink(f'{TMP}/go')
+            same = rr == ur and logs['r'] == logs['u'] and note['r'] == note['u']
+            print(f'  种子 {seed}:路由 {len(rr)}/{len(ur)},错误日志 {len(logs["r"])}/{len(logs["u"])},结果 {note["r"]}/{note["u"]} {"一致" if same else "不同"}')
+            if not same:
+                ok = False
+                for a, b in zip(logs['r'] + ['-'], logs['u'] + ['-']):
+                    if a != b: print('    bird  ', a, '\n    本程序', b); break
+                for n in sorted(set(rr) | set(ur)):
+                    if rr.get(n) != ur.get(n): print('   ', n, rr.get(n), '\n     ', ur.get(n)); break
+            time.sleep(2.5)     # 出错后的等待
+        return ok
+    finally: finish(procs, u)
+
+
+def rmt(n):
+    t = open(f'{TMP}/{n}.log').read()
+    return re.findall(r'<(?:RMT|Remote)> (.*)', t)
+
+
+EXTRA = {'refresh': refresh, 'graceful': graceful, 'malformed': malformed}
+
+
 def diag():
     print(open(f'{TMP}/u.log').read()[-1500:])
     for n in 'rd': print(n, os.popen(f'tail -5 {TMP}/{n}.log').read())
 
 
 network()
-want = sys.argv[2:] or list(SCEN)
-res = {n: scenario(n) for n in want}
+want = sys.argv[2:] or list(SCEN) + list(EXTRA)
+res = {}
+for n in want:
+    if n in EXTRA: print(f'== {n}')
+    res[n] = EXTRA[n]() if n in EXTRA else scenario(n)
 print('\n'.join(f'{"通过" if v else "失败"} {k}' for k, v in res.items()))
 for p in NS.values(): p.kill()
 sys.exit(not all(res.values()))

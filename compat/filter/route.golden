@@ -1,0 +1,92 @@
+<INFO> in net 198.51.100.0/24 24 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSETRUEFALSEFALSEFALSETRUEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|1|(clist )|(eclist )|(lclist )|(void)|(void)|3|(clist )|(path )|(void)|(void)|(void)
+<INFO> set def TRUETRUETRUETRUETRUETRUETRUETRUEFALSETRUETRUETRUETRUE
+<INFO> set val (path 64501 64500)|5|(clist (64500,1) (64500,2))|(eclist (rt, 64500, 7))|(lclist (64500, 1, 2))|(enum 31)2|192.0.2.9|7|(clist (1,1))|(path 9)|1400|192.0.2.8|200
+<INFO> hello1.2.3.4192.0.2.7TRUEFALSE(void)
+<INFO> chg def TRUEFALSETRUETRUETRUEFALSEFALSETRUEFALSETRUEFALSETRUETRUE
+<INFO> chg val (path 64500)|(void)|(clist (64500,2))|(eclist (rt, 64500, 7))|(lclist (64500, 1, 2))|(enum 31)2|192.0.2.9|(void)|(clist )|(path 9)|1400|192.0.2.8|200
+<INFO> chg net 198.51.100.0/24 24 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 77
+<INFO> chg from :: gw :: if '' 0 weight 1 igp 12
+<INFO> roa (enum 34)1 (enum 34)1 (enum 34)2 (enum 34)0
+<INFO> msg 198.51.100.0/24 done
+<INFO> in net 198.51.100.128/25 25 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> early go on
+<INFO> in net 203.0.113.0/24 24 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> a
+<ERR> filters, line 28: Mother told me not to divide by 0
+<INFO> in net 203.0.113.64/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> why
+<INFO> in net 203.0.113.128/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> no verdict
+<INFO> in net 192.0.2.128/25 25 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)4 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> bh net 192.0.2.128/25 25 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> bh from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> sc net 192.0.2.128/25 25 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)1 dest (enum 33)2 pref 200
+<INFO> sc from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in net 192.0.2.192/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def TRUEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path 64496)|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> roa miss (enum 34)0
+<INFO> in net 192.0.2.0/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<ERR> filters, line 48: Invalid gw address
+<INFO> in net 192.0.2.64/27 27 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<ERR> filters, line 49: Invalid iface name
+<INFO> in net 192.0.2.96/27 27 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> not reached
+<INFO> in net 192.0.2.112/28 28 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> in from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> in def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> in val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> lk def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUETRUE
+<INFO> lk val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> lk2 def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUETRUE
+<INFO> lk2 val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<ERR> filters, line 51: Setting weight needs regular nexthop 
+<INFO> out net 198.51.100.0/24 24 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 77
+<INFO> out from :: gw :: if '' 0 weight 1 igp 12
+<INFO> out def TRUEFALSETRUETRUETRUEFALSETRUETRUEFALSETRUEFALSETRUETRUE
+<INFO> out val (path 64500)|(void)|(clist (64500,2))|(eclist (rt, 64500, 7))|(lclist (64500, 1, 2))|(enum 31)2|192.0.2.9|(void)|(clist )|(path 9)|1400|192.0.2.8|200
+<INFO> no 24
+<INFO> out net 192.0.2.96/27 27 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 4464
+<INFO> out from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> out def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> out val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> out net 203.0.113.128/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)3 pref 200
+<INFO> out from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> out def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> out val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> out net 192.0.2.192/26 26 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)4 dest (enum 33)2 pref 200
+<INFO> out from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> out def TRUEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> out val (path 64496)|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)
+<INFO> out net 192.0.2.128/25 25 (enum 36)1 proto s1 source (enum 30)1 scope (enum 32)1 dest (enum 33)2 pref 200
+<INFO> out from :: gw :: if '' 0 weight 1 igp (void)
+<INFO> out def FALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSEFALSETRUETRUE
+<INFO> out val (path )|(void)|(clist )|(eclist )|(lclist )|(void)|(void)|(void)|(clist )|(path )|(void)|(void)|(void)

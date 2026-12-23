@@ -22,6 +22,8 @@ const SEC: i64 = 1_000_000;
 
 /// 待发队列默认上限(前缀数)。一条约 100 字节。
 pub const DEFAULT_TX_CAP: usize = 200_000;
+/// 错误日志默认每秒几条。
+pub const DEFAULT_LOG_RATE: u32 = 20;
 /// 取回路由时,对端不支持增强刷新就靠"多久没有新更新"判断收完了。
 const RECOVER_IDLE: i64 = 15 * SEC;
 
@@ -40,6 +42,8 @@ pub struct SessionParams {
     pub debug: u32,
     /// 每个通道的待发队列上限。
     pub tx_cap: usize,
+    /// 对端报文引起的错误日志每秒最多几条(积攒 10 秒的量),0 不限。平时用 [`DEFAULT_LOG_RATE`]。
+    pub log_rate: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -204,8 +208,10 @@ struct Chan {
     want_refresh: bool,
     want_begin: bool,
     want_update: bool,
-    /// 溢出后已经要求重新下发,等它开始。
-    refeed_asked: bool,
+    /// 完整下发正在进行,或者已经要求、还没开始。
+    feeding: bool,
+    /// 这期间又有人要:结束后再来一遍。对端狂发刷新请求时最多多下发一遍。
+    feed_again: bool,
     intake: Intake,
     recover: Timer,
 }
@@ -232,7 +238,8 @@ impl Chan {
             want_refresh: false,
             want_begin: false,
             want_update: false,
-            refeed_asked: false,
+            feeding: false,
+            feed_again: false,
             intake: Intake::Full,
             recover: None,
         }
@@ -245,7 +252,8 @@ impl Chan {
         self.want_refresh = false;
         self.want_begin = false;
         self.want_update = false;
-        self.refeed_asked = false;
+        self.feeding = false;
+        self.feed_again = false;
     }
 }
 
@@ -313,6 +321,8 @@ pub struct Session {
     log_tokens: i64,
     log_at: BTime,
     message: Option<String>,
+    /// 出方向组属性的缓冲,反复用。
+    build: ExtBuilder,
 }
 
 fn secs(s: u32) -> i64 {
@@ -359,9 +369,10 @@ impl Session {
             last_proto_error: None,
             last_error: LastError::None,
             stats: Stats::default(),
-            log_tokens: 200,
+            log_tokens: 10 * p.log_rate as i64,
             log_at: BTime(0),
             message: None,
+            build: ExtBuilder::new(),
             p,
             cf,
         }
@@ -396,11 +407,15 @@ impl Session {
             self.log(LogClass::Trace, s);
         }
     }
-    /// 对端造成的、可能大量出现的日志:每秒最多 20 条,积攒上限 200。
+    /// 对端造成的、可能大量出现的日志,按 `log_rate` 限速。
     fn report(&mut self, c: LogClass, s: impl std::fmt::Display) {
-        let gained = (self.now.0 - self.log_at.0) / (SEC / 20);
+        let rate = self.p.log_rate as i64;
+        if rate == 0 {
+            return self.log(c, s);
+        }
+        let gained = (self.now.0 - self.log_at.0) * rate / SEC;
         if gained > 0 {
-            self.log_tokens = (self.log_tokens + gained).min(200);
+            self.log_tokens = (self.log_tokens + gained).min(10 * rate);
             self.log_at = self.now;
         }
         if self.log_tokens > 0 {
@@ -1850,7 +1865,7 @@ impl Session {
         } {
             msg::RR_REQUEST => {
                 self.trace(D_PACKETS, "Got ROUTE-REFRESH");
-                self.out.push_back(Output::RequestFeed(i));
+                self.ask_feed(i);
             }
             msg::RR_BEGIN => {
                 self.trace(D_PACKETS, "Got BEGIN-OF-RR");
@@ -1938,11 +1953,11 @@ impl Session {
         }
         let mut werr = u.err_withdraw;
         if !u.ip_reach.is_empty() {
-            let a = u.attrs.as_ref().map(|a| (a, u.ip_next_hop));
+            let a = u.attrs.as_ref().map(|a| (a, u.ip_next_hop, u.aigp_seen));
             self.reach(Af::IPV4, u.ip_reach, a, &mut werr)?;
         }
         if let Some((af, nh, d)) = u.mp_reach.filter(|x| !x.2.is_empty()) {
-            let a = u.attrs.as_ref().map(|a| (a, nh));
+            let a = u.attrs.as_ref().map(|a| (a, nh, u.aigp_seen));
             self.reach(af, d, a, &mut werr)?;
         }
         Ok(())
@@ -1969,7 +1984,7 @@ impl Session {
         &mut self,
         af: crate::af::Af,
         d: &[u8],
-        attrs: Option<(&ExtAttrs, &[u8])>,
+        attrs: Option<(&ExtAttrs, &[u8], bool)>,
         werr: &mut bool,
     ) -> Result<(), u8> {
         let Some(i) = self.channel(af) else {
@@ -1977,114 +1992,115 @@ impl Session {
             return Ok(());
         };
         let mut a = None;
-        if let Some((ext, nh)) = attrs {
-            match self.route_attrs(i, ext, nh)? {
-                Ok(x) => a = Some(Arc::new(x)),
-                Err(why) => {
-                    self.report(LogClass::Remote, why);
-                    *werr = true;
-                }
-            }
+        if let Some((ext, nh, aigp)) = attrs {
+            a = self.route_attrs(i, ext, nh, aigp)?.map(Arc::new);
+            *werr |= a.is_none();
         }
         self.nlri(af, d, a, *werr)
     }
 
-    /// 解下一跳,组成交给路由表的属性(`decode_next_hop` 与 `bgp_finish_attrs`)。
-    /// 外层 `Err` 断会话,内层 `Err` 转撤销。
+    /// 组成交给路由表的属性(`decode_next_hop` 与 `bgp_finish_attrs`)。
+    /// `Err` 断会话;`Ok(None)` 转撤销,原因已经记日志。
+    /// 下一跳有问题也照样往下查,这样日志和 BIRD 一条不差。
     fn route_attrs(
         &mut self,
         i: usize,
         ext: &ExtAttrs,
         nh: &[u8],
-    ) -> Result<Result<RouteAttrs, String>, u8> {
+        aigp_seen: bool,
+    ) -> Result<Option<RouteAttrs>, u8> {
         let cf = self.cf.clone();
         let cc = &cf.channels[i];
         let nh = update::decode_next_hop(nh).ok_or(9u8)?;
-        let bad = |s: String| Ok(Err(format!("Invalid NEXT_HOP attribute - {s}")));
+        let mut ok = true;
+        let mut bad = |me: &mut Self, s: String| {
+            me.report(LogClass::Remote, s);
+            ok = false;
+        };
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, cc.preference);
+        a.from = self.remote_ip;
+        a.bgp = self.peer.clone();
+        if let Err(e) = self.resolve_next_hop(i, cc, nh, &mut a) {
+            bad(self, format!("Invalid NEXT_HOP attribute - {e}"));
+        }
+        a.ext = ext.clone();
+        a.ext.put_bgp(attr::NEXT_HOP, nh.into());
+        if aigp_seen && cc.aigp != Some(true) {
+            self.report(
+                LogClass::Remote,
+                "Discarding AIGP attribute received on non-AIGP session",
+            );
+            a.ext.unset(attr::code(attr::AIGP));
+        }
+        if let (true, Some(role)) = (cc.af.role_applicable(), cf.local_role) {
+            match (role, a.ext.u32(attr::OTC)) {
+                (Role::Provider | Role::RsServer, Some(_)) => bad(
+                    self,
+                    "Route leak detected - OTC attribute from downstream".into(),
+                ),
+                (Role::Peer, Some(v)) if v != cf.remote_as => bad(
+                    self,
+                    format!("Route leak detected - OTC attribute with mismatched ASN ({v})"),
+                ),
+                (Role::Customer | Role::Peer | Role::RsClient, None) => {
+                    a.ext.put_bgp(attr::OTC, AttrRef::U32(cf.remote_as))
+                }
+                _ => {}
+            }
+        }
+        Ok(ok.then_some(a))
+    }
+
+    /// 检查下一跳,填 `dest` 或 `recursive`(`bgp_apply_next_hop`)。
+    fn resolve_next_hop(
+        &self,
+        i: usize,
+        cc: &BgpChannelConfig,
+        nh: Nh,
+        a: &mut RouteAttrs,
+    ) -> Result<(), String> {
         if nh.addr.is_ipv4() != cc.af.is_ipv4() && !self.chans[i].ext_next_hop {
             let name = cc.af.name().unwrap_or("?");
-            return bad(format!(
+            return Err(format!(
                 "mismatched address family ({} for {name})",
                 nh.addr
             ));
         }
         let zero = nh.addr.is_unspecified();
-        let mut dest = Dest::None;
-        let mut rec = None;
-        let mut metric = 0;
         if cc.recursive() {
             if zero {
-                return bad("zero address".into());
+                return Err("zero address".into());
             }
             let t = if nh.addr.is_ipv4() {
                 cc.igp_table_ip4
             } else {
                 cc.igp_table_ip6
             };
-            let Some(table) = t else {
-                return bad(format!("no IGP table for {}", nh.addr));
-            };
+            let table = t.ok_or_else(|| format!("no IGP table for {}", nh.addr))?;
             let ll = nh
                 .ll
                 .filter(|_| cc.next_hop_prefer == Some(NhPrefer::Local));
-            rec = Some(Arc::new(Recursive {
+            a.recursive = Some(Arc::new(Recursive {
                 table,
                 via: nh.addr,
                 ll: ll.map(IpAddr::V6),
                 labels: Default::default(),
             }));
-        } else {
-            let (a, on) = match (zero, nh.ll) {
-                (false, _) => (nh.addr, None),
-                (true, Some(l)) => (IpAddr::V6(l), self.neigh.map(|n| n.iface)),
-                _ => return bad("zero address".into()),
-            };
-            let n = neigh::find(&self.ifaces, self.p.vrf, a, on);
-            let Some(n) = n else {
-                return bad(format!("address {a} not directly reachable"));
-            };
-            if n.is_local {
-                return bad(format!("address {a} is local"));
-            }
-            dest = Dest::via(a, n.iface);
-            metric = cc.cost;
+            return Ok(());
         }
-
-        let mut ext = ext.clone();
-        ext.put_bgp(attr::NEXT_HOP, nh.into());
-        if ext.has(attr::AIGP) && cc.aigp != Some(true) {
-            self.report(
-                LogClass::Remote,
-                "Discarding AIGP attribute received on non-AIGP session",
-            );
-            ext.unset(attr::code(attr::AIGP));
+        let (ip, on) = match (zero, nh.ll) {
+            (false, _) => (nh.addr, None),
+            (true, Some(l)) => (IpAddr::V6(l), self.neigh.map(|n| n.iface)),
+            _ => return Err("zero address".into()),
+        };
+        let n = neigh::find(&self.ifaces, self.p.vrf, ip, on)
+            .ok_or_else(|| format!("address {ip} not directly reachable"))?;
+        if n.is_local {
+            return Err(format!("address {ip} is local"));
         }
-        if let (true, Some(role)) = (cc.af.role_applicable(), cf.local_role) {
-            let otc = ext.u32(attr::OTC);
-            match (role, otc) {
-                (Role::Provider | Role::RsServer, Some(_)) => {
-                    return Ok(Err(
-                        "Route leak detected - OTC attribute from downstream".into()
-                    ))
-                }
-                (Role::Peer, Some(v)) if v != cf.remote_as => {
-                    return Ok(Err(format!(
-                        "Route leak detected - OTC attribute with mismatched ASN ({v})"
-                    )))
-                }
-                (Role::Customer | Role::Peer | Role::RsClient, None) => {
-                    ext.put_bgp(attr::OTC, AttrRef::U32(cf.remote_as))
-                }
-                _ => {}
-            }
-        }
-        let mut a = RouteAttrs::new(RtsSource::Bgp, dest, cc.preference);
-        a.from = self.remote_ip;
-        a.igp_metric = metric;
-        a.recursive = rec;
-        a.bgp = self.peer.clone();
-        a.ext = ext;
-        Ok(Ok(a))
+        a.dest = Dest::via(ip, n.iface);
+        a.igp_metric = cc.cost;
+        Ok(())
     }
 
     fn nlri(
@@ -2164,7 +2180,7 @@ impl Session {
                 next_hop: k.next_hop,
             };
             let peer = r.attrs.bgp.as_deref();
-            match update_attrs(x, &self.cf, cc, &xc, &r.attrs, peer) {
+            match update_attrs(x, &self.cf, cc, &xc, &r.attrs, peer, &mut self.build) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     why = Some(e);
@@ -2206,7 +2222,7 @@ impl Session {
         let enhanced = self.enhanced_refresh;
         let k = &mut self.chans[ch];
         k.q.overflow = false;
-        k.refeed_asked = false;
+        k.feeding = true;
         if initial {
             if gr {
                 k.feed = Feed::Loading;
@@ -2231,7 +2247,19 @@ impl Session {
             Feed::Refreshing => Feed::Refreshed,
             f => f,
         };
+        k.feeding = false;
+        if std::mem::take(&mut k.feed_again) {
+            self.ask_feed(ch);
+        }
         self.want_update(ch);
+    }
+    fn ask_feed(&mut self, ch: usize) {
+        let k = &mut self.chans[ch];
+        if std::mem::replace(&mut k.feeding, true) {
+            k.feed_again = true;
+        } else {
+            self.out.push_back(Output::RequestFeed(ch));
+        }
     }
 
     /// 请对端重发(`reload in`)。对端不支持刷新时返回假。
@@ -2393,9 +2421,8 @@ impl Session {
         k.want_update = false;
         if k.q.overflow {
             // 有丢下的,补发完才算结束
-            if !k.refeed_asked && matches!(k.feed, Feed::None | Feed::Loaded | Feed::Refreshed) {
-                k.refeed_asked = true;
-                self.out.push_back(Output::RequestFeed(i));
+            if !k.feeding {
+                self.ask_feed(i);
             }
             return None;
         }

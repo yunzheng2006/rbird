@@ -1,0 +1,829 @@
+lex 0 1	ok
+lex 1 0x1f	ok
+lex 2 0X1f	1:13 syntax error, unexpected CF_SYM_UNDEFINED
+lex 3 4294967295	ok
+lex 4 4294967296	1:12 Number out of range
+lex 5 0xffffffff	ok
+lex 6 0x100000000	1:12 Number out of range
+lex 7 007	ok
+lex 8 1.2.3.4	ok
+lex 9 1.2.3.256	1:12 Invalid IPv4 address 1.2.3.256
+lex 10 01.02.03.04	ok
+lex 11 1.2.3	1:14 syntax error, unexpected NUM
+lex 12 ::	ok
+lex 13 ::1	ok
+lex 14 1::	ok
+lex 15 1::2::3	1:12 Invalid IPv6 address 1::2::3
+lex 16 1:2:3:4:5:6:7:8	ok
+lex 17 1:2:3:4:5:6:7:8:9	1:12 Invalid IPv6 address 1:2:3:4:5:6:7:8:9
+lex 18 1:2:3:4:5:6:7::	ok
+lex 19 ::ffff:192.0.2.1	ok
+lex 20 ::192.0.2.1	ok
+lex 21 ::ffff:192.0.2.300	1:12 Invalid IPv6 address ::ffff:192.0.2.300
+lex 22 2001:db8::12345	1:12 Invalid IPv6 address 2001:db8::12345
+lex 23 g::1	1:12 syntax error, unexpected CF_SYM_UNDEFINED
+lex 24 1:2	ok
+lex 25 65536:65536	1:12 Number out of range
+lex 26 65536:1	ok
+lex 27 0:1:2	ok
+lex 28 2:1:2	ok
+lex 29 2:65536:65536	1:12 Number out of range
+lex 30 3:1:2	1:15 syntax error, unexpected ':'
+lex 31 192.0.2.1:5	ok
+lex 32 192.0.2.1:65536	1:12 Number out of range
+lex 33 4294967296:1	1:12 ASN out of range
+lex 34 hex:	ok
+lex 35 hex:0	1:16 syntax error, unexpected NUM
+lex 36 hex:01	ok
+lex 37 hex:01:02	ok
+lex 38 hex:01:2	1:18 syntax error, unexpected ':'
+lex 39 0123456789abcdef0123456789abcdef	ok
+lex 40 0123456789abcdef0123456789abcde	1:22 syntax error, unexpected CF_SYM_UNDEFINED
+lex 41 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff	ok
+lex 42 "abc"	ok
+lex 43 "a\"b"	1:16 syntax error, unexpected CF_SYM_UNDEFINED
+lex 44 "abc	1:17 Unterminated string
+lex 45 'a-b.c:d'	1:20 syntax error, unexpected CF_SYM_UNDEFINED
+lex 46 'a b'	1:14 Invalid character in apostrophed symbol
+lex 47 'abc	1:16 Invalid character in apostrophed symbol
+lex 48 true	ok
+lex 49 yes	1:12 syntax error, unexpected YES
+lex 50 $	1:12 Unknown character
+lex 51 @	1:12 Unknown character
+lex 52 &	1:12 Unknown character
+lex 53 1 && 2	1:18 Argument 1 of AND must be of type bool, got type int
+lex 54 a	1:12 syntax error, unexpected CF_SYM_UNDEFINED
+lex 55 -1	1:13 syntax error, unexpected NUM, expecting '-' or EMPTY
+lex 56 - 1	1:14 syntax error, unexpected NUM, expecting '-' or EMPTY
+lex 57 +1	1:13 syntax error, unexpected NUM, expecting EMPTY
+lex 58 192.0.2.0/24	ok
+lex 59 192.0.2.1/24	1:22 Invalid IPv4 prefix 192.0.2.1/24, maybe you wanted 192.0.2.0/24
+lex 60 192.0.2.0/33	1:22 Invalid prefix length 33
+lex 61 2001:db8::/32	ok
+lex 62 2001:db8::1/32	1:26 Invalid IPv6 prefix 2001:db8::1/32, maybe you wanted 2001:db8::/32
+lex 63 2001:db8::/129	1:26 Invalid prefix length 129
+lex 64 192.0.2.0/ 24	ok
+lex 65 1:2 192.0.2.0/24	ok
+lex 66 192.0.2.0/24 max 24 as 64500	ok
+lex 67 192.0.2.0/24 max 23 as 64500	1:35 Invalid max prefix length 23
+lex 68 192.0.2.0/24 max 33 as 64500	1:35 Invalid max prefix length 33
+lex 69 2001:db8::/32 from 2001:db8:1::/48	ok
+lex 70 2001:db8::/32 from ::/0	ok
+lex 71 mpls 100	ok
+lex 72 flow4 { dst 192.0.2.0/24; }	ok
+lex 73 flow4 { dst 2001:db8::/32; }	1:24 syntax error, unexpected IP6, expecting IP4 or CF_SYM_KNOWN
+lex 74 flow6 { dst 2001:db8::/32 offset 8; }	ok
+lex 75 flow4 { dscp 64; }	1:27 dscp value 64 out of range (0-63)
+lex 76 flow4 { port 65536; }	1:30 port value 65536 out of range (0-65535)
+lex 77 flow4 { fragment !is_fragment, last_fragment; }	ok
+lex 78 flow4 { tcp flags 0x1/0x3 || 0x2/0x2; }	ok
+lex 79 flow4 { tcp flags 0x4/0x3; }	1:34 Value 0x4 outside bitmask 0x3
+lex 80 flow4 { proto 1..5,7; dport > 5 && < 9; }	ok
+comment	4:1 syntax error, unexpected '/'
+comment nested	1:6 Comment nesting not supported
+comment open!	3:0 Unterminated comment
+sym long	1:8 Symbol too long
+sym 64	1:8 syntax error, unexpected BYTETEXT
+empty!	1:0 No protocol is specified in the config file
+no proto!	1:0 No protocol is specified in the config file
+template only!	1:0 No protocol is specified in the config file
+name in	1:8 syntax error, unexpected IN
+name v2	1:8 syntax error, unexpected V2
+name v3	1:8 syntax error, unexpected V3
+name ng	1:8 syntax error, unexpected NG
+name metric	ok
+name table	ok
+name ipv4	ok
+name define	ok
+name RTS_BGP	1:8 syntax error, unexpected ENUM_TOKEN
+name NET_IP4	1:8 syntax error, unexpected ENUM_TOKEN
+name RTS_FOO	ok
+name bgp_path	ok
+name net	ok
+name s	ok
+name master4	1:19 Symbol 'master4' already defined
+name x	ok
+shadow kw	2:25 syntax error, unexpected CF_SYM_KNOWN
+shadow kw2	ok
+twice	2:13 Symbol 'x' already defined
+twice fn	2:10 Symbol 'f' already defined
+table twice	2:12 Symbol 't' already defined
+master redefine	ok
+master wrong type	1:12 Symbol 'master4' already defined
+undefined	1:12 syntax error, unexpected CF_SYM_UNDEFINED
+self	1:12 syntax error, unexpected CF_SYM_UNDEFINED
+term 0 1 + 2 * 3	ok
+term 1 (1 + 2) * 3	ok
+term 2 1 / 0	1:17 filter preevaluation, line 1: Mother told me not to divide by 0
+term 3 1 + "a"	1:19 Argument 2 of ADD must be of type int, got type string
+term 4 true && 1	1:21 Argument 2 of AND must be of type bool, got type int
+term 5 1 && true	1:21 Argument 1 of AND must be of type bool, got type int
+term 6 true || 1	1:21 Argument 2 of OR must be of type bool, got type int
+term 7 ! 1	1:15 Argument 1 of NOT must be of type bool, got type int
+term 8 ! true	ok
+term 9 !true && false	ok
+term 10 1 < 2 < 3	1:18 syntax error, unexpected '<'
+term 11 1 = 1 = true	1:18 syntax error, unexpected '='
+term 12 1 < "a"	1:19 Arguments 1 and 2 of LT must be of the same type
+term 13 1 = "a"	ok
+term 14 1.2.3.4 = 1	ok
+term 15 (1,2)	ok
+term 16 (1,65536)	1:20 filter preevaluation, line 1: Can't operate with value out of bounds in pair constructor
+term 17 (65536,1)	1:20 filter preevaluation, line 1: Can't operate with value out of bounds in pair constructor
+term 18 (1,2,3)	ok
+term 19 (1,2,3,4)	1:18 syntax error, unexpected ','
+term 20 (1,true)	1:19 Argument 2 of PAIR_CONSTRUCT must be of type int, got type bool
+term 21 (rt,1,2)	ok
+term 22 (rt,1.2.3.4,65536)	1:29 filter preevaluation, line 1: 4-byte value 65536 can't be used with IP-address key in extended community
+term 23 (rt,65536,65536)	1:27 filter preevaluation, line 1: 4-byte value 65536 can't be used with 4-byte ASN in extended community
+term 24 (foo,1,2)	1:13 syntax error, unexpected CF_SYM_UNDEFINED
+term 25 (unknown 5,1,2)	ok
+term 26 (generic,1,2)	ok
+term 27 [1,2..5]	ok
+term 28 [5..2]	ok
+term 29 [1,"a"]	1:17 syntax error, unexpected TEXT
+term 30 [1,(1,2)]	ok
+term 31 [(1,2)]	ok
+term 32 [(1,*)]	ok
+term 33 [(*,*)]	ok
+term 34 [(*,1..2)]	ok
+term 35 [(1..2,*)]	ok
+term 36 [(2..1,*)]	1:20 From value cannot be higher that To value in pair sets
+term 37 [(1..2,3..4)]	ok
+term 38 [(1,2)..(3,4)]	ok
+term 39 [(1..2,3)..(3,4)]	1:21 syntax error, unexpected DDOT, expecting ',' or ']'
+term 40 [(1,2,*)]	ok
+term 41 [(1,2..3,*)]	ok
+term 42 [(1,2..3,4)]	1:21 syntax error, unexpected NUM, expecting '*'
+term 43 [(1,*,*)]	ok
+term 44 [(*,*,*)]	ok
+term 45 [(*,1,*)]	1:17 syntax error, unexpected ','
+term 46 [(1..2,*,*)]	ok
+term 47 [(1,2,3)..(4,5,6)]	ok
+term 48 [(rt,1,*)]	ok
+term 49 [(rt,1,2..3)]	ok
+term 50 [(rt,*,*)]	1:17 syntax error, unexpected '*'
+term 51 [(rt,65536,65536)]	1:28 Value 65536 out of range (0-65535)
+term 52 []	ok
+term 53 [,]	1:13 syntax error, unexpected ','
+term 54 [1,]	1:15 syntax error, unexpected ']'
+term 55 [192.0.2.0/24]	ok
+term 56 [192.0.2.0/24+]	ok
+term 57 [192.0.2.0/24-]	ok
+term 58 [192.0.2.0/24{24,32}]	ok
+term 59 [192.0.2.0/24{32,24}]	1:31 Invalid prefix pattern range: {32, 24}
+term 60 [192.0.2.0/24{24,33}]	1:31 Invalid prefix pattern range: {24, 33}
+term 61 [192.0.2.0/24{0,8}]	ok
+term 62 [192.0.2.0/24, 2001:db8::/32]	1:40 Mixed IPv4/IPv6 prefixes in prefix set
+term 63 [192.0.2.1, 192.0.2.5..192.0.2.9]	ok
+term 64 [192.0.2.0/24, 1]	1:27 syntax error, unexpected NUM, expecting IP4 or IP6
+term 65 [1, 192.0.2.0/24]	1:25 syntax error, unexpected '/', expecting DDOT or ',' or ']'
+term 66 [NET_IP4, NET_IP6]	ok
+term 67 [1:2, 3:4]	ok
+term 68 [ true ]	1:14 syntax error, unexpected TRUE
+term 69 [ (true) ]	1:19 Set-incompatible type (bool)
+term 70 [= 1 2 3 =]	ok
+term 71 [= * =]	ok
+term 72 [= + =]	1:17 filter preevaluation, line 1: Path mask iterator '+' cannot be first
+term 73 [= 1+ =]	ok
+term 74 [= 1..5 ? =]	ok
+term 75 [= [1,2] =]	ok
+term 76 [= [(1,2)] =]	1:23 Only integer sets allowed in path mask
+term 77 [= "a" =]	1:17 syntax error, unexpected TEXT
+term 78 [= (1+1) =]	ok
+term 79 [= (true) =]	1:22 filter preevaluation, line 1: Error resolving path mask template: value not an integer
+term 80 +empty+	ok
+term 81 -empty-	ok
+term 82 --empty--	ok
+term 83 ---empty---	ok
+term 84 - empty --	1:22 syntax error, unexpected ';'
+term 85 + empty	1:19 syntax error, unexpected ';', expecting '+'
+term 86 -empty-.add((1,2))	ok
+term 87 -empty-.add(1)	ok
+term 88 -empty-.add(1.2.3.4)	ok
+term 89 -empty-.add(::1)	1:27 filter preevaluation, line 1: Mismatched IP type
+term 90 -empty-.add(true)	1:28 Argument 1 of 'add' expected clist / quad / ip / int / pair, got bool
+term 91 -empty-.add()	1:24 Argument 1 of 'add' expected clist / quad / ip / int / pair, got none
+term 92 -empty-.add((1,2),(3,4))	1:35 Argument 2 of 'add' expected none, got pair
+term 93 -empty-.foo	1:20 Unknown symbol foo
+term 94 -empty-.len	ok
+term 95 -empty-.len()	1:23 syntax error, unexpected '('
+term 96 +empty+.prepend(5)	ok
+term 97 +empty+.prepend(true)	1:32 Argument 1 of 'prepend' expected int, got bool
+term 98 +empty+.first	ok
+term 99 1.len	1:14 Unknown symbol len
+term 100 "a".len	1:16 Unknown symbol len
+term 101 192.0.2.0/24.len	ok
+term 102 192.0.2.0/24.ip	ok
+term 103 192.0.2.0/24.maxlen	1:25 filter preevaluation, line 1: ROA expected
+term 104 192.0.2.0/24.type	ok
+term 105 192.0.2.0/24.from	1:25 Getting a route attribute from prefix, need a route
+term 106 1.2.3.4.mask(8)	ok
+term 107 (1,2).asn	ok
+term 108 (1,2,3).data1	ok
+term 109 (1,2).data1	1:18 Unknown symbol data1
+term 110 add(-empty-, (1,2))	ok
+term 111 add(1, 2)	1:20 Cannot dispatch method 'add'
+term 112 prepend(+empty+, 1)	ok
+term 113 delete(-empty-, [(1,2)])	ok
+term 114 filter(-empty-, [1])	1:31 filter preevaluation, line 1: Mismatched set type
+term 115 filter(-empty-, 1)	1:29 Argument 2 of 'filter' expected set / clist, got int
+term 116 defined(1)	ok
+term 117 defined(-empty-)	ok
+term 118 format(1)	ok
+term 119 format(1,2)	1:20 syntax error, unexpected ','
+term 120 from_hex("0a0b")	ok
+term 121 from_hex("0")	1:24 filter preevaluation, line 1: Invalid hex string
+term 122 from_hex(1)	1:22 Argument 1 of FROM_HEX must be of type string, got type int
+term 123 net	1:15 Runtime error while evaluating expression; see log for details
+term 124 net.len	1:19 Runtime error while evaluating expression; see log for details
+term 125 bgp_path	1:20 Runtime error while evaluating expression; see log for details
+term 126 from	1:16 Runtime error while evaluating expression; see log for details
+term 127 roa_check(master4)	1:30 Runtime error while evaluating expression; see log for details
+term 128 roa_check(foo)	1:22 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+term 129 roa_check(master4, 192.0.2.0/24, 1)	1:47 Runtime error while evaluating expression; see log for details
+term 130 1 ~ 2	1:17 filter preevaluation, line 1: ~ applied on unknown type pair
+term 131 1 ~ [1]	ok
+term 132 true ~ [1]	1:22 filter preevaluation, line 1: ~ applied on unknown type pair
+term 133 "abc" ~ "a*"	ok
+term 134 192.0.2.1 ~ 192.0.2.0/24	ok
+term 135 192.0.2.0/25 ~ [192.0.2.0/24+]	ok
+term 136 192.0.2.0/25 ~ [1]	1:30 filter preevaluation, line 1: ~ applied on unknown type pair
+term 137 1 !~ []	ok
+term 138 RTS_BGP	ok
+term 139 RTS_BGP ~ [RTS_BGP]	ok
+term 140 RTS_BGP ~ [NET_IP4]	1:31 filter preevaluation, line 1: ~ applied on unknown type pair
+cnum bool	1:21 Expression of type int expected
+eval	ok
+eval bad	1:10 Expression of type int expected
+f empty	ok
+f accept	ok
+f accept msg	ok
+f no semi	3:1 syntax error, unexpected '}'
+f print	ok
+f if	ok
+f if no then	2:16 syntax error, unexpected ACCEPT
+f if int	3:1 Argument 1 of CONDITION must be of type bool, got type int
+f if ip	3:1 Argument 1 of CONDITION must be of type bool, got type ip
+f dangling	ok
+f var	2:44 Argument 1 of VAR_SET must be of type string, got type int
+f var2	3:10 Symbol 'x' already defined
+f var scope	ok
+f var in if	2:14 syntax error, unexpected INT
+f var undefined	2:1 syntax error, unexpected CF_SYM_UNDEFINED
+f var kw	ok
+f var type	2:13 Argument 1 of VAR_INIT must be of type int, got type bool
+f var ip quad	2:24 Argument 1 of VAR_SET must be of type quad, got type int
+f var set	ok
+f var pset	2:47 Argument 1 of VAR_SET must be of type set, got type set
+f bad set	2:12 You can't create sets of this type.
+f bad enum	2:6 syntax error, unexpected CF_SYM_UNDEFINED
+f enum	2:38 Argument 1 of VAR_SET must be of type enum rts, got type enum rtd
+f case	ok
+f case var	2:43 syntax error, unexpected CF_SYM_UNDEFINED
+f case const	3:16 syntax error, unexpected CF_SYM_KNOWN
+f case const2	ok
+f case else space	2:27 syntax error, unexpected ELSE
+f case empty	ok
+f case pfx	2:21 syntax error, unexpected '/', expecting DDOT or ',' or ':'
+f for	ok
+f for type	2:34 Loop variable 'x' in FOR must be of type int, got pair
+f for int	2:26 Type int is not iterable, can't be used in FOR
+f for reuse	2:12 Use of a pre-defined variable in for loop is not allowed
+f for shadow	ok
+f return	2:9 Can't return from a non-function, use accept or reject instead.
+f attrs	2:90 Argument 1 of EA_SET must be of type lclist, got type clist
+f attrs2	ok
+f attr type	2:15 Argument 1 of EA_SET must be of type int, got type bool
+f attr type2	2:13 Argument 1 of EA_SET must be of type bgppath, got type int
+f attr opaque	2:20 Argument 1 of EA_SET must be of type ?, got type int
+f attr opaque2	ok
+f ro net	2:19 This static attribute is read-only.
+f ro proto	2:12 This static attribute is read-only.
+f ro source	2:17 This static attribute is read-only.
+f unset	ok
+f unset static	2:7 syntax error, unexpected PREFERENCE
+f unset var	2:16 Can't unset symbol x
+f bits	2:63 Argument 1 of EA_SET must be of type bool, got type int
+f sstresh	ok
+f congctl	ok
+f custom	ok
+f custom type	3:10 Argument 1 of EA_SET must be of type int, got type bool
+f method stmt	2:18 Argument 1 of EA_SET must be of type clist, got type int
+f method stmt2	2:8 Argument 1 of RTA_SET must be of type prefix, got type int
+f const stmt	3:2 Variable name or custom attribute name required
+f const assign	3:6 Can't assign to symbol x
+f dest	ok
+f rip	ok
+f old vars	ok
+f oldstyle	ok
+f oldstyle dup	3:12 Symbol 'x' already defined
+attr dup type	ok
+attr bad	1:17 Custom route attribute of unsupported type
+attr bgp	ok
+attr bgp known	1:29 Attribute BGP.2 already known as as_path
+attr bgp range	1:31 Invalid attribute number (Given 256, must be 1-255)
+attr bgp type	1:24 Attribute type must be bytestring, not int
+fn	ok
+fn args few	2:15 Function 'f' expects 2 arguments, got 1 arguments
+fn args type	2:18 Argument 1 of 'f' must be int, got bool
+fn quad	ok
+fn ret type	1:39 Can't return type bool from function f, expected int
+fn ret infer	ok
+fn ret infer2	1:56 Can't return type bool from function f, expected int
+fn void	ok
+fn void add	2:20 Runtime error while evaluating expression; see log for details
+fn rec	ok
+fn accept in define	2:15 Runtime error while evaluating expression; see log for details
+fn route in define	2:15 Runtime error while evaluating expression; see log for details
+fn call const	2:15 You can't call something which is not a function. Really.
+fn comma args	1:17 syntax error, unexpected ',', expecting ';' or ')'
+fn dup arg	1:24 Symbol 'a' already defined
+fn unknown	1:12 syntax error, unexpected CF_SYM_UNDEFINED
+fn later	1:30 syntax error, unexpected CF_SYM_UNDEFINED
+fn stmt	ok
+fn semi	ok
+top 0 router id 1.2.3.4;	ok
+top 1 router id 5;	ok
+top 2 router id ::1;	1:11 syntax error, unexpected IP6
+top 3 router id (1+1);	ok
+top 4 router id from "eth*";	ok
+top 5 router id from -"lo", "eth0" 192.0.2.0/24, 2001:db8::1;	ok
+top 6 router id from ;	1:16 syntax error, unexpected ';'
+top 7 router id 1.2.3.4	2:1 syntax error, unexpected PROTOCOL, expecting ';'
+top 8 hostname "a";	ok
+top 9 hostname a;	1:10 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT
+top 10 graceful restart wait 5;	ok
+top 11 graceful restart;	1:17 syntax error, unexpected ';', expecting WAIT
+top 12 threads 4;	ok
+top 13 threads 4	2:1 syntax error, unexpected PROTOCOL, expecting ';'
+top 14 log syslog all;	ok
+top 15 log syslog name "x" all;	ok
+top 16 log stderr { info, warning };	ok
+top 17 log stderr { info warning };	1:19 syntax error, unexpected WARNING, expecting ',' or '}'
+top 18 log stderr off;	1:12 syntax error, unexpected OFF, expecting '{' or ALL
+top 19 log stderr { foo };	1:14 syntax error, unexpected CF_SYM_UNDEFINED
+top 20 log "/tmp/x" all;	ok
+top 21 log "/tmp/x" 20000 "/tmp/y" all;	ok
+top 22 log "/tmp/x" 2000 "/tmp/y" all;	1:26 Log file size limit too low, must be at least 16384.
+top 23 log udp 192.0.2.1 port 5514 all;	ok
+top 24 log udp "h" all;	ok
+top 25 log udp 192.0.2.1 port 65536 all;	1:24 Value 65536 out of range (0-65535)
+top 26 debug protocols all;	ok
+top 27 debug protocols { states, routes };	ok
+top 28 debug protocols off	ok
+top 29 debug channels all;	ok
+top 30 debug tables { events };	ok
+top 31 debug commands 2;	ok
+top 32 debug latency on;	ok
+top 33 debug latency limit 5 ms;	ok
+top 34 debug foo all;	1:7 syntax error, unexpected CF_SYM_UNDEFINED
+top 35 watchdog warning 5 s;	ok
+top 36 watchdog timeout 5 s	ok
+top 37 watchdog timeout 5;	1:19 syntax error, unexpected ';', expecting S or MS or US
+top 38 mrtdump "/tmp/a";	ok
+top 39 mrtdump protocols all;	ok
+top 40 mrtdump protocols { states, messages };	ok
+top 41 timeformat base iso long;	ok
+top 42 timeformat log iso short ms;	ok
+top 43 timeformat route "%F" 5 "%T";	ok
+top 44 timeformat protocol "%F";	ok
+top 45 timeformat protocol iso;	1:24 syntax error, unexpected ';', expecting SHORT or LONG
+top 46 timeformat foo iso long;	1:12 syntax error, unexpected CF_SYM_UNDEFINED, expecting PROTOCOL or ROUTE or BASE or LOG
+top 47 cli "/tmp/a.ctl";	ok
+top 48 cli "/tmp/a.ctl" { restrict };	ok
+top 49 cli "/tmp/a.ctl" { foo };	1:20 syntax error, unexpected CF_SYM_UNDEFINED, expecting '}' or RESTRICT
+top 50 ipv4 table t sorted;	ok
+top 51 ipv4 table t { sorted; trie; gc threshold 5; gc period 5 s; min settle time 1 s; max settle time 5 s; debug all; };	ok
+top 52 ipv4 table t { gc period 3601 s; };	1:31 GC period must be at most 3600 s
+top 53 mpls table t { trie on; };	1:21 Trie option not supported for mpls table
+top 54 roa4 table t { trie; }	ok
+top 55 vpn4 table t;	ok
+top 56 mpls table t;	ok
+top 57 mpls domain d;	ok
+top 58 mpls domain d { label range r { start 100; length 50; }; };	ok
+top 59 mpls domain d { label range r { start 100; }; };	1:44 MPLS label range start and length must be specified
+top 60 mpls domain d { label range r { start 1048576; length 5; }; };	1:39 MPLS label range start must be less than 2^20
+top 61 mpls domain d { label range r { start 1048575; length 5; }; };	1:58 MPLS label range end must be less than 2^20
+top 62 mpls domain d { label range static { start 16; length 5; }; label range a { start 100; length 50; }; label range b { start 120; length 50; }; };	ok
+top 63 foo;	1:1 syntax error, unexpected CF_SYM_UNDEFINED
+top 64 }	1:1 syntax error, unexpected '}'
+top 65 1;	1:1 syntax error, unexpected NUM
+top 66 define x 5;	1:10 syntax error, unexpected NUM, expecting '='
+top 67 define x = 5	2:1 syntax error, unexpected PROTOCOL
+top 68 include "nonexistent.conf";	1:10 Unable to open included file ./nonexistent.conf: No such file or directory
+top 69 include "nonexistent*.conf";	ok
+top 70 include "nodir/*.conf";	1:10 Unable to match pattern ./nodir/*.conf: No such file or directory
+top 71 include "";	1:10 Include with empty argument
+top 72 include "a	1:10 Unterminated include
+top 73 include 5;	1:1 syntax error, unexpected CF_SYM_UNDEFINED
+top 74  include "nonexistent.conf" ;	1:11 Unable to open included file ./nonexistent.conf: No such file or directory
+p device 0 !	ok
+p device 1 scan time 10;!	ok
+p device 2 scan time 10!	3:1 syntax error, unexpected '}', expecting ';'
+p device 3 interface "eth*";!	ok
+p device 4 interface "eth*", -"lo" { preferred 192.0.2.1; preferred fe80::1; };!	ok
+p device 5 interface 192.0.2.0/24;!	2:23 Interface name/mask expected, not IP prefix
+p device 6 ipv4;!	2:1 syntax error, unexpected IPV4
+p device 7 disabled; debug all; vrf "a"; description "x";!	ok
+p device 8 ;!	ok
+p device 9 foo;!	2:1 syntax error, unexpected CF_SYM_UNDEFINED
+p device 10 disabled yes no;!	2:14 syntax error, unexpected NO, expecting ';'
+p device twice	2:10 Kernel device protocol already defined
+p name	2:19 Symbol 'a' already defined
+p name kw	ok
+p autoname	2:25 Symbol 'static1' already defined
+p autoname2	ok
+p proto semi	ok
+p direct 0 ipv4;	ok
+p direct 1 ipv4; ipv6; interface "eth*", "wg*";	ok
+p direct 2 interface 192.0.2.0/24; check link;	ok
+p direct 3 roa4;	2:1 Unsupported channel type
+p direct 4 ipv4; ipv4;	2:7 Multiple ipv4 channels
+p direct 5 	ok
+p direct 6 ipv6 { import where source = RTS_DEVICE; };	ok
+p direct 7 ipv4 { import none }	2:20 syntax error, unexpected '}', expecting ';'
+p static 0 	3:1 Channel not specified
+p static 1 ipv4;	ok
+p static 2 ipv4; ipv6;	2:11 Different channel type
+p static 3 ipv4 { table master6; };	2:14 Incompatible table type
+p static 4 ipv4 { table foo; };	2:14 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+p static 5 roa4;	2:5 Routing table not specified
+p static 6 ipv4 { import all; export none; preference 5; };	ok
+p static 7 ipv4 { preference 65536; };	2:19 Value 65536 out of range (0-65535)
+p static 8 ipv4 { import limit 5; export limit 5 action warn; receive limit 10 action block; import keep filtered; rpki reload off; debug all; };	ok
+p static 9 ipv4 { import limit off; import limit 5 action foo; };	2:48 syntax error, unexpected CF_SYM_UNDEFINED, expecting WARN or BLOCK or RESTART or DISABLE
+p static 10 ipv4 { import foo; };	2:15 syntax error, unexpected CF_SYM_UNDEFINED
+p static 11 ipv4 { import filter foo; };	2:22 syntax error, unexpected CF_SYM_UNDEFINED
+p static 12 ipv4 { import filter { accept; }; };	ok
+p static 13 ipv4 { import filter { accept; } };	2:34 syntax error, unexpected '}', expecting ';'
+p static 14 ipv4 { import where net.len > 5; };	ok
+p static 15 ipv4 { import where 5; };	2:22 Argument 1 of CONDITION must be of type bool, got type int
+p static 16 ipv4; route 192.0.2.0/24 via 198.51.100.1;	ok
+p static 17 ipv4; route 192.0.2.0/24 via "eth0";	ok
+p static 18 ipv4; route 192.0.2.0/24 reject;	ok
+p static 19 ipv4; route 192.0.2.0/24 blackhole; route 192.0.2.0/24 prohibit; route 198.51.100.0/24 unreachable; route 203.0.113.0/24 drop;	ok
+p static 20 ipv4; route 192.0.2.0/24;	2:25 Unexpected or missing nexthop/type
+p static 21 ipv4; route 192.0.2.1/24 reject;	2:23 Invalid IPv4 prefix 192.0.2.1/24, maybe you wanted 192.0.2.0/24
+p static 22 ipv4; route 2001:db8::/32 reject;	3:1 Route 2001:db8::/32 incompatible with channel type
+p static 23 ipv6; route 2001:db8::/32 via fe80::1%eth0 onlink; route ::/0 via fe80::1 dev "eth0";	ok
+p static 24 ipv4; route 192.0.2.0/24 via 198.51.100.1 weight 5 bfd via 198.51.100.2 weight 256;	ok
+p static 25 ipv4; route 192.0.2.0/24 via 198.51.100.1 weight 257;	2:50 Weight must be in range 1-256
+p static 26 ipv4; route 192.0.2.0/24 via 198.51.100.1 bfd onlink;	2:53 Options 'bfd' and 'onlink' cannot be combined
+p static 27 ipv4; route 192.0.2.0/24 recursive 198.51.100.1;	ok
+p static 28 ipv4; route 192.0.2.0/24 recursive "eth0";	2:41 syntax error, unexpected TEXT, expecting IP4 or IP6 or CF_SYM_KNOWN
+p static 29 ipv4; route 192.0.2.0/24 via 198.51.100.1 { bgp_med = 5; bgp_community.add((1,2)); };	ok
+p static 30 ipv4; route 192.0.2.0/24 reject { int x = 5; };	2:35 syntax error, unexpected INT
+p static 31 ipv4; route 192.0.2.0/24 via 198.51.100.1 mpls 100/200;	ok
+p static 32 ipv4; route 192.0.2.0/24 mpls 100 via 198.51.100.1;	3:1 Route 192.0.2.0/24 has MPLS label, but MPLS channel not specified
+p static 33 ipv4; igp table master4; check link;	ok
+p static 34 ipv4; igp table foo;	2:17 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+p static 35 route 192.0.2.0/24 reject; ipv4;	ok
+p static 36 ipv4; route 192.0.2.0/24 via 198.51.100.1 reject;	2:43 syntax error, unexpected REJECT
+p static roa	ok
+p static roa via	2:66 Unexpected or missing nexthop/type
+p static vpn	ok
+p static mpls	ok
+p static mpls main	ok
+p static mpls nodomain	ok
+p static mpls range	4:58 MPLS label range from different MPLS domain
+p static const net	ok
+p static const wrong	2:31 Network constant expected
+p kernel 0 	3:1 Channel not specified
+p kernel 1 ipv4;	ok
+p kernel 2 ipv4 { export all; }; learn; persist; scan time 20; graceful restart; merge paths on limit 8; kernel table 100; metric 5; netlink rx buffer 100000;	ok
+p kernel 3 ipv4; learn all;	ok
+p kernel 4 ipv4; merge paths limit 256;	2:25 Merge paths limit must be in range 1-255
+p kernel 5 ipv4; merge paths off;	ok
+p kernel 6 ipv4; ipv6;	2:11 Different channel type
+p kernel 7 ipv4; metric 0; scan time 0;	ok
+p kernel 8 vpn4;	2:1 Unsupported channel type
+p kernel 9 ipv4; kernel table foo;	2:20 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or CF_SYM_KNOWN or '('
+p kernel twice	2:25 Kernel syncer (kernel1) already attached to table master4
+p kernel two tables	ok
+p kernel template	ok
+p pipe	ok
+p pipe no peer	1:32 Secondary routing table not specified
+p pipe no table	2:31 Primary routing table not specified
+p pipe same	1:52 Primary table and peer table must be different
+p pipe type	1:52 Primary table and peer table must have the same type
+p pipe keep	2:68 Pipe protocol prohibits keeping filtered routes
+p pipe rx	2:63 Pipe protocol does not support receive limits
+p pipe chan	2:17 syntax error, unexpected IPV4
+p pipe template	ok
+p bfd 0 	ok
+p bfd 1 interface "*" { interval 100 ms; min rx interval 5 ms; idle tx interval 1 s; multiplier 5; passive; };	ok
+p bfd 2 interface "*" { interval 100; };	2:29 syntax error, unexpected ';', expecting S or MS or US
+p bfd 3 multihop { interval 1 s; };	ok
+p bfd 4 neighbor 192.0.2.1;	ok
+p bfd 5 neighbor 192.0.2.1 dev "eth0" local 192.0.2.2;	ok
+p bfd 6 neighbor 192.0.2.1 multihop;	2:28 Multihop neighbor requires specified local address
+p bfd 7 neighbor 192.0.2.1 local 192.0.2.2 multihop;	ok
+p bfd 8 neighbor 192.0.2.1 dev "eth0" local 192.0.2.2 multihop;	2:55 Neighbor cannot set both interface and multihop
+p bfd 9 neighbor fe80::1%eth0;	ok
+p bfd 10 accept ipv4 direct;	ok
+p bfd 11 accept;	ok
+p bfd 12 strict bind; zero udp6 checksum rx;	ok
+p bfd 13 interface 192.0.2.0/24;	2:23 Interface name/mask expected, not IP prefix
+p bfd 14 interface "*" { authentication keyed md5; password "x"; };	ok
+p bfd 15 interface "*" { authentication meticulous keyed sha1; password "x" { id 5; }; };	ok
+p bfd 16 interface "*" { password "x"; };	ok
+p bfd 17 interface "*" { authentication simple; password "x" { algorithm hmac sha1; }; };	2:79 Password algorithm option not available in BFD protocol
+p bfd 18 interface "*" { multiplier 300; };	ok
+p bgp 0 	3:1 Local AS number must be set
+p bgp 1 local as 64500;	3:1 Neighbor must be configured
+p bgp 2 local as 64500; neighbor 192.0.2.1 as 64501;	ok
+p bgp 3 local as 64500; neighbor 192.0.2.1 as 64501; ipv4 { import all; export none; };	ok
+p bgp 4 local as 64500; neighbor 192.0.2.1 as 64500; ipv4;	ok
+p bgp 5 local as 64500; neighbor 192.0.2.1 as 64501; ipv4;	3:1 EBGP requires explicit import policy
+p bgp 6 local as 64500; neighbor 192.0.2.1 as 64501; ipv4 { import all; };	3:1 EBGP requires explicit export policy
+p bgp 7 local as 64500; neighbor 192.0.2.1; 	3:1 Remote AS number (or peer type) must be set
+p bgp 8 local as 64500; neighbor 192.0.2.1 internal;	ok
+p bgp 9 local as 64500; neighbor 192.0.2.1 external;	ok
+p bgp 10 local as 64500; neighbor 192.0.2.1 as 64500 external;	3:1 EBGP cannot have the same ASNs
+p bgp 11 local as 64500; neighbor 192.0.2.1 as 64501 internal;	3:1 IBGP cannot have different ASNs
+p bgp 12 neighbor 192.0.2.1 as 64501;	3:1 Local AS number must be set
+p bgp 13 local 192.0.2.2 as 64500; neighbor 192.0.2.1 port 1179 as 64501; local port 5;	ok
+p bgp 14 local 192.0.2.2 port 0 as 64500;	2:22 Invalid port number
+p bgp 15 local 192.0.2.2 port 65536 as 64500;	2:22 Invalid port number
+p bgp 16 local as 64500; neighbor 192.0.2.1 as 64501; neighbor 192.0.2.3 as 64501;	2:73 Only one neighbor per BGP instance is allowed
+p bgp 17 local as 64500; neighbor range 192.0.2.0/24 as 64501; dynamic name "x"; dynamic name digits 5;	ok
+p bgp 18 local as 64500; neighbor range 192.0.2.0/24 as 64501; dynamic name "x%";	2:72 Forbidden character '%' in dynamic name
+p bgp 19 local as 64500; neighbor range 192.0.2.0/24 external; dynamic name digits 11;	2:77 Dynamic name digits must be at most 10
+p bgp 20 local as 64500; neighbor fe80::1 as 64501;	3:1 Link-local addresses require defined interface
+p bgp 21 local as 64500; neighbor fe80::1%eth0 as 64501;	ok
+p bgp 22 local as 64500; neighbor fe80::1 as 64501; interface "eth0";	ok
+p bgp 23 local as 64500; neighbor fe80::1%eth0 as 64500;	3:1 Multihop BGP cannot be used with link-local addresses
+p bgp 24 local as 64500; neighbor 192.0.2.1 as 64501; multihop; interface "eth0";	3:1 Multihop BGP cannot be bound to interface
+p bgp 25 local as 64500; neighbor 192.0.2.1 as 64501; multihop 0;	2:56 Multihop must be in range 1-255
+p bgp 26 local as 64500; neighbor 192.0.2.1 as 64501; multihop 256;	2:58 Multihop must be in range 1-255
+p bgp 27 local as 64500; neighbor 192.0.2.1 as 64501; multihop 5; check link;	3:1 Multihop BGP cannot depend on link state
+p bgp 28 local as 64500; neighbor 192.0.2.1 as 64500; direct;	ok
+p bgp 29 local as 64500; neighbor 192.0.2.1 as 64501; multihop; bfd;	3:1 Multihop BGP with BFD requires specified local address
+p bgp 30 local 192.0.2.5 as 64500; neighbor 192.0.2.1 as 64501; multihop; bfd;	ok
+p bgp 31 local as 64500; neighbor 192.0.2.1 as 64501; bfd graceful;	ok
+p bgp 32 local as 64500; neighbor 192.0.2.1 as 64501; bfd { interval 100 ms; multiplier 5; passive; graceful; };	ok
+p bgp 33 local as 64500; neighbor 192.0.2.1 as 64501; bfd off;	ok
+p bgp 34 local as 64500; neighbor 192.0.2.1 as 64501; hold time 2;	2:57 Hold time must be in range 3-65535 or zero
+p bgp 35 local as 64500; neighbor 192.0.2.1 as 64501; hold time 0;	ok
+p bgp 36 local as 64500; neighbor 192.0.2.1 as 64501; hold time 65536;	2:61 Hold time must be in range 3-65535 or zero
+p bgp 37 local as 64500; neighbor 192.0.2.1 as 64501; hold time 9; keepalive time 10;	3:1 Keepalive time must be at most hold time
+p bgp 38 local as 64500; neighbor 192.0.2.1 as 64501; hold time 9; keepalive time 5;	ok
+p bgp 39 local as 64500; neighbor 192.0.2.1 as 64501; hold time 9; keepalive time 0;	2:75 Keepalive time must be in range 1-65535
+p bgp 40 local as 64500; neighbor 192.0.2.1 as 64501; hold time 9; min hold time 10;	3:1 Min hold time (10) exceeds hold time (9)
+p bgp 41 local as 64500; neighbor 192.0.2.1 as 64501; hold time 9; min keepalive time 4;	3:1 Min keepalive time (4) exceeds keepalive time (3)
+p bgp 42 local as 64500; neighbor 192.0.2.1 as 64501; startup hold time 9; connect delay time 1; connect retry time 5; error wait time 5, 10; error forget time 5; send hold time 5;	ok
+p bgp 43 local as 64500; neighbor 192.0.2.1 as 64501; start delay time 1;	ok
+p bgp 44 local as 64500; neighbor 192.0.2.1 as 64501; graceful restart; graceful restart time 120; long lived graceful restart; long lived stale time 5;	ok
+p bgp 45 local as 64500; neighbor 192.0.2.1 as 64501; graceful restart off; long lived graceful restart;	3:1 Long-lived graceful restart requires basic graceful restart
+p bgp 46 local as 64500; neighbor 192.0.2.1 as 64501; graceful restart time 4096;	2:72 Graceful restart time must be less than 4096
+p bgp 47 local as 64500; neighbor 192.0.2.1 as 64501; min graceful restart time 5; max graceful restart time 4;	3:1 Min graceful restart time (5) exceeds max graceful restart time (4)
+p bgp 48 local as 64500; neighbor 192.0.2.1 as 64501; min long lived stale time 5; max long lived stale time 4;	3:1 Min long-lived stale time (5) exceeds max long-lived stale time (4)
+p bgp 49 local as 64500; neighbor 192.0.2.1 as 64501; graceful restart aware; long lived graceful restart aware; require graceful restart; require long lived graceful restart;	ok
+p bgp 50 local as 64500; neighbor 192.0.2.1 as 64501; rr client;	3:1 Only internal neighbor can be RR client
+p bgp 51 local as 64500; neighbor 192.0.2.1 as 64500; rr client; rr cluster id 1.2.3.4;	ok
+p bgp 52 local as 64500; neighbor 192.0.2.1 as 64500; rs client;	3:1 Only external neighbor can be RS client
+p bgp 53 local as 64500; neighbor 192.0.2.1 as 64501; rs client;	ok
+p bgp 54 local as 64500; neighbor 192.0.2.1 as 64501; confederation member;	3:1 Confederation ID must be set for member sessions
+p bgp 55 local as 64500; neighbor 192.0.2.1 as 64501; confederation 5; confederation member; ipv4;	ok
+p bgp 56 local as 64500; neighbor 192.0.2.1 as 64501; local role customer;	ok
+p bgp 57 local as 64500; neighbor 192.0.2.1 as 64500; local role customer;	3:1 Local role cannot be set on IBGP sessions
+p bgp 58 local as 64500; neighbor 192.0.2.1 as 64501; require roles;	3:1 Local role must be set if roles are required
+p bgp 59 local as 64500; neighbor 192.0.2.1 as 64501; local role foo;	2:57 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp 60 local as 64500; neighbor 192.0.2.1 as 64501; confederation 5; confederation member; local role peer;	ok
+p bgp 61 local as 64500; neighbor 192.0.2.1 as 64501; password "x";	ok
+p bgp 62 local as 64500; neighbor 192.0.2.1 as 64501; authentication md5;	3:1 MD5 authentication and password option should be used together
+p bgp 63 local as 64500; neighbor 192.0.2.1 as 64501; authentication md5; password "x"; setkey off;	ok
+p bgp 64 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao;	3:1 AO authentication and keys option should be used together
+p bgp 65 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { id 5; secret "x"; algorithm hmac sha256; preferred; }; key { send id 6; recv id 7; secret hex:0102; algorithm cmac aes128; deprecated; }; };	ok
+p bgp 66 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { id 5; secret "x"; }; key { id 5; secret "y"; }; };	2:127 Multiple keys with Send ID 5
+p bgp 67 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { secret "x"; }; };	2:90 No key Send ID
+p bgp 68 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { id 5; }; };	2:84 No secret defined for key 5/5
+p bgp 69 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { id 5; secret "x"; preferred; deprecated; }; };	2:117 Key cannot be both preferred and deprecated
+p bgp 70 local as 64500; neighbor 192.0.2.1 as 64501; authentication ao; keys { key { id 5; secret "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; }; };	2:174 TCP-AO secret too long
+p bgp 71 local as 64500; neighbor 192.0.2.1 as 64501; enable as4 off; require as4;	ok
+p bgp 72 local as 64500; neighbor 192.0.2.1 as 4200000000; enable as4 off;	3:1 Neighbor AS number out of range (AS4 not available)
+p bgp 73 local as 64500; neighbor 192.0.2.1 as 64501; enable route refresh off; enable enhanced route refresh; enable extended messages; advertise hostname; require route refresh; require enhanced route refresh; require extended messages; require hostname; capabilities off;	ok
+p bgp 74 local as 64500; neighbor 192.0.2.1 as 64501; allow local as; allow local as 5; allow bgp_local_pref; allow bgp_med; allow as sets off; enforce first as; passive; ttl security; interpret communities off;	ok
+p bgp 75 local as 64500; neighbor 192.0.2.1 as 64500; enforce first as;	3:1 Enforce first AS check is requires EBGP sessions
+p bgp 76 local as 64500; neighbor 192.0.2.1 as 64501; path metric off; med metric; igp metric off; prefer older; deterministic med; default bgp_med 5; default bgp_local_pref 200;	ok
+p bgp 77 local as 64500; neighbor 192.0.2.1 as 64501; disable after error; disable after cease; disable after cease { cease, prefix limit hit, administrative shutdown, administrative reset, peer deconfigured, connection rejected, connection collision, configuration change, out of resources }; disable rx;	ok
+p bgp 78 local as 64500; neighbor 192.0.2.1 as 64501; disable after cease { foo };	2:68 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp 79 local as 64500; neighbor 192.0.2.1 as 64501; strict bind;	3:1 Local address must be configured for strict bind
+p bgp 80 local 192.0.2.5 as 64500; neighbor 192.0.2.1 as 64501; strict bind; free bind; source address 192.0.2.9;	ok
+p bgp 81 local as 64500; neighbor 192.0.2.1 as 64501; foo;	2:46 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp 82 local as 64500; neighbor 192.0.2.1 as 64501 foo;	2:45 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp ebgp4 0 next hop self; next hop keep; next hop address 192.0.2.9; next hop prefer global;	ok
+p bgp ibgp6 0 next hop self; next hop keep; next hop address 192.0.2.9; next hop prefer global;	ok
+p bgp ebgp4 1 next hop self ibgp; next hop keep ebgp;	ok
+p bgp ibgp6 1 next hop self ibgp; next hop keep ebgp;	ok
+p bgp ebgp4 2 next hop self foo;	3:46 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp ibgp6 2 next hop self foo;	3:22 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp ebgp4 3 link local next hop format double;	ok
+p bgp ibgp6 3 link local next hop format double;	ok
+p bgp ebgp4 4 mandatory; missing lladdr self;	ok
+p bgp ibgp6 4 mandatory; missing lladdr self;	ok
+p bgp ebgp4 5 gateway direct;	ok
+p bgp ibgp6 5 gateway direct;	3:27 Multihop BGP cannot use direct gateway mode
+p bgp ebgp4 6 gateway recursive;	ok
+p bgp ibgp6 6 gateway recursive;	ok
+p bgp ebgp4 7 secondary;	3:46 BGP with secondary option requires sorted table
+p bgp ibgp6 7 secondary;	3:22 BGP with secondary option requires sorted table
+p bgp ebgp4 8 validate;	3:40 Validate option limited to flowspec channels
+p bgp ibgp6 8 validate;	3:16 Validate option limited to flowspec channels
+p bgp ebgp4 9 graceful restart; long lived graceful restart; long lived stale time 5; min long lived stale time 1; max long lived stale time 9;	ok
+p bgp ibgp6 9 graceful restart; long lived graceful restart; long lived stale time 5; min long lived stale time 1; max long lived stale time 9;	ok
+p bgp ebgp4 10 min long lived stale time 10; max long lived stale time 9;	3:94 Min long-lived stale time (10) exceeds max long-lived stale time (9)
+p bgp ibgp6 10 min long lived stale time 10; max long lived stale time 9;	3:70 Min long-lived stale time (10) exceeds max long-lived stale time (9)
+p bgp ebgp4 11 long lived stale time 16777216;	3:54 Long-lived stale time must be less than 2^24
+p bgp ibgp6 11 long lived stale time 16777216;	3:30 Long-lived stale time must be less than 2^24
+p bgp ebgp4 12 extended next hop; require extended next hop;	ok
+p bgp ibgp6 12 extended next hop; require extended next hop;	ok
+p bgp ebgp4 13 require extended next hop;	ok
+p bgp ibgp6 13 require extended next hop;	ok
+p bgp ebgp4 14 add paths; require add paths;	ok
+p bgp ibgp6 14 add paths; require add paths;	ok
+p bgp ebgp4 15 add paths rx;	ok
+p bgp ibgp6 15 add paths rx;	ok
+p bgp ebgp4 16 add paths tx;	ok
+p bgp ibgp6 16 add paths tx;	ok
+p bgp ebgp4 17 add paths off; require add paths;	ok
+p bgp ibgp6 17 add paths off; require add paths;	ok
+p bgp ebgp4 18 import table; export table;	ok
+p bgp ibgp6 18 import table; export table;	ok
+p bgp ebgp4 19 aigp; aigp originate; cost 5;	ok
+p bgp ibgp6 19 aigp; aigp originate; cost 5;	ok
+p bgp ebgp4 20 cost 0;	3:37 Cost must be positive
+p bgp ibgp6 20 cost 0;	3:13 Cost must be positive
+p bgp ebgp4 21 igp table master4;	ok
+p bgp ibgp6 21 igp table master4;	3:30 Mismatched IGP table type
+p bgp ebgp4 22 igp table master6;	ok
+p bgp ibgp6 22 igp table master6;	ok
+p bgp ebgp4 23 igp table foo;	3:42 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+p bgp ibgp6 23 igp table foo;	3:18 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+p bgp ebgp4 24 base table master4;	3:43 Base table option limited to flowspec channels
+p bgp ibgp6 24 base table master4;	3:19 Base table option limited to flowspec channels
+p bgp ebgp4 25 table t;	ok
+p bgp ibgp6 25 table t;	3:20 BGP in recursive mode prohibits sorted table
+p bgp ebgp4 26 import limit 5 action restart;	ok
+p bgp ibgp6 26 import limit 5 action restart;	ok
+p bgp ebgp4 27 foo;	3:32 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp ibgp6 27 foo;	3:8 syntax error, unexpected CF_SYM_UNDEFINED
+p bgp chan 0 ipv4; ipv4;	3:11 Multiple ipv4 channels
+p bgp chan 1 ipv4 multicast; ipv6 multicast;	ok
+p bgp chan 2 ipv4 mpls;	ok
+p bgp chan 3 ipv4 mpls; mpls { label policy aggregate; };	ok
+p bgp chan 4 vpn4 mpls;	ok
+p bgp chan 5 vpn4;	3:5 syntax error, unexpected ';', expecting MPLS or MULTICAST
+p bgp chan 6 vpn6 multicast;	ok
+p bgp chan 7 roa4;	3:1 syntax error, unexpected ROA4
+p bgp chan 8 ipv4 { table master6; };	3:14 Incompatible table type
+p bgp chan 9 ipv6 { igp table master6; }; ipv4 { extended next hop; };	ok
+p bgp template	ok
+p bgp template chan twice	2:80 Multiple ipv4 channels
+p bgp from proto nbr	2:52 Only one neighbor per BGP instance is allowed
+p bgp from wrong	2:21 Can't copy configuration from a different protocol type
+p bgp from undefined	1:21 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+p bgp from table	1:21 Template or protocol name expected
+p bgp template as kw	ok
+p bgp as expr	2:56 syntax error, unexpected '+'
+p ospf 0 	3:1 No configured areas in OSPF
+p ospf 1 area 0 { interface "eth0"; };	ok
+p ospf 2 ipv4; area 0 { interface "eth0"; };	ok
+p ospf 3 ipv6; area 0 { interface "eth0"; };	2:5 Different channel type
+p ospf 4 ipv4 { import all; export all; }; area 0 { interface "eth0"; };	ok
+p ospf 5 area 0 { };	ok
+p ospf 6 area 0.0.0.0 { interface "eth0" { cost 5; hello 5; dead 20; wait 20; dead count 4; retransmit 5; transmit delay 1; priority 5; type ptp; stub; check link; ecmp weight 5; bfd; }; };	ok
+p ospf 7 area 0 { interface "eth0" { cost 0; }; };	2:34 Cost must be in range 1-65535
+p ospf 8 area 0 { interface "eth0" { cost 65536; }; };	2:34 Cost must be in range 1-65535
+p ospf 9 area 0 { interface "eth0" { type foo; }; };	2:34 syntax error, unexpected CF_SYM_UNDEFINED
+p ospf 10 area 0 { interface "eth0" { type nbma; poll 5; strict nonbroadcast; neighbors { 192.0.2.1; 192.0.2.2 eligible; }; }; };	ok
+p ospf 11 area 0 { interface "eth0" { hello 0; }; };	2:35 Hello interval must be in range 1-65535
+p ospf 12 area 0 { interface "eth0" { retransmit 1; }; };	2:40 Retransmit int must be greater than one
+p ospf 13 area 0 { interface "eth0" { priority 256; }; };	2:38 Priority must be in range 0-255
+p ospf 14 area 0 { interface "eth0" { real broadcast; ptp netmask; ptp address off; }; };	ok
+p ospf 15 area 0 { interface "eth0" { rx buffer large; tx length 1000; tx class 5; tx dscp 10; tx priority 5; }; };	ok
+p ospf 16 area 0 { interface "eth0" { rx buffer 5; }; };	2:39 Buffer size must be in range 256-65535
+p ospf 17 area 0 { interface "eth0" { tx dscp 64; }; };	2:37 TX DSCP must be in range 0-63
+p ospf 18 area 0 { interface "eth0" { ttl security; }; interface "eth1" { ttl security tx only; }; };	ok
+p ospf 19 area 0 { interface "eth0" { link lsa suppression; }; };	2:49 Link LSA suppression option requires OSPFv3
+p ospf 20 area 0 { interface "eth0" { authentication simple; password "x"; }; };	ok
+p ospf 21 area 0 { interface "eth0" { authentication cryptographic; password "x" { id 5; algorithm hmac sha256; generate from "2020-01-01"; accept to "2020-01-01 10:00:00"; }; }; };	ok
+p ospf 22 area 0 { interface "eth0" { authentication cryptographic; password "x" { algorithm keyed md5; }; }; };	ok
+p ospf 23 area 0 { interface "eth0" { password "x"; }; };	ok
+p ospf 24 area 0 { interface "eth0" { password "x" { algorithm hmac sha1; }; }; };	2:68 Password algorithm option requires cryptographic authentication
+p ospf 25 area 0 { interface "eth0" { authentication cryptographic; passwords { password "x" { id 1; }; password "y" { from "2020-01-01 10:00:00.5"; to "2021-13-01"; }; }; }; };	ok
+p ospf 26 area 0 { interface "eth0" { authentication cryptographic; password "x" { id 256; }; }; };	2:82 Password ID must be in range 0-255
+p ospf 27 area 0 { interface "eth0" { authentication cryptographic; password "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" { algorithm blake2s256; }; }; };	2:128 Key length (33 B) exceeds maximum length of 32 B for Blake2s-256
+p ospf 28 area 0 { interface "eth0" { hello 2; authentication cryptographic; password "x"; }; };	ok
+p ospf 29 area 0 { stub; };	2:16 Backbone area cannot be stub/NSSA
+p ospf 30 area 1 { stub; interface "eth0"; };	ok
+p ospf 31 area 1 { nssa; summary; default nssa; default cost2 5; translator; translator stability 5; interface "eth0"; };	ok
+p ospf 32 area 1 { nssa; default nssa; };	2:30 Only NSSA areas with summary propagation can use NSSA default route
+p ospf 33 area 1 { summary; };	2:19 Only stub/NSSA areas can use summary propagation
+p ospf 34 area 1 { default cost2 5; };	2:27 Only NSSA default route can use type 2 metric
+p ospf 35 area 1 { default cost 0; };	2:23 Default cost must be in range 1-16777214
+p ospf 36 area 1 { stub cost 5; };	ok
+p ospf 37 area 0 { networks { 192.0.2.0/24; 198.51.100.0/24 hidden; 203.0.113.0/24 tag 5; }; external { 192.0.2.0/24; }; stubnet 192.0.2.0/24; stubnet 198.51.100.0/24 { hidden; summary; cost 5; }; };	ok
+p ospf 38 area 0 { stubnet 192.0.2.1; };	2:27 syntax error, unexpected ';', expecting '/'
+p ospf 39 area 0 { interface "eth0"; }; area 1 { virtual link 1.2.3.4 { hello 5; authentication none; }; };	ok
+p ospf 40 area 0 { virtual link 1.2.3.4; };	2:23 Virtual link cannot be in backbone
+p ospf 41 area 1 { virtual link 1.2.3.4; };	3:1 Vlinks cannot be used on single area router
+p ospf 42 area 1 { interface "eth0"; }; area 2 { interface "eth1"; };	ok
+p ospf 43 area 0 { interface "eth0"; }; rfc1583compat; vpn pe; stub router; graceful restart; graceful restart time 5; ecmp on limit 5; merge external; tick 5; instance id 5;	ok
+p ospf 44 area 0 { interface "eth0"; }; graceful restart time 1801;	2:53 Graceful restart time must be in range 1-1800
+p ospf 45 area 0 { interface "eth0"; }; tick 0;	2:36 Tick must be greater than zero
+p ospf 46 area 0 { interface "eth0"; }; instance id 256;	2:43 Instance ID must be in range 0-255
+p ospf 47 area 0 { interface "eth0"; }; rfc5838;	2:38 RFC5838 option requires OSPFv3
+p ospf 48 area 0 { interface "eth0" instance 5 { cost 5; }; };	ok
+p ospf 49 area 0 { interface 192.0.2.0/24; interface "eth0" 192.0.2.0/24; };	ok
+p ospf 50 area 0 { interface "eth0", "eth1"; interface -"eth2", "*"; };	ok
+p ospf 51 area foo { };	2:6 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or IP4 or CF_SYM_KNOWN or '('
+p ospf 52 ecmp off; area 0 { interface "eth0"; }; foo;	2:41 syntax error, unexpected CF_SYM_UNDEFINED
+p ospf v2 0 	3:1 No configured areas in OSPF
+p ospf v2 1 area 0 { interface "eth0"; };	ok
+p ospf v2 2 ipv4; area 0 { interface "eth0"; };	ok
+p ospf v2 3 ipv6; area 0 { interface "eth0"; };	2:5 Different channel type
+p ospf v3 0 	3:1 No configured areas in OSPF
+p ospf v3 1 area 0 { interface "eth0"; };	ok
+p ospf v3 2 ipv4; area 0 { interface "eth0"; };	ok
+p ospf v3 3 ipv6; area 0 { interface "eth0"; };	ok
+p ospf v3 4 ipv4 { import all; export all; }; area 0 { interface "eth0"; };	ok
+p ospf v3 5 area 0 { };	ok
+p ospf v3 6 area 0.0.0.0 { interface "eth0" { cost 5; hello 5; dead 20; wait 20; dead count 4; retransmit 5; transmit delay 1; priority 5; type ptp; stub; check link; ecmp weight 5; bfd; }; };	ok
+p ospf v3 7 area 0 { interface "eth0" { cost 0; }; };	2:34 Cost must be in range 1-65535
+p ospf v3 8 area 0 { interface "eth0" { cost 65536; }; };	2:34 Cost must be in range 1-65535
+p ospf v3 9 area 0 { interface "eth0" { type foo; }; };	2:34 syntax error, unexpected CF_SYM_UNDEFINED
+p ospf v3 10 area 0 { interface "eth0" { type nbma; poll 5; strict nonbroadcast; neighbors { 192.0.2.1; 192.0.2.2 eligible; }; }; };	ok
+p ospf v3 11 area 0 { interface "eth0" { hello 0; }; };	2:35 Hello interval must be in range 1-65535
+p ospf v3 12 area 0 { interface "eth0" { retransmit 1; }; };	2:40 Retransmit int must be greater than one
+p ospf v3 13 area 0 { interface "eth0" { priority 256; }; };	2:38 Priority must be in range 0-255
+p ospf v3 14 area 0 { interface "eth0" { real broadcast; ptp netmask; ptp address off; }; };	2:43 Real broadcast option requires OSPFv2
+p ospf v3 15 area 0 { interface "eth0" { rx buffer large; tx length 1000; tx class 5; tx dscp 10; tx priority 5; }; };	ok
+p ospf v3 16 area 0 { interface "eth0" { rx buffer 5; }; };	2:39 Buffer size must be in range 256-65535
+p ospf v3 17 area 0 { interface "eth0" { tx dscp 64; }; };	2:37 TX DSCP must be in range 0-63
+p ospf v3 18 area 0 { interface "eth0" { ttl security; }; interface "eth1" { ttl security tx only; }; };	ok
+p ospf v3 19 area 0 { interface "eth0" { link lsa suppression; }; };	ok
+p ospf v3 20 area 0 { interface "eth0" { authentication simple; password "x"; }; };	2:44 Plaintext authentication not supported in OSPFv3
+p ospf v3 21 area 0 { interface "eth0" { authentication cryptographic; password "x" { id 5; algorithm hmac sha256; generate from "2020-01-01"; accept to "2020-01-01 10:00:00"; }; }; };	ok
+p ospf v3 22 area 0 { interface "eth0" { authentication cryptographic; password "x" { algorithm keyed md5; }; }; };	2:98 Keyed hash algorithms are not allowed, use HMAC algorithms
+p ospf v3 23 area 0 { interface "eth0" { password "x"; }; };	ok
+p ospf v3 24 area 0 { interface "eth0" { password "x" { algorithm hmac sha1; }; }; };	2:68 Password algorithm option requires cryptographic authentication
+p ospf v3 25 area 0 { interface "eth0" { authentication cryptographic; passwords { password "x" { id 1; }; password "y" { from "2020-01-01 10:00:00.5"; to "2021-13-01"; }; }; }; };	ok
+p ospf v3 26 area 0 { interface "eth0" { authentication cryptographic; password "x" { id 256; }; }; };	2:82 Password ID must be in range 0-255
+p ospf v3 27 area 0 { interface "eth0" { authentication cryptographic; password "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" { algorithm blake2s256; }; }; };	2:128 Key length (33 B) exceeds maximum length of 32 B for Blake2s-256
+p ospf v3 28 area 0 { interface "eth0" { hello 2; authentication cryptographic; password "x"; }; };	ok
+p ospf v3 29 area 0 { stub; };	2:16 Backbone area cannot be stub/NSSA
+p ospf v3 30 area 1 { stub; interface "eth0"; };	ok
+p ospf v3 31 area 1 { nssa; summary; default nssa; default cost2 5; translator; translator stability 5; interface "eth0"; };	ok
+p ospf v3 32 area 1 { nssa; default nssa; };	2:30 Only NSSA areas with summary propagation can use NSSA default route
+p ospf v3 33 area 1 { summary; };	2:19 Only stub/NSSA areas can use summary propagation
+p ospf v3 34 area 1 { default cost2 5; };	2:27 Only NSSA default route can use type 2 metric
+p ospf v3 35 area 1 { default cost 0; };	2:23 Default cost must be in range 1-16777214
+p ospf v3 36 area 1 { stub cost 5; };	ok
+p ospf v3 37 area 0 { networks { 192.0.2.0/24; 198.51.100.0/24 hidden; 203.0.113.0/24 tag 5; }; external { 192.0.2.0/24; }; stubnet 192.0.2.0/24; stubnet 198.51.100.0/24 { hidden; summary; cost 5; }; };	ok
+p ospf v3 38 area 0 { stubnet 192.0.2.1; };	2:27 syntax error, unexpected ';', expecting '/'
+p ospf v3 39 area 0 { interface "eth0"; }; area 1 { virtual link 1.2.3.4 { hello 5; authentication none; }; };	ok
+p ospf v3 40 area 0 { virtual link 1.2.3.4; };	2:23 Virtual link cannot be in backbone
+p ospf v3 41 area 1 { virtual link 1.2.3.4; };	3:1 Vlinks cannot be used on single area router
+p ospf v3 42 area 1 { interface "eth0"; }; area 2 { interface "eth1"; };	ok
+p ospf v3 43 area 0 { interface "eth0"; }; rfc1583compat; vpn pe; stub router; graceful restart; graceful restart time 5; ecmp on limit 5; merge external; tick 5; instance id 5;	ok
+p ospf v3 44 area 0 { interface "eth0"; }; graceful restart time 1801;	2:53 Graceful restart time must be in range 1-1800
+p ospf v3 45 area 0 { interface "eth0"; }; tick 0;	2:36 Tick must be greater than zero
+p ospf v3 46 area 0 { interface "eth0"; }; instance id 256;	2:43 Instance ID must be in range 0-255
+p ospf v3 47 area 0 { interface "eth0"; }; rfc5838;	ok
+p ospf v3 48 area 0 { interface "eth0" instance 5 { cost 5; }; };	ok
+p ospf v3 49 area 0 { interface 192.0.2.0/24; interface "eth0" 192.0.2.0/24; };	2:32 Interface name/mask expected, not IP prefix
+p ospf v3 50 area 0 { interface "eth0", "eth1"; interface -"eth2", "*"; };	ok
+p ospf v3 51 area foo { };	2:6 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or IP4 or CF_SYM_KNOWN or '('
+p ospf v3 52 ecmp off; area 0 { interface "eth0"; }; foo;	2:41 syntax error, unexpected CF_SYM_UNDEFINED
+p ospf v3 53 ipv4; area 0 { interface "eth0" instance 64; };	ok
+p ospf v3 54 ipv4; area 0 { interface "eth0" instance 5; };	3:1 Instance ID 5 invalid for given channel type
+p ospf v3 55 ipv6; area 0 { interface "eth0" instance 200; };	ok
+p ospf v3 56 ipv4; rfc5838 off; area 0 { interface "eth0"; };	3:1 Different channel type
+p ospf v3 57 ipv6 multicast; area 0 { interface "eth0"; };	ok
+p ospf template	2:22 Inheriting configuration for OSPF is not supported
+p rpki 0 	4:1 IP address or hostname of cache server must be set
+p rpki 1 roa4;	4:1 IP address or hostname of cache server must be set
+p rpki 2 roa4; remote "h" port 8282;	ok
+p rpki 3 remote "h";	4:1 Channel not specified
+p rpki 4 roa4; remote 192.0.2.1;	ok
+p rpki 5 roa4; remote h;	3:14 syntax error, unexpected CF_SYM_UNDEFINED
+p rpki 6 roa4; remote "h" port 8282; remote "b";	3:38 Only one cache server per protocol allowed
+p rpki 7 roa4; remote "h" port 8282; refresh 0;	3:37 Minimum allowed refresh interval is 1 second
+p rpki 8 roa4; remote "h" port 8282; refresh 86401;	3:37 Maximum allowed refresh interval is 86400 seconds
+p rpki 9 roa4; remote "h" port 8282; refresh keep 5; retry keep 5; expire keep 600;	ok
+p rpki 10 roa4; remote "h" port 8282; retry 7201;	3:35 Maximum allowed retry interval is 7200 seconds
+p rpki 11 roa4; remote "h" port 8282; expire 599;	3:36 Minimum allowed expire interval is 600 seconds
+p rpki 12 roa4; remote "h" port 8282; expire 172801;	3:36 Maximum allowed expire interval is 172800 seconds
+p rpki 13 roa4; remote "h" port 8282; ignore max length; local address 192.0.2.1; port 5;	ok
+p rpki 14 roa4; remote "h" port 8282; min version 1; max version 2;	ok
+p rpki 15 roa4; remote "h" port 8282; min version 3;	3:41 RPKI version 3 unsupported, min version must be in range 0-2
+p rpki 16 roa4; remote "h" port 8282; min version 2; max version 1;	4:1 Impossible min/max version for RPKI: 2/1
+p rpki 17 roa4; remote "h" port 8282; transport tcp;	ok
+p rpki 18 roa4; remote "h" port 8282; transport tcp { authentication md5; password "x"; };	ok
+p rpki 19 roa4; remote "h" port 8282; transport tcp { authentication md5; };	3:65 Authentication and password options should be used together
+p rpki 20 roa4; remote "h" port 8282; transport tcp { password "x"; };	3:59 Authentication and password options should be used together
+p rpki 21 roa4; remote "h" port 8282; transport tcp; transport tcp;	3:54 At the most one transport per protocol allowed
+p rpki 22 ipv4;	3:1 Unsupported channel type
+p rpki 23 roa4; remote "h" port 8282; port 65536;	3:34 Value 65536 out of range (0-65535)
