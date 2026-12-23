@@ -353,11 +353,13 @@ name = "rbird-rib"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "bytemuck",
  "hashbrown",
  "loom",
  "lz4_flex",
  "rbird-bgp-types",
  "rbird-core",
+ "rbird-sys",
  "smallvec",
 ]
 

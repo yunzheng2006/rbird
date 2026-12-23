@@ -15,6 +15,7 @@ mod mailbox;
 mod missing;
 mod nets;
 mod ops;
+mod pack;
 mod query;
 mod rib;
 mod roa;

@@ -10,10 +10,12 @@ publish.workspace = true
 rbird-core.workspace = true
 ahash.workspace = true
 hashbrown.workspace = true
+bytemuck.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
 rbird-bgp-types = { path = "../bgp-types" }
+rbird-sys.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [target.'cfg(loom)'.dependencies]

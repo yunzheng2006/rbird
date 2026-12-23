@@ -19,7 +19,7 @@ use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -141,10 +141,13 @@ pub(crate) struct Inner {
     pub sources: Sources,
     pub hosts: Hosts,
     pub clock: Clock,
+    /// 各分片共用的属性表。
+    pub attrs: Arc<crate::tabs::Store>,
     /// 正在启动,见 `Rib::set_starting`。
     pub starting: AtomicBool,
+    /// 因属性解不开清掉过多少条路由。
+    pub lost: AtomicU64,
     pub roa_new: Mutex<Vec<RoaBuild>>,
-    hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
     ifaces: IfaceCell,
     roa: RwLock<HashMap<TableId, (Arc<RoaTable>, u32)>>,
@@ -194,9 +197,10 @@ impl Inner {
             sources: Sources::default(),
             hosts: Hosts::default(),
             clock: Clock::default(),
+            attrs: Arc::new(crate::tabs::Store::new(ahash::RandomState::new(), n)),
             starting: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
             roa_new: Mutex::new(Vec::new()),
-            hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
             ifaces: IfaceCell::default(),
             roa: RwLock::default(),
@@ -214,7 +218,7 @@ impl Inner {
         Seeds::shard(self.seeds.net(n), self.shards.len())
     }
     pub fn attr_hash(&self, a: &RouteAttrs) -> u32 {
-        self.hasher.hash_one(a) as u32
+        self.attrs.hash(a)
     }
     pub fn ops(&self) -> Arc<OpsTable> {
         read(&self.ops).clone()
@@ -832,6 +836,11 @@ impl Rib {
     /// 设回假之后平局恢复先到先得,已经选定的不变。
     pub fn set_starting(&self, on: bool) {
         self.inner.starting.store(on, Relaxed);
+    }
+
+    /// 因为属性还原不出来而清掉过多少条路由。正常永远是 0;不是 0 就是程序有错,应当显示出来。
+    pub fn lost_routes(&self) -> u64 {
+        self.inner.lost.load(Relaxed)
     }
 
     /// 收件箱里排着多少条更新。
