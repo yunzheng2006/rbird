@@ -6,6 +6,7 @@ import struct
 import time
 
 from common import head, link
+from rawbgp import tidy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1; error forget time 1;"
@@ -122,7 +123,7 @@ def check(t, part):
             os.unlink(f + ".out")
         r = b.run(["python3", "-B", os.path.join(HERE, "rawbgp.py"), "192.0.2.2", "192.0.2.1", f, f + ".out"], timeout=40)
         with open(f + ".out") as fh:
-            return fh.read() + r["err"]
+            return tidy(fh.read()) + r["err"]
 
     def ready():
         lab.wait_until("等对端", lambda: (d("show protocols up").text.split("\n")[1].split() + ["", ""])[6] in ("Passive", "Active"), 20)
@@ -156,7 +157,7 @@ def check(t, part):
         rt = d("show route protocol up all").raw
         ob = o("show route all").raw
         lab.wait_until("剧本演完", lambda: b.ask(op="poll", pid=pid)["rc"] is not None, 20)
-        t.rec(name + ":对端收到", read().split("== 送出\n")[-1])
+        t.rec(name + ":对端收到", tidy(read().split("== 送出\n")[-1]))
         t.rec(name + ":会话还在", up)
         t.routes(name + ":路由", rt)
         t.routes(name + ":转给别人", ob)

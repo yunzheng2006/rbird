@@ -68,9 +68,9 @@ def run(t):
         r = a.run([os.path.abspath(d.bin), "-p", "-c", f"{d.dir}/try.conf"])
         t.rec(w, f"[{r['rc']}] " + re.sub(r", expecting .*", "", re.sub(r"^\S*bird: ", "bird: ", r["err"].replace(d.dir, "<目录>"), flags=re.M)))
     # 加载时不报错的类型不符,跑起来是什么结果
-    d.write(BASE + 'router id 192.0.2.1;\nprotocol static s { ipv4 { import filter { if net.len = "x" then accept; if net.len < "x" then accept; accept; }; }; route 198.18.7.0/24 unreachable; }\n')
+    d.write(BASE + 'router id 192.0.2.1;\nprotocol static st9 { ipv4 { import filter { if net.len = "x" then accept; if net.len < "x" then accept; accept; }; }; route 198.18.7.0/24 unreachable; }\n')
     r = d("configure")
     t.rec("运行时出错:应答", r.raw.replace(d.dir, "<目录>"))
     time.sleep(1)
-    t.rec("运行时出错:路由", d("show route protocol s").raw)
+    t.rec("运行时出错:路由", d("show route protocol st9").raw)
     t.rec("运行时出错:日志", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x).replace(d.dir, "<目录>") for x in d.log().split("\n") if "ilter" in x})))

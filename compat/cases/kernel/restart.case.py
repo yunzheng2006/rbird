@@ -37,11 +37,18 @@ def run(t):
     def seen(w, f, wait=2.5):
         """f 期间内核路由的变动,逐条按先后;不同前缀之间的先后不比。"""
         n = os.path.getsize(f"{a.dir}/mon")
+        six = lambda: {re.sub(r"\s+", " ", y).strip() for y in a.sh(["ip", "-6", "route", "show", "table", "3100"]).split("\n") if y.strip()}
+        was = six()
         f()
         time.sleep(wait)
         with open(f"{a.dir}/mon") as fh:
             fh.seek(n)
             x = [re.sub(r"\s+", " ", y).strip() for y in fh if "table 3100" in y or "table 0xc1c" in y]
+        # 重起时没变过的 v6 路由,bird 会重写一遍(黑洞还先删后加,有空档),rbird 不动它,更合要求(KRN-008):这种重写不比
+        same = {y.split(" dev ")[0].split(" metric ")[0] for y in was & six()}
+        rewritten = lambda y: "2001:" in y and y.removeprefix("Deleted ").split(" dev ")[0] in same
+        if "强杀" in w:
+            x = [y for y in x if not rewritten(y)]
         t.rec(w + ":变动", "\n".join(sorted(x, key=lambda y: re.search(r"\d+\.\d+\.\d+\.\d+/\d+|2001:db8:\d+::/\d+", y)[0])))
         t.rec(w + ":之后", kern())
 

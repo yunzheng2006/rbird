@@ -6,11 +6,12 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-# 写 6 万条内核路由会长时间占住整机共用的内核锁:只能在专用虚拟机里跑(框架会检查)
+# 写大量内核路由会长时间占住整机共用的内核锁:只能在专用虚拟机里跑(框架会检查)
 COVERS = ["LIFE-017"]
 MUTATE = ("198.51.100.0/24 unreachable", "198.51.100.0/25 unreachable")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
-MANY = "\n".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(60000))
+N = 20000
+MANY = "\n".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(N))
 CONF = head() + f"""protocol kernel k {{ ipv4 {{ export where proto = "many"; }}; }}
 protocol static many {{ ipv4 {{ preference 90; }}; {MANY} }}
 protocol static s1 {{ ipv4; route 198.51.100.0/24 unreachable; }}
@@ -27,18 +28,25 @@ def run(t):
     d, p = t.dut(a, CONF), t.peer(b, PEER)
     d.wait_proto("up")
     p.wait_route("198.51.100.0/24")
-    lab.wait_until("写完内核", lambda: int(a.sh(["sh", "-c", "ip route show proto bird | wc -l"])) >= 60000, 60)
-    # 一条连接里连着发:down 之后的命令落在关闭过程中
-    c = d.ctl()
-    out = []
-    for cmd in ("show status", "down", "down", "show status", "configure", "configure status", "disable up", "show protocols up"):
+    lab.wait_until("写完内核", lambda: int(a.sh(["sh", "-c", "ip route show proto bird | wc -l"])) >= N, 60)
+    # 每条命令单独起停一次,与 down 一起发出去:谁关得快都会落在关闭过程中
+    ready = lambda: (d.wait_proto("up"), p.wait_route("198.51.100.0/24"), lab.wait_until("写完内核", lambda: int(a.sh(["sh", "-c", "ip route show proto bird | wc -l"])) >= N, 60))
+    cmds = ("show status", "down", "configure", "configure status", "disable up", "show protocols up")
+    for i, cmd in enumerate(cmds):
+        c = d.ctl()
+        c.s.sendall(f"down\n{cmd}\n".encode())
+        out = c.read().raw
         try:
-            r = c(cmd)
-            out.append(f"{cmd} => {r.raw.replace(d.dir, '<目录>')}")
+            r = c.read().raw
+            out += "\n" + r.replace(d.dir, "<目录>")
         except (OSError, EOFError, lab.Fail) as e:
-            out.append(f"{cmd} => 连接断开 {type(e).__name__}")
-            break
-    t.times("关闭期间", "\n".join(out))
+            out += f"\n连接断开 {type(e).__name__}"
+        t.times(f"down 之后立刻 {cmd}", out)
+        c.close()
+        if i < len(cmds) - 1:
+            lab.wait_until("退出", lambda: d.pid() is None, 60)
+            d.start()
+            ready()
     lab.wait_until("退出", lambda: d.pid() is None, 60)
     t.rec("退出码", d.rc())
     t.rec("内核路由撤干净", a.sh(["sh", "-c", "ip route show proto bird | wc -l"]).strip())

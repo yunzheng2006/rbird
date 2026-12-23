@@ -29,6 +29,7 @@ import glob
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,12 @@ def title(p):
     return os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
 
 
+def alone(p):
+    """用到整台机器的东西(systemd、系统时间)的用例写 `ALONE = True`,等别的跑完再逐个跑。"""
+    with open(p) as f:
+        return re.search(r"^ALONE = True", f.read(), re.M) is not None
+
+
 def child(p, argv):
     """另起一个进程只跑这一个用例,返回 (结果, 输出)。"""
     fd, out = tempfile.mkstemp(suffix=".json")
@@ -213,11 +220,15 @@ def main():
     if o.j > 1 and len(cases) > 1:
         argv = ["--impl", o.impl] + [f"--{k}" for k in ("twice", "mutate") if getattr(o, k)] + ["-v"] * o.v
         with concurrent.futures.ThreadPoolExecutor(o.j) as ex:
-            todo = {ex.submit(child, p, argv): p for p in cases}
+            todo = {ex.submit(child, p, argv): p for p in cases if not alone(p)}
             for f in concurrent.futures.as_completed(todo):
                 r, text = f.result()
                 print(text, end="", flush=True)
                 note(todo[f], r)
+        for p in filter(alone, cases):
+            r, text = child(p, argv)
+            print(text, end="", flush=True)
+            note(p, r)
     else:
         for p in cases:
             note(p, judge(p, title(p), o))

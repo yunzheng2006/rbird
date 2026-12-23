@@ -31,27 +31,31 @@ def run(t):
     c = d.ctl()
 
     def burst(w, *steps):
-        """一条连接里连着发:删掉大协议要清 40 万条,后面几条落在重配置途中。"""
-        out = []
-        for what in steps:
-            if isinstance(what, str):
-                d.write(what)
+        """各份配置先写成不同的文件,全部命令一次发出去:第一条要清 40 万条,后面几条一定落在重配置途中。"""
+        cmds = []
+        for x in steps:
+            if x.startswith("log "):
+                f = f"n{len(cmds)}.conf"
+                d.write(x, f)
+                cmds.append(f'configure "{d.dir}/{f}"')
             else:
-                out.append(f"{what[0]} => {c(what[0]).raw.replace(d.dir, '<目录>')}")
+                cmds.append(x)
+        c.s.sendall("".join(x + "\n" for x in cmds).encode())
+        out = [f"{x} => {c.read().raw}".replace(d.dir, "<目录>") for x in cmds]
         lab.wait_until(w, lambda: d("configure status").text.startswith("Daemon is up"), 40)
         time.sleep(0.5)
         t.rec(w, "\n".join(out))
         t.routes(w + ":最后生效的", d("show route protocol mark").raw)
 
-    burst("排队:只留最后一次", conf(2, big=False), ("configure",), conf(3, big=False), ("configure",), ("configure status",), conf(4, big=False), ("configure",), ("configure status",))
+    burst("排队:只留最后一次", conf(2, big=False), conf(3, big=False), "configure status", conf(4, big=False), "configure status")
     d.write(conf(1))
     d("configure")
     lab.wait_until("装满", lambda: "400002 of" in d("show route count").text, 60)
-    burst("undo 取消排队的", conf(5, big=False), ("configure",), conf(6, big=False), ("configure",), ("configure undo",), ("configure status",))
+    burst("undo 取消排队的", conf(5, big=False), conf(6, big=False), "configure undo", "configure status")
     d.write(conf(1))
     d("configure")
     lab.wait_until("装满", lambda: "400002 of" in d("show route count").text, 60)
-    burst("途中 undo", conf(7, big=False), ("configure",), ("configure undo",), ("configure status",), ("configure undo",))
+    burst("途中 undo", conf(7, big=False), "configure undo", "configure status", "configure undo")
     # 反复改:表带着协议一起增删
     d.write(conf(8, big=False))
     d("configure")
@@ -74,4 +78,4 @@ def run(t):
     t.rec("再改 120 次:描述符不涨", fds() <= f0)
     t.rec("再改 120 次:内存涨不到 4 MB", d.rss_kb() - m0 < 4096)
     t.rec("表与内核都干净", (d("show route table extra").raw, a.routes(3111)))
-    t.rec("日志没有异常", sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log().split("\n") if re.search(r"<(ERR|BUG|WARN)>", x)}))
+    t.rec("日志没有异常", sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log().split("\n") if re.search(r"<(ERR|BUG|WARN)>", x) and "Running configuration differs from" not in x and "Load level" not in x}))

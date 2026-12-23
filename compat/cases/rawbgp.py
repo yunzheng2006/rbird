@@ -19,6 +19,52 @@ import time
 NAMES = {1: "OPEN", 2: "UPDATE", 3: "NOTIFICATION", 4: "KEEPALIVE", 5: "REFRESH"}
 
 
+def nets(x):
+    out, i = [], 0
+    while i < len(x):
+        n = 1 + (x[i] + 7) // 8
+        out.append(x[i:i + n].hex())
+        i += n
+    return ",".join(sorted(out)) or "-"
+
+
+def update(b):
+    """属性逐字节给出;各处的前缀列表排序后给出:同一个报文里前缀的先后没有意义。"""
+    w = struct.unpack("!H", b[:2])[0]
+    a = struct.unpack("!H", b[2 + w:4 + w])[0]
+    attrs, x, fam = [], b[4 + w:4 + w + a], "v4"
+    while len(x) >= 3:
+        h = 4 if x[0] & 0x10 else 3
+        n = struct.unpack("!H", x[2:4])[0] if h == 4 else x[2]
+        v = x[h:h + n]
+        k = {14: 5 + v[3] if n > 4 else 0, 15: 3}.get(x[1], 0) if v[:3] == b"\0\2\1" else 0
+        if k:
+            fam = "v6"
+        attrs.append(x[:h].hex() + (v[:k].hex() + "[" + nets(v[k:]) + "]" if k else v.hex()))
+        x = x[h + n:]
+    return f"{fam} 撤销 {nets(b[2:2 + w])} 属性 {' '.join(attrs) or '-'} 前缀 {nets(b[4 + w + a:])}"
+
+
+EOR = {"v4": "收 UPDATE v4 撤销 - 属性 - 前缀 -", "v6": "收 UPDATE v6 撤销 - 属性 800f03000201[-] 前缀 -"}
+
+
+def tidy(text):
+    """连着的几个 UPDATE:两个地址族分开列,族内排序;只另记 End-of-RIB 是不是该族的最后一个。"""
+    out, run = [], []
+    for x in text.split("\n") + [None]:
+        if x is not None and x.startswith("收 UPDATE"):
+            run.append(x)
+            continue
+        for f, e in EOR.items():
+            mine = [y for y in run if y.startswith(f"收 UPDATE {f} ")]
+            out += sorted(y for y in mine if y != e)
+            if e in mine:
+                out.append(f"{f} End-of-RIB {mine.count(e)} 个,在最后:{mine[-1] == e}")
+        out += [x] if x is not None else []
+        run = []
+    return "\n".join(out)
+
+
 def msg(t, b=b""):
     return b"\xff" * 16 + struct.pack("!HB", 19 + len(b), t) + b
 
@@ -47,7 +93,7 @@ def main():
                     if kas == 1:
                         note("收 KEEPALIVE")
                     continue
-                note(f"收 {NAMES.get(t, t)} {b.hex()}")
+                note(f"收 {NAMES.get(t, t)} {update(b) if t == 2 else b.hex()}")
                 if t == 3:
                     return
             s.settimeout(max(0.01, end - time.monotonic()))

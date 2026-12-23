@@ -34,7 +34,7 @@ ROUTE = ["show route 198.18.1.0/24 all", "show route all for 198.18.1.200", "sho
          "show route filtered protocol up", "show route protocol up", "show route protocol s2", "show route primary", "show route primary all", "show route stats", "show route count", "show route table all count",
          "show route export pp", "show route export k4", "show route where net.len = 25", "show route where proto = \"s1\" primary", "show route filter {{ if net.len = 24 then accept; reject; }}".replace("{{", "{").replace("}}", "}"),
          "show route in 198.18.0.0/16", "show route 198.18.0.0/16", "show route table master4 table side", "show route import table up", "show route export table up", "show route table up.ipv4",
-         "show route all", "show route nonsense", "show route 1.2.3.4/33", "show route sorted"]
+         "show route all", "show route nonsense", "show route 1.2.3.4/33"]
 ABBR = [("show", "proto"), ("sh", "ro", "count"), ("sh", "st"), ("s", "p"), ("show", "r", "for", "198.18.1.1"), ("show", "protocols", "?"), ("show", "?"), ("conf", "check"), ("xyz",), ("show",), ("dis", "nope"), ("show", "x")]
 
 

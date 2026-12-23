@@ -1,20 +1,24 @@
 # 进度
 
-## 对拍结果(主干 `0c6b558`,虚拟机里跑)
+## 对拍结果(主干 `d9ff5eb`,虚拟机里跑)
 
-替换前必须全绿的是里程碑 1–4,共 380 条:**绿 234,红 8,未测 138。** 逐条状态见 `docs/REQUIREMENTS.md`。
+替换前必须全绿的是里程碑 1–4,共 384 条:**绿 269,红 25,未测 90。** 逐条状态见 `docs/REQUIREMENTS.md`。
 
-| 红的原因 | 条数 | 用例 | 负责 |
-|---|---|---|---|
-| `reload all` 时内核协议答 `reload failed`,bird 是 `reloading` 并记日志。`8bda3db` 上是一致的,属于退步 | 7 | `cli/write` | 系统 |
-| 带 OSPF、BFD 的配置,重配置后等不到全部就绪 | 1 | `reconf/igp` | 系统 |
+一个用例里有一处不同,它覆盖的条目全部算红,所以条数比缺陷多。实际是下面几处:
 
-上次没定论的两处已查清:
+| 缺陷 | 用例 | 负责 |
+|---|---|---|
+| `reload all` 时内核协议答 `reload failed`,少一句日志 | `cli/write` | 系统 |
+| 本机平滑重启恢复没做:状态、能力位都没有;`birdc graceful restart` 后对端立刻撤掉我方路由 | `bgp/graceful` | 系统 |
+| 同一前缀的非最优路由先后不同(带递归下一跳的静态);pipe 成环的日志级别不同、少一句 | `static/tables` | 路由表、系统 |
+| pipe 与内核协议的 Import / Export updates 计数偏少(路由都对) | `cli/detail` | 系统 |
+| 写内核失败的日志多带了前缀 | `kernel/restart` | 待定是否接受 |
+| `down` 之后 `show protocols` 仍写 `up` | `daemon/closing`(用例刚改过,等重跑) | 系统 |
 
-- **`bgp/ebgp` 的导出计数**:路由正好在首轮下发期间到达时,rbird 的统计会多数一遍;发出去的路由和对端看到的都一致。用例改成会话稳定后再放出路由。
-- **`reconf/rules` 少两条内核路由**:不是漏写,是写得晚。别的进程长时间占住整机共用的内核锁时,rbird 的内核写入线程要等,控制口却照常应答;官方 bird 单线程,会一起卡住。虚拟机里复现到 0.97 秒,75 次没有一次漏写(`compat/cases/README.md`)。
+上层要注意的一点:**会话已 Established 不等于内核已写完。** 别的进程长时间占住整机共用的内核锁时,rbird 的内核写入线程要等,控制口却照常应答;官方 bird 单线程,会一起卡住。
+虚拟机里复现到 0.97 秒,没有漏写。查询与等待的命令 `show status kernel [wait [timeout N]]` 正在做(KRN-019 到 KRN-022)。
 
-还没有结果的:新写的 16 个用例和刚改过的 `daemon/closing`、`bfd/ospf`,已在官方 bird 上验证,等对 rbird 跑;限内存、有 systemd 的条目都没有测过。
+还没测的:过载保护与限内存、响应时限、systemd、时钟跳变、BFD 时序。
 
 ## 里程碑
 
