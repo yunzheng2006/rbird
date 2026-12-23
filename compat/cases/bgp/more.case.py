@@ -35,6 +35,7 @@ def add(name, ids, a="", b="", ca="", cb="", asa=64500, asb=64501, up=True):
 
 add("base", "connect-delay-time")
 add("confed", "confederation confederation-member", "confederation 64999; confederation member;", "confederation 64999; confederation member;")
+# 联盟外的对端看到的是联盟号
 add("confout", "confederation", "confederation 64999;", "", asb=64501)
 add("cluster", "rr-cluster-id", "rr client; rr cluster id 192.0.2.99;", "", asb=64500)
 add("lpref", "allow-local-pref", "allow bgp_local_pref;", "allow bgp_local_pref;")
@@ -93,6 +94,8 @@ def side(me):
     for n, (_, asa, asb, oa, ob, ca, cb, _) in S.items():
         m, y, o, c = (asa, asb, oa, ca) if me == "a" else (asb, asa, ob, cb)
         other = "b" if me == "a" else "a"
+        if n == "vconfout" and me == "b":
+            y = 64999
         extra = ""
         if n == "vmandbad" and me == "a":
             extra = f"ipv6 {{ {LAST} mandatory; next hop address 2001:db8::1; }};"

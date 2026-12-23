@@ -3,6 +3,7 @@
     d ──(area 2,NSSA)── a ══ 两条等价 ══ b ──(area 3,末梢)── e       a 被测;area 0 在 a、b 之间
 """
 import os
+import re
 import sys
 import time
 
@@ -70,7 +71,8 @@ def run(t):
     def snap(w):
         for i in ("o4", "o6", "inst", "af4", "plain5838"):
             t.cmd(d, f"show ospf state all {i}")
-            t.times(f"{w}:{i} 概况", d(f"show ospf {i}").raw)
+            # 区域网段官方按哈希次序列,这里只比内容
+            t.times(f"{w}:{i} 概况", re.sub(r"((?:^1014 \t+ +\S+/\d+\t.*\n)+)", lambda m: "".join(sorted(m[1].splitlines(True))), d(f"show ospf {i}").raw, flags=re.M))
         t.routes(w + ":全部表", d("show route all table all").raw)
         t.rec(w + ":内核", ns["a"].routes(3100))
         for n in "bde":

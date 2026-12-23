@@ -98,4 +98,6 @@ def run(t):
     lab.wait_until("两个邻居都没了", lambda: d("show ospf neighbors o4").text.count("Full/") == good[4] - 2, 30)
     time.sleep(6)
     snap("断链后")
-    t.rec("日志", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log().split("\n") if "<AUTH>" in x or "<ERR>" in x or "<WARN>" in x or "<RMT>" in x})))
+    # strict 那条每轮轮询来一次,又有总的限速,写没写全看时机;读配置的提示官方只写到标准错误
+    bad = lambda x: re.search("<(AUTH|ERR|WARN|RMT)>", x) and " on strict " not in x and "bird.conf:" not in x and not x.endswith("<RMT> ...")
+    t.rec("日志", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log().split("\n") if bad(x)})))
