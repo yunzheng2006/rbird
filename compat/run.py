@@ -7,6 +7,7 @@
     --twice                  官方 bird 跑两遍,互相比较,证明用例本身稳定
     --mutate                 官方 bird 跑两遍,第二遍按 MUTATE 改坏被测配置,必须比出差异
     --json 文件              写出每个用例的结果:pass / fail / error
+    -j N                     同时跑 N 个用例
     -v                       打印全部记录
   KEEP=1 失败时保留现场目录
 
@@ -22,10 +23,13 @@
   t.cmd(d, "show …")     执行并记录原始应答(编号 + 文字)
 """
 import argparse
+import contextlib
 import difflib
 import glob
 import importlib.util
+import io
 import json
+import multiprocessing
 import os
 import sys
 import time
@@ -33,6 +37,7 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "harness"))
+import guard  # noqa: E402
 import lab  # noqa: E402
 import norm  # noqa: E402
 
@@ -118,58 +123,81 @@ def find(args):
     return r
 
 
+def case(job):
+    """跑一个用例,返回 (名字, 结果, 输出)。没有结果(跳过)时第二项为 None。"""
+    p, o = job
+    name = os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        r = judge(p, name, o)
+    return name, r, out.getvalue()
+
+
+def judge(p, name, o):
+    impls = ["bird", "bird"] if o.twice or o.mutate else ["bird", "rbird"] if o.impl == "both" else [o.impl]
+    only = p.endswith(".only.py")
+    if only and (o.impl == "bird" or o.twice or o.mutate):
+        print(f"跳过 {name}:官方 bird 没有这个功能")
+        return None
+    t0 = time.monotonic()
+    got = []
+    try:
+        for k, i in enumerate(["rbird"] if only else impls):
+            got.append(one(p, i, o.mutate and k == 1))
+    except Exception as e:
+        # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
+        if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):
+            print(f"有效 {name}:{e}")
+            return "pass"
+        print(f"出错 {name}\n{traceback.format_exc()}")
+        return "error"
+    if got[-1] is None:
+        print(f"跳过 {name}:没有写 MUTATE")
+        return None
+    if o.v:
+        for n, x in got[-1]:
+            print(f"[{n}]\n{x}")
+    diff = compare(got[0], got[1], impls) if len(got) == 2 else []
+    took = f"({len(got[0])} 项,{time.monotonic() - t0:.1f} 秒)"
+    if o.mutate:
+        print(f"{'有效' if diff else '无效:改坏了也比不出来'} {name}{took}")
+        return "pass" if diff else "fail"
+    what = "不一致" if diff else "一致" if len(got) == 2 else "跑完"
+    print(f"{what} {name}{took}")
+    for d in diff:
+        print(d)
+    return "fail" if diff else "pass"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--impl", default="both", choices=["bird", "rbird", "both"])
     ap.add_argument("--twice", action="store_true")
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--json")
+    ap.add_argument("-j", type=int, default=1)
     ap.add_argument("-v", action="store_true")
     ap.add_argument("cases", nargs="*")
     o = ap.parse_args()
-    impls = ["bird", "bird"] if o.twice or o.mutate else ["bird", "rbird"] if o.impl == "both" else [o.impl]
-    cases, result = find(o.cases), {}
+    try:
+        guard.need_lab()
+    except guard.Refused as e:
+        sys.exit(str(e))
+    cases, result, times = find(o.cases), {}, {}
     if not cases:
         sys.exit("没有匹配的用例")
-    for p in cases:
-        name = os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
-        only = p.endswith(".only.py")
-        if only and (o.impl == "bird" or o.twice or o.mutate):
-            print(f"跳过 {name}:官方 bird 没有这个功能")
-            continue
-        t0 = time.monotonic()
-        got = []
-        try:
-            for k, i in enumerate(["rbird"] if only else impls):
-                got.append(one(p, i, o.mutate and k == 1))
-        except Exception as e:
-            # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
-            if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):
-                result[name] = "pass"
-                print(f"有效 {name}:{e}")
-                continue
-            result[name] = "error"
-            print(f"出错 {name}\n{traceback.format_exc()}")
-            continue
-        if got[-1] is None:
-            print(f"跳过 {name}:没有写 MUTATE")
-            continue
-        if o.v:
-            for n, x in got[-1]:
-                print(f"[{n}]\n{x}")
-        diff = compare(got[0], got[1], impls) if len(got) == 2 else []
-        took = f"({len(got[0])} 项,{time.monotonic() - t0:.1f} 秒)"
-        if o.mutate:
-            result[name] = "pass" if diff else "fail"
-            print(f"{'有效' if diff else '无效:改坏了也比不出来'} {name}{took}")
-            continue
-        result[name] = "fail" if diff else "pass"
-        what = "不一致" if diff else "一致" if len(got) == 2 else "跑完"
-        print(f"{what} {name}{took}")
-        for d in diff:
-            print(d)
+    if "rbird" in o.impl or o.impl == "both" and not (o.twice or o.mutate):
+        lab.rbird_path()  # 找不到就在这里退出,不要等到子进程里
+    with multiprocessing.Pool(o.j, lab.die_with_parent, maxtasksperchild=1) as pool:
+        for name, r, text in pool.imap_unordered(case, [(p, o) for p in cases], chunksize=1):
+            print(text, end="", flush=True)
+            if r:
+                # 同一个用例可以写多遍(查偶发);有一次不过就算不过
+                times[r] = times.get(r, 0) + 1
+                if result.get(name, "pass") == "pass":
+                    result[name] = r
     bad = sum(v != "pass" for v in result.values())
-    print(f"共 {len(cases)} 个,{bad} 个有问题")
+    print(f"共 {len(cases)} 个,{bad} 个有问题" + (f";逐次:{times}" if len(set(cases)) < len(cases) else ""))
     if o.json:
         with open(o.json, "w") as f:
             json.dump(result, f, ensure_ascii=False, indent=1)

@@ -10,6 +10,11 @@ S 发出带各种属性的路由;R 与 U 配置相同,各自转给 D。
 """
 import collections, os, random, re, signal, subprocess, sys, tempfile, time
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../compat/harness"))
+import guard
+
+guard.isolate()  # 下面直接在当前命名空间里建网卡:先换进新的,不是专用实验机就退出
+
 RELAY = sys.argv[1]
 TMP = tempfile.mkdtemp()
 ADDR = {'s': 10, 'r': 20, 'u': 30, 'd': 40}

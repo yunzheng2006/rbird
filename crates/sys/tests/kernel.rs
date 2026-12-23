@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 fn ip(args: &str) -> String {
+    guard();
     let o = Command::new("ip").args(args.split(' ')).output().unwrap();
     assert!(
         o.status.success(),

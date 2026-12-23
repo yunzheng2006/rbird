@@ -2,6 +2,8 @@
 # 官方 bird 收同一份路由后的常驻内存。要在独立网络命名空间里跑(需要能配地址)。
 # 用法:run.sh <bgp_feed 路径> [v4 前缀数] [v6 前缀数]
 set -u
+G=$(dirname "$(realpath "$0")")/../../../../compat/harness/guard.py
+python3 "$G" --check 2>/dev/null || exec python3 "$G" bash "$0" "$@"
 F=$1; N4=${2:-1000000}; N6=${3:-200000}
 D=$(mktemp -d); cd "$D" || exit 1
 cat > b.conf <<'C'

@@ -2,11 +2,26 @@
 
 `compat/run.py` 对每个用例跑两遍:一遍官方 bird 2.17.5,一遍 rbird,逐项比较。不落盘存标准答案。
 
-构建机上(先编译,再 `CAPS=1` 运行,后者没有网络):
+**只在专用的虚拟机里跑,用 root。** 不得在有别的路由程序的机器上跑:建拆命名空间、写内核路由要占整机共用的内核锁,命名空间和资源限额都隔离不了。
+
+**安全检查 `compat/harness/guard.py`,默认拒绝。** 凡是会动网卡、路由、防火墙,或抢 CPU 与内存的脚本,动手前必须先过它:
+
+| 函数 | 要求 |
+|---|---|
+| `need_lab()` | 有标记文件 `/etc/rbird-lab`(普通文件,属主 root,别人不可写)、用 root 运行、主网络命名空间里没有路由守护进程 |
+| `need_isolated()` | 另外要求当前网络命名空间不是 1 号进程的那个 |
+| `isolate()` | 还在主命名空间就先换进新的,再核对。在当前命名空间里直接建网卡的脚本用它;shell 脚本用 `guard.py 命令 参数…` |
+
+`Lab()` 和每个节点的助手进程都会自己检查,用例不必再写。另外几条:
+
+- 标记文件由管理实验机的人建。脚本不得自己建它。
+- 大量增删路由只用专用表号,不碰 `main`;批量命令从标准输入喂给 `ip -batch -`,不在 `/tmp` 用固定文件名。
+- 运行器退出(包括被强杀)后,节点会清掉自己命名空间里的全部进程。
+
+虚拟机要求:Debian 13、`python3 iproute2 nftables tcpdump socat util-linux`、`/usr/local/sbin/` 下的官方 `bird` 与 `birdc` 2.17.5。编译可以在别处做,把 `rbird` 放进 `$CARGO_TARGET_DIR/release/` 或用 `RBIRD=` 指定。
 
 ```
-cargo build --release -p rbird
-python3 -B compat/run.py [片段 …]        # 要有网络权限,放在独立的网络命名空间里
+python3 -B compat/run.py -j 6 [片段 …]
 ```
 
 | 选项 | 用途 |
@@ -14,6 +29,7 @@ python3 -B compat/run.py [片段 …]        # 要有网络权限,放在独立�
 | `--twice` | 官方 bird 跑两遍,证明用例本身稳定。新用例先过这一关 |
 | `--mutate` | 第二遍按用例的 `MUTATE` 改坏被测配置,必须比出差异,防止空过 |
 | `--impl bird -v` | 看记录下来的内容 |
+| `-j N` | 同时跑 N 个用例。8 核的机器用 6 |
 | `--json 文件` | 每个用例的 pass / fail / error |
 | `KEEP=1` | 失败时保留现场 |
 
