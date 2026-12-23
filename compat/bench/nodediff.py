@@ -254,6 +254,17 @@ def swap(a):
 
         threading.Thread(target=watch, daemon=True).start()
         sock = tmp + "/dut.ctl"
+        short = []
+
+        def refuse():  # 被测因为负载不收新路由的时刻
+            while not stop.wait(2):
+                try:
+                    if "No new routes" in shape.ctl(sock, "show status"):
+                        short.append(round(time.monotonic() - t0, 1))
+                except OSError:
+                    pass
+
+        threading.Thread(target=refuse, daemon=True).start()
 
         def up(exe, tag, recover=False):
             note(f"{tag} 起动")
@@ -326,6 +337,8 @@ def swap(a):
             say(f"{tag}:从断开到最后一个对端收齐 {worst:.1f} 秒" if worst < 1e8 else f"{tag}:有对端没收齐")
             if a.avail:
                 say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {stat('pswpout') if 'pswpout' in mem('memory.stat') else '?'} 页、换入 {stat('pswpin') if 'pswpin' in mem('memory.stat') else '?'} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
+            no = [x for x in short if x >= at]
+            say(f"{tag}:控制口显示不收新路由 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
             gone = set()
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             n_del = 0
