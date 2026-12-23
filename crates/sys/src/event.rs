@@ -4,13 +4,14 @@
 
 use crate::fd::{cvt, own};
 use crate::hash::FastHasher;
+use rbird_core::pressure::Alarm;
 use rbird_core::time::BTime;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// 描述符的标识,由使用者自己编号。`u64::MAX` 保留。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -106,6 +107,8 @@ pub struct QueueGauge {
     head_since: AtomicI64,
     /// 上次读取以来处理过的消息里最长的等待(微秒)。
     max_wait: AtomicI64,
+    /// 排得太久时叫醒监视线程。
+    alarm: OnceLock<Arc<Alarm>>,
 }
 
 impl QueueGauge {
@@ -114,6 +117,14 @@ impl QueueGauge {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    pub fn watch(&self, a: Arc<Alarm>) {
+        let _ = self.alarm.set(a);
+    }
+    fn delayed(&self, us: i64) {
+        if let Some(a) = self.alarm.get() {
+            a.delayed(us);
+        }
     }
     /// 排队时延:已处理的最长等待与队头已等的时间,取大的。读一次就把前者清零。
     pub fn take_delay(&self, now: BTime) -> i64 {
@@ -157,9 +168,12 @@ impl<M> Mailbox<M> {
         if l.len() >= self.0.cap {
             return Err(SendError::Full(m));
         }
-        l.push_back((BTime::now(), m));
-        self.0.publish(&q);
+        let now = BTime::now();
+        l.push_back((now, m));
+        let head = self.0.publish(&q);
         drop(q);
+        // 对方卡住了自己报不出来,由还在投递的一方看
+        self.0.gauge.delayed(now.0 - head.unwrap_or(now.0));
         self.wake();
         Ok(())
     }
@@ -234,7 +248,8 @@ impl<M> Shared<M> {
             Lane::Data => &mut q.data,
         }
     }
-    fn publish(&self, q: &Queues<M>) {
+    /// 返回队头是什么时候进队的。
+    fn publish(&self, q: &Queues<M>) -> Option<i64> {
         let head = [q.control.front(), q.data.front()]
             .into_iter()
             .flatten()
@@ -246,6 +261,7 @@ impl<M> Shared<M> {
         self.gauge
             .len
             .store(q.control.len() + q.data.len(), Ordering::Release);
+        head
     }
 }
 
@@ -479,10 +495,9 @@ impl<M> Reactor<M> {
         self.shared.publish(&q);
         drop(q);
         if c + d > 0 {
-            self.shared
-                .gauge
-                .max_wait
-                .fetch_max(now.0 - oldest, Ordering::Relaxed);
+            let g = &self.shared.gauge;
+            g.max_wait.fetch_max(now.0 - oldest, Ordering::Relaxed);
+            g.delayed(now.0 - oldest);
             self.shared.room.notify_all();
         }
         Ok(())

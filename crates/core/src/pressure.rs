@@ -2,8 +2,9 @@
 //!
 //! 监视线程写,其余线程无锁读。阈值判断和升降级策略不在这里。
 
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8};
+use std::sync::atomic::{Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[repr(u8)]
@@ -37,6 +38,71 @@ impl PressureLevel {
     }
 }
 
+/// 监视线程平静时睡着,出了这几种事由当事的线程叫醒它:消息排队太久,记账的内存变了很多。
+#[derive(Default)]
+pub struct Alarm {
+    /// 监视线程睡下了,还没人叫过。
+    armed: AtomicBool,
+    /// 排队多久要叫,微秒。0 是还没设。
+    delay: AtomicU32,
+    /// 内存变化多少字节要叫,以及上次看过之后已经变了多少。
+    step: AtomicI64,
+    moved: AtomicI64,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Alarm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Alarm").finish_non_exhaustive()
+    }
+}
+
+impl Alarm {
+    /// `wake` 会在任何线程上调用,不能等。
+    pub fn connect(&self, delay_us: u32, wake: Box<dyn Fn() + Send + Sync>) {
+        if self.wake.set(wake).is_ok() {
+            self.delay.store(delay_us.max(1), Relaxed);
+        }
+    }
+    /// 监视线程要睡了。之后必须把各项再看一遍才能真睡:在这之前发生的不会叫。
+    pub fn arm(&self) {
+        // 读改写才能看到先来叫过的线程之前写下的数
+        self.armed.swap(true, AcqRel);
+    }
+    /// 叫醒;返回它刚才是不是睡着。
+    pub fn ring(&self) -> bool {
+        let slept = self.armed.swap(false, AcqRel);
+        if let (true, Some(w)) = (slept, self.wake.get()) {
+            w();
+        }
+        slept
+    }
+    /// 报告一次排队时延。要在时延已经记到监视线程看得见的地方之后调。
+    #[inline]
+    pub fn delayed(&self, us: i64) {
+        let d = self.delay.load(Relaxed);
+        if d != 0 && us >= i64::from(d) {
+            self.ring();
+        }
+    }
+    fn moved(&self, d: i64) {
+        let n = self.moved.fetch_add(d, Relaxed) + d;
+        let step = self.step.load(Relaxed);
+        if step != 0 && n.abs() >= step {
+            self.ring();
+        }
+    }
+    /// 上次看过之后变了多少;从头计,之后每变 `step` 叫一次。
+    pub fn take_moved(&self, step: i64) -> i64 {
+        self.step.store(step, Relaxed);
+        self.moved.swap(0, Relaxed)
+    }
+    /// 变化是不是已经够叫一次了。
+    pub fn has_moved(&self) -> bool {
+        self.moved.load(Relaxed).abs() >= self.step.load(Relaxed).max(1)
+    }
+}
+
 /// 当前压力。整个进程一份,`Arc` 传给需要的模块。
 #[derive(Debug, Default)]
 pub struct Pressure {
@@ -48,6 +114,7 @@ pub struct Pressure {
     /// 上次取走之后见过的最长排队时延,微秒。
     max_delay_us: AtomicU32,
     accounts: Mutex<Vec<(Arc<str>, Weak<MemAccount>)>>,
+    alarm: Arc<Alarm>,
 }
 
 impl Pressure {
@@ -89,6 +156,10 @@ impl Pressure {
         if us > self.max_delay_us.load(Relaxed) {
             self.max_delay_us.fetch_max(us, Relaxed);
         }
+        self.alarm.delayed(us.into());
+    }
+    pub fn alarm(&self) -> &Arc<Alarm> {
+        &self.alarm
     }
     /// 监视线程取走并清零。
     pub fn take_max_delay(&self) -> u32 {
@@ -97,7 +168,10 @@ impl Pressure {
 
     /// 登记一本账,名字给人看(`rib shard 3`、`bgp peer1`)。账本释放后自动消失。
     pub fn account(&self, name: impl Into<Arc<str>>) -> Arc<MemAccount> {
-        let a = Arc::new(MemAccount::default());
+        let a = Arc::new(MemAccount {
+            alarm: self.alarm.clone(),
+            ..Default::default()
+        });
         let mut g = self.accounts.lock().unwrap_or_else(PoisonError::into_inner);
         g.retain(|(_, w)| w.strong_count() > 0);
         g.push((name.into(), Arc::downgrade(&a)));
@@ -117,19 +191,23 @@ pub struct MemAccount {
     used: AtomicI64,
     /// 累计申请量,看增长速度用。
     total: AtomicU64,
+    alarm: Arc<Alarm>,
 }
 
 impl MemAccount {
     pub fn add(&self, bytes: usize) {
         self.used.fetch_add(bytes as i64, Relaxed);
+        self.alarm.moved(bytes as i64);
         self.total.fetch_add(bytes as u64, Relaxed);
     }
     pub fn sub(&self, bytes: usize) {
         self.used.fetch_sub(bytes as i64, Relaxed);
+        self.alarm.moved(-(bytes as i64));
     }
     /// 只有一个写者时可以自己算好总数,隔一阵直接写入,比逐次加减便宜。
     pub fn store(&self, bytes: usize) {
-        self.used.store(bytes as i64, Relaxed);
+        let old = self.used.swap(bytes as i64, Relaxed);
+        self.alarm.moved(bytes as i64 - old);
     }
     pub fn used(&self) -> usize {
         self.used.load(Relaxed).max(0) as usize
@@ -164,6 +242,42 @@ mod tests {
         p.set(PressureLevel::Elevated, PressureLevel::High);
         assert_eq!(p.level(), PressureLevel::High);
         assert_eq!(p.parts().0, PressureLevel::Elevated);
+    }
+
+    #[test]
+    fn alarm_rings_once_per_sleep() {
+        let p = Pressure::default();
+        let n = Arc::new(AtomicU32::new(0));
+        let m = n.clone();
+        let rung = || n.swap(0, Relaxed);
+        // 没接上之前随便报
+        p.report_delay(1_000_000);
+        let wake = move || {
+            m.fetch_add(1, Relaxed);
+        };
+        p.alarm().connect(50_000, Box::new(wake));
+        p.report_delay(60_000);
+        assert_eq!(rung(), 0, "醒着的时候不叫");
+        p.alarm().arm();
+        p.report_delay(49_999);
+        assert_eq!(rung(), 0);
+        p.report_delay(50_000);
+        p.report_delay(70_000);
+        assert_eq!(rung(), 1);
+        // 内存:涨和跌都算,来回抵消的不算
+        let a = p.account("a");
+        p.alarm().take_moved(1000);
+        p.alarm().arm();
+        a.store(900);
+        a.store(100);
+        a.add(800);
+        assert!(rung() == 0 && !p.alarm().has_moved());
+        a.add(100);
+        assert!(rung() == 1 && p.alarm().has_moved());
+        assert_eq!(p.alarm().take_moved(1000), 1000);
+        p.alarm().arm();
+        a.sub(1000);
+        assert_eq!(rung(), 1);
     }
 
     #[test]

@@ -7,14 +7,13 @@ use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{
-    judge_cpu, judge_memory, Frozen, Hysteresis, Pace, Reason, Sample, Sampler,
+    judge_cpu, judge_memory, Bell, Frozen, Hysteresis, Pace, Reason, Sample, Sampler, Woke, PERIOD,
 };
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-
-const PERIOD: Duration = Duration::from_millis(200);
 
 /// 监视线程的结论,级别变了才报。
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +39,14 @@ pub fn monitor(
 ) -> std::io::Result<()> {
     let lag = l.kernel_lag;
     let (memory, share, th) = (l.memory, l.ram_share, l.thresholds);
+    let mut bell = Bell::new(&th)?;
+    let alarm = p.alarm().clone();
+    // 到"偏高"的四分之一就叫:真到界线时监视线程已经醒着
+    let early = (th.queue_delay[0] / 4).clamp(1, u32::MAX.into()) as u32;
+    alarm.connect(early, Box::new(bell.waker()));
+    for g in &gauges {
+        g.watch(alarm.clone());
+    }
     let warn = |w: &str| log!(Warn, "{w}");
     spawn("pressure", Class::Normal, l.sched, warn, move || {
         let mut s = Sampler::new(memory, share);
@@ -48,20 +55,17 @@ pub fn monitor(
         let mut trim = Trim::default();
         let mut next = lag;
         let (mut pace, mut frozen) = (Pace::default(), Frozen::default());
-        while !main.is_closed() {
-            let before = BTime::now();
-            std::thread::sleep(PERIOD);
-            let now = BTime::now();
-            frozen.woke(now, now.0 - before.0 - PERIOD.as_micros() as i64);
-            next = kernel_lag(&backlog, now, lag, next);
+        let mut stall = false;
+        // 队列里现在的时延,看过就清零
+        let delays = |now| {
             let queues = gauges.iter().map(|g| g.take_delay(now)).max();
-            let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
-            let delay = frozen.fix(now, delay);
-            let busy = unsent || mem.level.max(cpu.level) > Level::Normal;
-            if !pace.due(now, busy, delay, &th) {
-                continue;
-            }
-            if trim.due(p.accounts().iter().map(|a| a.1).sum()) {
+            queues.unwrap_or(0).max(p.take_max_delay().into())
+        };
+        while !main.is_closed() {
+            let now = BTime::now();
+            next = kernel_lag(&backlog, now, lag, next);
+            let settling = trim.settling(p.accounts().iter().map(|a| a.1).sum());
+            if settling == Some(true) {
                 let t = BTime::now();
                 rbird_sys::process::trim_heap();
                 let ms = (BTime::now().0 - t.0) / 1000;
@@ -70,8 +74,11 @@ pub fn monitor(
                     log!(Warn, "Returning unused memory took {ms} ms");
                 }
             }
-            let x = s.sample(now, delay);
-            pace.took(now, &x);
+            let mut x = s.sample(now, frozen.fix(now, delays(now)));
+            if std::mem::take(&mut stall) {
+                // 睡了很久,按整段时间平均会看不出来;内核已经量过,到了界线
+                x.mem_some = x.mem_some.max(th.mem_some);
+            }
             let changed = mem.update(now, judge_memory(&x, &th), th.hold)
                 | cpu.update(now, judge_cpu(&x, &th), th.hold);
             if changed {
@@ -84,13 +91,69 @@ pub fn monitor(
                 sample: x,
             };
             *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+            TAKEN.fetch_add(1, Relaxed);
             if changed || unsent {
                 // 主线程也堵着时下一轮再报
                 unsent = main.try_send(Lane::Control, Msg::Pressure(r)).is_err();
             }
+            let busy = unsent || settling.is_some() || mem.level.max(cpu.level) > Level::Normal;
+            pace.took(now, busy, &x, &th);
+            alarm.take_moved(pace.step());
+
+            let Some(nap) = pace.nap(now, bell.told()) else {
+                std::thread::sleep(Duration::from_micros(PERIOD as u64));
+                let late = BTime::now().0 - now.0 - PERIOD;
+                frozen.woke(BTime::now(), late);
+                continue;
+            };
+            // 内核写入落后到了界线要准时告警
+            let due = backlog.age(now).map_or(nap, |a| (next - a).max(PERIOD));
+            let nap = nap.min(due);
+            alarm.arm();
+            // 睡下之前再看一遍:叫人只在睡下之后有用
+            let d = delays(BTime::now());
+            if d >= early.into() || alarm.has_moved() {
+                pace.stir(now);
+                continue;
+            }
+            let from = BTime::now();
+            let why = bell.wait(nap);
+            let now = BTime::now();
+            match why {
+                Woke::Timeout => frozen.woke(now, now.0 - from.0 - nap),
+                Woke::Stall => {
+                    stall = bell.own;
+                    pace.stir(now);
+                }
+                Woke::Rung => {
+                    pace.stir(now);
+                    // 排队一到界线就会叫,睡着时冒出这么久的排队只能是整个进程停住过
+                    let d = delays(now);
+                    frozen.woke(now, d);
+                    if d < 1_000_000 {
+                        p.report_delay(d as u32);
+                    }
+                }
+            }
         }
     })
     .map(drop)
+}
+
+/// 取过几次数。
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// 要最新的数:监视线程睡着就叫醒它,最多等 20 毫秒。醒着时最多旧 200 毫秒,不等。
+pub fn refresh(p: &Pressure) {
+    let n = TAKEN.load(Relaxed);
+    if p.alarm().ring() {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(1));
+            if TAKEN.load(Relaxed) != n {
+                break;
+            }
+        }
+    }
 }
 
 /// 内核写入落后太久就告警。它不算过载(多半是别的进程占着内核锁),但也不能没人知道。
@@ -124,6 +187,12 @@ struct Trim {
 }
 
 impl Trim {
+    /// `Some(真)` 现在就还;`Some(假)` 少了一截、还在往下掉,过一会儿再看。
+    fn settling(&mut self, used: usize) -> Option<bool> {
+        let fell = self.top.max(used) - used > (self.top / 8).max(8 << 20);
+        let due = self.due(used);
+        (due || fell).then_some(due)
+    }
     fn due(&mut self, used: usize) -> bool {
         let settled = used >= self.last;
         self.last = used;

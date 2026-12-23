@@ -3,11 +3,15 @@
 //! `Sampler` 只负责取数,`judge_*` 是纯函数,`Hysteresis` 管升降级的时机;
 //! 监视线程由守护进程起,把结果写进全局原子量。
 
+use crate::fd::own;
 use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::time::BTime;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 级别由什么引起,写日志和命令输出用。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -203,30 +207,154 @@ impl StallRate {
     }
 }
 
-/// 平静时隔多久取一次数(微秒)。
-const SLOW: i64 = 1_000_000;
-/// 离上限不到这么多字节,就每轮都取:别的程序一口气能吃掉这么多。
-const ROOM: u64 = 512 << 20;
+/// 醒着时多久看一轮。
+pub const PERIOD: i64 = 200_000;
+/// 平静多久才睡下。
+const AWAKE: i64 = 1_000_000;
+/// 睡着时最多隔多久看一眼:没有内核的压力通知、或离界线不远时,与其余时候。
+const NAP: i64 = 1_000_000;
+const SLEEP: i64 = 10_000_000;
+/// 记账的内存变化多少就要看一眼(字节);离界线近时更小。
+const STEP: u64 = 16 << 20;
 
-/// 每轮都看排队时延,很便宜;读内核的那些文件贵得多,平静时隔一阵才读。
+/// 监视线程什么时候能睡、睡多久、内存变多少要叫醒它。
 #[derive(Default)]
 pub struct Pace {
-    last: Option<BTime>,
-    near: bool,
+    /// 最近一次有动静。
+    stirred: Option<BTime>,
+    tight: bool,
+    step: i64,
 }
 
 impl Pace {
-    /// 这一轮要不要取数。`busy`:级别不是正常,或者有事没办完。
-    pub fn due(&mut self, now: BTime, busy: bool, queue_delay: i64, t: &Thresholds) -> bool {
-        let old = self.last.is_none_or(|l| now.0 - l.0 >= SLOW);
-        old || busy || self.near || queue_delay >= t.queue_delay[0] / 4
+    /// 取过一次数。`busy`:级别不是正常,或者有事没办完。
+    pub fn took(&mut self, now: BTime, busy: bool, s: &Sample, t: &Thresholds) {
+        if busy || s.queue_delay >= t.queue_delay[0] / 4 || self.stirred.is_none() {
+            self.stirred = Some(now);
+        }
+        // 离"偏高"还差多少
+        let room = |used: u64, limit: u64| match limit {
+            0 => u64::MAX,
+            _ => (limit / 1000 * u64::from(t.memory[0])).saturating_sub(used),
+        };
+        let left = room(s.used, s.limit).min(room(s.cg_used, s.cg_limit));
+        self.tight = left < STEP * 4;
+        self.step = (left / 8).clamp(1 << 20, STEP) as i64;
     }
-    /// 取过一次了。
-    pub fn took(&mut self, now: BTime, s: &Sample) {
-        let short = |used: u64, limit: u64| limit > 0 && limit.saturating_sub(used) < ROOM;
-        self.near = short(s.used, s.limit) || short(s.cg_used, s.cg_limit);
-        self.last = Some(now);
+    pub fn stir(&mut self, now: BTime) {
+        self.stirred = Some(now);
     }
+    pub fn step(&self) -> i64 {
+        self.step
+    }
+    /// 可以睡多久;`None` 是还要接着每轮看。`told`:内核会在内存紧张时通知。
+    pub fn nap(&self, now: BTime, told: bool) -> Option<i64> {
+        let calm = now.0 - self.stirred?.0 >= AWAKE;
+        let far = told && !self.tight;
+        calm.then_some(if far { SLEEP } else { NAP })
+    }
+}
+
+/// 为什么醒了。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Woke {
+    Timeout,
+    /// 别的线程叫的([`rbird_core::pressure::Alarm`])。
+    Rung,
+    /// 内核说有线程在等内存。
+    Stall,
+}
+
+/// 睡着的监视线程听的两样东西:别的线程写的 eventfd,内核的内存压力通知。
+pub struct Bell {
+    fd: Arc<OwnedFd>,
+    psi: Option<File>,
+    /// 通知和 [`Sampler`] 读的是同一个文件。不是的话可能是别的程序在等,要量过才知道。
+    pub own: bool,
+}
+
+impl Bell {
+    pub fn new(t: &Thresholds) -> io::Result<Self> {
+        // SAFETY: 不涉及内存,返回值由 `own` 检查。
+        let fd = own(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
+        let dir = own_cgroup(Path::new("/sys/fs/cgroup"));
+        let group = dir.map(|d| d.join("memory.pressure"));
+        let first = group.as_deref().and_then(|p| psi_trigger(p, t.mem_some));
+        let own = first.is_some();
+        let all = || psi_trigger(Path::new("/proc/pressure/memory"), t.mem_some);
+        Ok(Self {
+            fd: Arc::new(fd),
+            psi: first.or_else(all),
+            own: own || group.is_none_or(|p| !p.exists()),
+        })
+    }
+    /// 有没有内核的通知。
+    pub fn told(&self) -> bool {
+        self.psi.is_some()
+    }
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let fd = self.fd.clone();
+        move || {
+            let one = 1u64;
+            // SAFETY: 写 8 字节本地变量;写不进去说明已经叫过了。
+            unsafe {
+                libc::write(fd.as_raw_fd(), (&one as *const u64).cast(), 8);
+            }
+        }
+    }
+    /// 等人叫,最多等 `us` 微秒。
+    pub fn wait(&mut self, us: i64) -> Woke {
+        let entry = |fd, events| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // 负的描述符 `poll` 不看
+        let psi = self.psi.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let mut v = [
+            entry(self.fd.as_raw_fd(), libc::POLLIN),
+            entry(psi, libc::POLLPRI),
+        ];
+        let ms = (us.max(0) as u64).div_ceil(1000).min(i32::MAX as u64) as i32;
+        // SAFETY: 指针和长度描述同一个本地数组。
+        let n = unsafe { libc::poll(v.as_mut_ptr(), v.len() as libc::nfds_t, ms) };
+        if n <= 0 {
+            return Woke::Timeout;
+        }
+        if v[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            // 所在的组没了:以后勤看着点
+            self.psi = None;
+        }
+        if v[0].revents != 0 {
+            let mut x = 0u64;
+            // SAFETY: 读 8 字节进本地变量。
+            unsafe {
+                libc::read(self.fd.as_raw_fd(), (&mut x as *mut u64).cast(), 8);
+            }
+        }
+        match v[1].revents & libc::POLLPRI != 0 {
+            true => Woke::Stall,
+            false if v[0].revents != 0 => Woke::Rung,
+            false => Woke::Timeout,
+        }
+    }
+}
+
+/// 请内核在内存 PSI(some)到界线时通知。醒着时一轮 200 毫秒,界线照这个长度算;内核最短的窗口
+/// 是 500 毫秒,没有特权时只能是 2 秒的倍数。
+fn psi_trigger(p: &Path, permille: u32) -> Option<File> {
+    let stall = i64::from(permille) * PERIOD / 1000;
+    [500_000, 2_000_000].into_iter().find_map(|window| {
+        let mut f = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(p)
+            .ok()?;
+        let ask = format!("some {} {window}\0", stall.clamp(1, window));
+        f.write_all(ask.as_bytes()).ok()?;
+        Some(f)
+    })
 }
 
 /// 整个进程停住过(被停、整机被抢占)时,那段时间不算排队:停住不等于忙。
@@ -520,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_means_fewer_reads() {
+    fn sleeps_only_when_calm() {
         const G: u64 = 1 << 30;
         let at = |ms: i64| BTime(ms * 1000 + 1);
         let roomy = Sample {
@@ -529,19 +657,56 @@ mod tests {
             ..Default::default()
         };
         let mut p = Pace::default();
-        assert!(p.due(at(0), false, 0, &T));
-        p.took(at(0), &roomy);
-        assert!(!p.due(at(200), false, 49_000, &T));
-        assert!(p.due(at(200), true, 0, &T) && p.due(at(200), false, 50_000, &T));
-        assert!(!p.due(at(800), false, 0, &T) && p.due(at(1000), false, 0, &T));
-        // 本身还宽裕,组快满了
+        assert_eq!(p.nap(at(0), true), None);
+        p.took(at(0), false, &roomy, &T);
+        // 刚起来、刚有动静的一秒里都醒着
+        assert_eq!(p.nap(at(999), true), None);
+        assert_eq!(p.nap(at(1000), true), Some(SLEEP));
+        assert_eq!(p.nap(at(1000), false), Some(NAP));
+        assert_eq!(p.step(), STEP as i64);
+        p.took(at(1000), true, &roomy, &T);
+        assert_eq!(p.nap(at(1500), true), None);
+        let queued = Sample {
+            queue_delay: 50_000,
+            ..roomy
+        };
+        p.took(at(3000), false, &queued, &T);
+        assert_eq!(p.nap(at(3900), true), None);
+        // 本身还宽裕,组离界线不远:勤看,变一点就叫
         let tight = Sample {
-            cg_used: 2 * G - (60 << 20),
+            cg_used: 7 * G / 5 - (48 << 20),
             cg_limit: 2 * G,
             ..roomy
         };
-        p.took(at(1000), &tight);
-        assert!(p.due(at(1200), false, 0, &T));
+        p.took(at(3000), false, &tight, &T);
+        assert_eq!(p.nap(at(9000), true), Some(NAP));
+        assert!(p.step() < 7 << 20, "{}", p.step());
+        // 已经过了界线
+        let over = Sample {
+            used: 3 * G,
+            ..roomy
+        };
+        p.took(at(3000), false, &over, &T);
+        assert_eq!(p.step(), 1 << 20);
+    }
+
+    #[test]
+    fn bell_wakes_and_does_not_ring_twice() {
+        let mut b = Bell::new(&T).unwrap();
+        let wake = b.waker();
+        assert!(b.wait(0) != Woke::Rung);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            wake();
+            wake();
+        });
+        let t = std::time::Instant::now();
+        // 机器正好内存紧张时会先收到内核的通知
+        while b.wait(5_000_000) == Woke::Stall {}
+        assert!(t.elapsed().as_secs() < 4);
+        h.join().unwrap();
+        while b.wait(0) == Woke::Rung {}
+        assert!(b.wait(1000) != Woke::Rung);
     }
 
     #[test]

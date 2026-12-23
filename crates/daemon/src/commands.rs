@@ -718,6 +718,7 @@ impl Daemon {
     /// 过载级别与原因、各处用量、哪些会话受限制(设计文档 5.3)。
     fn show_load(&mut self, o: &mut Out) {
         let stall = std::mem::take(&mut self.stall);
+        crate::overload::refresh(self.limits_pressure());
         let mut row = |n: &str, v: String| o.more(30, format!("{n:<18}{v}"));
         match crate::overload::last() {
             Some(r) => {
