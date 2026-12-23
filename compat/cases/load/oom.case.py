@@ -75,6 +75,7 @@ def alive(pid):
 
 def run(t):
     import lab
+    import routemon
 
     a = t.lab.node("a")
     a.dummy("eth0", "192.0.2.1/24", "2001:db8::1/64")
@@ -106,16 +107,11 @@ def run(t):
                 lab.wait_until("死掉", lambda: not alive(pid), 20)
             time.sleep(1)
             t.rec(f"{how}:死后内核路由没变", kern() == before)
-            mon = f"{a.dir}/mon-{how}"
-            w = a.ask(op="spawn", argv=["ip", "monitor", "route"], cwd="/", output=mon)["pid"]
-            time.sleep(0.5)
+            mon = routemon.Mon(a)
             g.start(a, d.start)
             lab.wait_until("重启后收齐", lambda: d("show route count").text.startswith(f"{N4 + N6} of") or f"Total: {N4 + N6} of" in d("show route count").text, 60)
             time.sleep(8)  # 过一次扫描
-            os.kill(w, 9)
-            with open(mon) as f:
-                gone = [x for x in f if x.startswith("Deleted") and ("198.18." in x or "2001:db8:1:" in x)]
-            t.rec(f"{how}:重启对账时删过的", len(gone))
+            t.rec(f"{how}:重启对账时删过的", len(mon.stop().gone(table=3100)))
             t.rec(f"{how}:重启后内核路由没变", kern() == before)
         d.stop()
     except BaseException:

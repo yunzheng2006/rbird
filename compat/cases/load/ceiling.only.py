@@ -69,6 +69,7 @@ def run(t):
     import importlib.util
 
     import lab
+    import routemon
 
     sp = importlib.util.spec_from_file_location("oomcase", os.path.join(os.path.dirname(os.path.abspath(__file__)), "oom.case.py"))
     oom = importlib.util.module_from_spec(sp)
@@ -114,16 +115,11 @@ def run(t):
         assert kern() == had, "被杀之后内核路由还在变"
         print(f"上限 {MIB} MiB:{full} 条时一条不缺,加到 {n} 条时被杀;内核留着 {len(had)} 条")
         g.put("memory.max", "max")
-        path = f"{a.dir}/mon"
-        w = a.ask(op="spawn", argv=["ip", "-4", "-rcvbuf", str(64 << 20), "monitor", "route"], cwd="/", output=path)["pid"]
-        time.sleep(0.5)
+        mon = routemon.Mon(a)
         g.start(a, d.start)
         want = {name(k) for k in range(n)}
         lab.wait_until("重启后补齐", lambda: rib(d) == want and kern() == want, 120, 1)
-        time.sleep(1)
-        os.kill(w, 9)
-        with open(path) as fh:
-            gone = {x.split()[1] for x in fh if x.startswith("Deleted ") and "table 3100" in x}
+        gone = mon.stop().gone(table=3100)
         # 不带 -R 起来时先清掉再重学,与官方一样(KRN-024 专门比);这里只报数
         print(f"重启后到补齐之间删过 {len(gone)} 条(不带 -R)")
         t.rec("上限", "通过")
