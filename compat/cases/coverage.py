@@ -18,6 +18,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 DOC = HERE.parent.parent / "docs" / "REQUIREMENTS.md"
 RES = HERE / "results.json"
+EDGE = DOC.parent / "EDGE.md"
 ROW = re.compile(r"^\| ([A-Z0-9]+-[A-Za-z0-9-]+) \|")
 
 
@@ -30,6 +31,35 @@ def covers(f):
         if isinstance(n, ast.Assign) and n.targets[0].id == "COVERS":
             return ast.literal_eval(n.value)
     sys.exit(f"{f}: 没有写 COVERS")
+
+
+def edge_doc(rows, ids):
+    """docs/EDGE.md:边缘节点上线必需的子集。不需要的列在 edge.txt,其余都必需。"""
+    skip = {}
+    for l in (HERE / "edge.txt").read_text().split("\n"):
+        if not l.strip() or l.startswith("#"):
+            continue
+        k, why = l.split(" ", 1)
+        m = re.fullmatch(r"([A-Z]+-)(\d+)(?:\.\.(\d+))?", k) or sys.exit(f"edge.txt: 看不懂 {k}")
+        for n in range(int(m[2]), int(m[3] or m[2]) + 1):
+            i = f"{m[1]}{n:03d}"
+            if i in ids:
+                skip[i] = why
+            elif not m[3]:
+                sys.exit(f"edge.txt: 没有编号 {i}")
+    need = [c for c in rows if c[0] not in skip]
+    by = lambda st: [c for c in need if c[7] == st]
+    ok, bad, un = by("通过"), by("不一致"), [c for c in need if c[7] not in ("通过", "不一致")]
+    short = lambda x: x if len(x) <= 90 else x[:90].rsplit("`", 1)[0] + "…" if x[:90].count("`") % 2 else x[:90] + "…"
+    out = ["# 边缘节点上线必需的条目", "",
+           "由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。",
+           "里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。", "",
+           f"**必需 {len(need)} 条:绿 {len(ok)},红 {len(bad)},未测 {len(un)}**(其中没有用例 {sum(c[6] == '—' for c in un)})。全绿才可以上线。", "",
+           "另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。", ""]
+    for name, rs in (("红", bad), ("有用例,还没有有效结果", [c for c in un if c[6] != "—"]), ("没有用例", [c for c in un if c[6] == "—"])):
+        out += [f"## {name}({len(rs)})", ""] + (["| 编号 | 要求 | 用例 |", "|---|---|---|"] + [f"| {c[0]} | {short(c[2])} | {c[6]} |" for c in rs] if rs else ["无。"]) + [""]
+    out += [f"## 不需要的({len(skip)})", "", "| 编号 | 理由 |", "|---|---|"] + [f"| {i} | {w} |" for i, w in skip.items()]
+    return "\n".join(out) + "\n"
 
 
 def main():
@@ -98,12 +128,16 @@ def main():
         pct = f"({100 * t['cased'] / t['n']:.0f}%)"
         tbl.append(f"| {name} | {t['n']} | {t['cased']} {pct} | {t['own']} | {t['ok']} | {t['bad']} |")
     tbl.append(f"\n用例 {ncase} 个已在官方 bird 上跑通且两遍一致" + (f",{len(pending)} 个还没有:{'、'.join(pending)}" if pending else "") + "。")
+    edge = edge_doc([c for l in out if (m := ROW.match(l)) and (c := split(l))[1] in "1234"], ids)
     new = re.sub(r"(<!-- 统计开始 -->\n).*?(<!-- 统计结束 -->)", lambda m: m[1] + "\n".join(tbl) + "\n" + m[2], "\n".join(out), flags=re.S)
     if check:
         if new != text:
             sys.exit("docs/REQUIREMENTS.md 不是最新的,请运行 compat/cases/coverage.py")
+        if not EDGE.exists() or EDGE.read_text() != edge:
+            sys.exit("docs/EDGE.md 不是最新的,请运行 compat/cases/coverage.py")
         return
     DOC.write_text(new)
+    EDGE.write_text(edge)
     print("\n".join(tbl))
 
 

@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from reconflib import check  # noqa: E402
 
-COVERS = ["RCF-007"]
+COVERS = ["RCF-007", "RCF-003"]
 MUTATE = ("protocol bfd bf {", "protocol bfd bf { disabled;")
 
 

@@ -49,9 +49,13 @@ class T:
         self.mutate, self.mutated = mutate, False
 
     def dut(self, node, conf, **kw):
-        if self.mutate and self.mutate[0] in conf:
-            conf = conf.replace(*self.mutate)
-            self.mutated = True
+        if self.mutate:
+            old, new = self.mutate
+            files = kw.get("files") or {}
+            if old in conf or any(old in x for x in files.values()):
+                conf = conf.replace(old, new)
+                kw["files"] = {k: x.replace(old, new) for k, x in files.items()}
+                self.mutated = True
         return node.daemon(self.impl, conf, **kw)
 
     def peer(self, node, conf, **kw):
@@ -91,6 +95,13 @@ def one(path, impl, mutate=False):
                     if d.spawned and not mutate:
                         print(f"--- {n.name} {d.impl} 的输出\n{d.stderr()[-3000:]}")
             raise
+        # 用例都是小配置:判成过载多半是误判,列出来(不影响结论)
+        for n in l.nodes.values():
+            for d in n.daemons:
+                if d.impl == "rbird" and os.path.exists(d.log_path):
+                    for x in d.log().split("\n"):
+                        if "Load level" in x:
+                            print(f"过载记录 {title(path)}:{x}")
         if mutate and not t.mutated:
             raise lab.Fail("MUTATE 的原文没有出现在被测配置里")
         return t.items
@@ -128,10 +139,14 @@ def title(p):
     return os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
 
 
-def alone(p):
-    """用到整台机器的东西(systemd、系统时间)的用例写 `ALONE = True`,等别的跑完再逐个跑。"""
+def flag(p, name):
+    """用例顶部的开关。ALONE:用到整台机器的东西(systemd、系统时间),等别的跑完再逐个跑。PAIR:要比的两遍同时跑。"""
     with open(p) as f:
-        return re.search(r"^ALONE = True", f.read(), re.M) is not None
+        return re.search(rf"^{name} = True", f.read(), re.M) is not None
+
+
+def alone(p):
+    return flag(p, "ALONE")
 
 
 def child(p, argv):
@@ -160,8 +175,14 @@ def judge(p, name, o):
     t0 = time.monotonic()
     got = []
     try:
-        for k, i in enumerate(["rbird"] if only else impls):
-            got.append(one(p, i, o.mutate and k == 1))
+        if flag(p, "PAIR") and len(impls) == 2 and not only:
+            # 单遍就要十来分钟、又不占 CPU 的:两遍各用各的节点,同时跑
+            with concurrent.futures.ThreadPoolExecutor(2) as ex:
+                for f in [ex.submit(one, p, i, o.mutate and k == 1) for k, i in enumerate(impls)]:
+                    got.append(f.result())
+        else:
+            for k, i in enumerate(["rbird"] if only else impls):
+                got.append(one(p, i, o.mutate and k == 1))
     except Exception as e:
         # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
         if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):

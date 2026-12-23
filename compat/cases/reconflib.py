@@ -22,18 +22,21 @@ protocol ospf v2 o4 {{ ipv4 {{ import all; export none; }}; area 0 {{ interface 
 protocol bgp up {{ description "one"; local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; hold time 90; {T}
   ipv4 {{ import filter imp; export filter exp; import limit 100 action block; }}; }}
 protocol bgp two {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; {T} ipv4 {{ import all; export filter exp; }}; }}
+protocol bgp inner {{ local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64500; {T} ipv4 {{ import all; export filter exp; }}; }}
 """
 PEER = head(2) + f"""
 protocol static s1 {{ ipv4; route 198.51.100.0/24 unreachable; route 198.51.101.0/24 unreachable; }}
 protocol ospf v2 o4 {{ ipv4 {{ import none; export none; }}; area 0 {{ interface "eth0" {{ type ptp; cost 10; hello 2; dead 8; }}; }}; }}
 protocol bgp d {{ local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; passive; {T} ipv4 {{ import all; export where source = RTS_STATIC; }}; }}
 protocol bgp e {{ local 192.0.2.6 as 64502; neighbor 192.0.2.5 as 64500; passive; {T} ipv4 {{ import all; export none; }}; }}
+protocol bgp f {{ local 192.0.2.10 as 64500; neighbor 192.0.2.9 as 64500; passive; {T} ipv4 {{ import all; export none; }}; }}
 """
 UP = "protocol bgp up { "
 # (说明, 原文, 替换, 会话还能不能建立)
 STEPS = [
     ("只改注释与空白", "filter imp {", "# 说明\nfilter imp  {", True),
     ("改没用到的 define", "define SET", "define UNUSED = 5;\ndefine SET", True),
+    ("加一个没用到的函数", "define SET", "function other() -> bool { return net.len > 3; }\ndefine SET", True),
     ("改函数引用的集合", "SET = [ 198.51.100.0/24 ]", "SET = [ 198.51.101.0/24 ]", True),
     ("改被调用的函数", "return net ~ SET;", "return !(net ~ SET);", True),
     ("改导出过滤器", "if source = RTS_STATIC then accept; reject;", "if source = RTS_STATIC && net.len = 24 then accept; reject;", True),
@@ -45,6 +48,8 @@ STEPS = [
     ("内核:扫描间隔", "scan time 20;", "scan time 30;", True),
     ("内核:metric", "metric 640;", "metric 641;", True),
     ("内核:换表", "kernel table 3100;", "kernel table 3101;", True),
+    ("内核:learn", "kernel table 3100;", "kernel table 3100; learn;", True),
+    ("静态:解析用的表", "protocol static s2 { ipv4;", "protocol static s2 { ipv4; igp table side;", True),
     ("内核:导出过滤器", "export where source != RTS_DEVICE;", "export where source = RTS_BGP;", True),
     ("BFD 间隔", "min rx interval 300 ms;", "min rx interval 400 ms;", True),
     ("OSPF cost", "cost 10;", "cost 20;", True),
@@ -62,6 +67,10 @@ STEPS = [
     ("BGP 错误等待", UP, UP + "error forget time 100; ", True),
     ("BGP 单族变双栈", "ipv4 { import filter imp;", "ipv6 { import all; export none; next hop address 2001:db8::1; }; ipv4 { import filter imp;", True),
     ("BGP strict bind", UP, UP + "strict bind; ", False),
+    ("BGP rr client", "protocol bgp inner { ", "protocol bgp inner { rr client; ", True),
+    ("BGP 重连间隔", "connect retry time 1", "connect retry time 2", True),
+    ("BGP 本机地址", "local 192.0.2.1 as", "local 198.18.1.1 as", False),
+    ("BGP ttl security", UP, UP + "ttl security; ", False),
     ("BGP multihop", UP, UP + "multihop 3; ", True),
     ("BGP rr client(eBGP 上写错)", UP, UP + "rr client; ", True),
     ("BGP allow local as", UP, UP + "allow local as 2; ", True),
@@ -88,6 +97,7 @@ def check(t, igp):
     a, b = t.lab.node("a"), t.lab.node("b")
     link(a, b, "eth0", "eth0", ["192.0.2.1/30"], ["192.0.2.2/30"], 1)
     link(a, b, "eth1", "eth1", ["192.0.2.5/30"], ["192.0.2.6/30"], 2)
+    link(a, b, "eth2", "eth2", ["192.0.2.9/30"], ["192.0.2.10/30"], 3)
     a.dummy("dum0", "198.18.1.1/24")
     d, p = t.dut(a, conf0), t.peer(b, peer0)
 
@@ -96,9 +106,11 @@ def check(t, igp):
         x = [ln.split() for ln in d("show protocols").text.split("\n")]
         return next((ln[3:] for ln in x if ln and ln[0] == name), None)
 
+    last = ["开始"]
+
     def quiet():
         """原配置下一切就绪。"""
-        lab.wait_until("全部就绪", lambda: all((fields(n) or [""])[-1] == "Established" for n in ("up", "two")) and (not igp or "Full/" in d("show ospf neighbors o4").text)
+        lab.wait_until(f"「{last[0]}」还原之后全部就绪", lambda: all((fields(n) or [""])[-1] == "Established" for n in ("up", "two", "inner")) and (not igp or "Full/" in d("show ospf neighbors o4").text)
                        and "198.51.101" in a.routes(3100) and "Daemon is up and running" in d("configure status").text, 40)
 
     def since():
@@ -122,9 +134,10 @@ def check(t, igp):
         conf = old.sub(new, conf0) if hasattr(old, "sub") else conf0.replace(old, new, 1)
         assert conf != conf0, name
         first, moved, added, gone, log = change(conf)
+        last[0] = name
         t.rec(name, f"应答 {first}\n状态时间变了的 {moved}\n新出现 {added} 消失 {gone}\n" + "\n".join(log))
         if up:
-            sess = [n for n in ("up", "two", "three") if fields(n)]
+            sess = [n for n in ("up", "two", "three", "inner") if fields(n)]
             lab.wait_until(f"{name}:会话", lambda: all(fields(n)[-1] == "Established" for n in sess), 40)
         else:
             time.sleep(4)

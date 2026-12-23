@@ -101,6 +101,7 @@ def session():
                 except OSError:
                     pass
                 st["phase"] = "churn" if churn else "quiet"
+                st["unsent"] = len(tx)
                 if churn:
                     order = order or random.sample(range(n), n)
                     st["rounds"] += 1
@@ -126,6 +127,9 @@ def session():
                 elif t == 2:
                     st["updates_in"] += 1
                     st["withdraws_in"] += struct.unpack("!H", b[:2])[0] > 0
+                elif t == 5:
+                    pos = 0  # 路由刷新:从头再发一遍
+                    st["refresh"] = st.get("refresh", 0) + 1
                 elif t == 3:
                     st["notify"] = [b[0], b[1]]
         if w:

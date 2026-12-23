@@ -5,7 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import exits, head, link, wait_from  # noqa: E402
+from common import exits, first_feed, growth, head, link, wait_from  # noqa: E402
 
 COVERS = ["CMD-010", "CMD-040", "CMD-044"]
 MUTATE = ("bgp_med = 9;", "bgp_med = 8;")
@@ -55,7 +55,7 @@ def run(t):
     # 计时与报文数不比;其余逐字比
     drop = re.compile(r"messages|update elapsed|bytes|Connect delay|Hold timer|Keepalive timer|Send hold")
     for n in ("s1", "s2", "pp", "k4", "d1", "device1", "up", "idle1", "off1"):
-        t.times(f"show protocols all {n}", "\n".join(x for x in d(f"show protocols all {n}").raw.split("\n") if not drop.search(x)))
+        t.times(f"show protocols all {n}", first_feed("\n".join(x for x in d(f"show protocols all {n}").raw.split("\n") if not drop.search(x))))
     t.rec("计时行的字样", "\n".join(re.sub(r"[\d.]+", "N", x) for x in d("show protocols all up").raw.split("\n") if drop.search(x)))
     mem = d("show memory").raw
     t.rec("show memory", re.sub(r" +", " ", re.sub(r"[\d.]+ +[kMG]?B", "N B", mem)))
@@ -63,3 +63,9 @@ def run(t):
     for c in ("show interfaces", "show interfaces summary", "show static", "show static s1", "show symbols table", "show symbols protocol", "show symbols filter", "show symbols nope"):
         r = d(c).raw
         t.rec(c, "\n".join(sorted(r.split("\n"))) if "symbols" in c else r)
+    growth(t, d, ("s1", "pp", "k4", "d1", "up"), [
+        ("对端撤掉再宣告", lambda: (p("disable s"), time.sleep(1.5), p("enable s"))),
+        ("本机静态停用再启用", lambda: (d("disable s1"), time.sleep(1.5), d("enable s1"))),
+        ("重新导出", lambda: d("reload out up")),
+        ("重新导入", lambda: d("reload in up")),
+    ])

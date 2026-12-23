@@ -127,12 +127,37 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         i = inj()
         n = None
         if alive:
-            try:
-                lab.wait_until("补全", lambda: f"{o.routes} routes" in d("show route protocol full count").text.replace(" of ", " routes ", 1), 120, 1)
-            except lab.Timeout:
-                pass
+            # 条数会恰好路过总数:等灌表那头全发完、并且条数连续 4 秒不变,再取数
+            last, since, end = None, time.monotonic(), time.monotonic() + 120
+            while time.monotonic() - since < 4 and time.monotonic() < end:
+                st, now = inj(), d("show route protocol full count").text.split("\n")[0]
+                if now != last or st.get("phase") != "quiet" or st.get("unsent"):
+                    last, since = now, time.monotonic()
+                time.sleep(0.5)
             n = d("show route protocol full count").text.split("\n")[0]
         time.sleep(2)
+        extra = {}
+        if alive:
+            # 客户端问完就走:遍历要马上停,不能把整张表算完
+            c = d.ctl()
+            c.send("show route all")
+            time.sleep(0.3)
+            c.close()
+            time.sleep(0.3)
+            k0 = d.cpu_seconds()
+            time.sleep(3)
+            extra["客户端走后 3 秒里的 CPU 秒数"] = round(d.cpu_seconds() - k0, 2)
+            k0 = d.cpu_seconds()
+            time.sleep(10)
+            extra["空闲 10 秒里的 CPU 秒数"] = round(d.cpu_seconds() - k0, 2)
+            for w, text in (("一字不改", DUT), ("改导入过滤器", DUT.replace("bgp_local_pref = 100;", "bgp_local_pref = 110;"))):
+                d.write(text)
+                t1 = time.monotonic()
+                d("configure")
+                lab.wait_until("重配置", lambda: d("configure status").text.startswith("Daemon is up"), 120, 0.02)
+                extra[f"configure({w})秒数"] = round(time.monotonic() - t1, 2)
+            lab.wait_until("重算完", lambda: d("show route where bgp_local_pref = 100 && proto = \"full\" count").text.startswith("0 of"), 200, 1)
+            extra["过滤器全部重算完的秒数"] = round(time.monotonic() - t1, 1)
         lp, ls = dp.log()[marks["p"]:], ds.log()[marks["s"]:]
         res = {
             "进程没死": (alive, "OVL-020"),
@@ -142,7 +167,13 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             "对外宣告没变": (alive and "a.ipv4 > removed" not in ls and i.get("withdraws_in") == 0, "OVL-023"),
             "压力过后补全": (bool(n) and n.startswith(f"{o.routes} of "), "OVL-024"),
         }
-        info = {"实现": o.impl, "核": o.cpus, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5]}
+        if alive:
+            t1 = time.monotonic()
+            rc = d.stop(timeout=120)
+            extra["关闭耗时"], extra["退出码"] = round(time.monotonic() - t1, 1), rc
+            res["关闭 ≤ 90 秒"] = (extra["关闭耗时"] <= 90 and rc == 0, "LIFE-018")
+            res["客户端走后不再算"] = (extra["客户端走后 3 秒里的 CPU 秒数"] < 0.5, "RIB-009")
+        info = {"实现": o.impl, "核": o.cpus, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra}
         for k, (cmd, lim, _, rid) in enumerate(PROBES):
             v = lat[k]
             worst = max((x for x, _ in v), default=None)

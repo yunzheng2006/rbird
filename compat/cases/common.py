@@ -3,6 +3,8 @@
 地址说明:常见的无效前缀表包含文档保留段,而用例只用文档保留段,所以自带的无效前缀表里去掉了它们,
 否则全部路由都走拒绝分支,用例等于没测。
 """
+import re
+import time
 
 HEAD = """log "log" all;
 router id 192.0.2.{n};
@@ -43,3 +45,42 @@ def wait_from(d, proto, prefix, timeout=20):
     import lab
 
     lab.wait_until(f"{proto} 的 {prefix}", lambda: f"[{proto} " in d(f"show route {prefix} protocol {proto}").text, timeout)
+
+
+# 首次下发途中,同一条路由更新几次取决于各协议起来的先后,累计值允许与官方不同(协调方定)。
+# 只遮导出两行的累计值;现存条数(imported / exported / preferred / filtered)与导入两行照比。
+EXPORT = re.compile(r"^(\d{4} +Export (?:updates|withdraws):)(.*)$", re.M)
+ROW = re.compile(r"^\s*((?:Import|Export) (?:updates|withdraws)):\s+(.*)$")
+
+
+def first_feed(raw):
+    # pipe 的"导入"就是另一头的导出,首轮同样受起来的先后影响
+    pipe = re.search(r"^1002 \S+ +Pipe ", raw, re.M)
+    return (re.compile(EXPORT.pattern.replace("Export", "(?:Import|Export)"), re.M) if pipe else EXPORT).sub(lambda m: m[1] + re.sub(r" *\d+", lambda x: "N".rjust(len(x[0])), m[2]), raw)
+
+
+def counters(d, names):
+    """{(协议, 通道, 行): 各列},给 growth 用。"""
+    out = {}
+    for n in names:
+        ch = ""
+        for x in d(f"show protocols all {n}").text.split("\n"):
+            if m := re.match(r"\s+Channel (\S+)", x):
+                ch = m[1]
+            elif m := ROW.match(x):
+                out[n, ch, m[1]] = m[2].split()
+    if not out:
+        raise AssertionError(f"没有计数行:{names}")
+    return out
+
+
+def growth(t, d, names, steps, settle=2):
+    """首次下发完之后,每个动作带来的计数增量必须与官方完全一致。steps:[(说明, 动作)]。"""
+    time.sleep(settle)
+    was = counters(d, names)
+    for w, act in steps:
+        act()
+        time.sleep(settle)
+        now = counters(d, names)
+        t.rec(f"计数增量:{w}", "\n".join(" ".join(k) + ": " + " ".join(b if b == "---" else str(int(b) - int(a)) for a, b in zip(was[k], now[k])) for k in now if k in was))
+        was = now

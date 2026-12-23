@@ -7,7 +7,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
-COVERS = ["RCF-015", "RCF-016", "RCF-017", "CMD-021"]
+COVERS = ["RCF-015", "RCF-016", "RCF-017", "CMD-021", "CMD-061"]
 MUTATE = ("route 198.18.200.0/24 unreachable;", "route 198.18.201.0/24 unreachable;")
 MANY = " ".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(400000))
 

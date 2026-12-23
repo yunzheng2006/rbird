@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from reconflib import check  # noqa: E402
 
-COVERS = ["RCF-001", "RCF-002", "RCF-004", "RCF-011", "RCF-012", "RCF-019"]
+COVERS = ["RCF-001", "RCF-002", "RCF-004", "RCF-011", "RCF-012", "RCF-019", "RCF-003", "RCF-005", "FLT-032"]
 MUTATE = ("import filter imp;", "import all;")
 
 
