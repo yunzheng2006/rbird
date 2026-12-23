@@ -51,3 +51,9 @@ IGP 开销未知是 `IGP_METRIC_UNKNOWN`(0x80000000);地址解析不到时是 0,
 - `Pressure::level()`:一次无锁读,热路径可用。只有监视线程调 `set()`。
 - `Pressure::account(name)`:登记一本内存账;释放后自动消失。
 - `Pressure::report_delay(us)`:队列的消费者报告排队时延,监视线程用 `take_max_delay()` 取。
+
+## 接口与口令
+
+- `Iface` / `IfaceAddr` / `IfaceFlags`:标志已按 BIRD 的 `nl_parse_link` 换算。`IfaceAddr::new(ip, plen, peer)`
+  推出 `prefix`、`kind`、`scope`,其余自己填。点对点看 `kind`,不要看 `peer` 是否有值(/30 的另一头也在 `peer`)。
+- `Secret`:口令统一用它,打印只显示 `(set)` / `(unset)`。

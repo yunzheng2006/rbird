@@ -36,6 +36,8 @@ fn mask6(len: u8) -> u128 {
 }
 
 impl Prefix4 {
+    /// 0.0.0.0/0
+    pub const DEFAULT: Self = Self { addr: 0, len: 0 };
     /// 主机位不为 0 或长度越界时返回 `None`。
     pub fn new(addr: Ipv4Addr, len: u8) -> Option<Self> {
         let a = u32::from(addr);
@@ -63,6 +65,12 @@ impl Prefix4 {
 }
 
 impl Prefix6 {
+    /// ::/0
+    pub const DEFAULT: Self = Self {
+        hi: 0,
+        lo: 0,
+        len: 0,
+    };
     pub fn new(addr: Ipv6Addr, len: u8) -> Option<Self> {
         let a = u128::from(addr);
         (len <= 128 && a & !mask6(len) == 0).then(|| Self::raw(a, len))

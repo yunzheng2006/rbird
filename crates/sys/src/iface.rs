@@ -123,6 +123,9 @@ impl IfaceInfo {
             name: self.name.clone(),
             mtu: self.mtu,
             flags: IfaceFlags {
+                up: f.up,
+                ignore: f.ignore,
+                vrf: f.vrf,
                 admin_up: f.admin_up,
                 link_up: f.link_up,
                 loopback: f.loopback,
@@ -131,14 +134,24 @@ impl IfaceInfo {
                 multiaccess: f.multiaccess,
             },
             master: self.master,
+            master_name: self.master_name.clone(),
             addrs: self
                 .addrs
                 .iter()
                 .map(|a| IfaceAddr {
                     ip: a.ip,
+                    prefix: a.prefix,
                     plen: a.plen,
                     peer: a.opposite,
+                    brd: a.brd,
+                    scope: a.scope,
+                    kind: match a.kind {
+                        IfaKind::Net => rbird_core::AddrKind::Net,
+                        IfaKind::Peer => rbird_core::AddrKind::Peer,
+                        IfaKind::Host => rbird_core::AddrKind::Host,
+                    },
                     secondary: a.secondary,
+                    primary: a.primary,
                 })
                 .collect(),
         }

@@ -19,15 +19,10 @@ fn iface_event(ix: u32, name: &str, a: &str) -> IfaceEvent {
             broadcast: true,
             multicast: true,
             multiaccess: true,
-            loopback: false,
+            ..Default::default()
         },
-        master: IfIndex(0),
-        addrs: vec![IfaceAddr {
-            ip: ip(a),
-            plen: 24,
-            peer: None,
-            secondary: false,
-        }],
+        addrs: vec![IfaceAddr::new(ip(a), 24, None)],
+        ..Default::default()
     }))
 }
 

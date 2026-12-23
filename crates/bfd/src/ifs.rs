@@ -393,12 +393,7 @@ mod tests {
     use rbird_core::IfaceFlags;
 
     fn addr(s: &str, plen: u8, peer: Option<&str>) -> IfaceAddr {
-        IfaceAddr {
-            ip: s.parse().unwrap(),
-            plen,
-            peer: peer.map(|p| p.parse().unwrap()),
-            secondary: false,
-        }
+        IfaceAddr::new(s.parse().unwrap(), plen, peer.map(|p| p.parse().unwrap()))
     }
     fn iface(ix: u32, name: &str, addrs: Vec<IfaceAddr>) -> Arc<Iface> {
         Arc::new(Iface {
@@ -411,10 +406,10 @@ mod tests {
                 broadcast: true,
                 multicast: true,
                 multiaccess: true,
-                loopback: false,
+                ..Default::default()
             },
-            master: IfIndex(0),
             addrs,
+            ..Default::default()
         })
     }
 

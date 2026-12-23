@@ -11,6 +11,7 @@ pub mod nexthop;
 pub mod pressure;
 pub mod proto;
 pub mod route;
+pub mod secret;
 pub mod select;
 pub mod time;
 
@@ -18,7 +19,7 @@ pub use attrs::{AttrCode, BgpPeer, PeerRef, Recursive, RouteAttrs, RtsSource, IG
 pub use ext::{AttrFlags, AttrRef, AttrValue, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
 pub use filter::{FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
 pub use ids::*;
-pub use iface::{Iface, IfaceAddr, IfaceEvent, IfaceFlags};
+pub use iface::{AddrKind, Iface, IfaceAddr, IfaceEvent, IfaceFlags};
 pub use net::{Net, NetType, Prefix4, Prefix6, Rd, Scope};
 pub use nexthop::{Dest, Label, NextHop, NextHops};
 pub use pressure::{MemAccount, Pressure, PressureLevel};
@@ -26,6 +27,7 @@ pub use proto::{ChannelState, ProtoClass, ProtoState};
 pub use route::{
     ChannelOp, ExportEvent, ExportMode, NhGroup, Route, RouteChange, RouteSrc, RouteUpdate,
 };
+pub use secret::Secret;
 pub use select::{RouteOps, RouteView, StaleAction};
 pub use time::BTime;
 

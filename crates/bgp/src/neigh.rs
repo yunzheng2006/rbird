@@ -173,16 +173,11 @@ pub(crate) mod tests {
                 link_up: true,
                 ..Default::default()
             },
-            master: IfIndex(0),
             addrs: addrs
                 .iter()
-                .map(|(a, l)| IfaceAddr {
-                    ip: a.parse().unwrap(),
-                    plen: *l,
-                    peer: None,
-                    secondary: false,
-                })
+                .map(|(a, l)| IfaceAddr::new(a.parse().unwrap(), *l, None))
                 .collect(),
+            ..Default::default()
         })
     }
 
