@@ -8,11 +8,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 207 | 0 | 0 | 0 |
 | 2 | 94 | 0 | 0 | 0 |
 | 3 | 1 | 0 | 0 | 0 |
-| 4 | 24 | 0 | 0 | 0 |
+| 4 | 30 | 0 | 0 | 0 |
 | 5 | 1 | 0 | 0 | 0 |
 | 6 | 421 | 0 | 0 | 0 |
-| **1–4 合计(替换前必须全绿)** | 326 | 0 (0%) | 0 | 0 |
-| 全部 | 748 | 0 (0%) | 0 | 0 |
+| **1–4 合计(替换前必须全绿)** | 332 | 0 (0%) | 0 | 0 |
+| 全部 | 754 | 0 (0%) | 0 | 0 |
 
 用例 0 个已在官方 bird 上跑通且两遍一致。
 <!-- 统计结束 -->
@@ -29,7 +29,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
   - `A/` = `agent/internal/`;`B/` = bird 2.17.5 源码;"策略 00NN" = 平台迁移里的过滤策略;"实跑" = 在官方 bird 上确认过
   - "真实配置"= 仓库外的参考配置里出现过,只写泛化后的写法
 - 允许与 bird 不同的地方(其余一律要一致):
-  1. `show route` 里**不同前缀之间**的先后(bird 是哈希序,本身不稳定);同一前缀内多条路由的先后必须一致。
+  1. (已取消)`show route` 不同前缀之间的先后也要一致:bird 按前缀哈希升序走,是确定的,见 RIB-011。其余用例比较前仍会按前缀排序,免得一处次序不对让所有用例都红。
   2. `show memory`、`show protocols all` 里的字节数、耗时等数值;字样、列位置、单位格式要一致。
   3. `dump …` 的内容(给开发者看的内部状态)。
   4. 语法错误说明里的内部记号名(如 `CF_SYM_UNDEFINED`)可以不同,但 `syntax error`、文件、行号必须一致,列号尽量一致。
@@ -47,7 +47,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
 | CFG-001 | 1 | `include "相对路径"` 以**所在文件**的目录为基准(同一套文件放 `/etc/bird` 与 `/etc/bird/staging` 都能用) | T/bird.conf:31-37;B/sysdep/unix/main.c cf_open/cf_include | 用例:主文件与子目录 include,换目录再跑 | conf | — | 未测 |
-| CFG-002 | 1 | `include "目录/*.conf"` 通配:按文件名排序展开(glob 的次序);跳过目录;一个都匹配不到不算错。没有通配符而文件不存在则报错 | T/bird.conf:36-37;B/conf/cf-lex.l:470-545 | 用例:乱序文件名、空目录 | conf | — | 未测 |
+| CFG-002 | 1 | `include "目录/*.conf"` 通配:按文件名排序展开(glob 的次序);跳过目录;目录存在但没有匹配的文件不算错;**目录不存在则报错**(`Unable to match pattern …`)。没有通配符而文件不存在也报错 | T/bird.conf:36-37;B/conf/cf-lex.l:470-545 | 用例:乱序文件名、空目录 | conf | — | 未测 |
 | CFG-003 | 1 | `#` 行注释与 `/* */`;注释、`description` 字符串里可以有中文等非 ASCII 字节与 `#` | T/protocols 全文、R:presentSession;真实配置 | 用例 | conf | — | 未测 |
 | CFG-004 | 1 | `log syslog all;` `log stderr all;` 同时出现;`log "文件" all;` | T/bird.conf:9-10、IX:250 | 用例 + syslog 检查 | conf, daemon | — | 未测 |
 | CFG-005 | 1 | `router id A.B.C.D;`;没写时按接口地址选(见 B/nest/iface.c:660) | T/node.conf:24、IX:249 | 用例 | conf, daemon | — | 未测 |
@@ -172,7 +172,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | FLT-028 | 2 | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | T/rpki.conf:21-24;IX:278-286 | 用例:maxlen、多条 ROA、AS0 | filter, rib | — | 未测 |
 | FLT-029 | 1 | `net.type = NET_IP4 && !(net ~ 集合)` | T/downstream:17 | 用例 | filter | — | 未测 |
 | FLT-030 | 1 | 常量表达式与集合里用已 `define` 的名字 | T/function.conf:28 等 | 用例 | conf, filter | — | 未测 |
-| FLT-031 | 1 | 过滤器运行出错(类型不符、未定义属性)时:日志字样、路由按拒绝处理、进程不退 | B/filter/filter.c | 用例 | filter | — | 未测 |
+| FLT-034 | 1 | 加载配置时就对常量表达式求值;求值出错(如除零)即配置错误,报 `文件:行:列 filter preevaluation, line N: …` 并拒绝加载 | B/filter/f-inst.c 常量折叠;实跑 | 用例 | conf, filter | — | 未测 |
+| FLT-031 | 1 | 类型不符的比较(如 `net.len = "x"`)加载时**不报错**。过滤器运行出错时:日志字样、路由按拒绝处理、进程不退 | B/filter/filter.c | 用例 | filter | — | 未测 |
 | FLT-032 | 2 | 过滤器"是否改变"的判断:只改注释、空白、无关函数不触发重载;改了它**调用的函数或引用的 define** 要触发 | B/filter/filter.c filter_same、B/conf/conf.c;A/bird/applier.go:copyTreeChanged 注释 | 用例(见 RCF-010) | filter, daemon | — | 未测 |
 | FLT-033 | 2 | 同一批路由过真实结构的全套策略(upstream / peer / downstream / ibgp / 收集器 / IX,import 与 export),逐条结果与 bird 一致 | 真实配置 | 随机路由批量对拍 | filter | — | 未测 |
 | FLT-090 | 2 | `filter/test.conf` 里全部 `bt_test_*` 通过(M6 才用到的类型可列例外) | B/filter/test.conf | 官方 `birdtest` 结果为准,rbird 提供等价入口 | filter | — | 未测 |
@@ -191,6 +192,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-008 | 2 | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | DESIGN 3;A/bird/sourceegress_live.go:74 | 性能用例 | rib | — | 未测 |
 | RIB-009 | 2 | `show route` 边走边让出,客户端断开后立即停止遍历 | A/bird/livedownstream.go:46-49 | 用例:杀掉 birdc 后 CPU 回落 | cli, rib | — | 未测 |
 | RIB-010 | 2 | 无效路由(bogon 前缀如 127/8 长度错误、组播等)`Ignoring bogus prefix … received via …` | B/nest/rt-table.c:1223-1262 | 用例 | rib | — | 未测 |
+| RIB-011 | 1 | `show route` 不同前缀之间的先后与 bird 相同(按 32 位前缀哈希升序,同哈希后插入的在前;`show route in` 走 trie 时按前缀次序) | B/nest/rt-fib.c FIB_INSERT、B/lib/net.h;docs/requests/sys.md | 用例:不排序直接比 | rib, cli | — | 未测 |
 
 ## 4. BGP
 
@@ -486,6 +488,12 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 未测 |
 | OVL-018 | 4 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢 | DESIGN 1 | `compat/bench` | 全部 | — | 未测 |
 | OVL-019 | 4 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | DESIGN 5.4 | 用例 | daemon, sys | — | 未测 |
+| OVL-020 | 4 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0) | DESIGN 5.6 | 压力用例,单独判定 | daemon, rib | — | 未测 |
+| OVL-021 | 4 | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | DESIGN 5.6 | 压力用例,单独判定 | bfd, ospf | — | 未测 |
+| OVL-022 | 4 | 同样压力下,BGP 会话全程不断(对端看到的建立次数不变) | DESIGN 5.6 | 压力用例,单独判定 | bgp | — | 未测 |
+| OVL-023 | 4 | 同样压力下,对外宣告不变:对端收到的我方前缀没有撤销、没有属性变化 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 未测 |
+| OVL-024 | 4 | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 未测 |
+| OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 未测 |
 
 ## 14. 里程碑 6:bird 2.17.5 有而上层系统没用到的功能
 
