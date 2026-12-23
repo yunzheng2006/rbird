@@ -2,7 +2,7 @@
 """整机基准:拿一台在用路由器的配置副本,照它的样子搭出全部邻居,灌公开的全表,再按真实更新流稳定地跑。
 
   python3 compat/bench/shape.py <配置目录> <mrt_feed> <数据目录> <被测程序> [--rates 0,500,2000,5000] [--secs 600]
-     [--cpus 2] [--mem MiB] [--set 'shards=1,…'] [--perf 文件]     只在专用实验机里跑
+     [--cpus 2] [--mem MiB] [--set 'shards=1,…'] [--perf 前缀]     只在专用实验机里跑
 
 配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
   {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
@@ -18,6 +18,7 @@
 - VmHWM:从启动到现在的峰值内存,MiB
 - cpu%:占单核的百分比,含内核态;sys% 是其中的内核态;busy 是最忙的一个线程
 - ginst、kinst:用户态指令数(十亿),每条前缀变化折合多少千条
+- ginst_k、gcyc_u、gcyc_k:内核态指令、用户态周期、内核态周期(十亿)。机器忙时看这几项,别看 cpu%
 - wake/s:每秒线程主动让出又被唤醒的次数
 - krt_ms:从对端发出一条变化到它进了内核表的毫秒数 [中位数, 99%, 最大]
 - hello_ms、bfd_ms:相邻两个报文的间隔最多超出应有间隔多少(在邻居那头抓包量)
@@ -341,6 +342,24 @@ def ran(pid):
     return ns, n, int(f[12]) / os.sysconf("SC_CLK_TCK")
 
 
+class Hw:
+    """一档里的硬件计数(十亿):内核态指令、用户态与内核态周期。CPU 时间随宿主忙闲能差几倍,指令数不会。"""
+
+    EV = {"instructions:k": "ginst_k", "cycles:u": "gcyc_u", "cycles:k": "gcyc_k"}
+
+    def __init__(self, pid):
+        self.p = spawn(["perf", "stat", "-x", ",", "-e", ",".join(self.EV), "-p", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def stop(self):
+        self.p.send_signal(signal.SIGINT)
+        out = {}
+        for l in self.p.communicate()[1].splitlines():
+            f = l.split(",")
+            if len(f) > 2 and f[2] in self.EV and f[0].isdigit():
+                out[self.EV[f[2]]] = round(int(f[0]) / 1e9, 2)
+        return out
+
+
 def rss(pid):
     s = open(f"/proc/{pid}/status").read()
     return {k: round(int(re.search(rf"{k}:\s+(\d+)", s)[1]) / 1024, 1) for k in ("VmRSS", "VmHWM")}
@@ -399,7 +418,7 @@ def main():
     p.add_argument("--cpus", type=int, default=0)
     p.add_argument("--mem", type=int, default=0)
     p.add_argument("--set", default="")
-    p.add_argument("--perf", default="", help="最后一档采样,写到这个文件")
+    p.add_argument("--perf", default="", help="最后一档按函数采样(含内核),写到 <这个前缀>.<程序名>;另数这一档各线程的系统调用")
     p.add_argument("--dump", default="", help="灌完、停稳、重放之前,把结果逐条存到这个目录:路由表与内核(bestdiff.py)、各对端实际收到的内容。两种程序各存一份再比")
     p.add_argument("--keep", default="", help="结束时把被测的日志拷到这里")
     a = p.parse_args()
@@ -491,12 +510,14 @@ def main():
             time.sleep(3)
             perf = None
             if a.perf and rate == int(a.rates.split(",")[-1]):
-                perf = spawn(["perf", "record", "-q", "-F", "499", "-g", "-p", str(pid), "-o", a.perf])
+                out = f"{a.perf}.{os.path.basename(a.dut)}"
+                perf = spawn(["perf", "record", "-q", "-F", "997", "-g", "-p", str(pid), "-o", out])
+                calls = spawn(["perf", "trace", "-s", "-p", str(pid), "-o", out + ".calls"])
                 time.sleep(1)
             sn.take()
             sent = lambda: sum(feeds[k].count()[2] for k, _ in src)
             d0, st0, k0, i0, (c0, w0, y0), t0 = drops(), steal(), sent(), count.now(), ran(pid), time.monotonic()
-            late, lost = [], 0
+            late, lost, hw = [], 0, Hw(pid)
             while time.monotonic() - t0 < a.secs:
                 time.sleep(0.9)
                 if not rate:
@@ -512,16 +533,19 @@ def main():
                 else:
                     lost += 1
             (c1, w1, y1), secs = ran(pid), time.monotonic() - t0
+            hw = hw.stop()
             i1, k1, st1 = count.now(), sent(), steal()
             if perf:
                 perf.send_signal(2)
                 perf.wait()
+                calls.send_signal(2)
+                calls.wait()
             use = sorted((v - c0.get(t, 0) for t, v in c1.items()), reverse=True)
             total, by = count.since(i0, i1)
             late.sort()
             pc = lambda v: round(v / secs * 100, 2)
             print(json.dumps({"rate": rate, "real": round((k1 - k0) / secs), "secs": round(secs), "cpu%": pc(sum(use)), "sys%": pc(y1 - y0), "busy%": pc(use[0]),
-                              "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
+                              "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, **hw, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
                               "krt_ms": [round(late[int(len(late) * x)], 1) for x in (0.5, 0.99)] + [round(late[-1], 1)] if late else None, "krt_lost": lost,
                               **{k + "_ms": v for k, v in sn.take().items()}, "drops": drops() - d0, "steal%": round(100 * (st1[0] - st0[0]) / (st1[1] - st0[1]), 2)}), flush=True)
         for k, _ in src:
