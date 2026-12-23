@@ -831,30 +831,29 @@ impl Daemon {
                     .iter()
                     .any(|x| x.id == c.id && x.state == ChannelState::Up)
             });
-            if !up || !(*i || *o) {
-                continue;
-            }
-            // pipe 的过滤都在出方向:导入那侧是 sec,导出那侧是 pri
-            if is_pipe {
-                for (on, side) in [(*o, "pri"), (*i, "sec")] {
-                    if on && soft {
-                        log!(Info, "Channel {name}.{side} changed export");
-                    } else if on {
-                        log!(Info, "Reloading channel {name}.{side}");
+            // (通道名,入方向变了,出方向变了)。pipe 的过滤都在出方向:导入那侧是 sec,导出那侧是 pri
+            let sides = match is_pipe {
+                true => vec![("pri", false, *o), ("sec", false, *i)],
+                false => vec![(c.name, *i, *o)],
+            };
+            for (n, i, o) in sides {
+                match soft {
+                    _ if !up => {}
+                    true => {
+                        for (_, dir) in [(i, "import"), (o, "export")].iter().filter(|x| x.0) {
+                            log!(Info, "Channel {name}.{n} changed {dir}");
+                        }
                     }
+                    false if i || o => log!(Info, "Reloading channel {name}.{n}"),
+                    false => {}
                 }
-                continue;
+                if c.debug & rbird_conf::debug::STATES != 0 {
+                    log!(Trace, "{name}.{n}: Reconfigured");
+                }
             }
-            if soft {
-                if *i {
-                    log!(Info, "Channel {name}.{} changed import", c.name);
-                }
-                if *o {
-                    log!(Info, "Channel {name}.{} changed export", c.name);
-                }
-            } else {
-                log!(Info, "Reloading channel {name}.{}", c.name);
-            }
+        }
+        if new.debug & rbird_conf::debug::STATES != 0 {
+            log!(Trace, "{name}: Reconfigured");
         }
         if !soft {
             self.reload(id, &reload);
@@ -1243,6 +1242,10 @@ impl Daemon {
             conf: c,
         };
         self.rib.add_proto(p.id, &p.name, p.class());
+        for (c, t) in pipe_sides(&p.conf) {
+            let t = p.conf.all.table(t).map_or("?", |t| &t.name);
+            log!(Trace, "{}.{c}: Connected to table {t}", p.name);
+        }
         if p.debug & rbird_conf::debug::STATES != 0 {
             let d = if p.disabled { " [disabled]" } else { "" };
             log!(Trace, "{}: Initializing{d}", p.name);
@@ -1309,10 +1312,12 @@ impl Daemon {
             let p = &mut self.protos[at];
             p.active = false;
             p.down = None;
+            self.log_pipe(id, "State changed to DOWN");
             self.log_state(id);
         }
         if !self.protos[at].active {
             if let Some(new) = self.protos[at].reconfiguring.take() {
+                self.log_pipe(id, "Removed");
                 let gone = &self.protos[at];
                 if matches!(gone.driver, Driver::Bgp) {
                     self.bgp.send(id, BgpMsg::Remove(id));
@@ -1343,6 +1348,14 @@ impl Daemon {
                 log!(Trace, "{}: Shutting down", p.name);
             }
             self.stop(id);
+        }
+    }
+
+    /// `debug … { states }` 时 pipe 两头通道的状态(`channel_log_state_change`)。
+    fn log_pipe(&mut self, id: ProtoId, what: &str) {
+        let Some(p) = self.proto(id) else { return };
+        for (c, _) in pipe_sides(&p.conf) {
+            log!(Trace, "{}.{c}: {what}", p.name);
         }
     }
 
@@ -1412,13 +1425,19 @@ impl Daemon {
                 }
             }
             ProtoKind::Kernel(k) => {
-                self.set_state(id, ProtoState::Start);
                 self.start_kernel(id, &conf, k, rid);
+                // 没起来的停在 start;起来的直接是 up,不露出中间的 start
+                if self.proto(id).is_some_and(|p| p.state == ProtoState::Down) {
+                    self.set_state(id, ProtoState::Start);
+                }
             }
             ProtoKind::Pipe(k) => match self.rib.open_pipe(pipe_config(&conf, k, rid)) {
                 Ok(()) => {
+                    // 灌对端表由分片去做,做完了没有通知,这两行紧挨着写
+                    self.log_pipe(id, "State changed to UP/FEEDING");
                     self.set_state(id, ProtoState::Up);
                     self.all_channels(id, ChannelState::Up);
+                    self.log_pipe(id, "State changed to UP/READY");
                 }
                 Err(e) => log!(Err, "{name}: Cannot start pipe: {e}"),
             },
@@ -1765,6 +1784,7 @@ impl Daemon {
                 for c in &mut p.chans {
                     c.state = ChannelState::Flushing;
                 }
+                self.log_pipe(id, "State changed to FLUSHING");
                 if self.rib.close_pipe(id).is_err() {
                     self.all_channels(id, ChannelState::Down);
                 }
@@ -2574,6 +2594,16 @@ fn chan_ids(c: &Conf) -> Box<dyn Iterator<Item = ChannelId> + '_> {
     match c.kind {
         ProtoKind::Pipe(_) => Box::new(own.take(1).flat_map(|i| [i, peer_channel(i)])),
         _ => Box::new(own),
+    }
+}
+
+/// 开了 `debug { states }` 的 pipe:两头通道的名字和表。别的协议、没开的是空的。
+fn pipe_sides(c: &Conf) -> Vec<(&'static str, TableId)> {
+    match (&c.kind, c.channels.first()) {
+        (ProtoKind::Pipe(k), Some(ch)) if ch.debug & rbird_conf::debug::STATES != 0 => {
+            vec![("pri", ch.table), ("sec", k.peer)]
+        }
+        _ => Vec::new(),
     }
 }
 
