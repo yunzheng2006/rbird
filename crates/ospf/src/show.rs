@@ -162,7 +162,7 @@ impl Ospf {
                         ""
                     };
                     p(format!(
-                        "\t\t\t{:<width$}\t{hidden}\t{act}",
+                        "\t\t\t{:>width$}\t{hidden}\t{act}",
                         n.prefix.to_string()
                     ));
                 }
@@ -506,10 +506,16 @@ impl Ospf {
                 v.push(e);
             }
         }
-        v.sort_by_key(|e| {
-            let k = &e.key;
-            let s = std::cmp::Reverse(lsa_scope(k.ty));
-            (s, k.domain, k.rt, k.id, k.ty, e.hdr.sn)
+        merge_sort(&mut v, &|a, b| {
+            // 对照 lsa_compare_for_lsadb():32 位相减取符号,相差过半圈时大的反而在前
+            let d = |a: u32, b: u32| (a.wrapping_sub(b) as i32).cmp(&0);
+            let (x, y) = (&a.key, &b.key);
+            (lsa_scope(y.ty).cmp(&lsa_scope(x.ty)))
+                .then_with(|| d(x.domain, y.domain))
+                .then_with(|| d(x.rt, y.rt))
+                .then_with(|| d(x.id, y.id))
+                .then_with(|| x.ty.cmp(&y.ty))
+                .then_with(|| d(a.hdr.sn as u32, b.hdr.sn as u32))
         });
         v.iter()
             .map(|e| LsaInfo {
@@ -578,5 +584,55 @@ impl Ospf {
             .values()
             .find(|i| i.name == name && i.state != IState::Down)
             .map(|i| i.state.as_str())
+    }
+}
+
+/// 归并排序,分法与 glibc 的 `qsort` 相同。bird 的比较不满足传递性,
+/// 标准库的排序遇到会 panic,结果也对不上。
+fn merge_sort<T: Copy>(v: &mut [T], cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering) {
+    if v.len() < 2 {
+        return;
+    }
+    let n = v.len() / 2;
+    let (l, r) = v.split_at_mut(n);
+    merge_sort(l, cmp);
+    merge_sort(r, cmp);
+    let left = l.to_vec();
+    let (mut i, mut j) = (0, n);
+    while i < left.len() {
+        let k = i + j - n;
+        if j < v.len() && cmp(&left[i], &v[j]).is_gt() {
+            v[k] = v[j];
+            j += 1;
+        } else {
+            v[k] = left[i];
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbird_bfd::util::Rng;
+
+    #[test]
+    fn sorts_like_bird() {
+        let wrap = |a: &u32, b: &u32| (a.wrapping_sub(*b) as i32).cmp(&0);
+        let mut v = [0x0a000300u32, 0xc0000204, 0x0aff0001, 0xc0000203];
+        merge_sort(&mut v, &wrap);
+        assert_eq!(v, [0xc0000203, 0xc0000204, 0x0a000300, 0x0aff0001]);
+        // 比较不可传递时也不得 panic、不得丢元素;可传递时等于普通排序
+        let mut r = Rng(9);
+        for n in 0..200 {
+            let a: Vec<u32> = (0..n).map(|_| r.next_u32()).collect();
+            let (mut x, mut y, mut z) = (a.clone(), a.clone(), a);
+            merge_sort(&mut x, &wrap);
+            merge_sort(&mut y, &|a, b| a.cmp(b));
+            z.sort();
+            assert_eq!(y, z);
+            x.sort();
+            assert_eq!(x, z);
+        }
     }
 }

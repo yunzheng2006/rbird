@@ -212,6 +212,8 @@ struct Chan {
     want_update: bool,
     /// 完整下发正在进行,或者已经要求、还没开始。
     feeding: bool,
+    /// 这次会话里已经开始过下发。
+    fed: bool,
     /// 这期间又有人要:结束后再来一遍。对端狂发刷新请求时最多多下发一遍。
     feed_again: bool,
     intake: Intake,
@@ -243,6 +245,7 @@ impl Chan {
             want_begin: false,
             want_update: false,
             feeding: false,
+            fed: false,
             feed_again: false,
             intake: Intake::Full,
             recover: None,
@@ -258,6 +261,7 @@ impl Chan {
         self.want_begin = false;
         self.want_update = false;
         self.feeding = false;
+        self.fed = false;
         self.feed_again = false;
     }
 }
@@ -1128,6 +1132,7 @@ impl Session {
         self.now = now;
         if self.postponed == Some(s) {
             self.postponed = None;
+            self.out.push_back(Output::Close(s));
             return;
         }
         let Some(c) = self.conn_of(s) else { return };
@@ -2238,7 +2243,8 @@ impl Session {
         let k = &mut self.chans[ch];
         k.q.overflow = false;
         k.feeding = true;
-        if initial {
+        // 平滑重启后通道没关过,路由表会说这是重发;但对这次会话来说是第一轮,必须以 End-of-RIB 结尾
+        if initial | !std::mem::replace(&mut k.fed, true) {
             if gr {
                 k.feed = Feed::Loading;
             }

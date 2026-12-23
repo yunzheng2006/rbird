@@ -692,6 +692,19 @@ fn dynamic_neighbor() {
     child.start(now, iface(A, true), false);
     child.acquired(now);
     assert_eq!(child.matches(&i), Some(false));
+    // 还没起好就到的连接先收着;这时断了也要交代关掉
+    let mut early = session_with(A, (**child.config()).clone(), |p| {
+        p.dynamic_ip = Some(ip("192.0.2.2"))
+    });
+    early.start(now, iface(A, true), false);
+    let Accept::Yes(s, _) = early.accept(now, &i) else {
+        panic!()
+    };
+    early.closed(now, s, 104);
+    let closes =
+        std::iter::from_fn(|| early.poll()).filter(|o| matches!(o, Output::Close(x) if *x == s));
+    assert_eq!(closes.count(), 1);
+
     let Accept::Yes(s, _) = child.accept(now, &i) else {
         panic!()
     };
@@ -794,6 +807,25 @@ fn update_decoder_fuzz() {
         assert_eq!(a2, a, "{log:?}");
     }
     assert!(accepted > 10_000, "用例太偏:只有 {accepted} 条被接受");
+}
+
+/// 平滑重启后通道没关过,调用方会把第一轮下发当成重发:照样要以 End-of-RIB 结尾,
+/// 否则对端清不掉旧路由。
+#[test]
+fn first_feed_of_a_session_always_ends_with_eor() {
+    let mut p = gr_pair(false);
+    let now = p.now;
+    p.n[A].s.shutdown(now, Shutdown::Graceful);
+    p.drain(A);
+    p.run(2);
+    p.up(A, true);
+    p.run(10);
+    assert!(p.is_up());
+    sync(&mut p, A, 40, false);
+    p.run(1);
+    assert!(p.logged(B, "Got END-OF-RIB"));
+    assert!(!p.logged(B, "BEGIN-OF-RR"));
+    assert_eq!(p.n[B].rib.len(), 40);
 }
 
 /// 恢复期过去以后,重连时不能再说自己"正在重启"。

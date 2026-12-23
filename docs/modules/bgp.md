@@ -50,7 +50,7 @@ loop {
 - `Routes` 是一条 UPDATE 里属性相同的一批,`u32` 是对端 path id,拿它向导入句柄要 `RouteSrc`。
   `Channel(op)` 与它保序。
 - `State(Up)` 前一定有 `Established(peer, 各通道情况)`。`Up` 变回 `Start` 是平滑重启:通道和路由都留着,
-  不要 `Flush`。`Stop` 时停通道,`Down` 后才能再 `start`;`Disabled` 之后不要自动重启。
+  不要 `Flush`;但要停掉导出(这期间 `announce` 会被忽略),重连后从头开始,并换上新的导出模式和 `export_rules`。`Stop` 时停通道,`Down` 后才能再 `start`;`Disabled` 之后不要自动重启。
 - 出错后的等待(`error wait time`)在会话内部:`Down` 之后马上 `start` + `acquired` 即可,
   它自己会等。所以**对象要一直留着**,不能重建。
 
