@@ -16,4 +16,4 @@ pub use api::*;
 pub use config::{BgpChannelConfig, BgpConfig};
 pub use rbird_bgp_types as types;
 pub use rbird_bgp_types::{af, aspath, community, util};
-pub use session::{ExportRules, Handed, Session, SessionParams};
+pub use session::{ExportRules, Handed, Session, SessionParams, UpdateLog};

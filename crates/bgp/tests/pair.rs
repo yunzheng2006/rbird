@@ -243,6 +243,55 @@ fn sync(p: &mut Pair, h: usize, n: u32, initial: bool) {
     p.drain(h);
 }
 
+/// 官方收发 UPDATE 各写一行调试日志,全部会话合起来每秒 1 条、最多攒 5 条,
+/// 被限的头一条写成不带协议名的 `...`。
+#[test]
+fn update_trace_is_limited_across_sessions() {
+    let mut p = pair(|_| {});
+    let shared = Arc::<UpdateLog>::default();
+    for n in &mut p.n {
+        n.s.share_update_log(shared.clone());
+        n.log.clear();
+    }
+    let send = |p: &mut Pair, k: u8| {
+        for h in [A, B] {
+            p.announce(h, 0, &format!("10.{h}.{k}.0/24"), Some(static_route()), 0);
+        }
+        p.run(0);
+    };
+    for k in 0..6 {
+        send(&mut p, k);
+    }
+    let count = |p: &Pair, what: &str| {
+        let all = p.n.iter().flat_map(|n| &n.log);
+        all.filter(|l| l.ends_with(what)).count()
+    };
+    assert_eq!(count(&p, ": Sending UPDATE"), 5);
+    assert_eq!(count(&p, ": Got UPDATE"), 5);
+    let dots = |p: &Pair| {
+        p.n.iter()
+            .flat_map(|n| &n.log)
+            .filter(|l| *l == "...")
+            .count()
+    };
+    assert_eq!(dots(&p), 2, "收发各一行");
+    // 过两秒攒回两条
+    p.run(2);
+    for k in 6..8 {
+        send(&mut p, k);
+    }
+    assert_eq!(count(&p, ": Sending UPDATE"), 7);
+    assert_eq!(dots(&p), 4);
+    // 没开 packets 调试就一行都不写
+    for n in &mut p.n {
+        n.s.set_debug(0);
+        n.log.clear();
+    }
+    p.run(10);
+    send(&mut p, 9);
+    assert!(p.n.iter().all(|n| n.log.is_empty()));
+}
+
 #[test]
 fn route_refresh_both_kinds() {
     for enhanced in [true, false] {

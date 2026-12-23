@@ -10,7 +10,7 @@ use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
     Accept, BfdSpec, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure,
-    Session, SessionParams, Shutdown, SockId, Transmit,
+    Session, SessionParams, Shutdown, SockId, Transmit, UpdateLog,
 };
 use rbird_core::pressure::PressureLevel;
 use rbird_core::*;
@@ -140,6 +140,8 @@ type Syncing = (Sender<()>, HashSet<(ProtoId, usize)>);
 
 struct Worker {
     r: Reactor<BgpMsg>,
+    /// 全部会话共用。
+    update_log: Arc<UpdateLog>,
     main: Mailbox<Msg>,
     rib: Arc<Rib>,
     /// 全部会话线程的邮箱,转交没人认领的连接用。
@@ -216,8 +218,10 @@ impl Pool {
             })?);
         }
         let workers: Vec<_> = rs.iter().map(|r| r.1.clone()).collect();
+        let update_log = Arc::<UpdateLog>::default();
         for (me, (r, _)) in rs.into_iter().enumerate() {
             let w = Worker {
+                update_log: update_log.clone(),
                 r,
                 main: main.clone(),
                 rib: rib.clone(),
@@ -1051,8 +1055,10 @@ impl Worker {
                 let vrf = params.vrf.map(Option::unwrap_or_default);
                 let internal = cfg.is_internal();
                 let secured = cfg.password.is_some();
+                let mut s = Session::new(params, cfg);
+                s.share_update_log(self.update_log.clone());
                 let x = Sess {
-                    s: Session::new(params, cfg),
+                    s,
                     templates: Vec::new(),
                     conns: AHashMap::new(),
                     chans: Vec::new(),

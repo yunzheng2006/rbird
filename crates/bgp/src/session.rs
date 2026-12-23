@@ -16,7 +16,7 @@ use rbird_bgp_types::attr;
 use rbird_core::*;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const SEC: i64 = 1_000_000;
 
@@ -324,8 +324,53 @@ pub struct Handed {
     pub ended: usize,
 }
 
+/// `Got UPDATE`、`Sending UPDATE` 两行调试日志的限频。官方是整个进程收发各一个令牌桶
+/// (每秒 1 条,最多攒 5 条),所有会话合着算,所以守护进程要让各会话共用一份。
+#[derive(Default)]
+pub struct UpdateLog {
+    rx: Mutex<Bucket>,
+    tx: Mutex<Bucket>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    /// 攒下的微秒数;`None` 是还没用过,按攒满算。
+    left: Option<i64>,
+    at: BTime,
+    drop: bool,
+}
+
+enum Limit {
+    Pass,
+    /// 刚开始被限:写一行 `...`。
+    First,
+    Drop,
+}
+
+impl Bucket {
+    fn take(&mut self, now: BTime) -> Limit {
+        // 官方的上限是 5 << 20 微秒,不是整 5 秒
+        const FULL: i64 = 5 << 20;
+        let gained = (now.0 - self.at.0).max(0);
+        let left = self.left.map_or(FULL, |l| (l + gained).min(FULL));
+        // 各线程的时刻有先后,不往回拨
+        self.at = self.at.max(now);
+        if left < SEC {
+            self.left = Some(left);
+            return match std::mem::replace(&mut self.drop, true) {
+                false => Limit::First,
+                true => Limit::Drop,
+            };
+        }
+        self.left = Some(left - SEC);
+        self.drop = false;
+        Limit::Pass
+    }
+}
+
 pub struct Session {
     p: SessionParams,
+    update_log: Arc<UpdateLog>,
     cf: Arc<BgpConfig>,
     now: BTime,
     rng: Rng,
@@ -391,6 +436,7 @@ impl Session {
         let chans = cf.channels.iter().map(|_| Chan::new(p.tx_cap)).collect();
         Session {
             rng: Rng::new(p.seed),
+            update_log: Arc::default(),
             now: BTime(0),
             ifaces: Arc::new([]),
             out: VecDeque::new(),
@@ -517,6 +563,27 @@ impl Session {
     fn trace(&mut self, flag: u32, s: impl std::fmt::Display) {
         if self.p.debug & flag != 0 {
             self.log(LogClass::Trace, s);
+        }
+    }
+    /// 换成与别的会话共用的限频。
+    pub fn share_update_log(&mut self, l: Arc<UpdateLog>) {
+        self.update_log = l;
+    }
+    fn trace_update(&mut self, rx: bool) {
+        if self.p.debug & D_PACKETS == 0 {
+            return;
+        }
+        let l = &self.update_log;
+        let b = if rx { &l.rx } else { &l.tx };
+        let r = b.lock().unwrap_or_else(|e| e.into_inner()).take(self.now);
+        match r {
+            Limit::Pass if rx => self.log(LogClass::Trace, "Got UPDATE"),
+            Limit::Pass => self.log(LogClass::Trace, "Sending UPDATE"),
+            // 官方这一行不带协议名
+            Limit::First => self
+                .out
+                .push_back(Output::Log(LogClass::Trace, "...".into())),
+            Limit::Drop => {}
         }
     }
     /// 对端造成的、可能大量出现的日志,按 `log_rate` 限速。
@@ -2078,6 +2145,7 @@ impl Session {
     }
 
     fn rx_update(&mut self, c: usize, b: &[u8], bad_len: msg::Error) {
+        self.trace_update(true);
         self.stats.rx_updates += 1;
         // 有的实现不发第一条 KEEPALIVE 就发 UPDATE
         if self.conns[c].st == St::OpenConfirm {
@@ -2710,6 +2778,7 @@ impl Session {
             }
         }
         if some {
+            self.trace_update(false);
             return Some(msg::UPDATE);
         }
         // 发完了,看要不要补 End-of-RIB 或 EoRR
