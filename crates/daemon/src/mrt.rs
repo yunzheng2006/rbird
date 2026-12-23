@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(
             hex(&b[4..]),
             format!(
-                "000d00010000003900000001{:04x}{}000203{}02{}{}{}",
+                "000d00010000003500000001{:04x}{}000203{}02{}{}{}",
                 7,
                 hex(b"master4"),
                 "0".repeat(8 + 32 + 8),
@@ -514,10 +514,11 @@ mod tests {
             )
         );
         let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
-        a.ext.put(AttrCode::BGP_ORIGIN, AttrFlags::wire_flags(0x40), AttrRef::U32(0));
+        a.ext
+            .put(AttrCode::BGP_ORIGIN, AttrFlags::TRANSITIVE, AttrRef::U32(0));
         a.ext.put(
             AttrCode::BGP_NEXT_HOP,
-            AttrFlags::wire_flags(0x40),
+            AttrFlags::TRANSITIVE,
             AttrRef::NextHop("2001:db8::9".parse().unwrap(), None),
         );
         let s = Shown {
@@ -542,7 +543,11 @@ mod tests {
             offset: 1_000_000,
         };
         let index = HashMap::from([(ProtoId(9), 1)]);
-        assert!(e.put(&mut b, &mut [&s].into_iter(), &index, &mut |e| panic!("{e}")));
+        assert!(
+            e.put(&mut b, &mut [&s].into_iter(), &index, &mut |e| panic!(
+                "{e}"
+            ))
+        );
         assert_eq!(
             hex(&b[4..]),
             "000d000a00000032000000022120010db800000100010000000600000004\

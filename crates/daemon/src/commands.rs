@@ -1587,7 +1587,10 @@ impl Daemon {
             self.bgp.send(p.id, BgpMsg::Info(p.id, tx));
             asked.push((p.id, rx));
         }
-        let info = |(id, rx): (ProtoId, std::sync::mpsc::Receiver<(rbird_bgp::BgpInfo, String)>)| {
+        let info = |(id, rx): (
+            ProtoId,
+            std::sync::mpsc::Receiver<(rbird_bgp::BgpInfo, String)>,
+        )| {
             let i = rx.recv_timeout(Duration::from_secs(1)).ok()?.0;
             Some(crate::mrt::Peer {
                 proto: id,
@@ -1683,7 +1686,9 @@ impl Daemon {
             return;
         };
         let period = i64::from(k.period) * 1_000_000;
-        self.after(crate::core::mrt_timer(id), period);
+        self.r
+            .timers
+            .set(crate::core::mrt_timer(id), BTime(BTime::now().0 + period));
         if matches!(p.driver, Driver::Mrt(Some(_))) {
             log!(
                 Warn,

@@ -22,7 +22,7 @@ const MAX_RESTRICTED: usize = 384;
 const WARN_GAP: i64 = 60_000_000;
 
 /// 丢掉就叫停。
-pub struct Stop(pub Arc<std::sync::atomic::AtomicBool>);
+pub struct Stop(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for Stop {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);

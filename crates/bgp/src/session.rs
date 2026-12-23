@@ -1333,7 +1333,6 @@ impl Session {
         k.want_open = true;
         k.hold = hold;
         self.enter(c, St::OpenSent);
-        let k = &mut self.conns[c];
         self.kick(c);
     }
 

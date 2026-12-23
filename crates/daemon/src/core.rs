@@ -483,15 +483,16 @@ impl Daemon {
 
     /// `mrtdump` 的文件。读配置时已经试着打开过。
     fn commit_mrtdump(&mut self, c: &Config) {
-        let f = c.mrtdump_file.as_ref().and_then(|(name, _)| {
-            match crate::mrt::open(name) {
+        let f = c
+            .mrtdump_file
+            .as_ref()
+            .and_then(|(name, _)| match crate::mrt::open(name) {
                 Ok(f) => Some((name.clone(), f)),
                 Err(e) => {
                     log!(Err, "Unable to open MRTDump file '{name}': {e}");
                     None
                 }
-            }
-        });
+            });
         crate::mrt::switch(f);
         for p in self.ids(|p| matches!(p.driver, Driver::Bgp)) {
             self.retap(p);
@@ -1365,7 +1366,7 @@ impl Daemon {
         }
     }
 
-    fn set_state(&mut self, id: ProtoId, s: ProtoState) {
+    pub fn set_state(&mut self, id: ProtoId, s: ProtoState) {
         let Some(p) = self.proto(id) else { return };
         if p.state == s {
             return;

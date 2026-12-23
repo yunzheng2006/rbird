@@ -20,10 +20,10 @@ mod impact;
 mod krt;
 mod learn;
 mod limits;
-mod mrt;
 mod listen;
 mod locks;
 mod logging;
+mod mrt;
 mod msg;
 mod ospfd;
 mod overload;
@@ -146,11 +146,11 @@ fn main() {
     };
     let cfg = boot.cfg;
     // `-p` 不碰 `mrtdump` 的文件
-    let r = match txn {
+    let checked = match txn {
         Some(_) => core::check_supported(&cfg),
         None => core::check_protocols(&cfg),
     };
-    if let Err(e) = r {
+    if let Err(e) = checked {
         die(e);
     }
     let Some(mut txn) = txn.take() else {
