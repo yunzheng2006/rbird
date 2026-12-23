@@ -16,6 +16,17 @@ pub fn trim_heap() {
     }
 }
 
+/// 堆里空着、还没还给系统的字节数。只走一遍各分配区的计数,很快。
+pub fn heap_idle() -> usize {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: 没有参数,返回一份统计。
+        unsafe { libc::mallinfo2() }.fordblks
+    }
+    #[cfg(not(target_env = "gnu"))]
+    0
+}
+
 /// `get_uid`:数字直接用,否则查系统。
 pub fn uid_of(name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {

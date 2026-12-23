@@ -9,7 +9,7 @@ use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler};
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,14 @@ pub struct Report {
 
 /// 最近一次采样,给 `show status load` 看。级别没变时不通知主线程,所以单独放一份。
 static LAST: Mutex<Option<Report>> = Mutex::new(None);
+
+/// 刚腾出过一大块不归路由表记账的内存(换了配置),下一轮看看要不要还给系统。
+static TIDY: AtomicBool = AtomicBool::new(false);
+/// 空着的不到这么多就留着,免得每次换配置都把分配器锁一遍。
+const IDLE_HEAP: usize = 8 << 20;
+pub fn tidy() {
+    TIDY.store(true, Relaxed);
+}
 
 pub fn last() -> Option<Report> {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner)
@@ -48,7 +56,8 @@ pub fn monitor(
         let mut next = lag;
         while !main.is_closed() {
             std::thread::sleep(PERIOD);
-            if trim.due(p.accounts().iter().map(|a| a.1).sum()) {
+            let tidy = TIDY.swap(false, Relaxed) && rbird_sys::process::heap_idle() > IDLE_HEAP;
+            if trim.due(p.accounts().iter().map(|a| a.1).sum()) || tidy {
                 let t = BTime::now();
                 rbird_sys::process::trim_heap();
                 let ms = (BTime::now().0 - t.0) / 1000;
