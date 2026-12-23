@@ -1240,6 +1240,7 @@ impl Daemon {
                 (Driver::Pipe, rbird_conf::ProtoKind::Pipe(k)) => {
                     format!("{} <=> {}", table(p.conf.channels[0].table), table(k.peer))
                 }
+                (Driver::Bmp(None), _) => "Down".into(),
                 (Driver::Bgp | Driver::Ospf | Driver::Rpki | Driver::Bmp(_), _) => status
                     .iter()
                     .find(|s| s.0 == id)

@@ -13,7 +13,7 @@ use crate::msg::Msg;
 use rbird_bgp::bmp::{self, BmpFamily, BmpPeer};
 use rbird_bgp::{Tap, Tapped};
 use rbird_core::*;
-use rbird_rib::{ChannelConfig, Exporter, Rib};
+use rbird_rib::{ChannelConfig, Exporter, FilterSpec, Rib};
 use rbird_sys::iface::Snapshot;
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::thread::{spawn as spawn_thread, Class, SchedPolicy};
@@ -496,9 +496,14 @@ impl Worker {
                     if !u.late {
                         self.end_of_rib(&p, s);
                     }
-                    self.watch(s.table, u.late);
+                    if self.started {
+                        self.watch(s.table, u.late);
+                    }
                 }
-                self.peers.insert(e.proto, p);
+                // 途中攒满断开了的话,重连后会重新报来
+                if self.started {
+                    self.peers.insert(e.proto, p);
+                }
             }
             Tapped::Down { peer, as4, why } => {
                 let Some(p) = self.peers.remove(&e.proto) else {
@@ -546,6 +551,7 @@ impl Worker {
             };
             let mut cfg = ChannelConfig::new(id, self.x.proto, "monitor", t);
             cfg.mode = ExportMode::Any;
+            cfg.out_filter = FilterSpec::Accept;
             cfg.router_id = self.x.router_id;
             let ch = match self.rib.open_channel(cfg) {
                 Ok(c) => c,
@@ -577,7 +583,8 @@ impl Worker {
 
     /// 取一批,下一轮先处理邮箱再处理它。
     fn take(&mut self) {
-        if self.out.len() >= SOFT {
+        // 上限配得很小时也要在碰到它之前停下,否则一灌全表就断开重连
+        if self.out.len() >= SOFT.min(self.x.cfg.tx_limit as usize / 4) {
             // 写出去之后会再来
             return;
         }
@@ -612,7 +619,10 @@ impl Worker {
                         }
                     }
                 }
-                self.peers = all;
+                // 途中攒满断开了的话,报过的都不算数了
+                if self.started {
+                    self.peers = all;
+                }
             }
         }
     }
