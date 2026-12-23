@@ -601,6 +601,8 @@ impl DgramSocket {
     }
 
     /// 发一个数据报。`src` 给出时用 pktinfo 指定源地址;`ifindex` 不为 0 时指定出接口。
+    /// 给了接口又绑定过地址的,`src` 必须一起给:IPv4 的 pktinfo 里空的源地址会盖掉绑定的地址,
+    /// 内核改用接口主地址,接口上有多个地址时源地址就错了。
     pub fn send_to(
         &self,
         buf: &[u8],
