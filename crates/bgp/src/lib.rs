@@ -4,6 +4,7 @@ pub mod api;
 pub mod attrs;
 pub mod config;
 pub mod export;
+pub mod labeled;
 pub mod msg;
 pub mod neigh;
 mod seen;
