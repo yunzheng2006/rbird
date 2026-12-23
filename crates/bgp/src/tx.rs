@@ -163,6 +163,9 @@ impl Queue {
         self.reach + self.unreach == 0
     }
     /// 还能去取几条发布。为 0 就等发掉一些再说。
+    ///
+    /// 队列空时必须大于 0,否则没有东西可发、也就没人再来取,会一直停着。单份属性至多 64 KB,
+    /// 所以两个上限都不能调到比这还小。
     pub fn room(&self) -> usize {
         match self.attr_bytes < self.attr_cap {
             true => self.cap.saturating_sub(self.reach),
