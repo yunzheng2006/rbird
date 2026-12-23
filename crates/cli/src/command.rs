@@ -364,6 +364,23 @@ impl<'a> P<'a> {
     /// 下一个是关键字 `k` 就吃掉。
     fn eat(&mut self, k: &str) -> R<bool> {
         let (t, end) = self.scan()?;
+        // 配置里起了这个名字的,词法就不再当它是关键字(BIRD 相同)
+        let hit = matches!(t, Tok::Word(w) if w == k && self.st.class(w).is_none());
+        if hit {
+            self.pos = end;
+        }
+        Ok(hit)
+    }
+    /// 看下一个记号;配置里起了这个名字的词一律当名字给出,不再是关键字。
+    fn peek_named(&self) -> R<(Tok<'a>, usize)> {
+        Ok(match self.scan()? {
+            (Tok::Word(w), end) if self.st.class(w).is_some() => (Tok::Quoted(w), end),
+            t => t,
+        })
+    }
+    /// 自己加的命令里的词,与配置里的名字无关。
+    fn eat_own(&mut self, k: &str) -> R<bool> {
+        let (t, end) = self.scan()?;
         let hit = matches!(t, Tok::Word(w) if w == k);
         if hit {
             self.pos = end;
@@ -643,13 +660,13 @@ impl<'a> P<'a> {
         };
         Ok(match w {
             "status" => {
-                if self.eat("load")? {
+                if self.eat_own("load")? {
                     Command::ShowLoad
-                } else if self.eat("kernel")? {
+                } else if self.eat_own("kernel")? {
                     let mut wait = None;
-                    if self.eat("wait")? {
+                    if self.eat_own("wait")? {
                         wait = Some(10);
-                        if self.eat("timeout")? {
+                        if self.eat_own("timeout")? {
                             wait = Some(self.number()?);
                         }
                     }
@@ -737,7 +754,7 @@ impl<'a> P<'a> {
             None => Ok(()),
         };
         loop {
-            let (t, end) = self.scan()?;
+            let (t, end) = self.peek_named()?;
             let Tok::Word(w) = t else {
                 match t {
                     Tok::End => return Ok(r),
@@ -904,7 +921,7 @@ impl<'a> P<'a> {
     }
 
     fn show_ospf(&mut self) -> R<Command> {
-        let (t, end) = self.scan()?;
+        let (t, end) = self.peek_named()?;
         let w = match t {
             Tok::Word(w) => w,
             _ => "",
@@ -934,12 +951,12 @@ impl<'a> P<'a> {
             "lsadb" => {
                 let mut a = ShowLsadb::default();
                 loop {
-                    let (t, end) = self.scan()?;
-                    if t == Tok::End {
-                        break;
-                    }
-                    let Tok::Word(w) = t else {
-                        return self.unexpected(&[]);
+                    let (t, end) = self.peek_named()?;
+                    let w = match t {
+                        Tok::End => break,
+                        Tok::Word(w) => w,
+                        Tok::Quoted(_) => "",
+                        _ => return self.unexpected(&[]),
                     };
                     let take = ["global", "area", "link", "type", "lsid", "self", "router"];
                     if take.contains(&w) {
@@ -971,7 +988,7 @@ impl<'a> P<'a> {
     fn show_bfd(&mut self) -> R<ShowBfd> {
         let mut a = ShowBfd::default();
         loop {
-            let (t, end) = self.scan()?;
+            let (t, end) = self.peek_named()?;
             let w = match t {
                 Tok::End => return Ok(a),
                 Tok::Word(w) => w,
@@ -1037,18 +1054,18 @@ impl<'a> P<'a> {
         if self.eat("confirm")? {
             return Ok(Command::ConfigureConfirm(self.opt_id()));
         }
-        if self.eat("rollback")? {
+        if self.eat_own("rollback")? {
             return Ok(Command::ConfigureRollback(self.opt_id()));
         }
-        if self.eat("plan")? {
+        if self.eat_own("plan")? {
             return Ok(Command::ConfigurePlan {
                 soft: self.eat("soft")?,
                 file: self.opt_text()?,
             });
         }
-        if self.eat("commit")? {
+        if self.eat_own("commit")? {
             let plan = self.opt_id().ok_or("Plan number expected")?;
-            let timeout = if self.eat("timeout")? {
+            let timeout = if self.eat_own("timeout")? {
                 Some(self.number()?)
             } else {
                 None
@@ -1289,7 +1306,7 @@ mod tests {
     impl SymTab for S {
         fn class(&self, n: &str) -> Option<SymClass> {
             Some(match n {
-                "s1" | "b1" | "device1" | "table" | "a-b" => SymClass::Proto,
+                "s1" | "b1" | "device1" | "dump" | "a-b" => SymClass::Proto,
                 "t1" | "master4" => SymClass::Table,
                 "f1" => SymClass::Filter,
                 "X" | "NET" | "ADDR" => SymClass::Constant,
@@ -1403,15 +1420,92 @@ mod tests {
             [TableArg::Import("b1".into(), "ipv4".into())]
         );
         assert_eq!(route("show route table all").tables, [TableArg::All]);
-        // 与关键字同名、或带特殊字符的协议要用单引号
+        // 与关键字同名的加不加单引号都行,带特殊字符的要加
         assert_eq!(
-            route("show route protocol 'table'").protocol.as_deref(),
-            Some("table")
+            route("show route protocol dump").protocol.as_deref(),
+            Some("dump")
+        );
+        assert_eq!(
+            route("show route protocol 'dump'").protocol.as_deref(),
+            Some("dump")
         );
         assert_eq!(
             route("show route protocol 'a-b'").protocol.as_deref(),
             Some("a-b")
         );
+    }
+
+    /// 协议名恰好是关键字。
+    struct Shadow;
+    impl SymTab for Shadow {
+        fn class(&self, n: &str) -> Option<SymClass> {
+            let protos = [
+                "all", "in", "out", "off", "state", "self", "ipv4", "primary",
+            ];
+            if n == "table" {
+                return Some(SymClass::Filter);
+            }
+            protos.contains(&n).then_some(SymClass::Proto)
+        }
+        fn net_const(&self, _: &str) -> Option<(Net, bool)> {
+            None
+        }
+        fn filter_len(&self, t: &str) -> R<usize> {
+            Ok(t.len())
+        }
+    }
+
+    #[test]
+    fn a_protocol_named_like_a_keyword_is_only_that_protocol() {
+        let one = |n: &str| Which::Name(n.into());
+        let ok = |c: &str| parse(c, &Shadow).unwrap_or_else(|e| panic!("{c}: {e}"));
+        assert_eq!(ok("disable all"), Command::Disable(one("all"), None));
+        assert_eq!(ok("disable 'all'"), Command::Disable(one("all"), None));
+        assert_eq!(ok("enable all"), Command::Enable(one("all"), None));
+        assert_eq!(ok("restart all"), Command::Restart(one("all"), None));
+        for (c, dir, n) in [
+            ("reload all", Reload::Both, "all"),
+            ("reload in", Reload::Both, "in"),
+            ("reload out", Reload::Both, "out"),
+        ] {
+            assert_eq!(ok(c), Command::Reload(dir, one(n)), "{c}");
+        }
+        assert_eq!(
+            ok("debug all { states }"),
+            Command::Debug(one("all"), DEBUG[0].1)
+        );
+        assert_eq!(
+            ok("show protocols all"),
+            Command::ShowProtocols {
+                which: one("all"),
+                all: false
+            }
+        );
+        assert_eq!(
+            ok("show ospf state"),
+            Command::ShowOspf(Some("state".into()))
+        );
+        let Command::ShowOspfLsadb(a) = ok("show ospf lsadb self") else {
+            panic!()
+        };
+        assert!(a.router.is_none() && a.proto.as_deref() == Some("self"));
+        for n in ["all", "ipv4"] {
+            let Command::ShowBfd(a) = ok(&format!("show bfd sessions {n}")) else {
+                panic!()
+            };
+            assert!(!a.all && !a.ipv4 && a.proto.as_deref() == Some(n));
+        }
+        // 说不通的照样报错,绝不退回去按关键字动全部
+        for c in [
+            "disable table",
+            "reload in all",
+            "restart all all",
+            "debug all all",
+            "show route all",
+            "show route table all",
+        ] {
+            assert!(parse(c, &Shadow).is_err(), "{c}");
+        }
     }
 
     #[test]
