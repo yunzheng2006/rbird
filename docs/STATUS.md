@@ -32,7 +32,7 @@
 | 5 下一跳对象、MPLS | 未开始 |
 
 daemon 已能启动并应答控制口:配置、接口、静态与直连、内核同步、BGP、pipe、过滤器、重配置、配置提交与回退。
-还没接进 daemon 的:BFD、OSPF、RPKI(模块已有)、`learn`、动态邻居、import / export table、MRT。配置里出现会报错并拒绝启动。
+还不支持的:`learn`、动态邻居、MRT、MPLS;OSPF 的虚链路和本机平滑重启;RPKI 的 SSH 传输。配置里出现会报错并拒绝启动。
 已知的小差异(不影响路由):会话刚建立时,导出更新的"收到 / 被拒"计数偶尔比官方多 1(`cases/bgp/ebgp` 40 次里 2 次,原因是推断,没证实)。
 对端平滑重启回来后 add-path 变了仍不生效,等路由表那边的修改(`docs/requests/bgp.md` 第 6 节)。
 
