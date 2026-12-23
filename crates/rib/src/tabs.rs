@@ -241,12 +241,49 @@ pub(crate) struct Users {
     pub live: u32,
     pub nets: Vec<u32>,
     pub pinned: usize,
+    /// 表里大部分前缀都用它:不记清单,重算时走整张表(BIRD 一直是这样)。
+    pub whole: bool,
+    /// 正走着整张表,顺手重新收集;收完很少就换回清单,见 [`Users::settle`]。
+    pub gather: bool,
 }
+
+/// 清单有这么长,才考虑换成走整张表。
+const WIDE: usize = if cfg!(test) { 256 } else { 64 * 1024 };
 
 impl Users {
     /// 作废的太多,该整理了。
     pub fn crowded(&self) -> bool {
+        if self.whole && self.live == 0 {
+            return true;
+        }
         self.nets.len() - self.pinned > 2 * self.live as usize + 64
+    }
+    /// 占到表的一半以上就不记了。走清单的那一轮没完时不换。
+    fn widen(&mut self, size: usize) {
+        if self.nets.len() >= WIDE && self.pinned == 0 && self.live as usize * 2 > size {
+            self.whole = true;
+            self.nets = Vec::new();
+        }
+    }
+    /// 走整张表时看到一个用着它的前缀。已经超过八分之一就不收了。
+    pub fn collect(&mut self, net: u32, size: usize) {
+        if self.gather {
+            self.nets.push(net);
+            self.settle(size, false);
+        }
+    }
+    /// 不到八分之一才换回清单,离换出去的界线远,不会来回换。`done`:整张表走完了。
+    pub fn settle(&mut self, size: usize, done: bool) {
+        if !self.gather {
+            return;
+        }
+        if self.nets.len() * 8 > size.max(WIDE) {
+            self.gather = false;
+            self.nets = Vec::new();
+        } else if done {
+            self.gather = false;
+            self.whole = false;
+        }
     }
 }
 
@@ -270,12 +307,16 @@ pub(crate) struct HostSlot {
 
 impl HostSlot {
     /// 多了一条路由。`known`:这个前缀刚才就在列表里(同一来源换了属性)。
-    pub fn link(&mut self, table: TableId, net: u32, known: bool) {
+    /// `size`:这张表有多少前缀。
+    pub fn link(&mut self, table: TableId, net: u32, known: bool, size: usize) {
         match self.users.iter_mut().find(|u| u.table == table) {
             Some(u) => {
                 u.live += 1;
-                if !known {
+                if !known && (!u.whole || u.gather) {
                     u.nets.push(net);
+                }
+                if !u.whole {
+                    u.widen(size);
                 }
             }
             None => self.users.push(Users {
@@ -283,6 +324,8 @@ impl HostSlot {
                 live: 1,
                 nets: vec![net],
                 pinned: 0,
+                whole: false,
+                gather: false,
             }),
         }
     }
