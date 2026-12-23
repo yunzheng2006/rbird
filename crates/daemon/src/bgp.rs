@@ -345,9 +345,13 @@ impl Worker {
             }
         }
         let was = std::mem::replace(&mut x.blocked, blocked);
-        match x.s.next_timeout() {
-            Some(t) => self.r.timers.set(TimerId(p.0.into()), t),
-            None => self.r.timers.cancel(TimerId(p.0.into())),
+        let (id, t) = (TimerId(p.0.into()), x.s.next_timeout());
+        // 每处理一批都会到这里,多数时候没变
+        if self.r.timers.deadline(id) != t {
+            match t {
+                Some(t) => self.r.timers.set(id, t),
+                None => self.r.timers.cancel(id),
+            }
         }
         if was != blocked {
             self.rearm(p);

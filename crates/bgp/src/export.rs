@@ -56,11 +56,15 @@ pub fn preexport(x: &ExportCtx, cf: &BgpConfig, af: Af, r: &Route, src: Option<&
         }
     }
     if let (true, Some(l)) = (cf.interpret_communities, a.clist(COMMUNITY)) {
-        if l.contains(&com::NO_ADVERTISE)
-            || (!internal && l.contains(&com::NO_EXPORT_SUBCONFED))
-            || (!cf.is_interior() && l.contains(&com::NO_EXPORT))
-            || (!x.peer_llgr_aware && l.contains(&com::LLGR_STALE))
-        {
+        let stop = |c: u32| match c {
+            com::NO_ADVERTISE => true,
+            com::NO_EXPORT_SUBCONFED => !internal,
+            com::NO_EXPORT => !cf.is_interior(),
+            com::LLGR_STALE => !x.peer_llgr_aware,
+            _ => false,
+        };
+        // 要认的都是 65535:x,绝大多数路由没有,扫一遍就能排除
+        if l.iter().any(|c| c >> 16 == 0xffff && stop(*c)) {
             return false;
         }
     }
@@ -68,7 +72,7 @@ pub fn preexport(x: &ExportCtx, cf: &BgpConfig, af: Af, r: &Route, src: Option<&
         cf.local_role,
         Some(Role::Customer | Role::Peer | Role::RsClient)
     );
-    !(af.role_applicable() && upstream && a.find(OTC).is_some())
+    !(upstream && af.role_applicable() && a.find(OTC).is_some())
 }
 
 fn mode_matches(m: NhMode, src: Option<&BgpPeer>) -> bool {
@@ -435,6 +439,7 @@ mod tests {
     use super::*;
     use crate::config::tests::{base, T};
     use rbird_bgp_types::aspath::{CONFED_SEQUENCE, SEQUENCE};
+    use std::sync::Arc;
 
     fn export(cf: &mut BgpConfig, path: &[u8]) -> String {
         cf.finalize(&T).unwrap();
@@ -474,6 +479,87 @@ mod tests {
         )
         .unwrap();
         aspath::format(a.path().unwrap())
+    }
+
+    /// 众所周知的团体对各种会话的作用,对照 `bgp_preexport()`。
+    #[test]
+    fn well_known_communities() {
+        let allows = |cf: &BgpConfig, aware: bool, l: &[u32]| {
+            let mut cf = cf.clone();
+            cf.finalize(&T).unwrap();
+            let x = ExportCtx {
+                proto: ProtoId(1),
+                is_interior: cf.is_interior(),
+                public_as: 64496,
+                rr_cluster_id: 0,
+                remote_ip: "192.0.2.2".parse().unwrap(),
+                iface: None,
+                as4: true,
+                peer_llgr_aware: aware,
+            };
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+            a.put(AttrCode::BGP_COMMUNITY, AttrFlags(0xc0), AttrRef::Clist(l));
+            let r = Route {
+                net: Net::Ip4(Prefix4::masked("198.51.100.0".parse().unwrap(), 24).unwrap()),
+                src: RouteSrc {
+                    proto: ProtoId(2),
+                    private: 0,
+                    global: 1,
+                },
+                sender: ChannelId(0),
+                attrs: a.into(),
+                lastmod: BTime(0),
+                filtered: false,
+            };
+            // 团体只在知道来源会话时才看
+            let from = Arc::new(BgpPeer {
+                proto: ProtoId(2),
+                remote_ip: "192.0.2.3".parse().unwrap(),
+                iface: IfIndex(1),
+                local_as: 64496,
+                remote_as: 64499,
+                confederation: 0,
+                remote_id: RouterId(3),
+                rr_cluster_id: 0,
+                is_internal: false,
+                is_interior: false,
+                rr_client: false,
+                rs_client: false,
+                default_local_pref: 100,
+                default_med: 0,
+                compare_path_lengths: true,
+                med_metric: false,
+                igp_metric: true,
+                prefer_older: false,
+                deterministic_med: false,
+            });
+            preexport(&x, &cf, Af::IPV4, &r, Some(&from))
+        };
+        let (ebgp, ibgp) = (base(64496, 64497), base(64496, 64496));
+        let mut confed = base(64506, 64507);
+        confed.confederation = 64496;
+        confed.confederation_member = true;
+        // 各列:外部、内部、联盟内的外部
+        for (c, want) in [
+            (com::NO_ADVERTISE, [false, false, false]),
+            (com::NO_EXPORT, [false, true, true]),
+            (com::NO_EXPORT_SUBCONFED, [false, true, false]),
+            (com::NO_LLGR, [true, true, true]),
+            (0xffff_029a, [true, true, true]),
+            (0xfc00_ff02, [true, true, true]),
+        ] {
+            for (cf, want) in [&ebgp, &ibgp, &confed].into_iter().zip(want) {
+                for l in [&[c][..], &[7, c, 9], &[0xffff_0001, c]] {
+                    assert_eq!(allows(cf, true, l), want, "{c:x} {l:x?}");
+                }
+                assert!(allows(cf, true, &[7, 9]));
+                assert!(allows(cf, true, &[com::LLGR_STALE]));
+                assert!(!allows(cf, false, &[com::LLGR_STALE]));
+            }
+        }
+        let mut deaf = ebgp;
+        deaf.interpret_communities = false;
+        assert!(allows(&deaf, true, &[com::NO_ADVERTISE]));
     }
 
     /// 联盟段出联盟时的处理,逐种会话对照 `bgp_update_attrs()`。

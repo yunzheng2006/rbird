@@ -88,8 +88,13 @@ fn empty_bucket(attrs: ExtAttrs, hash: u64) -> Bucket {
         next: NIL,
     }
 }
+/// 常见的两种先拼成整数再算,不用逐个字段喂给哈希器。
 fn px_hash(net: &Net, id: u32) -> u64 {
-    hash(&(net, id))
+    match net {
+        Net::Ip4(p) => hash(&(u64::from(p.bits()) << 8 | u64::from(p.plen()), id)),
+        Net::Ip6(p) => hash(&(p.bits(), u64::from(id) << 8 | u64::from(p.plen()))),
+        n => hash(&(n, id)),
+    }
 }
 
 impl Queue {
