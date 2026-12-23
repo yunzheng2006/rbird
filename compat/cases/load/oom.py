@@ -23,6 +23,7 @@ def main():
     conf = head() + f"protocol static s {{ ipv4; {many} }}\nprotocol kernel k {{ ipv4 {{ export all; }}; kernel table 3100; scan time 10; }}\n"
     cg = f"/sys/fs/cgroup/compat-oom-{os.getpid()}"
     bad = []
+    began = time.time()
     with lab.Lab() as l:
         a = l.node("a")
         a.dummy("eth0", "192.0.2.1/24")
@@ -49,6 +50,7 @@ def main():
                 except (OSError, lab.Fail):
                     pass
             ev = dict(x.split() for x in open(f"{cg}/memory.events"))
+            print("OOM 记录:", lab.oom_report(cg, began), flush=True)
             print(f"{o.impl}:原用量 {rss} MB,{time.monotonic() - t0:.1f} 秒后被杀,cgroup 记的 OOM 次数 {ev.get('oom_kill')}")
             if d.pid() == pid or int(ev.get("oom_kill", 0)) < 1:
                 d.kill()

@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--import-table", action="store_true", help="灌表通道开 import table:改导入过滤器时在本地重放,不请对端重发")
     o = ap.parse_args()
     dut = DUT.replace("import filter imp;", "import table on; import filter imp;") if o.import_table else DUT
+    began = time.time()
     with lab.Lab() as l:
         a, p, f, s = (l.node(x) for x in ("a", "p", "f", "s"))
         link(a, p, "o0", "o0", ["192.0.2.1/30"], ["192.0.2.2/30"], 1)
@@ -209,6 +210,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 break
         alive, squeezed = d.pid() is not None, {}
         if o.squeeze:
+            print("OOM 记录:", json.dumps(lab.oom_report(cg, began), ensure_ascii=False), flush=True)
             with open(f"{cg}/memory.events") as fh:
                 squeezed = {k: int(v) for k, v in (x.split() for x in fh)}
             with open(f"{cg}/memory.peak") as fh:

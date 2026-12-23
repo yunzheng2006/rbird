@@ -46,6 +46,37 @@ class Timeout(Fail):
     """等待的条件没有出现。其余 `Fail` 都是环境或用例本身的问题。"""
 
 
+def oom_report(path, since):
+    """限内存的用例收尾时调:本组的 memory.events,连同内核记下的 OOM(谁触发、上限、匿名内存、套接字、slab 各多少)。
+    `since` 是用例开始的时间戳;内核里 anon、sock、slab 按字节记,这里都换成 MB。"""
+    out = {}
+    try:
+        with open(f"{path}/memory.events") as f:
+            out["memory.events"] = {k: int(v) for k, v in (x.split() for x in f)}
+    except OSError as e:
+        out["memory.events"] = str(e)
+    r = subprocess.run(["journalctl", "-k", "-o", "cat", "--no-pager", "--since", f"@{int(since) - 1}"], capture_output=True, text=True)
+    if r.returncode:
+        out["内核日志"] = "取不到:" + r.stderr.strip()[:200]
+        return out
+    kills, cur, mine = [], {}, False
+    for x in r.stdout.splitlines():
+        if m := re.match(r"(.+) invoked oom-killer", x):
+            cur, mine = {"谁触发": m[1]}, False
+        elif m := re.match(r"memory: usage (\d+)kB, limit (\d+)kB", x):
+            cur["用量 MB"], cur["上限 MB"] = (round(int(v) * 1024 / 1e6, 1) for v in m.groups())
+        elif x.startswith("Memory cgroup stats for "):
+            mine = os.path.basename(path) in x
+            if mine:
+                kills.append(cur)
+        elif mine and (m := re.match(r"(anon|file|kernel|sock|slab|pagetables|kernel_stack) (\d+)$", x)):
+            cur[m[1] + " MB"] = round(int(m[2]) / 1e6, 1)
+        elif mine and (m := re.search(r"Killed process \d+ \((.+?)\)", x)):
+            cur["杀了"] = m[1]
+    out["OOM"] = kills
+    return out
+
+
 def wait_until(what, f, timeout=20, step=0.05):
     """反复调 f,直到返回真值;超时报错并带上最后一次的结果。"""
     end = time.monotonic() + timeout
