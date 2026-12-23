@@ -674,12 +674,13 @@ impl Rib {
         Ok(())
     }
 
-    /// 换过滤器和上限;哪个方向的过滤器变了就重新过一遍(BIRD 要等 `reload`,这里直接做)。
-    pub fn reconfigure_pipe(&self, p: PipeConfig) -> Result<(), RibError> {
+    /// 换过滤器和上限;`feed` 时哪个方向的过滤器变了就重新过一遍。`configure soft` 不重过:已有的
+    /// 路由原样留着,等 `reload`。
+    pub fn reconfigure_pipe(&self, p: PipeConfig, feed: bool) -> Result<(), RibError> {
         let [a, b] = Self::pipe_sides(&p);
         for (c, to) in [(a, p.peer), (b, p.primary)] {
             let from = c.id;
-            if self.reconfigure_channel(c)?.export {
+            if self.reconfigure_channel(c)?.export && feed {
                 self.pipe_feed(from, to);
             }
         }

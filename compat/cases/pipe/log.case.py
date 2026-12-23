@@ -37,4 +37,13 @@ def run(t):
         d(cmd)
         snap(w)
         t.cmd(d, "show route table side")
+    # 软重配置之后才来的走新过滤器,`reload` 之后全部跟上
+    d("restart s1")
+    snap("软之后重来的")
+    t.cmd(d, "show route table side")
+    d.write(CONF)
+    d("configure soft")
+    d("reload pp")
+    snap("软之后 reload")
+    t.cmd(d, "show route table side")
     t.cmd(d, "show protocols all pp")

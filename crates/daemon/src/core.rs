@@ -767,7 +767,11 @@ impl Daemon {
                 self.debug_remote(id, debug);
             }
             (Driver::Pipe, ProtoKind::Pipe(k)) => {
-                if self.rib.reconfigure_pipe(pipe_config(new, k, rid)).is_err() {
+                if self
+                    .rib
+                    .reconfigure_pipe(pipe_config(new, k, rid), !soft)
+                    .is_err()
+                {
                     p.conf = old;
                     return false;
                 }
@@ -1403,7 +1407,9 @@ impl Daemon {
             self.pipe_feed(id, 0, &mut done);
             self.pipe_feed(id, 1, &mut done);
         }
-        self.rib.reload_pipe(id, true, true);
+        // 先要求的先灌完,日志的次序才对得上
+        self.rib.reload_pipe(id, import, !import);
+        self.rib.reload_pipe(id, !import, import);
     }
 
     fn pipe_fed(&mut self, c: ChannelId) {

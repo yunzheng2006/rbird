@@ -415,10 +415,13 @@ fn pipe_both_ways_no_loop() {
     rib.close_pipe(ProtoId(8)).unwrap();
     until("pipe2 清空", || log.flushed.lock().unwrap().len() == 2);
     // 换过滤器
-    rib.reconfigure_pipe(PipeConfig {
-        export: FilterSpec::Reject,
-        ..cfg
-    })
+    rib.reconfigure_pipe(
+        PipeConfig {
+            export: FilterSpec::Reject,
+            ..cfg
+        },
+        true,
+    )
     .unwrap();
     rib.settle();
     assert_eq!(dump(&rib, T1).len(), 1);
@@ -2186,7 +2189,7 @@ fn pipe_reports_when_fed() {
             }),
             ..cfg.clone()
         };
-        rib.reconfigure_pipe(less).unwrap();
+        rib.reconfigure_pipe(less, true).unwrap();
         rib.settle();
         assert_eq!(take(), [a]);
         // 灌到一半又重灌:只报最后一遍。过滤器卡着,各分片都走不完第一遍
