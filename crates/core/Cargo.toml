@@ -9,4 +9,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 smallvec.workspace = true

@@ -1,7 +1,7 @@
 //! 网络地址。显示格式与 Bird 2 的 `net_format()` 一致。
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// IPv4 前缀。主机位必须为 0,由构造函数保证。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -141,6 +141,150 @@ impl Net {
     }
 }
 
+/// 地址或前缀的作用范围,数值与 BIRD 的 SCOPE_* 相同。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(u8)]
+pub enum Scope {
+    Host = 0,
+    Link = 1,
+    Site = 2,
+    Organization = 3,
+    #[default]
+    Universe = 4,
+    Undefined = 5,
+}
+
+impl Scope {
+    /// `ip_scope_text()`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Link => "link",
+            Self::Site => "site",
+            Self::Organization => "org",
+            Self::Universe => "univ",
+            Self::Undefined => "undef",
+        }
+    }
+}
+
+/// 单播地址的作用范围;组播、广播、无效地址返回 `None`(`lib/ip.c`:`ip4_classify()`)。
+pub fn host_scope4(a: Ipv4Addr) -> Option<Scope> {
+    let a = u32::from(a);
+    let b = a >> 24;
+    match b {
+        0 | 0xe0..=0xef => None,
+        127 => Some(Scope::Host),
+        10 => Some(Scope::Site),
+        _ if a >> 16 == 0xc0a8 || a >> 20 == 0xac1 => Some(Scope::Site),
+        _ if a == u32::MAX => None,
+        0xf0..=0xff => Some(Scope::Site),
+        _ => Some(Scope::Universe),
+    }
+}
+
+/// 同上,IPv6(`ip6_classify()`)。
+pub fn host_scope6(a: Ipv6Addr) -> Option<Scope> {
+    let v = u128::from(a);
+    let x = (v >> 96) as u32;
+    if x & 0xe000_0000 == 0x2000_0000 {
+        return Some(Scope::Universe);
+    }
+    if x & 0xffc0_0000 == 0xfe80_0000 {
+        return Some(Scope::Link);
+    }
+    if x & 0xffc0_0000 == 0xfec0_0000 || x & 0xfe00_0000 == 0xfc00_0000 {
+        return Some(Scope::Site);
+    }
+    if x & 0xff00_0000 == 0xff00_0000 {
+        return None;
+    }
+    if v >> 64 == 0 {
+        let (a2, a3) = ((v >> 32) as u32, v as u32);
+        return match (a2, a3) {
+            (0, 1) => Some(Scope::Host),
+            (0, _) | (0xffff, _) => host_scope4(a3.into()),
+            _ => None,
+        };
+    }
+    Some(Scope::Undefined)
+}
+
+impl Net {
+    /// 能不能进路由表(`rte_validate()` 里对前缀的检查):长度合法,且不是组播、本地链路、
+    /// 回环一类。默认路由可以。
+    pub fn is_routable(&self) -> bool {
+        let ok4 =
+            |p: &Prefix4| p.bits() == 0 || host_scope4(p.addr()).is_some_and(|s| s > Scope::Link);
+        let ok6 =
+            |p: &Prefix6| p.bits() == 0 || host_scope6(p.addr()).is_some_and(|s| s > Scope::Link);
+        match self {
+            Net::Ip4(p) | Net::Vpn4(_, p) => ok4(p),
+            Net::Ip6(p) | Net::Vpn6(_, p) => ok6(p),
+            Net::Roa4 {
+                prefix, max_len, ..
+            } => ok4(prefix) && (prefix.plen()..=32).contains(max_len),
+            Net::Roa6 {
+                prefix, max_len, ..
+            } => ok6(prefix) && (prefix.plen()..=128).contains(max_len),
+            Net::Mpls(l) => *l < 1 << 20,
+        }
+    }
+    /// 单个地址:`/32` 或 `/128`。
+    pub fn host(a: IpAddr) -> Self {
+        match a {
+            IpAddr::V4(a) => Net::Ip4(Prefix4 {
+                addr: a.into(),
+                len: 32,
+            }),
+            IpAddr::V6(a) => Net::Ip6(Prefix6::raw(a.into(), 128)),
+        }
+    }
+    /// 前缀长度;MPLS 标签是 20。
+    pub fn plen(&self) -> u8 {
+        match self {
+            Net::Ip4(p) | Net::Vpn4(_, p) => p.len,
+            Net::Ip6(p) | Net::Vpn6(_, p) => p.len,
+            Net::Roa4 { prefix, .. } => prefix.len,
+            Net::Roa6 { prefix, .. } => prefix.len,
+            Net::Mpls(_) => 20,
+        }
+    }
+    /// `o` 落在自己之内(`net_in_netX`)。只看地址部分;地址族不同时为假。
+    pub fn covers(&self, o: &Net) -> bool {
+        fn p4(n: &Net) -> Option<Prefix4> {
+            match n {
+                Net::Ip4(p) | Net::Vpn4(_, p) | Net::Roa4 { prefix: p, .. } => Some(*p),
+                _ => None,
+            }
+        }
+        fn p6(n: &Net) -> Option<Prefix6> {
+            match n {
+                Net::Ip6(p) | Net::Vpn6(_, p) | Net::Roa6 { prefix: p, .. } => Some(*p),
+                _ => None,
+            }
+        }
+        if let (Some(a), Some(b)) = (p4(self), p4(o)) {
+            return a.contains(b);
+        }
+        if let (Some(a), Some(b)) = (p6(self), p6(o)) {
+            return a.contains(b);
+        }
+        false
+    }
+}
+
+impl From<Prefix4> for Net {
+    fn from(p: Prefix4) -> Self {
+        Net::Ip4(p)
+    }
+}
+impl From<Prefix6> for Net {
+    fn from(p: Prefix6) -> Self {
+        Net::Ip6(p)
+    }
+}
+
 impl fmt::Display for Prefix4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.addr(), self.len)
@@ -220,6 +364,31 @@ mod tests {
         assert!(p("192.0.2.0", 24).contains(p("192.0.2.128", 25)));
         assert!(!p("192.0.2.0", 24).contains(p("192.0.3.0", 24)));
         assert!(!p("192.0.2.0", 25).contains(p("192.0.2.0", 24)));
+    }
+
+    #[test]
+    fn routable() {
+        let n4 = |s: &str, l| Net::Ip4(Prefix4::masked(s.parse().unwrap(), l).unwrap());
+        let n6 = |s: &str, l| Net::Ip6(Prefix6::masked(s.parse().unwrap(), l).unwrap());
+        for (n, ok) in [
+            (n4("0.0.0.0", 0), true),
+            (n4("0.1.0.0", 16), false),
+            (n4("127.0.0.0", 8), false),
+            (n4("10.0.0.0", 8), true),
+            (n4("224.0.0.0", 4), false),
+            (n4("240.0.0.0", 4), true),
+            (n4("255.255.255.255", 32), false),
+            (n4("192.0.2.0", 24), true),
+            (n6("::", 0), true),
+            (n6("2001:db8::", 32), true),
+            (n6("fe80::", 10), false),
+            (n6("fc00::", 7), true),
+            (n6("ff02::", 16), false),
+            (n6("::1", 128), false),
+            (n6("::ffff:192.0.2.1", 128), true),
+        ] {
+            assert_eq!(n.is_routable(), ok, "{n}");
+        }
     }
 
     #[test]

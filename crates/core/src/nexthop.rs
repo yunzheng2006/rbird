@@ -2,6 +2,7 @@
 
 use crate::ids::IfIndex;
 use smallvec::SmallVec;
+use std::cmp::Ordering;
 use std::net::IpAddr;
 
 /// MPLS 标签,只用低 20 位。
@@ -19,15 +20,89 @@ pub struct NextHop {
     pub labels: SmallVec<[Label; 2]>,
 }
 
+impl NextHop {
+    pub fn new(gw: Option<IpAddr>, iface: IfIndex) -> Self {
+        Self {
+            gw,
+            iface,
+            onlink: false,
+            weight: 0,
+            labels: SmallVec::new(),
+        }
+    }
+
+    /// 多下一跳的规定次序(`nest/rt-attr.c`:`nexthop_compare_node()`):
+    /// 权重大的在前,再按网关、标签、接口编号。
+    pub fn order(&self, o: &Self) -> Ordering {
+        fn key(a: &Option<IpAddr>) -> [u8; 16] {
+            // BIRD 里 IPv4 地址以映射形式存放,没有网关是全 0
+            match a {
+                None => [0; 16],
+                Some(IpAddr::V4(a)) => a.to_ipv6_mapped().octets(),
+                Some(IpAddr::V6(a)) => a.octets(),
+            }
+        }
+        o.weight
+            .cmp(&self.weight)
+            .then_with(|| key(&self.gw).cmp(&key(&o.gw)))
+            .then_with(|| o.labels.len().cmp(&self.labels.len()))
+            .then_with(|| o.labels.cmp(&self.labels))
+            .then_with(|| self.iface.cmp(&o.iface))
+    }
+}
+
 /// 多数路由只有一个下一跳。
 pub type NextHops = SmallVec<[NextHop; 1]>;
 
 /// 对应 Bird 的 RTD_*。
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Dest {
+    /// 没有下一跳:ROA 一类的表,以及还没解析的递归路由。
+    #[default]
     None,
     Unicast(NextHops),
     Blackhole,
     Unreachable,
     Prohibit,
+}
+
+impl Dest {
+    /// 单个下一跳。
+    pub fn via(gw: IpAddr, iface: IfIndex) -> Self {
+        Self::Unicast(NextHops::from_iter([NextHop::new(Some(gw), iface)]))
+    }
+    /// 直连。
+    pub fn device(iface: IfIndex) -> Self {
+        Self::Unicast(NextHops::from_iter([NextHop::new(None, iface)]))
+    }
+    /// 多下一跳:按规定次序排好、去重。空的变成 `Unreachable`。
+    pub fn multipath(mut nhs: NextHops) -> Self {
+        nhs.sort_by(|a, b| a.order(b));
+        nhs.dedup_by(|a, b| a.order(b).is_eq());
+        if nhs.is_empty() {
+            Self::Unreachable
+        } else {
+            Self::Unicast(nhs)
+        }
+    }
+    pub fn next_hops(&self) -> &[NextHop] {
+        match self {
+            Self::Unicast(n) => n,
+            _ => &[],
+        }
+    }
+    /// 有可用的下一跳(`rte_is_reachable`)。
+    pub fn is_reachable(&self) -> bool {
+        matches!(self, Self::Unicast(_))
+    }
+    /// `show route` 里的字样(`rta_dest_names`)。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Unicast(_) => "unicast",
+            Self::Blackhole => "blackhole",
+            Self::Unreachable => "unreachable",
+            Self::Prohibit => "prohibited",
+        }
+    }
 }

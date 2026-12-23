@@ -1,0 +1,619 @@
+//! 扩展属性表:所有属性连续存放在一块内存里。
+//!
+//! 一条 BGP 路由有六七个扩展属性,每个各占一次分配的话,一份属性的开销会比 BIRD 大一倍以上。
+//! 这里排成一整块 `u32`:每项两个字的头(编号与标志、类型与字节数),后面是数据,补齐到 4 字节。
+//! 读是借用,不分配;改是整块重建。
+
+use crate::attrs::AttrCode;
+use crate::ids::RouterId;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+/// 属性标志。低 8 位是 BGP 线路上的标志。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AttrFlags(pub u16);
+
+impl AttrFlags {
+    pub const NONE: Self = Self(0);
+    pub const OPTIONAL: Self = Self(0x80);
+    pub const TRANSITIVE: Self = Self(0x40);
+    pub const PARTIAL: Self = Self(0x20);
+    /// 本机加的属性(BIRD 的 `originated`),进表后保留。由 [`ExtAttrs::set`] 维护。
+    pub const ORIGINATED: Self = Self(0x100);
+    /// 刚被过滤器设过、还没进表(BIRD 的 `fresh`)。进表去重时由 [`ExtAttrs::normalize`] 清掉。
+    pub const FRESH: Self = Self(0x200);
+
+    pub const fn contains(self, o: Self) -> bool {
+        self.0 & o.0 == o.0
+    }
+    pub const fn with(self, o: Self) -> Self {
+        Self(self.0 | o.0)
+    }
+    pub const fn without(self, o: Self) -> Self {
+        Self(self.0 & !o.0)
+    }
+    /// BGP 线路上的标志字节。
+    pub const fn wire(self) -> u8 {
+        self.0 as u8
+    }
+}
+impl std::ops::BitOr for AttrFlags {
+    type Output = Self;
+    fn bitor(self, o: Self) -> Self {
+        self.with(o)
+    }
+}
+impl fmt::Debug for AttrFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
+/// 属性值(自有)。过滤器运算、`set` 时用;列表是 `Arc`,复制便宜。
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AttrValue {
+    U32(u32),
+    /// 按位访问的整数(`krt_lock` 一类)。
+    Bitfield(u32),
+    Ip(IpAddr),
+    RouterId(RouterId),
+    /// AS 路径,线路格式(4 字节 ASN)。
+    AsPath(Arc<[u8]>),
+    Clist(Arc<[u32]>),
+    Eclist(Arc<[u64]>),
+    Lclist(Arc<[[u32; 3]]>),
+    /// BGP 下一跳:全局地址,以及可能有的本地链路地址。
+    NextHop(IpAddr, Option<Ipv6Addr>),
+    Str(Arc<str>),
+    Opaque(Arc<[u8]>),
+}
+
+/// 属性值(借用)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttrRef<'a> {
+    U32(u32),
+    Bitfield(u32),
+    Ip(IpAddr),
+    RouterId(RouterId),
+    AsPath(&'a [u8]),
+    Clist(&'a [u32]),
+    Eclist(EcSlice<'a>),
+    Lclist(&'a [[u32; 3]]),
+    NextHop(IpAddr, Option<Ipv6Addr>),
+    Str(&'a str),
+    Opaque(&'a [u8]),
+}
+
+/// 扩展团体列表。块内只有 4 字节对齐,所以不能直接借出 `&[u64]`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EcSlice<'a> {
+    #[doc(hidden)]
+    Packed(&'a [[u32; 2]]),
+    #[doc(hidden)]
+    Plain(&'a [u64]),
+}
+
+impl<'a> EcSlice<'a> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Packed(s) => s.len(),
+            Self::Plain(s) => s.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn iter(&self) -> impl Iterator<Item = u64> + 'a {
+        let (a, b): (&'a [[u32; 2]], &'a [u64]) = match *self {
+            Self::Packed(s) => (s, &[]),
+            Self::Plain(s) => (&[], s),
+        };
+        a.iter()
+            .map(|w| (w[0] as u64) << 32 | w[1] as u64)
+            .chain(b.iter().copied())
+    }
+    pub fn contains(&self, v: u64) -> bool {
+        self.iter().any(|x| x == v)
+    }
+}
+
+impl AttrRef<'_> {
+    pub fn as_u32(&self) -> Option<u32> {
+        match *self {
+            AttrRef::U32(v) | AttrRef::Bitfield(v) => Some(v),
+            AttrRef::RouterId(r) => Some(r.0),
+            _ => None,
+        }
+    }
+    pub fn to_value(&self) -> AttrValue {
+        match *self {
+            AttrRef::U32(v) => AttrValue::U32(v),
+            AttrRef::Bitfield(v) => AttrValue::Bitfield(v),
+            AttrRef::Ip(a) => AttrValue::Ip(a),
+            AttrRef::RouterId(r) => AttrValue::RouterId(r),
+            AttrRef::AsPath(b) => AttrValue::AsPath(b.into()),
+            AttrRef::Clist(l) => AttrValue::Clist(l.into()),
+            AttrRef::Eclist(l) => AttrValue::Eclist(l.iter().collect()),
+            AttrRef::Lclist(l) => AttrValue::Lclist(l.into()),
+            AttrRef::NextHop(a, l) => AttrValue::NextHop(a, l),
+            AttrRef::Str(s) => AttrValue::Str(s.into()),
+            AttrRef::Opaque(b) => AttrValue::Opaque(b.into()),
+        }
+    }
+}
+
+impl AttrValue {
+    // 与 `AsRef` 无关:返回的是带生命周期的枚举,不是引用。
+    #[allow(clippy::should_implement_trait)]
+    pub fn as_ref(&self) -> AttrRef<'_> {
+        match self {
+            AttrValue::U32(v) => AttrRef::U32(*v),
+            AttrValue::Bitfield(v) => AttrRef::Bitfield(*v),
+            AttrValue::Ip(a) => AttrRef::Ip(*a),
+            AttrValue::RouterId(r) => AttrRef::RouterId(*r),
+            AttrValue::AsPath(b) => AttrRef::AsPath(b),
+            AttrValue::Clist(l) => AttrRef::Clist(l),
+            AttrValue::Eclist(l) => AttrRef::Eclist(EcSlice::Plain(l)),
+            AttrValue::Lclist(l) => AttrRef::Lclist(l),
+            AttrValue::NextHop(a, l) => AttrRef::NextHop(*a, *l),
+            AttrValue::Str(s) => AttrRef::Str(s),
+            AttrValue::Opaque(b) => AttrRef::Opaque(b),
+        }
+    }
+}
+
+/// 表里的一项。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExtAttr<'a> {
+    pub code: AttrCode,
+    pub flags: AttrFlags,
+    pub value: AttrRef<'a>,
+}
+
+const K_UNSET: u8 = 0;
+const K_U32: u8 = 1;
+const K_BITFIELD: u8 = 2;
+const K_IP: u8 = 3;
+const K_ROUTER_ID: u8 = 4;
+const K_AS_PATH: u8 = 5;
+const K_CLIST: u8 = 6;
+const K_ECLIST: u8 = 7;
+const K_LCLIST: u8 = 8;
+const K_NEXT_HOP: u8 = 9;
+const K_STR: u8 = 10;
+const K_OPAQUE: u8 = 11;
+
+/// 单个属性的字节数上限(头里只有 24 位)。BGP 报文最长 65535 字节,远够不到。
+pub const MAX_ATTR_LEN: usize = 0xff_ffff;
+
+/// 按编号升序、不重复的扩展属性表。空表不占堆内存。
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+pub struct ExtAttrs(Option<Arc<[u32]>>);
+
+/// 一项在块里的位置:`words[start]` 是头。
+#[derive(Clone, Copy)]
+struct Raw<'a> {
+    start: usize,
+    end: usize,
+    code: u16,
+    flags: AttrFlags,
+    kind: u8,
+    data: &'a [u8],
+    words: &'a [u32],
+}
+
+struct RawIter<'a> {
+    words: &'a [u32],
+    pos: usize,
+}
+
+impl<'a> Iterator for RawIter<'a> {
+    type Item = Raw<'a>;
+    fn next(&mut self) -> Option<Raw<'a>> {
+        let h0 = *self.words.get(self.pos)?;
+        let h1 = *self.words.get(self.pos + 1)?;
+        let len = (h1 & 0xff_ffff) as usize;
+        let start = self.pos;
+        let end = start + 2 + len.div_ceil(4);
+        let words = self.words.get(start + 2..end)?;
+        self.pos = end;
+        Some(Raw {
+            start,
+            end,
+            code: (h0 >> 16) as u16,
+            flags: AttrFlags(h0 as u16),
+            kind: (h1 >> 24) as u8,
+            data: bytemuck::cast_slice::<u32, u8>(words).get(..len)?,
+            words,
+        })
+    }
+}
+
+fn ip_from(b: &[u8]) -> Option<IpAddr> {
+    if let Ok(a) = <[u8; 4]>::try_from(b) {
+        Some(Ipv4Addr::from(a).into())
+    } else {
+        Some(Ipv6Addr::from(<[u8; 16]>::try_from(b).ok()?).into())
+    }
+}
+
+impl<'a> Raw<'a> {
+    fn decode(&self) -> Option<ExtAttr<'a>> {
+        let w0 = || self.words.first().copied();
+        let value = match self.kind {
+            K_U32 => AttrRef::U32(w0()?),
+            K_BITFIELD => AttrRef::Bitfield(w0()?),
+            K_IP => AttrRef::Ip(ip_from(self.data)?),
+            K_ROUTER_ID => AttrRef::RouterId(RouterId(w0()?)),
+            K_AS_PATH => AttrRef::AsPath(self.data),
+            K_CLIST => AttrRef::Clist(self.words),
+            K_ECLIST => {
+                AttrRef::Eclist(EcSlice::Packed(bytemuck::try_cast_slice(self.words).ok()?))
+            }
+            K_LCLIST => AttrRef::Lclist(bytemuck::try_cast_slice(self.words).ok()?),
+            K_NEXT_HOP if self.data.len() == 32 => {
+                let (a, b) = self.data.split_at(16);
+                match (ip_from(a)?, ip_from(b)?) {
+                    (a, IpAddr::V6(l)) => AttrRef::NextHop(a, Some(l)),
+                    _ => return None,
+                }
+            }
+            K_NEXT_HOP => AttrRef::NextHop(ip_from(self.data)?, None),
+            K_STR => AttrRef::Str(std::str::from_utf8(self.data).ok()?),
+            K_OPAQUE => AttrRef::Opaque(self.data),
+            _ => return None,
+        };
+        Some(ExtAttr {
+            code: AttrCode(self.code),
+            flags: self.flags,
+            value,
+        })
+    }
+}
+
+fn push_header(out: &mut Vec<u32>, code: AttrCode, flags: AttrFlags, kind: u8, len: usize) {
+    out.push((code.0 as u32) << 16 | flags.0 as u32);
+    out.push((kind as u32) << 24 | len as u32);
+}
+
+fn push_item(out: &mut Vec<u32>, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+    fn bytes(out: &mut Vec<u32>, code: AttrCode, flags: AttrFlags, kind: u8, b: &[u8]) {
+        // 超长的截断而不是 panic;正常输入到不了这个长度。
+        let b = &b[..b.len().min(MAX_ATTR_LEN)];
+        push_header(out, code, flags, kind, b.len());
+        let (words, r) = b.as_chunks::<4>();
+        out.extend(words.iter().map(|w| u32::from_ne_bytes(*w)));
+        if !r.is_empty() {
+            let mut w = [0u8; 4];
+            w[..r.len()].copy_from_slice(r);
+            out.push(u32::from_ne_bytes(w));
+        }
+    }
+    let one = |out: &mut Vec<u32>, kind, v| {
+        push_header(out, code, flags, kind, 4);
+        out.push(v);
+    };
+    match v {
+        AttrRef::U32(v) => one(out, K_U32, v),
+        AttrRef::Bitfield(v) => one(out, K_BITFIELD, v),
+        AttrRef::RouterId(r) => one(out, K_ROUTER_ID, r.0),
+        AttrRef::Ip(IpAddr::V4(a)) => bytes(out, code, flags, K_IP, &a.octets()),
+        AttrRef::Ip(IpAddr::V6(a)) => bytes(out, code, flags, K_IP, &a.octets()),
+        AttrRef::AsPath(b) => bytes(out, code, flags, K_AS_PATH, b),
+        AttrRef::Clist(l) => {
+            let l = &l[..l.len().min(MAX_ATTR_LEN / 4)];
+            push_header(out, code, flags, K_CLIST, l.len() * 4);
+            out.extend_from_slice(l);
+        }
+        AttrRef::Eclist(l) => {
+            let n = l.len().min(MAX_ATTR_LEN / 8);
+            push_header(out, code, flags, K_ECLIST, n * 8);
+            for v in l.iter().take(n) {
+                out.push((v >> 32) as u32);
+                out.push(v as u32);
+            }
+        }
+        AttrRef::Lclist(l) => {
+            let l = &l[..l.len().min(MAX_ATTR_LEN / 12)];
+            push_header(out, code, flags, K_LCLIST, l.len() * 12);
+            out.extend_from_slice(l.as_flattened());
+        }
+        AttrRef::NextHop(a, None) => match a {
+            IpAddr::V4(a) => bytes(out, code, flags, K_NEXT_HOP, &a.octets()),
+            IpAddr::V6(a) => bytes(out, code, flags, K_NEXT_HOP, &a.octets()),
+        },
+        AttrRef::NextHop(a, Some(l)) => {
+            let a = match a {
+                IpAddr::V4(a) => a.to_ipv6_mapped(),
+                IpAddr::V6(a) => a,
+            };
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&a.octets());
+            b[16..].copy_from_slice(&l.octets());
+            bytes(out, code, flags, K_NEXT_HOP, &b)
+        }
+        AttrRef::Str(s) => bytes(out, code, flags, K_STR, s.as_bytes()),
+        AttrRef::Opaque(b) => bytes(out, code, flags, K_OPAQUE, b),
+    }
+}
+
+impl ExtAttrs {
+    fn words(&self) -> &[u32] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+    fn raw(&self) -> RawIter<'_> {
+        RawIter {
+            words: self.words(),
+            pos: 0,
+        }
+    }
+    fn from_words(w: Vec<u32>) -> Self {
+        Self((!w.is_empty()).then(|| w.into()))
+    }
+    fn find(&self, code: AttrCode) -> Option<Raw<'_>> {
+        self.raw()
+            .take_while(|r| r.code <= code.0)
+            .find(|r| r.code == code.0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+    pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
+        self.entry(code).map(|e| e.value)
+    }
+    pub fn entry(&self, code: AttrCode) -> Option<ExtAttr<'_>> {
+        self.find(code).and_then(|r| r.decode())
+    }
+    /// 按编号升序;已删除的不出现。
+    pub fn iter(&self) -> impl Iterator<Item = ExtAttr<'_>> + '_ {
+        self.raw().filter_map(|r| r.decode())
+    }
+    /// 是不是同一块内存(快速判等用)。
+    pub fn ptr_eq(&self, o: &Self) -> bool {
+        match (&self.0, &o.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    /// 占用的堆内存字节数,记账用。
+    pub fn heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |a| a.len() * 4 + 16)
+    }
+
+    fn replace(&mut self, code: AttrCode, write: impl FnOnce(&mut Vec<u32>, Option<AttrFlags>)) {
+        let w = self.words();
+        let (mut from, mut to, mut prev) = (w.len(), w.len(), None);
+        for r in self.raw() {
+            if r.code >= code.0 {
+                from = r.start;
+                to = r.start;
+                if r.code == code.0 {
+                    to = r.end;
+                    prev = Some(r.flags);
+                }
+                break;
+            }
+        }
+        let mut out = Vec::with_capacity(w.len() + 16);
+        out.extend_from_slice(&w[..from]);
+        write(&mut out, prev);
+        out.extend_from_slice(&w[to..]);
+        *self = Self::from_words(out);
+    }
+
+    /// **过滤器**给属性赋值。`flags` 是该属性的线路标志,`ORIGINATED` / `FRESH` 不用管。
+    ///
+    /// 标志语义以 BIRD `nest/rt-attr.c` 的 `ea_do_prune()` 和 `filter/f-inst.c` 的
+    /// `FI_EA_SET` 为准:
+    /// - 原来就有这个属性(包括先 `unset` 再赋值)→ 沿用原来的 `ORIGINATED`;原来没有 → 置位。
+    ///   否则改一下收到的团体,发出去就会多一个 PARTIAL 位。
+    /// - 总是置 `FRESH`,赋相同的值也算。
+    pub fn set(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        self.replace(code, |out, prev| {
+            let orig = match prev {
+                Some(p) => p.contains(AttrFlags::ORIGINATED),
+                None => true,
+            };
+            let mut f = flags.without(AttrFlags::ORIGINATED).with(AttrFlags::FRESH);
+            if orig {
+                f = f.with(AttrFlags::ORIGINATED);
+            }
+            push_item(out, code, f, v);
+        })
+    }
+
+    /// **协议**放属性:解码收到的报文、协议内部改写。标志照 `flags` 写;
+    /// 已经有的属性沿用原来的 `ORIGINATED`(同样出自 `ea_do_prune()`)。
+    pub fn put(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        self.replace(code, |out, prev| {
+            let f = match prev {
+                Some(p) if p.contains(AttrFlags::ORIGINATED) => flags.with(AttrFlags::ORIGINATED),
+                Some(_) => flags.without(AttrFlags::ORIGINATED),
+                None => flags,
+            };
+            push_item(out, code, f, v);
+        })
+    }
+
+    /// 删除。原来有的留一个看不见的记号,后面再 `set` 时才知道"原来有";
+    /// 记号在 [`normalize`](Self::normalize) 时去掉。
+    pub fn unset(&mut self, code: AttrCode) {
+        match self.find(code) {
+            None => {}
+            Some(r) if r.kind == K_UNSET => {}
+            Some(_) => self.replace(code, |out, prev| {
+                push_header(out, code, prev.unwrap_or_default(), K_UNSET, 0)
+            }),
+        }
+    }
+
+    /// 进表前的整理:去掉删除记号,清 `FRESH`。由路由表在去重前调用,协议和过滤器不用调。
+    /// 所以入方向过滤器设的属性,到出方向时不算 `FRESH`。
+    pub fn normalize(&mut self) {
+        if !self
+            .raw()
+            .any(|r| r.kind == K_UNSET || r.flags.contains(AttrFlags::FRESH))
+        {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.words().len());
+        for r in self.raw().filter(|r| r.kind != K_UNSET) {
+            out.push((r.code as u32) << 16 | r.flags.without(AttrFlags::FRESH).0 as u32);
+            out.extend_from_slice(&self.words()[r.start + 1..r.end]);
+        }
+        *self = Self::from_words(out);
+    }
+}
+
+impl fmt::Debug for ExtAttrs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// 一次放很多属性时用:只分配一次。解码 BGP 报文用它,不要逐个 `put`。
+#[derive(Default, Debug)]
+pub struct ExtBuilder {
+    buf: Vec<u32>,
+    /// (编号, 起点, 终点)
+    idx: Vec<(u16, u32, u32)>,
+}
+
+impl ExtBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// 顺序随意;同一编号放多次时以最后一次为准。
+    pub fn push(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        let start = self.buf.len() as u32;
+        push_item(&mut self.buf, code, flags, v);
+        self.idx.push((code.0, start, self.buf.len() as u32));
+    }
+    /// 取出结果并清空,缓冲区留着下次用。
+    pub fn finish(&mut self) -> ExtAttrs {
+        // 起点倒序:同编号里最后放的排在最前,去重时留下它
+        self.idx
+            .sort_unstable_by_key(|&(c, s, _)| (c, std::cmp::Reverse(s)));
+        self.idx.dedup_by_key(|e| e.0);
+        let n = self.idx.iter().map(|&(_, s, e)| (e - s) as usize).sum();
+        let mut out = Vec::with_capacity(n);
+        for &(_, s, e) in &self.idx {
+            out.extend_from_slice(&self.buf[s as usize..e as usize]);
+        }
+        self.buf.clear();
+        self.idx.clear();
+        ExtAttrs::from_words(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const C: AttrCode = AttrCode::BGP_COMMUNITY;
+    const OT: AttrFlags = AttrFlags(0xc0);
+
+    fn received() -> ExtAttrs {
+        let mut b = ExtBuilder::new();
+        b.push(C, OT, AttrRef::Clist(&[1, 2]));
+        b.push(
+            AttrCode::BGP_AS_PATH,
+            AttrFlags::TRANSITIVE,
+            AttrRef::AsPath(&[2, 1, 0, 0, 0xfb, 0xf0]),
+        );
+        b.finish()
+    }
+
+    #[test]
+    fn values_round_trip() {
+        let ll: Ipv6Addr = "fe80::1".parse().unwrap();
+        let vals = [
+            AttrValue::U32(7),
+            AttrValue::Bitfield(5),
+            AttrValue::Ip("192.0.2.1".parse().unwrap()),
+            AttrValue::Ip("2001:db8::1".parse().unwrap()),
+            AttrValue::RouterId(RouterId(9)),
+            AttrValue::AsPath(vec![1, 2, 3, 4, 5].into()),
+            AttrValue::AsPath(vec![].into()),
+            AttrValue::Clist(vec![1, 2, 3].into()),
+            AttrValue::Eclist(vec![0x0002_0001_0000_0007, 9].into()),
+            AttrValue::Lclist(vec![[1, 2, 3], [4, 5, 6]].into()),
+            AttrValue::NextHop("192.0.2.1".parse().unwrap(), None),
+            AttrValue::NextHop("2001:db8::1".parse().unwrap(), Some(ll)),
+            AttrValue::Str("abc".into()),
+            AttrValue::Opaque(vec![0; 9].into()),
+        ];
+        let mut one_by_one = ExtAttrs::default();
+        let mut b = ExtBuilder::new();
+        for (i, v) in vals.iter().enumerate().rev() {
+            let code = AttrCode(i as u16);
+            one_by_one.put(code, OT, v.as_ref());
+            b.push(code, OT, AttrRef::U32(0));
+            b.push(code, OT, v.as_ref());
+        }
+        assert_eq!(b.finish(), one_by_one);
+        for (i, v) in vals.iter().enumerate() {
+            let e = one_by_one.entry(AttrCode(i as u16)).unwrap();
+            assert_eq!(&e.value.to_value(), v);
+            assert_eq!(e.flags, OT);
+        }
+        assert!(one_by_one
+            .iter()
+            .map(|e| e.code.0 as usize)
+            .eq(0..vals.len()));
+    }
+
+    #[test]
+    fn set_keeps_originated_of_existing() {
+        let v = AttrValue::Clist(vec![3].into());
+        // 收到的属性被改:不算本机加的
+        let mut e = received();
+        e.set(C, OT, v.as_ref());
+        assert_eq!(e.entry(C).unwrap().flags, OT | AttrFlags::FRESH);
+        // 先删再设,也不算
+        let mut e = received();
+        e.unset(C);
+        assert!(e.get(C).is_none());
+        e.set(C, OT, v.as_ref());
+        assert_eq!(e.entry(C).unwrap().flags, OT | AttrFlags::FRESH);
+        // 原来没有:算
+        let mut e = received();
+        e.set(AttrCode::BGP_MED, AttrFlags::OPTIONAL, AttrRef::U32(1));
+        let want = AttrFlags::OPTIONAL | AttrFlags::FRESH | AttrFlags::ORIGINATED;
+        assert_eq!(e.entry(AttrCode::BGP_MED).unwrap().flags, want);
+        // 设了、删了、再设,仍算
+        e.unset(AttrCode::BGP_MED);
+        e.set(AttrCode::BGP_MED, AttrFlags::OPTIONAL, AttrRef::U32(1));
+        assert_eq!(e.entry(AttrCode::BGP_MED).unwrap().flags, want);
+        // 进表后只清 FRESH
+        e.normalize();
+        assert_eq!(
+            e.entry(AttrCode::BGP_MED).unwrap().flags,
+            AttrFlags::OPTIONAL | AttrFlags::ORIGINATED
+        );
+        // 进表时删除记号消失,之后再设就算本机加的
+        let mut e = received();
+        e.unset(C);
+        e.normalize();
+        e.set(C, OT, v.as_ref());
+        assert!(e.entry(C).unwrap().flags.contains(AttrFlags::ORIGINATED));
+    }
+
+    #[test]
+    fn normalize_makes_equal() {
+        let mut a = received();
+        a.set(C, OT, AttrRef::Clist(&[1, 2]));
+        assert_ne!(a, received());
+        a.normalize();
+        assert_eq!(a, received());
+        a.unset(C);
+        a.unset(AttrCode::BGP_AS_PATH);
+        assert!(a.is_empty());
+        a.normalize();
+        assert_eq!(a, ExtAttrs::default());
+        assert_eq!(a.heap_bytes(), 0);
+    }
+}

@@ -1,0 +1,73 @@
+//! 协议特有的选路规则接入点。路由表只认这个接口,不认识具体协议。
+//!
+//! 通用规则在路由表里:先比优先级,再比协议类别([`ProtoClass`](crate::ProtoClass) 的
+//! 大小),都相同才用这里的规则。
+
+use crate::attrs::{RouteAttrs, IGP_METRIC_UNKNOWN};
+use crate::nexthop::Dest;
+use crate::route::RouteSrc;
+
+/// 选路时看到的一条路由。
+///
+/// **下一跳和 IGP 开销看 `dest`、`igp_metric`,不要看 `attrs` 里的同名字段**:递归路由的
+/// 解析结果是分片内共用的,存在路由表里的那份属性没有填。
+#[derive(Clone, Copy, Debug)]
+pub struct RouteView<'a> {
+    pub src: RouteSrc,
+    pub attrs: &'a RouteAttrs,
+    pub dest: &'a Dest,
+    pub igp_metric: u32,
+    /// 协议自用的 8 个标志位(BIRD 的 `rte.pflags`),跟着单条路由存,新路由为 0。
+    /// 只有 [`RouteOps::recalculate`] 能改。
+    pub pflags: u8,
+}
+
+/// `modify_stale` 的结果。
+#[derive(Clone, Debug)]
+pub enum StaleAction {
+    Keep,
+    Drop,
+    Replace(RouteAttrs),
+}
+
+/// 一类协议的选路规则,每个 [`ProtoClass`](crate::ProtoClass) 注册一份;各会话的参数从
+/// `attrs.bgp` 之类的地方取。在分片线程里跑,不得阻塞。
+pub trait RouteOps: Send + Sync {
+    /// `new` 比 `old` 好。一样好时返回假。
+    fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool;
+
+    /// 两条能不能合并成多下一跳。
+    fn mergable(&self, _pri: &RouteView<'_>, _sec: &RouteView<'_>) -> bool {
+        false
+    }
+
+    /// 作为别的路由的 IGP 时的开销(`rte_igp_metric`)。
+    /// 扩展属性 `igp_metric` 和直连路由由路由表先处理。
+    fn igp_metric(&self, _r: &RouteView<'_>) -> u32 {
+        IGP_METRIC_UNKNOWN
+    }
+
+    /// 这条路由变化时要不要调 [`recalculate`](Self::recalculate)。
+    fn needs_recalculate(&self, _attrs: &RouteAttrs) -> bool {
+        false
+    }
+
+    /// 比较前的整组预处理(BGP `deterministic med`),对应 `rte_recalculate` 钩子。
+    ///
+    /// `routes` 是该前缀现有的有效路由,按次序,不含 `new` 和 `old`;`old` 是刚摘下的旧路由。
+    /// `pflags` 的改动会写回。返回真表示不能走捷径,必须整组重选。
+    fn recalculate(
+        &self,
+        _routes: &mut [RouteView<'_>],
+        _new: Option<&mut RouteView<'_>>,
+        _old: Option<&mut RouteView<'_>>,
+        _old_best: Option<&RouteView<'_>>,
+    ) -> bool {
+        false
+    }
+
+    /// LLGR:陈旧路由怎么处理。
+    fn modify_stale(&self, _attrs: &RouteAttrs) -> StaleAction {
+        StaleAction::Keep
+    }
+}

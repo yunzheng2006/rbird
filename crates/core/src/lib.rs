@@ -2,20 +2,38 @@
 //! 改动这个 crate 会影响所有人:只由路由表负责人合入。
 
 pub mod attrs;
+pub mod ext;
 pub mod filter;
 pub mod ids;
 pub mod iface;
 pub mod net;
 pub mod nexthop;
+pub mod pressure;
 pub mod proto;
 pub mod route;
+pub mod select;
 pub mod time;
 
-pub use attrs::{AttrCode, AttrValue, RouteAttrs};
-pub use filter::{FilterCtx, RouteFilter, Verdict};
+pub use attrs::{AttrCode, BgpPeer, PeerRef, Recursive, RouteAttrs, RtsSource, IGP_METRIC_UNKNOWN};
+pub use ext::{AttrFlags, AttrRef, AttrValue, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
+pub use filter::{FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
 pub use ids::*;
 pub use iface::{Iface, IfaceAddr, IfaceEvent, IfaceFlags};
-pub use net::{Net, NetType, Prefix4, Prefix6};
+pub use net::{Net, NetType, Prefix4, Prefix6, Rd, Scope};
 pub use nexthop::{Dest, Label, NextHop, NextHops};
-pub use proto::{ChannelState, ProtoState};
-pub use route::{ExportEvent, Route, RouteOrigin, RouteUpdate, RtsSource};
+pub use pressure::{MemAccount, Pressure, PressureLevel};
+pub use proto::{ChannelState, ProtoClass, ProtoState};
+pub use route::{
+    ChannelOp, ExportEvent, ExportMode, NhGroup, Route, RouteChange, RouteSrc, RouteUpdate,
+};
+pub use select::{RouteOps, RouteView, StaleAction};
+pub use time::BTime;
+
+#[cfg(test)]
+mod tests {
+    /// 每份属性都要付的固定开销;变大要有理由。
+    #[test]
+    fn attrs_stay_small() {
+        assert!(std::mem::size_of::<super::RouteAttrs>() <= 144);
+    }
+}

@@ -30,11 +30,6 @@ id!(
     /// 过滤器或函数。
     FilterId
 );
-id!(
-    /// 路由来源:同一协议内区分多条到同一前缀的路由(add-path 的 path id、邻居等)。
-    SrcId
-);
-
 /// 内核接口编号。0 表示没有。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct IfIndex(pub u32);
