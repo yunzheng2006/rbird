@@ -2,6 +2,7 @@
 
 use crate::hash::Seeds;
 use crate::host::Host;
+use crate::index::Index;
 use crate::slab::{Slab, Slot, NONE};
 use hashbrown::HashTable;
 use rbird_core::*;
@@ -48,7 +49,7 @@ fn spread(h: u32) -> u64 {
 
 #[derive(Default)]
 pub(crate) struct AttrTab {
-    idx: HashTable<u32>,
+    idx: Index,
     pub ents: Slab<AttrEnt>,
     /// 属性本体占用的估计值。
     pub bytes: usize,
@@ -64,7 +65,7 @@ impl AttrTab {
                     .as_ref()
                     .is_some_and(|x| Arc::ptr_eq(x, &a) || **x == *a)
         });
-        if let Some(&i) = found {
+        if let Some(i) = found {
             self.ents.get_mut(i).refs += 1;
             return (i, false);
         }
@@ -79,7 +80,7 @@ impl AttrTab {
         });
         let ents = &self.ents;
         self.idx
-            .insert_unique(spread(hash), i, |&j| spread(ents.get(j).hash));
+            .insert(spread(hash), i, |j| spread(ents.get(j).hash));
         (i, true)
     }
     pub fn add_ref(&mut self, i: u32) {
@@ -93,17 +94,11 @@ impl AttrTab {
             return None;
         }
         let h = spread(e.hash);
-        if let Ok(o) = self.idx.find_entry(h, |&j| j == i) {
-            o.remove();
-        }
+        let ents = &self.ents;
+        self.idx.remove(h, i, |j| spread(ents.get(j).hash));
         let e = self.ents.remove(i);
         if let Some(a) = &e.arc {
             self.bytes -= attr_cost(a);
-        }
-        if self.idx.capacity() > 1024 && self.idx.len() < self.idx.capacity() / 8 {
-            let ents = &self.ents;
-            self.idx
-                .shrink_to(self.idx.len() * 2, |&j| spread(ents.get(j).hash));
         }
         Some(e)
     }
@@ -115,7 +110,7 @@ impl AttrTab {
         }
     }
     pub fn table_bytes(&self) -> usize {
-        self.ents.bytes() + self.idx.allocation_size()
+        self.ents.bytes() + self.idx.bytes()
     }
 }
 
