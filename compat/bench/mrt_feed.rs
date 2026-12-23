@@ -12,7 +12,7 @@
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
 //!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、`gr=1`(声明平滑重启能力,整表后发 End-of-RIB)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -462,6 +462,7 @@ fn peer(a: &[String]) {
     let listener = TcpListener::bind(local).unwrap_or_else(|e| panic!("{local}: {e}"));
     let conn: Arc<Mutex<Option<TcpStream>>> = Arc::default();
     let held: Held = Arc::default();
+    let marked: Marked = Arc::default();
     let keep = o.contains_key("keep");
     let seen: Arc<[AtomicU64; 3]> = Arc::default();
     let rate: Arc<AtomicU64> = Arc::default();
@@ -508,6 +509,7 @@ fn peer(a: &[String]) {
     }
     {
         let (conn, seen, held) = (conn.clone(), seen.clone(), held.clone());
+        let marked = marked.clone();
         std::thread::spawn(move || {
             for s in listener.incoming() {
                 let Ok(mut s) = s else { continue };
@@ -520,7 +522,8 @@ fn peer(a: &[String]) {
                 }
                 let (c, conn, seen) = (s.try_clone().unwrap(), conn.clone(), seen.clone());
                 let held = keep.then(|| held.clone());
-                std::thread::spawn(move || reader(s, c, conn, seen, held));
+                let marked = marked.clone();
+                std::thread::spawn(move || reader(s, c, conn, seen, held, marked));
             }
         });
     }
@@ -563,6 +566,12 @@ fn peer(a: &[String]) {
                 }
                 println!("dumped {}", g.len());
             }
+            // 记下手上的前缀:下次重连后全部收回来时报 `back 条数`;收到 End-of-RIB 报 `eor 4|6 还差几条`
+            ["mark"] => {
+                let k: BTreeSet<_> = held.lock().unwrap().keys().cloned().collect();
+                println!("marked {}", k.len());
+                *marked.lock().unwrap() = k;
+            }
             ["drop"] => {
                 *conn.lock().unwrap() = None;
                 println!("dropped");
@@ -575,8 +584,12 @@ fn peer(a: &[String]) {
 /// 收到、还没撤的路由:(是不是 v6, 前缀) -> 写好的属性。
 type Held = Arc<Mutex<BTreeMap<(bool, Vec<u8>), Arc<str>>>>;
 
+/// `mark` 时手上有的前缀。
+type Marked = Arc<Mutex<BTreeSet<(bool, Vec<u8>)>>>;
+
 /// 把一个 UPDATE 记进去。属性按编号排,不计长度字段的写法。
-fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
+/// lost:上次 `mark` 记下、重连后还没收回来的前缀;收到一条划掉一条。
+fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, lost: &mut BTreeSet<(bool, Vec<u8>)>, b: &[u8]) -> Option<()> {
     let mut x = Rd(b);
     let l = x.n(2)?;
     for n in nets(x.take(l)?) {
@@ -609,13 +622,17 @@ fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
     let text: Arc<str> = text.into();
     for (v6, b) in new {
         for n in nets(b) {
-            h.insert((v6, n.to_vec()), text.clone());
+            let k = (v6, n.to_vec());
+            lost.remove(&k);
+            h.insert(k, text.clone());
         }
     }
     Some(())
 }
 
-fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen: Arc<[AtomicU64; 3]>, held: Option<Held>) {
+fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen: Arc<[AtomicU64; 3]>, held: Option<Held>, marked: Marked) {
+    let mut lost = marked.lock().unwrap().clone();
+    let mut wait = !lost.is_empty();
     // 重连后从头算
     if let Some(h) = &held {
         h.lock().unwrap().clear();
@@ -636,7 +653,16 @@ fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen:
             }
             2 => {
                 if let Some(h) = &held {
-                    hold(&mut h.lock().unwrap(), &b);
+                    hold(&mut h.lock().unwrap(), &mut lost, &b);
+                    if wait && lost.is_empty() {
+                        wait = false;
+                        println!("back {}", h.lock().unwrap().len());
+                    }
+                }
+                match b[..] {
+                    [0, 0, 0, 0] => println!("eor 4 {}", lost.len()),
+                    [0, 0, 0, 6, _, 15, 3, 0, 2, 1] | [0, 0, 0, 7, _, 15, 0, 3, 0, 2, 1] => println!("eor 6 {}", lost.len()),
+                    _ => {}
                 }
                 let mut x = Rd(&b);
                 let mut n = 0;

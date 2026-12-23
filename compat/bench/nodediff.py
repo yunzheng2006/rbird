@@ -6,9 +6,10 @@
 
 配置目录与 shape.json 的写法见 shape.py;`UPLINK=` 指定上联接口名。结果目录里有真实配置的内容,不得进仓库。
 
-  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill|gr] [--back] [--no-gr 会话]
+  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill|gr] [--back] [--no-gr 会话] [--want 会话:JSON]
      全表下换程序:先跑现用的,灌完停稳,停掉它、起另一个;每 0.2 秒记内核路由条数、可用内存,列出各步用时、
      空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
+     另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -172,10 +173,14 @@ def swap(a):
 
     os.makedirs(a.out)
     tmp = tempfile.mkdtemp(prefix="nd-")
-    feeds, dut, stop = {}, None, threading.Event()
+    feeds, dut, stop, seen = {}, None, threading.Event(), {}
+    had = {}
     try:
         with open(a.conf + "/shape.json") as f:
             want = json.load(f)
+        for x in a.want:  # 会话:JSON,覆盖 shape.json 里喂的内容
+            k, v = x.split(":", 1)
+            want[k] = json.loads(v)
         c = shape.Conf(a.conf, tmp + "/conf")
         if a.how == "gr":
             for p in __import__("glob").glob(tmp + "/conf/**/*.conf", recursive=True):
@@ -201,11 +206,16 @@ def swap(a):
             while not stop.is_set():
                 with f.cv:
                     f.cv.wait(0.5)
-                    new, done = [x[0] for x in f.lines[done:] if x], len(f.lines)
+                    new, done = [x for x in f.lines[done:] if x], len(f.lines)
                 for x in new:
-                    if x in ("connected", "closed"):
-                        note(f"{k} {'连上' if x == 'connected' else '断开'}")
-                    if x == "connected":
+                    if x[0] == "marked":  # 不能用 want:它会抽走行,这里的下标就错了
+                        had[k] = int(x[1])
+                    if x[0] in ("connected", "closed", "back", "eor"):
+                        now = time.monotonic() - t0
+                        what = x[0] if x[0] != "eor" else "eor" + x[1]
+                        seen.setdefault(k, {}).setdefault(what, (now, x[-1]))
+                        note(f"{k} " + {"connected": "连上", "closed": "断开", "back": f"收回换之前的全部前缀,手上 {x[-1]} 条", "eor": f"收到 End-of-RIB(v{x[1 % len(x)]}),还差 {x[-1]} 条"}[x[0]])
+                    if x[0] == "connected":
                         f.cmd("announce")
 
         for k, f in feeds.items():
@@ -267,12 +277,28 @@ def swap(a):
             mon = open(f"{a.out}/{tag}.mon", "wb")
             m = shape.spawn([*net.d.pre, "ip", "-o", "monitor", "route"], stdout=mon)
             time.sleep(1)
+            had.clear()
+            for f in feeds.values():
+                f.cmd("mark")
+            shape.until("各对端记下手上的前缀", lambda: len(had) == len(feeds), 60)
+            seen.clear()
             down(dut, tag.split("-")[0] + " 之前的")
             dut = up(exe, tag, a.how == "gr")
             time.sleep(1)
             m.terminate()
             m.wait()
             mon.close()
+            worst = 0
+            for k in feeds:
+                z = {x: v[0] for x, v in seen.get(k, {}).items()}
+                if "closed" not in z:
+                    say(f"  {k} 没有断开")
+                    continue
+                end = max([z.get("connected", 1e9), *([z.get("back", 1e9)] if had[k] else []), *(v for x, v in z.items() if x.startswith("eor"))]) - z["closed"]
+                worst = max(worst, end)
+                g = lambda x: f"{z[x] - z['closed']:.1f}" if x in z else "没有"
+                say(f"  {k}:断开后 {g('connected')} 秒连上;换之前收着 {had[k]} 条,{g('back') if had[k] else '-'} 秒收齐;End-of-RIB v4 {g('eor4')} v6 {g('eor6')} 秒")
+            say(f"{tag}:从断开到最后一个对端收齐 {worst:.1f} 秒" if worst < 1e8 else f"{tag}:有对端没收齐")
             gone = set()
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             n_del = 0
@@ -667,6 +693,7 @@ q.add_argument("--max", type=int, default=0)
 q.add_argument("--how", choices=["down", "kill", "gr"], default="down")
 q.add_argument("--back", action="store_true")
 q.add_argument("--no-gr", action="append", default=[])
+q.add_argument("--want", action="append", default=[])
 q = s.add_parser("diff")
 q.add_argument("one")
 q.add_argument("two")
