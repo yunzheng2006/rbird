@@ -830,3 +830,204 @@ fn totals_count_routes_that_do_not_match() {
     assert!(q.next().is_none());
     assert_eq!(q.totals(), Totals::default());
 }
+
+/// `export table`:过滤后和上次一样就不再发;重新下发时照发;能查。
+#[test]
+fn export_table_suppresses_duplicates() {
+    let (rib, _) = rib(3, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for mode in [ExportMode::Optimal, ExportMode::Any] {
+        let mut e = chan(&rib, 2, T0, |c| {
+            c.mode = mode;
+            c.export_table = true;
+            c.out_filter = filter("flat", |_, r| {
+                let a = Arc::make_mut(&mut r.attrs);
+                let ok = a.preference < 500;
+                a.preference = 1;
+                a.set(AttrCode::BGP_MED, AttrFlags::NONE, &AttrValue::U32(5));
+                ok
+            });
+        })
+        .exporter(no_waker());
+        for k in 0..10 {
+            send(
+                &mut i,
+                &format!("10.0.{k}.0/24"),
+                Some(attrs(100, "198.51.100.1")),
+            );
+        }
+        e.start();
+        let mut p = Peer::default();
+        p.apply(collect(&rib, &mut e));
+        assert_eq!(p.have.len(), 10);
+        // 刚设过的标记要留给协议看(MED 要不要发)
+        let r = p.have.values().next().unwrap();
+        let f = r.attrs.entry(AttrCode::BGP_MED).unwrap().flags;
+        assert!(f.contains(AttrFlags::FRESH));
+        // 只有优先级变,过滤器抹平了:不用再发
+        send(&mut i, "10.0.3.0/24", Some(attrs(120, "198.51.100.1")));
+        assert!(collect(&rib, &mut e).is_empty());
+        // 真变了、撤销、过不了过滤器,都要发
+        send(&mut i, "10.0.3.0/24", Some(attrs(120, "198.51.100.2")));
+        send(&mut i, "10.0.4.0/24", None);
+        send(&mut i, "10.0.5.0/24", Some(attrs(900, "198.51.100.1")));
+        let ev = collect(&rib, &mut e);
+        assert_eq!(ev.len(), 3);
+        p.apply(ev);
+        let q = |pick| Query {
+            store: Store::Export(ChannelId(2)),
+            pick,
+            ..Query::all(T0)
+        };
+        assert_eq!(rib.query_count(q(Pick::Within(None))).shown, 8);
+        let one: Vec<ShownNet> = rib
+            .query(q(Pick::Exact(net("10.0.3.0/24"))))
+            .unwrap()
+            .collect();
+        assert_eq!(one[0].routes[0].route.attrs.preference, 1);
+        let far = rib.query(q(Pick::Longest(net("10.0.7.9/32")))).unwrap();
+        assert_eq!(far.map(|n| n.net).collect::<Vec<_>>(), [net("10.0.7.0/24")]);
+        e.refeed();
+        let ev = collect(&rib, &mut e);
+        assert_eq!(ev.len(), 8 + 2);
+        p.apply(ev);
+        assert_eq!(rib.channel_stats(ChannelId(2)).unwrap().exp_routes, 8);
+        drop(e);
+        rib.close_channel(ChannelId(2)).unwrap();
+    }
+}
+
+/// 重放途中对端照常更新:新的不会被重放出来的旧内容盖掉;接收上限在过滤前数。
+#[test]
+fn replay_never_overwrites_newer() {
+    let tuning = Tuning {
+        inbox_limit: 512,
+        ..Default::default()
+    };
+    let (rib, log) = rib(2, tuning);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = chan(&rib, 1, T0, |c| {
+        c.import_table = true;
+        c.in_filter = FilterSpec::Reject;
+        c.limits.receive = Some(Limit {
+            max: 3000,
+            action: LimitAction::Block,
+        });
+    });
+    // 两个导入线程:一个重放,一个继续收
+    let (mut a, mut b) = (c.importer(), c.importer());
+    let name = |k: u32| format!("10.{}.{}.0/24", k / 250, k % 250);
+    let put = move |i: &mut Importer, k: u32, p: u16| {
+        let src = i.source(0);
+        i.update(RouteUpdate {
+            net: net(&name(k)),
+            src,
+            attrs: Some(Arc::new(attrs(p, "198.51.100.1"))),
+        });
+    };
+    (0..3100).for_each(|k| put(&mut a, k, 100));
+    a.flush_wait();
+    rib.settle();
+    assert_eq!(dump(&rib, T0).len(), 0);
+    assert_eq!(log.limits.lock().unwrap().len(), 1);
+    let q = Query {
+        store: Store::Import(ChannelId(1)),
+        ..Query::all(T0)
+    };
+    assert_eq!(rib.query_count(q.clone()).shown, 3000);
+    let mut cfg = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+    cfg.in_filter = FilterSpec::Accept;
+    assert!(rib.reconfigure_channel(cfg).unwrap().import);
+    assert!(a.start_reload());
+    let t = std::thread::spawn(move || {
+        for round in 0..20u16 {
+            for k in 0..500 {
+                put(&mut b, k, 200 + round);
+            }
+            b.flush_wait();
+        }
+    });
+    while a.step_reload() {}
+    a.flush_wait();
+    t.join().unwrap();
+    rib.settle();
+    let d = dump(&rib, T0);
+    assert_eq!(d.len(), 3000);
+    for k in 0..500 {
+        // 上限挡住的不在里面;在的必须是最后一轮的
+        if let Some(r) = d.get(&net(&name(k))) {
+            assert_eq!(r[0].attrs.preference, 219, "{k}");
+        }
+    }
+    assert!(!chan(&rib, 2, T0, |_| {}).importer().start_reload());
+}
+
+/// 开着 `import table` 时改接收上限:按过滤前的条数检查,不是主表的。
+#[test]
+fn receive_limit_counts_import_table_on_reconfigure() {
+    let (rib, log) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |c| {
+        c.import_table = true;
+        c.in_filter = FilterSpec::Reject;
+    })
+    .importer();
+    for k in 0..20 {
+        send(
+            &mut i,
+            &format!("10.0.{k}.0/24"),
+            Some(attrs(100, "198.51.100.1")),
+        );
+    }
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!((s.raw_routes, s.imp_routes, s.filt_routes), (20, 0, 0));
+    let set = |max| {
+        let mut c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+        let action = LimitAction::Disable;
+        c.limits.receive = Some(Limit { max, action });
+        rib.reconfigure_channel(c).unwrap();
+        rib.settle();
+        log.limits.lock().unwrap().len()
+    };
+    assert_eq!(set(20), 0);
+    assert_eq!(set(19), 1);
+    assert_eq!(
+        log.limits.lock().unwrap()[0],
+        (ChannelId(1), LimitDir::Receive)
+    );
+}
+
+/// 开着 `import table` 丢弃、恢复、对端原样重发:一条不少。
+#[test]
+fn shed_with_import_table_recovers_by_resend() {
+    let (rib, _) = rib(3, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |c| {
+        c.import_table = true;
+        c.in_filter = filter("low", |_, r| r.attrs.preference < 150);
+    })
+    .importer();
+    let mut b = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut b, "0.0.0.0/0", Some(attrs(50, "198.51.100.2")));
+    let all = |i: &mut Importer| {
+        for k in 0..30u16 {
+            // 十条过不了过滤器,只在 import table 里
+            let p = if k < 20 { 100 } else { 200 };
+            send(i, &format!("10.0.{k}.0/24"), Some(attrs(p, "198.51.100.1")));
+        }
+        rib.settle();
+        let s = rib.channel_stats(ChannelId(1)).unwrap();
+        (s.imp_routes, s.raw_routes)
+    };
+    assert_eq!(all(&mut a), (20, 30));
+    rib.shed(ChannelId(1));
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!((s.imp_routes, s.raw_routes, s.shed_routes), (0, 0, 30));
+    // 还没恢复:重发也不收
+    assert_eq!(all(&mut a), (0, 0));
+    rib.set_intake(ChannelId(1), Intake::Open);
+    assert_eq!(all(&mut a), (20, 30));
+}

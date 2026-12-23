@@ -36,9 +36,23 @@ pub enum ExportView {
     Exported,
 }
 
+/// 查哪一份。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Store {
+    /// 路由表本身。
+    #[default]
+    Table,
+    /// 通道的 `import table`:过滤前的样子。
+    Import(ChannelId),
+    /// 通道的 `export table`:宣告出去的样子。
+    Export(ChannelId),
+}
+
 #[derive(Clone)]
 pub struct Query {
+    /// `store` 不是 `Table` 时不看它。
     pub table: TableId,
+    pub store: Store,
     pub pick: Pick,
     /// 只看这个协议产生的。
     pub proto: Option<ProtoId>,
@@ -62,6 +76,7 @@ impl Query {
     pub fn all(table: TableId) -> Self {
         Self {
             table,
+            store: Store::Table,
             pick: Pick::Within(None),
             proto: None,
             primary: false,
@@ -113,6 +128,9 @@ pub(crate) struct Scan {
     pub primary: bool,
     pub filtered: bool,
     pub count_only: bool,
+    pub store: Store,
+    /// 给出存着的那份属性(没填递归解析结果),重放用。
+    pub base: bool,
     pub to: Sender<ScanReply>,
 }
 impl Scan {
@@ -207,8 +225,12 @@ impl QueryIter {
             .and_then(|(c, v)| rib.channel(c).map(|s| (s.clone(), s.cfg(), v)));
         let sort = q.bird_order
             && matches!(q.pick, Pick::Within(_))
-            && rib.table_len(q.table) <= BIRD_ORDER_MAX;
-        let by_prefix = matches!(q.pick, Pick::Within(Some(_)))
+            && match q.store {
+                Store::Export(c) => rib.channel(c).map_or(0, |c| lock(&c.sent).table_len()),
+                s => rib.table_len(q.table, s),
+            } <= BIRD_ORDER_MAX;
+        let by_prefix = q.store == Store::Table
+            && matches!(q.pick, Pick::Within(Some(_)))
             && rib
                 .table(q.table)
                 .is_some_and(|t| t.trie && matches!(t.net_type, NetType::Ip4 | NetType::Ip6));
@@ -248,6 +270,8 @@ impl QueryIter {
             primary: self.q.primary,
             filtered: self.q.filtered,
             count_only,
+            store: self.q.store,
+            base: false,
             to,
         }))
     }
@@ -261,7 +285,40 @@ impl QueryIter {
         self.ready.extend(r.nets);
     }
 
+    /// 宣告表归导出方,不在分片里:逐个分片对应的部分拷出来。
+    fn fetch_exported(&mut self, c: ChannelId) {
+        let Some(ch) = self.rib.channel(c) else {
+            self.done = true;
+            return;
+        };
+        let (only, all) = match self.q.pick {
+            Pick::Exact(n) => (Some(self.rib.shard_of(&n)), false),
+            Pick::Longest(_) => (None, true),
+            Pick::Within(_) => (Some(self.shard), false),
+        };
+        let pick = self.q.pick;
+        let hit = |n: &Net| match pick {
+            Pick::Exact(x) => *n == x,
+            Pick::Longest(x) => n.covers(&x),
+            Pick::Within(r) => r.is_none_or(|r| r.covers(n)),
+        };
+        let mut v = lock(&ch.sent).table_nets(only.map(|s| s as u16), hit);
+        if self.q.filtered {
+            v.clear(); // 宣告出去的没有"被过滤的"
+        }
+        if all {
+            v.sort_by_key(|n| std::cmp::Reverse(n.net.plen()));
+            v.truncate(1);
+        }
+        self.ready.extend(v);
+        self.shard += 1;
+        self.done = !matches!(pick, Pick::Within(_)) || self.shard >= self.rib.shards.len();
+    }
+
     fn fetch(&mut self) {
+        if let Store::Export(c) = self.q.store {
+            return self.fetch_exported(c);
+        }
         let (tx, rx) = channel();
         match self.q.pick {
             Pick::Exact(n) => {
@@ -309,6 +366,7 @@ impl QueryIter {
     pub(crate) fn count(mut self) -> Totals {
         let plain = self.export.is_none()
             && self.q.filter.is_none()
+            && !matches!(self.q.store, Store::Export(_))
             && matches!(self.q.pick, Pick::Within(_));
         if !plain || self.done {
             while self.next().is_some() {}

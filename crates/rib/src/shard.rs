@@ -12,7 +12,7 @@ use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
 use crate::mailbox::Taken;
 use crate::nets::{covering, NetTab};
-use crate::query::{Found, NetView, Pick, Scan, ScanReply};
+use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
@@ -39,7 +39,7 @@ pub(crate) enum Urgent {
     Ready(u32),
     Scan(Scan),
     /// 问某张表有多少个前缀。
-    Size(TableId, std::sync::mpsc::Sender<u64>),
+    Size(TableId, Store, std::sync::mpsc::Sender<u64>),
 }
 
 pub(crate) enum ItemKind {
@@ -59,6 +59,24 @@ pub(crate) struct Item {
     pub src: RouteSrc,
     pub class: ProtoClass,
     pub kind: ItemKind,
+    /// 入方向过滤器拒绝了它(统计用)。
+    pub rejected: bool,
+    pub raw: RawPart,
+}
+
+/// 与 `import table` 有关的部分。
+pub(crate) enum RawPart {
+    /// 通道没开,或者是撤销。
+    None,
+    /// 过滤前的样子。
+    New {
+        attrs: Arc<RouteAttrs>,
+        hash: u32,
+        host: Option<Arc<Host>>,
+    },
+    /// 从 `import table` 重放出来的,出自这一份属性。表里已经换了就作废:
+    /// 取出来到送回来之间,对端可能又更新过。
+    Replay(Arc<RouteAttrs>),
 }
 
 pub(crate) enum Msg {
@@ -74,6 +92,8 @@ pub(crate) enum Msg {
     /// 删掉这个通道的全部路由,做完报一声。
     Flush(ChannelId, Arc<Countdown>),
     Shed(ChannelId),
+    /// 排在已提交的更新之后的遍历。
+    Scan(Scan),
     /// 手头的活全部做完时回一声(测试、测速用)。
     Barrier(std::sync::mpsc::Sender<()>),
     AddTable(TableId, Arc<TableConfig>),
@@ -181,6 +201,14 @@ struct Chan {
     reported: usize,
     /// 从清理到的那一轮算起,又开始了几轮。轮次只有 8 位,不能让它绕回来。
     begins: u32,
+    raw: Option<Raw>,
+}
+
+/// `import table`:过滤前的路由。和主表共用路由条目和属性的存放处,没被过滤器改过的
+/// 属性不多占内存。只是存着,不选路、不通知。
+struct Raw {
+    nets: NetTab,
+    count: u32,
 }
 
 struct Sub {
@@ -217,8 +245,15 @@ enum JobKind {
         keep: u8,
         done: SmallVec<[Arc<Countdown>; 1]>,
     },
+    /// 同上,清的是 `import table`。
+    PurgeRaw {
+        keep: u8,
+        done: SmallVec<[Arc<Countdown>; 1]>,
+    },
     ModifyStale,
     Shed,
+    /// `import table` 里主表没有对应的(被过滤、被上限挡住的):不转发流量,直接丢。
+    ShedRaw,
     PipeFeed {
         to: ChannelId,
     },
@@ -266,12 +301,6 @@ pub(crate) struct Shard {
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
     nhu_again: bool,
-    /// 有下一跳的解析结果已经换掉,而用着它的前缀还没全部重算完。
-    ///
-    /// 解析结果是几条路由共用的,换掉的一刻各前缀的度量就都变了,表头那条可能已经不是
-    /// 最优。BIRD 的度量存在每条路由里,到重算时才一起换,没有这个窗口。所以窗口里
-    /// "表头就是最优"不成立,凡是要靠它的捷径都不能走。
-    unsettled: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
     next_bulk: Option<Instant>,
@@ -311,7 +340,6 @@ impl Shard {
             jobs: VecDeque::new(),
             nhu: None,
             nhu_again: false,
-            unsettled: false,
             mats: Vec::new(),
             next_bulk: None,
             mem,
@@ -429,7 +457,10 @@ impl Shard {
                 }
             }
             Msg::Op { ch, op } => self.op(ch, op),
-            Msg::Shed(ch) => self.add_job(ch, JobKind::Shed),
+            Msg::Shed(ch) => {
+                self.add_job(ch, JobKind::Shed);
+                self.add_job(ch, JobKind::ShedRaw);
+            }
             Msg::AddTable(id, cfg) => {
                 let mut watched: Vec<IpAddr> = self
                     .early_watch
@@ -464,6 +495,13 @@ impl Shard {
             Msg::AddChannel(sh) => {
                 let cfg = sh.cfg();
                 let id = sh.id;
+                let raw = match self.tables.get(cfg.table.index()) {
+                    Some(Some(t)) if cfg.import_table => Some(Raw {
+                        nets: NetTab::new(t.cfg.net_type, self.seeds.clone()),
+                        count: 0,
+                    }),
+                    _ => None,
+                };
                 *slot(&mut self.chans, id.index()) = Some(Chan {
                     table: cfg.table,
                     count_imp: cfg.limits.import.is_some(),
@@ -476,10 +514,15 @@ impl Shard {
                     bytes: 0,
                     reported: 0,
                     begins: 0,
+                    raw,
                 });
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
             Msg::DelChannel(ch) => {
+                let top = self.raw(ch).map_or(0, |r| r.nets.top());
+                for n in 0..top {
+                    self.purge_raw_net(ch, n, |_, _| true);
+                }
                 if let Some(c) = slot(&mut self.chans, ch.index()).take() {
                     c.l.sh.mem.sub(c.reported);
                     c.l.sh.stats[self.id].reset();
@@ -493,6 +536,7 @@ impl Shard {
                     }
                 }
             }
+            Msg::Scan(s) => self.scan(s),
             Msg::Flush(ch, done) => self.flush(ch, Some(done)),
             Msg::Barrier(s) => self.barriers.push(s),
             Msg::DelPipe([(a, da), (b, db)]) => {
@@ -560,7 +604,6 @@ impl Shard {
                     }
                     h.dirty = true;
                     self.nhu_again = true;
-                    self.unsettled = true;
                 }
                 self.nhu_start();
             }
@@ -605,9 +648,8 @@ impl Shard {
                 }
             }
             Urgent::Scan(s) => self.scan(s),
-            Urgent::Size(t, to) => {
-                let n = self.tables.get(t.index()).and_then(Option::as_ref);
-                let _ = to.send(n.map_or(0, |t| t.nets.len() as u64));
+            Urgent::Size(t, store, to) => {
+                let _ = to.send(self.nets_of(t, store).map_or(0, |n| n.len() as u64));
             }
         }
     }
@@ -633,6 +675,13 @@ impl Shard {
                         done: SmallVec::new(),
                     },
                 );
+                self.add_job(
+                    ch,
+                    JobKind::PurgeRaw {
+                        keep,
+                        done: SmallVec::new(),
+                    },
+                );
             }
             ChannelOp::ModifyStale => self.add_job(ch, JobKind::ModifyStale),
             ChannelOp::Flush => self.flush(ch, None),
@@ -654,6 +703,24 @@ impl Shard {
                 done: done.into_iter().collect(),
             },
         );
+        self.add_job(
+            ch,
+            JobKind::PurgeRaw {
+                keep,
+                done: SmallVec::new(),
+            },
+        );
+    }
+
+    fn raw(&self, ch: ChannelId) -> Option<&Raw> {
+        self.chans.get(ch.index())?.as_ref()?.raw.as_ref()
+    }
+    /// 后台工作走的是哪份前缀。
+    fn job_nets(&self, ch: ChannelId, t: TableId, k: &JobKind) -> Option<&NetTab> {
+        match k {
+            JobKind::PurgeRaw { .. } | JobKind::ShedRaw => self.raw(ch).map(|r| &r.nets),
+            _ => Some(&self.tab(t).nets),
+        }
     }
 
     fn add_job(&mut self, ch: ChannelId, kind: JobKind) {
@@ -663,7 +730,9 @@ impl Shard {
             }
             return;
         };
-        let span = self.tab(t).nets.top();
+        let Some(span) = self.job_nets(ch, t, &kind).map(NetTab::top) else {
+            return; // 没开 `import table`
+        };
         for j in self.jobs.iter_mut().filter(|j| j.ch == ch) {
             match (&mut j.kind, &kind) {
                 (JobKind::Purge { keep, done }, JobKind::Purge { keep: k, done: d }) => {
@@ -671,7 +740,13 @@ impl Shard {
                     *keep = *k;
                     done.extend(d.iter().cloned());
                 }
-                (JobKind::ModifyStale, JobKind::ModifyStale) | (JobKind::Shed, JobKind::Shed) => {}
+                (JobKind::PurgeRaw { keep, done }, JobKind::PurgeRaw { keep: k, done: d }) => {
+                    *keep = *k;
+                    done.extend(d.iter().cloned());
+                }
+                (JobKind::ModifyStale, JobKind::ModifyStale)
+                | (JobKind::Shed, JobKind::Shed)
+                | (JobKind::ShedRaw, JobKind::ShedRaw) => {}
                 (JobKind::PipeFeed { to: a }, JobKind::PipeFeed { to: b }) if a == b => {}
                 _ => continue,
             }
@@ -699,7 +774,10 @@ impl Shard {
         });
         let (l, st) = (&c.l.cfg.limits, &c.l.sh.stats[id]);
         let imp = st.imp_routes.load(Relaxed);
-        let all = imp + st.filt_routes.load(Relaxed);
+        let all = match &c.raw {
+            Some(r) => r.count,
+            None => imp + st.filt_routes.load(Relaxed),
+        };
         for (on, was, cell, n) in [
             (l.import.is_some(), &mut c.count_imp, &c.l.sh.import, imp),
             (l.receive.is_some(), &mut c.count_rx, &c.l.sh.receive, all),
@@ -815,6 +893,29 @@ impl Shard {
             && self.ops.get(class).is_some_and(|f| f.mergable(&p, &s))
     }
 
+    /// 这个前缀的路由(含正要换上、换下的)里,有下一跳的解析结果已经换掉、还没重算到。
+    ///
+    /// 解析结果是几条路由共用的,换掉的一刻各前缀的度量就都变了,表头那条可能已经不是
+    /// 最优。BIRD 的度量存在每条路由里,到重算时才一起换,没有这个窗口。所以窗口里
+    /// "表头就是最优"不成立,凡是要靠它的捷径都不能走。
+    fn unsettled(&self, t: TableId, net: u32, new: u32, old: u32) -> bool {
+        let moving = |r: u32| {
+            let h = self.attrs.ents.get(self.rtes.get(r).attr).host;
+            h != NONE && (self.hosts[h as usize].dirty || self.hosts[h as usize].active)
+        };
+        if [new, old].iter().any(|r| *r != NONE && moving(*r)) {
+            return true;
+        }
+        let mut r = self.tab(t).nets.head(net);
+        while r != NONE {
+            if moving(r) {
+                return true;
+            }
+            r = self.rtes.get(r).next;
+        }
+        false
+    }
+
     /// 协议的整组预处理(`rte_recalculate` 钩子)。`prev` 见 [`view_at`](Self::view_at)。
     fn pre_recalculate(
         &mut self,
@@ -849,7 +950,7 @@ impl Shard {
         let mut views: SmallVec<[RouteView<'_>; 16]> = ids.iter().map(|&r| self.view(r)).collect();
         let mut nv = (new != NONE).then(|| self.view(new));
         let mut ov = (old != NONE).then(|| self.view_at(old, prev));
-        if let (true, Some(v)) = (self.unsettled, &mut ov) {
+        if let (true, Some(v)) = (self.unsettled(t, net, new, old), &mut ov) {
             // "旧的在组里落选,新的又不比它强,就不用重选"也靠旧度量,窗口里不成立:
             // 清掉落选标记,让协议整组重选
             v.pflags = 0;
@@ -881,6 +982,12 @@ impl Shard {
         let Some(t) = self.table_of(ch) else {
             return;
         };
+        if !self.raw_update(ch, &it) {
+            return;
+        }
+        if it.rejected {
+            self.stat(ch, |s| inc(&s.imp_updates_filtered));
+        }
         let found = self.tab(t).nets.find(&it.net);
         let (attrs, hash, filtered, host) = match it.kind {
             ItemKind::Withdraw => {
@@ -911,7 +1018,9 @@ impl Shard {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
         };
+        // 开了 `import table` 时"是不是已有的"以那边为准(刚才查过),两边才不会不一致
         if c.l.sh.intake.get() == Intake::KnownOnly
+            && c.raw.is_none()
             && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
         {
             self.stat(ch, |s| inc(&s.shed_routes));
@@ -936,6 +1045,199 @@ impl Shard {
         let new = self.new_rte(ch, attrs, hash, host, src, filtered);
         self.recalc(ch, t, net, new, it.src);
         self.reap(t, net);
+    }
+
+    /// `rte_update_in()`:先过 `import table`。返回假表示到此为止,不进主表。
+    fn raw_update(&mut self, ch: ChannelId, it: &Item) -> bool {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return false;
+        };
+        let Some(raw) = &c.raw else {
+            return true;
+        };
+        let (epoch, l, count_rx) = (c.epoch, c.l.clone(), c.count_rx);
+        let st = &l.sh.stats[self.id];
+        let mut net = raw.nets.find(&it.net);
+        let (mut prev, mut old) = (NONE, NONE);
+        let mut r = net.map_or(NONE, |n| raw.nets.head(n));
+        while r != NONE && self.src(r).src != it.src {
+            prev = r;
+            r = self.rtes.get(r).next;
+        }
+        if r != NONE {
+            old = r;
+        }
+        let new = match &it.raw {
+            RawPart::Replay(a) => {
+                // 陈旧的不重放:要么马上被清掉,要么对端会重发,那时自然过新的过滤器
+                return old != NONE
+                    && self.rtes.get(old).epoch == epoch
+                    && Arc::ptr_eq(self.attrs.arc(self.rtes.get(old).attr), a);
+            }
+            RawPart::None => {
+                if old == NONE {
+                    if matches!(it.kind, ItemKind::Withdraw) {
+                        inc(&st.imp_withdraws_ignored);
+                    }
+                    return false;
+                }
+                NONE
+            }
+            RawPart::New { attrs, hash, host } => {
+                if old == NONE && l.sh.intake.get() == Intake::KnownOnly {
+                    inc(&st.shed_routes);
+                    return false;
+                }
+                let src = SrcEnt {
+                    src: it.src,
+                    sender: ch,
+                    sender_proto: l.sh.proto,
+                    class: it.class,
+                    refs: 0,
+                };
+                self.new_rte(ch, attrs.clone(), *hash, host.clone(), src, false)
+            }
+        };
+        if new != NONE && old != NONE && self.rtes.get(old).attr == self.rtes.get(new).attr {
+            self.free_rte(new);
+            let stale = self.rtes.get(old).epoch != epoch;
+            self.rtes.get_mut(old).epoch = epoch;
+            if !stale {
+                inc(&st.imp_updates_ignored);
+            }
+            // 刷新途中重新出现:主表那条也要跟着更新轮次
+            return stale;
+        }
+        if count_rx {
+            if new != NONE && old == NONE {
+                let n = l.sh.receive.count.fetch_add(1, Relaxed);
+                let lim = l.cfg.limits.receive;
+                let hit = |x| self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
+                if lim.is_some_and(|x| l.sh.receive.check(x, n, || hit(x))) {
+                    l.sh.receive.count.fetch_sub(1, Relaxed);
+                    inc(&st.imp_updates_ignored);
+                    self.free_rte(new);
+                    return false;
+                }
+            } else if new == NONE {
+                l.sh.receive.count.fetch_sub(1, Relaxed);
+            }
+        }
+        let Some(raw) = self
+            .chans
+            .get_mut(ch.index())
+            .and_then(Option::as_mut)
+            .and_then(|c| c.raw.as_mut())
+        else {
+            return false;
+        };
+        if net.is_none() {
+            net = raw.nets.get_or_insert(&it.net);
+        }
+        let Some(n) = net else {
+            // 前缀类型和表不符
+            inc(&st.imp_updates_invalid);
+            self.free_rte(new);
+            return false;
+        };
+        // 新的顶在旧的位置上
+        let after = match old {
+            NONE => NONE,
+            o => self.rtes.get(o).next,
+        };
+        let next = if new == NONE {
+            after
+        } else {
+            self.rtes.get_mut(new).next = after;
+            new
+        };
+        if prev == NONE {
+            raw.nets.set_head(n, next);
+        } else {
+            self.rtes.get_mut(prev).next = next;
+        }
+        raw.count += (new != NONE) as u32;
+        raw.count -= (old != NONE) as u32;
+        st.raw_routes.store(raw.count, Relaxed);
+        if raw.nets.head(n) == NONE {
+            raw.nets.remove(n);
+        }
+        if old != NONE {
+            self.free_rte(old);
+        }
+        true
+    }
+
+    /// 清掉 `import table` 里一个前缀下满足条件的路由,返回清了几条。
+    fn purge_raw_net(
+        &mut self,
+        ch: ChannelId,
+        n: u32,
+        want: impl Fn(RouteSrc, &Rte) -> bool,
+    ) -> u32 {
+        let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
+            return 0;
+        };
+        let (count_rx, l) = (c.count_rx, c.l.clone());
+        let Some(raw) = c.raw.as_mut().filter(|r| r.nets.live(n)) else {
+            return 0;
+        };
+        let mut gone: SmallVec<[u32; 4]> = SmallVec::new();
+        let (mut prev, mut r) = (NONE, raw.nets.head(n));
+        while r != NONE {
+            let e = *self.rtes.get(r);
+            if want(self.srcs.ents.get(e.src).src, &e) {
+                gone.push(r);
+                if prev == NONE {
+                    raw.nets.set_head(n, e.next);
+                } else {
+                    self.rtes.get_mut(prev).next = e.next;
+                }
+            } else {
+                prev = r;
+            }
+            r = e.next;
+        }
+        let k = gone.len() as u32;
+        raw.count -= k;
+        l.sh.stats[self.id].raw_routes.store(raw.count, Relaxed);
+        if raw.nets.head(n) == NONE {
+            raw.nets.remove(n);
+        }
+        if count_rx {
+            l.sh.receive.count.fetch_sub(k, Relaxed);
+        }
+        for r in gone {
+            self.free_rte(r);
+        }
+        k
+    }
+
+    /// 主表丢了一条,`import table` 里的也要丢:留着既占内存,对端重发同样的内容时又会被
+    /// 当成"没变",主表永远补不回来。
+    fn drop_raw(&mut self, ch: ChannelId, net: &Net, src: RouteSrc) {
+        if let Some(n) = self.raw(ch).and_then(|r| r.nets.find(net)) {
+            self.purge_raw_net(ch, n, |s, _| s == src);
+        }
+    }
+
+    fn shed_raw_net(&mut self, ch: ChannelId, t: TableId, n: u32) {
+        let Some(net) = self.raw(ch).map(|r| r.nets.net(n)) else {
+            return;
+        };
+        let mut keep: SmallVec<[RouteSrc; 4]> = SmallVec::new();
+        if let Some(m) = self.tab(t).nets.find(&net) {
+            keep.extend(
+                self.of_channel(ch, t, m, |_| true)
+                    .iter()
+                    .map(|r| self.src(*r).src),
+            );
+        }
+        let k = self.purge_raw_net(ch, n, |s, _| !keep.contains(&s));
+        self.stat(ch, |s| {
+            s.shed_routes
+                .store(s.shed_routes.load(Relaxed).wrapping_add(k), Relaxed)
+        });
     }
 
     fn new_rte(
@@ -1099,7 +1401,8 @@ impl Shard {
         };
         let l = c.l.clone();
         let (sh, cfg) = (&l.sh, &l.cfg);
-        let (count_imp, count_rx) = (c.count_imp, c.count_rx);
+        // 开了 `import table` 时,接收上限在那边数
+        let (count_imp, count_rx) = (c.count_imp, c.count_rx && c.raw.is_none());
         let st = &sh.stats[self.id];
         let old_best = self.tab(t).nets.head(net);
         let mut new = new;
@@ -1247,7 +1550,9 @@ impl Shard {
                 }
                 self.link_after(t, net, prev, new);
             }
-        } else if self.pre_recalculate(t, net, new, old, old_best, false) || self.unsettled {
+        } else if self.pre_recalculate(t, net, new, old, old_best, false)
+            || self.unsettled(t, net, new, old)
+        {
             if new != NONE {
                 self.link_after(t, net, pos, new);
             }
@@ -1946,8 +2251,6 @@ impl Shard {
             self.tidy_users(h, t);
         }
         self.nhu_start();
-        // 没有接着开始下一轮,才算都重算完了
-        self.unsettled = self.nhu.is_some();
     }
 
     /// 去掉索引里作废和重复的;正在走的那一段不动。
@@ -2029,7 +2332,7 @@ impl Shard {
                 j.at += 1;
                 j.left -= 1;
                 look -= 1;
-                if !self.tab(t).nets.live(n) {
+                if !self.job_nets(ch, t, &j.kind).is_some_and(|x| x.live(n)) {
                     continue;
                 }
                 self.job_net(&j, t, n);
@@ -2041,15 +2344,34 @@ impl Shard {
             if j.left > 0 {
                 return Some(j);
             }
-            if matches!(j.kind, JobKind::Purge { .. } | JobKind::Shed) {
+            if !matches!(j.kind, JobKind::ModifyStale | JobKind::PipeFeed { .. }) {
                 self.compact(t);
+                if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+                    if let Some(raw) = &mut c.raw {
+                        raw.nets.compact();
+                    }
+                }
             }
         }
-        if let JobKind::Purge { keep, done } = j.kind {
-            if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
-                c.begins = c.epoch.wrapping_sub(keep) as u32;
+        if let JobKind::Purge { keep, .. } | JobKind::PurgeRaw { keep, .. } = &j.kind {
+            // 两份都清完,才能放心让轮次继续往前
+            let other = self.jobs.iter().any(|o| {
+                o.ch == ch && matches!(o.kind, JobKind::Purge { .. } | JobKind::PurgeRaw { .. })
+            });
+            if let (Some(Some(c)), false) = (self.chans.get_mut(ch.index()), other) {
+                c.begins = c.epoch.wrapping_sub(*keep) as u32;
             }
-            self.finish(ch, done);
+        }
+        if let JobKind::Purge { done, .. } | JobKind::PurgeRaw { done, .. } = j.kind {
+            // 两份都清完才算清空:调用方接着就会关通道,那时再清剩下的会一口气占住分片
+            let raw = self.jobs.iter_mut().find_map(|o| match &mut o.kind {
+                JobKind::PurgeRaw { done, .. } if o.ch == ch => Some(done),
+                _ => None,
+            });
+            match raw {
+                Some(d) => d.extend(done),
+                None => self.finish(ch, done),
+            }
         }
         None
     }
@@ -2057,6 +2379,12 @@ impl Shard {
     fn job_net(&mut self, j: &Job, t: TableId, n: u32) {
         match &j.kind {
             JobKind::Purge { keep, .. } => self.purge_net(j.ch, t, n, *keep),
+            JobKind::PurgeRaw { keep, .. } => {
+                let cur = self.chans[j.ch.index()].as_ref().map_or(0, |c| c.epoch);
+                let max_age = cur.wrapping_sub(*keep);
+                self.purge_raw_net(j.ch, n, |_, e| cur.wrapping_sub(e.epoch) > max_age);
+            }
+            JobKind::ShedRaw => self.shed_raw_net(j.ch, t, n),
             JobKind::ModifyStale => self.stale_net(j.ch, t, n),
             JobKind::Shed => self.shed_net(j.ch, t, n),
             JobKind::PipeFeed { to } => {
@@ -2187,7 +2515,9 @@ impl Shard {
             // 被过滤的本来就不转发流量
             if other || !self.valid(r) {
                 let src = self.src(r).src;
+                let n = self.tab(t).nets.net(net);
                 self.recalc(ch, t, net, NONE, src);
+                self.drop_raw(ch, &n, src);
                 self.stat(ch, |s| inc(&s.shed_routes));
             }
         }
@@ -2201,13 +2531,13 @@ impl Shard {
             shard: self.id,
             ..Default::default()
         };
-        let Some(Some(tab)) = self.tables.get(s.table.index()) else {
+        if self.nets_of(s.table, s.store).is_none() {
             s.reply(out);
             return;
-        };
+        }
         match &s.pick {
             Pick::Exact(n) => {
-                if let Some(i) = tab.nets.find(n) {
+                if let Some(i) = self.scan_nets(&s).find(n) {
                     self.scan_net(&s, i, &mut out);
                 }
             }
@@ -2222,22 +2552,22 @@ impl Shard {
                     }
                 };
                 for c in covering(ip).filter(|c| c.plen() <= n.plen()) {
-                    let hit = self.tab(s.table).nets.find(&c);
-                    if let Some(i) = hit.filter(|i| self.valid(self.tab(s.table).nets.head(*i))) {
+                    let hit = self.scan_nets(&s).find(&c);
+                    if let Some(i) = hit.filter(|i| self.valid(self.scan_nets(&s).head(*i))) {
                         self.scan_net(&s, i, &mut out);
                         break;
                     }
                 }
             }
             Pick::Within(range) => {
-                let top = tab.nets.top();
+                let top = self.scan_nets(&s).top();
                 let mut at = s.at;
                 let mut look = 4096;
                 while at < top && look > 0 && out.nets.len() < s.max {
                     let i = at;
                     at += 1;
                     look -= 1;
-                    let nets = &self.tab(s.table).nets;
+                    let nets = self.scan_nets(&s);
                     if !nets.live(i) || nets.head(i) == NONE {
                         continue;
                     }
@@ -2252,9 +2582,23 @@ impl Shard {
         s.reply(out);
     }
 
+    fn nets_of(&self, t: TableId, store: Store) -> Option<&NetTab> {
+        match store {
+            Store::Table => Some(&self.tables.get(t.index())?.as_ref()?.nets),
+            Store::Import(c) => Some(&self.raw(c)?.nets),
+            Store::Export(_) => None,
+        }
+    }
+    fn scan_nets(&self, s: &Scan) -> &NetTab {
+        match self.nets_of(s.table, s.store) {
+            Some(n) => n,
+            None => unreachable!("进来时查过"),
+        }
+    }
+
     fn scan_net(&mut self, s: &Scan, i: u32, out: &mut ScanReply) {
-        let head = self.tab(s.table).nets.head(i);
-        let net = self.tab(s.table).nets.net(i);
+        let head = self.scan_nets(s).head(i);
+        let net = self.scan_nets(s).net(i);
         let mut v = NetView {
             shard: self.id as u16,
             id: i,
@@ -2271,7 +2615,11 @@ impl Shard {
                 if mine {
                     out.shown += 1;
                     if !s.count_only {
-                        let (attrs, nh_group) = self.materialize(e.attr);
+                        let (attrs, nh_group) = if s.base {
+                            (self.attrs.arc(e.attr).clone(), None)
+                        } else {
+                            self.materialize(e.attr)
+                        };
                         v.routes.push(Found {
                             route: self.route(r, net, attrs),
                             best: r == head,
@@ -2300,6 +2648,9 @@ impl Shard {
         n += self.srcs.ents.bytes();
         for t in self.tables.iter().flatten() {
             n += t.nets.bytes();
+        }
+        for r in self.chans.iter().flatten().filter_map(|c| c.raw.as_ref()) {
+            n += r.nets.bytes();
         }
         self.mem.store(n);
         for c in self.chans.iter_mut().flatten() {
@@ -2370,6 +2721,8 @@ mod tests {
                 filtered: false,
                 host: None,
             },
+            rejected: false,
+            raw: RawPart::None,
         }];
         s.message(Msg::Updates {
             ch: CH,
@@ -2397,6 +2750,8 @@ mod tests {
             },
             class: ProtoClass::Static,
             kind,
+            rejected: false,
+            raw: RawPart::None,
         }];
         let at = BTime::now();
         s.message(Msg::Updates { ch: CH, items, at });
@@ -2618,6 +2973,8 @@ mod tests {
             },
             class: ProtoClass::Bgp,
             kind,
+            rejected: false,
+            raw: RawPart::None,
         }];
         let at = BTime::now();
         s.message(Msg::Updates { ch: CH, items, at });

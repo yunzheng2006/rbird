@@ -4,7 +4,7 @@ use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::env::RibEnv;
 use crate::export::{OutRules, OutVerdict};
-use crate::query::{NetView, Pick, Scan, ScanReply};
+use crate::query::{NetView, Pick, Scan, ScanReply, Store};
 use crate::rib::Inner;
 use crate::shard::Urgent;
 use crate::sync::lock;
@@ -180,6 +180,8 @@ fn one_channel(rib: &Arc<Inner>, t: &Trial, deadline: BTime) -> TrialResult {
                 primary: false,
                 filtered: false,
                 count_only: false,
+                store: Store::Table,
+                base: false,
                 to,
             }));
             // 正在退出时对方不会答复,通道断开

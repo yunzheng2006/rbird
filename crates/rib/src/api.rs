@@ -156,6 +156,10 @@ pub struct ChannelConfig {
     pub limits: Limits,
     /// `import keep filtered`。
     pub keep_filtered: bool,
+    /// `import table`:另存一份过滤前的路由,换过滤器时不用请对端重发。
+    pub import_table: bool,
+    /// `export table`:存一份过滤后宣告出去的路由;算出来和上次一样就不再发。
+    pub export_table: bool,
     pub policy: Arc<dyn ExportPolicy>,
     /// `debug { routes, filters }`:逐条调 [`RibHooks::trace`]。
     pub trace_routes: bool,
@@ -175,6 +179,8 @@ impl ChannelConfig {
             out_filter: FilterSpec::Reject,
             limits: Limits::default(),
             keep_filtered: false,
+            import_table: false,
+            export_table: false,
             policy: Arc::new(NoPolicy),
             trace_routes: false,
             trace_filters: false,
@@ -271,6 +277,8 @@ stats! {
     exp_updates_accepted,
     exp_withdraws_received,
     exp_withdraws_accepted,
+    /// `import table` 里的条数(BIRD 没有这一项;接收上限数的就是它)。
+    raw_routes,
     /// 因内存压力拒收或丢掉的路由(BIRD 没有这一项)。非 0 时,压力解除后要请对端重发。
     shed_routes,
 }

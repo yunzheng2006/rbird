@@ -241,10 +241,10 @@ impl Inner {
         read(&self.tables).get(id.index())?.clone()
     }
     /// 表里有多少个前缀。
-    pub fn table_len(&self, t: TableId) -> u64 {
+    pub fn table_len(&self, t: TableId, store: Store) -> u64 {
         let (tx, rx) = channel();
         for s in &self.shards {
-            s.push_urgent(Urgent::Size(t, tx.clone()));
+            s.push_urgent(Urgent::Size(t, store, tx.clone()));
         }
         drop(tx);
         rx.iter().sum()
@@ -480,19 +480,29 @@ impl Rib {
         Ok(())
     }
 
-    /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换表、换导出模式要关了重开。
+    /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换表、换导出模式、开关
+    /// `import table` / `export table` 要关了重开。
     /// `channel_reconfigure()`
     pub fn reconfigure_channel(&self, cfg: ChannelConfig) -> Result<Changed, RibError> {
         let c = self.inner.channel(cfg.id).ok_or(RibError::NoChannel)?;
         let old = c.cfg();
-        if old.table != cfg.table || old.mode != cfg.mode {
+        // 合并下一跳的个数可以当场改,其余模式不行
+        let mode = |m| match m {
+            ExportMode::Merged(_) => ExportMode::Merged(0),
+            m => m,
+        };
+        if old.table != cfg.table
+            || mode(old.mode) != mode(cfg.mode)
+            || (old.import_table, old.export_table) != (cfg.import_table, cfg.export_table)
+        {
             return Err(RibError::Mismatch);
         }
         let ch = Changed {
-            import: !old.in_filter.same(&cfg.in_filter) || old.keep_filtered != cfg.keep_filtered,
-            export: !old.out_filter.same(&cfg.out_filter),
+            // `keep_filtered` 变了不重载,与 BIRD 相同
+            import: !old.in_filter.same(&cfg.in_filter),
+            export: !old.out_filter.same(&cfg.out_filter) || old.mode != cfg.mode,
         };
-        let (id, l) = (cfg.id, cfg.limits);
+        let (id, l, raw) = (cfg.id, cfg.limits, cfg.import_table);
         c.set_cfg(cfg);
         self.inner.control(|| Msg::Refresh(id));
         // `channel_verify_limits()`:新上限比现有条数还小,马上报
@@ -501,7 +511,11 @@ impl Rib {
             (
                 l.receive,
                 &c.receive,
-                s.imp_routes + s.filt_routes,
+                if raw {
+                    s.raw_routes
+                } else {
+                    s.imp_routes + s.filt_routes
+                },
                 LimitDir::Receive,
             ),
             (l.import, &c.import, s.imp_routes, LimitDir::Import),
@@ -704,6 +718,9 @@ impl Rib {
         }
     }
 
+    /// `import table` 里对应的那份一起删,被过滤掉、本来就不转发流量的也删。所以恢复只能靠对端重发:
+    /// **对端不支持路由刷新的会话不要丢**,开了 `import table` 也一样。
+    ///
     /// 丢掉这个通道收到的、另有去路的路由(同一前缀有别的可达路由,或者有别处来的默认路由),
     /// 并停止接受新路由。会话不受影响。恢复:`set_intake(Open)` 后请对端重发。
     pub fn shed(&self, id: ChannelId) {

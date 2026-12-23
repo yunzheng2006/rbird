@@ -4,6 +4,7 @@ use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::env::RibEnv;
 use crate::mailbox::Waker;
+use crate::query::{Found, NetView};
 use crate::rib::Inner;
 use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
@@ -129,6 +130,69 @@ type Sent = SmallVec<[(RouteSrc, Arc<RouteAttrs>); 2]>;
 pub(crate) struct Exported {
     bits: Vec<PagedBits>,
     many: HashMap<(u16, u32), Sent>,
+    table: OutTable,
+}
+
+type OutNet = (Net, SmallVec<[RouteOut; 1]>);
+
+/// `export table`:每个前缀宣告出去的样子。没开就一直是空的。
+#[derive(Default)]
+struct OutTable {
+    on: bool,
+    nets: HashMap<(u16, u32), OutNet>,
+}
+
+impl OutTable {
+    /// `rte_update_out()`。返回假:和上次宣告的一样,不用再发。
+    fn update(
+        &mut self,
+        key: (u16, u32),
+        net: Net,
+        path: Option<RouteSrc>,
+        new: Option<&Route>,
+        feed: bool,
+    ) -> bool {
+        if !self.on {
+            return true;
+        }
+        let e = self
+            .nets
+            .entry(key)
+            .or_insert_with(|| (net, SmallVec::new()));
+        let i = e.1.iter().position(|r| path.is_none_or(|p| p == r.src));
+        let mut fresh = true;
+        match (new, i) {
+            (None, Some(i)) => {
+                e.1.remove(i);
+            }
+            (None, None) => {}
+            (Some(r), i) => {
+                // 存进去的不带"刚设过"之类的标记
+                let mut attrs = r.attrs.clone();
+                let mut ext = attrs.ext.clone();
+                ext.normalize();
+                if !ext.ptr_eq(&attrs.ext) {
+                    Arc::make_mut(&mut attrs).ext = ext;
+                }
+                let r = RouteOut {
+                    attrs,
+                    src: r.src,
+                    sender: r.sender,
+                    lastmod: BTime::now(),
+                    nh: None,
+                };
+                match i.map(|i| &mut e.1[i]) {
+                    Some(o) if unchanged(&(o.src, o.attrs.clone()), &r) => fresh = feed,
+                    Some(o) => *o = r,
+                    None => e.1.push(r),
+                }
+            }
+        }
+        if e.1.is_empty() {
+            self.nets.remove(&key);
+        }
+        fresh
+    }
 }
 
 impl Exported {
@@ -150,6 +214,40 @@ impl Exported {
     /// `Optimal` / `Merged` 模式下这个前缀宣告着没有。
     pub fn single(&self, shard: u16, id: u32) -> bool {
         self.bits.get(shard as usize).is_some_and(|b| b.test(id))
+    }
+    pub fn table_len(&self) -> u64 {
+        self.table.nets.len() as u64
+    }
+    /// `show route export table`:某个分片(或全部)里符合条件的前缀。
+    pub fn table_nets(&self, shard: Option<u16>, hit: impl Fn(&Net) -> bool) -> Vec<NetView> {
+        self.table
+            .nets
+            .iter()
+            .filter(|(k, v)| shard.is_none_or(|s| k.0 == s) && hit(&v.0))
+            .map(|(k, (net, v))| NetView {
+                shard: k.0,
+                id: k.1,
+                net: *net,
+                total: v.len() as u32,
+                routes: v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| Found {
+                        route: Route {
+                            net: *net,
+                            src: r.src,
+                            sender: r.sender,
+                            attrs: r.attrs.clone(),
+                            lastmod: r.lastmod,
+                            filtered: false,
+                        },
+                        best: i == 0,
+                        mergable: false,
+                        nh_group: None,
+                    })
+                    .collect(),
+            })
+            .collect()
     }
     fn any(&self) -> bool {
         !self.many.is_empty() || self.bits.iter().any(|b| b.iter().next().is_some())
@@ -256,6 +354,7 @@ impl Exporter {
             let mut g = lock(&sent);
             *g = Exported::default();
             g.bits.resize_with(rib.shards.len(), PagedBits::default);
+            g.table.on = ch.cfg().export_table;
         }
         let q = Arc::new(SubQueue::new(
             ch.sub,
@@ -340,6 +439,7 @@ impl Exporter {
         while self.q.pop().is_some() {}
         let mut g = lock(&self.sent);
         g.many.clear();
+        g.table.nets.clear();
         for b in &mut g.bits {
             *b = PagedBits::default();
         }
@@ -428,7 +528,7 @@ impl Exporter {
                         p
                     }
                 };
-                match self.notify(n.net, None, new, had, nh, out) {
+                match self.notify(&mut g.table, (key, n.feed), n.net, None, new, had, nh, out) {
                     Some(true) => {
                         g.bits[shard].set(n.id);
                     }
@@ -459,7 +559,8 @@ impl Exporter {
                     Some((nh, m, p)) => (nh, Some(m), Some(p)),
                     None => (None, None, None),
                 };
-                match self.notify(n.net, None, new, old.is_some(), nh, out) {
+                let had = old.is_some();
+                match self.notify(&mut g.table, (key, n.feed), n.net, None, new, had, nh, out) {
                     Some(true) => {
                         g.many.insert(key, mark.into_iter().collect());
                     }
@@ -484,13 +585,18 @@ impl Exporter {
                     inc(&st.exp_updates_received);
                     let new = self.filter(route(r));
                     let nh = new.as_ref().and_then(|p| same_hops(r, p));
-                    if self.notify(n.net, Some(r.src), new, old.is_some(), nh, out) == Some(true) {
+                    let had = old.is_some();
+                    let (at, src) = ((key, n.feed), Some(r.src));
+                    let up = self.notify(&mut g.table, at, n.net, src, new, had, nh, out);
+                    // 没有变化而原来宣告着的,仍然宣告着
+                    if up.unwrap_or(had) {
                         now.push((r.src, r.attrs.clone()));
                     }
                 }
                 for o in olds {
                     inc(&st.exp_withdraws_received);
-                    self.notify(n.net, Some(o.0), None, true, None, out);
+                    let at = (key, n.feed);
+                    self.notify(&mut g.table, at, n.net, Some(o.0), None, true, None, out);
                 }
                 if !now.is_empty() {
                     g.many.insert(key, now);
@@ -529,8 +635,11 @@ impl Exporter {
     }
 
     /// `do_rt_notify()`。返回之后这一条是不是"宣告着";`None` 表示没有变化。
+    #[allow(clippy::too_many_arguments)]
     fn notify(
         &self,
+        table: &mut OutTable,
+        (key, feed): ((u16, u32), bool),
         net: Net,
         path: Option<RouteSrc>,
         new: Option<Route>,
@@ -552,6 +661,9 @@ impl Exporter {
                 }
                 return None;
             }
+        }
+        if !table.update(key, net, path, new.as_ref(), feed) {
+            return None;
         }
         inc(if new.is_some() {
             &st.exp_updates_accepted

@@ -31,6 +31,7 @@ rib.iface_event(&ev);                                       // 接口线程把�
 | `op(ChannelOp)` | 刷新开始 / 结束、LLGR、清空;与更新保序,也受收件箱上限约束:之后 `is_blocked()` 为真就要等 `waker` 再 `flush()` |
 | `flush() -> bool` | 把攒的发出去。处理完一批报文就调一次。返回假:分片忙,先别读套接字,等 `waker` |
 | `is_blocked()` | 还有没发出去的 |
+| `start_reload() -> bool` / `step_reload() -> bool` | 从 `import table` 重放,见下 |
 
 - 第一次见到的递归下一跳要问一圈各分片,`update` 会短暂等待(不排队,通常不到 1 毫秒);
   之后命中缓存。
@@ -55,6 +56,18 @@ rib.iface_event(&ev);                                       // 接口线程把�
 
 `rib.reconfigure_channel(ChannelConfig)`:过滤器、上限、`keep_filtered` 当场换。返回哪些变了,由调用方决定
 `refeed()` 或请对端重发(与 BIRD 的 `channel_reconfigure` 相同)。换表、换 `mode` 要关了重开。
+
+除 `Merged` 的个数以外换模式、开关 `import table` / `export table` 都返回 `Mismatch`。`keep_filtered` 变了
+不算入方向变化,与 BIRD 相同。
+
+### `import table` / `export table`
+
+- `ChannelConfig::import_table`:另存一份过滤前的路由。入方向过滤器变了就调 `start_reload()`(返回真),再反复调
+  `step_reload()` 到返回假,每次约 256 个前缀,中间可以照常收报文;不用请对端重发。没开的通道
+  `start_reload()` 返回假,只能走路由刷新。同一通道有几个导入句柄时,改完配置先让其余句柄都 `flush()` 过。
+  接收上限在过滤前数。每条路由多约 24 字节,再加前缀;没被过滤器改过的属性不多占。
+- `ChannelConfig::export_table`:存一份宣告出去的路由。过滤后和上次一样就不再发;`refeed()` 时照发。
+- 查询:`Query::store` 用 `Store::Import(通道)` / `Store::Export(通道)`。
 
 ## 查询(`show route`)
 
@@ -82,7 +95,7 @@ rib.iface_event(&ev);                                       // 接口线程把�
 - "现在宣告着哪些"以记录为准;它们的**属性**没有存,按通道当前的过滤器重算。所以过滤器换过、还没重新下发时,
   `changed` 会不准(`added` / `withdrawn` 仍准)。
 - 入方向过滤器的影响算不出来。开了 `import keep filtered` 也不行:存的是过滤器**改过之后**的属性,不是原样。
-  要能算,得另存一份过滤前的路由(即 `import table`),每条多 24 字节加上改动过的属性。
+  开了 `import table` 的通道有原样的路由,可以算,但试算接口还没做这一半。
 
 ## 过载保护
 
@@ -93,6 +106,10 @@ rib.iface_event(&ev);                                       // 接口线程把�
 | `ChannelStats::shed_routes` | 拒收和丢掉的条数;非 0 时恢复后要请对端重发 |
 
 压力级别由分片自己读 `Pressure::level()`,不用外面通知:偏高及以上时完整下发、清理改成小步慢走。
+
+开了 `import table` 的通道,丢弃时那一份一起删,被过滤掉、本来就不转发流量的也删。所以恢复只能靠对端重发:
+对端不支持路由刷新的会话**不要丢**,开了 `import table` 也一样(`rbird-bgp` 已按这条拒绝)。停收期间"是不是已有的
+路由"以 `import table` 为准。
 
 ### 队列满了怎么办
 
@@ -171,8 +188,10 @@ bird 那一侧的跑法:`examples/bird_mem/run.sh`(要独立网络命名空间)�
 - `tests/basic.rs`:各功能。
 - `tests/model.rs`:随机输入与一个照源码逐行写的简单实现对照,比整条路由链(含次序)、各导出模式的结果、统计。
   `MODEL_SEEDS=3000` 可以多跑。
+- `src/shard.rs` 里的单元测试:单线程固定调度,逐小步交错更新、下一跳变化和重算,与从头算的比。
 - `tests/stress.rs`:递归下一跳随机对照;多写者、慢读者、反复刷新和查询的并发压力。
 - `tests/bird.rs`:官方 bird 2.17.5 实际输出的对照(同优先级、递归下一跳、pipe 串接与成环、统计增量)。
+- `import table` / `export table` 按源码写,随机对照覆盖了前者(重放、刷新、清空、丢弃与恢复、统计),没有和官方 bird 实跑对比。
 - 收件箱和导出队列:`RUSTFLAGS="--cfg loom" cargo test --release --lib loom_tests` 穷举线程交错。
 
 ## 和 BIRD 不一样的地方
@@ -180,6 +199,9 @@ bird 那一侧的跑法:`examples/bird_mem/run.sh`(要独立网络命名空间)�
 - 导出事件会合并,所以对端慢时 `Export updates received` 之类的计数比 BIRD 少。最终状态相同。
 - `show route` 里超过 16384 个前缀的表,前缀次序不定。
 - pipe 换过滤器后直接重新过一遍,不用等 `reload`。pipe 通道的 `exp_routes` 不维护(BIRD 也不显示它)。
+- 解析结果几条路由共用,IGP 一变立刻换掉,各前缀随后才重算。这期间,受影响的前缀若有更新就整组重选(BIRD 可以
+  只和旧最优比)。所以非最优路由之间的先后可能与 BIRD 不同;没开 `deterministic med`、又有几个邻居 AS 时,
+  最优的也可能不同——那种配置下 BIRD 的结果本来就取决于更新到达的先后。
 - IGP 变化时,同一批变化只重算一次;`deterministic med` 比较旧路由时用的是这一轮开始前的解析结果。
 - 递归下一跳不做整表快照(DESIGN 第 3 节的写法):默认的 `igp table` 往往就是全表。改成各分片只上报覆盖
   被跟踪地址的前缀,由后台线程算好再广播。
@@ -187,7 +209,5 @@ bird 那一侧的跑法:`examples/bird_mem/run.sh`(要独立网络命名空间)�
 - 条数上限是跨分片计数:正好顶在上限时,同一批里的一撤一增可能先处理增,于是比 BIRD 早触发一次。
 
 ## 没做完的
-
-- `import table` / `export table`(配置里的选项)。
 - flowspec、`aspa_check`、`ip6 sadr`。
 - MPLS:标签能随下一跳带着走,VPN / MPLS 表能存能查;标签分配没有。
