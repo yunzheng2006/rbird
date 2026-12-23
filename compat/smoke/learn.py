@@ -3,6 +3,7 @@
 被测程序不在时别人写的路由,和它运行时别人写的,都要出现在路由表里,而且不会被它从内核里删掉。
 """
 import os
+import re
 import sys
 import time
 
@@ -51,7 +52,8 @@ def run(t):
 
     wait_until("学到", lambda: has("198.51.100.0/24") and has("198.51.105.0/24", "t3") and has("2001:db8:1::/48", "master6") and "203.0.113" in a.routes(3100), 15)
     look("启动")
-    t.times("协议", d("show protocols all k4").raw)
+    # 被拒的路由:官方解析时就在表里建了空前缀,多记一次“忽略的撤销”,不比这一格
+    t.times("协议", re.sub(r"(Import withdraws: +\d+ +\d+ +--- +)\d+", r"\1?", d("show protocols all k4").raw))
 
     # 扫描间隔是 1000 秒:下面都只能靠内核通知
     r("add 198.51.110.0/24 via 192.0.2.2 proto static")
