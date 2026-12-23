@@ -7,12 +7,13 @@
 //! 所以每个条目记下最近一次改动发生在第几轮扫描,本轮扫描期间改过的不参加对账。
 
 use crate::fd::Af;
+use crate::hash::FastHasher;
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,28 +49,6 @@ impl SyncStatus {
     }
 }
 
-/// 前缀来自路由表,不是攻击者能随意挑选碰撞的场合,用简单快速的乘法散列。
-#[derive(Default)]
-struct FastHasher(u64);
-impl Hasher for FastHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-    fn write(&mut self, b: &[u8]) {
-        for x in b {
-            self.write_u64((*x).into());
-        }
-    }
-    fn write_u8(&mut self, v: u8) {
-        self.write_u64(v.into());
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(v.into());
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
 type Map<K> = HashMap<K, Entry, BuildHasherDefault<FastHasher>>;
 
 /// 一条应该在内核里的路由。全表时有上百万个,所以只有 8 字节。
