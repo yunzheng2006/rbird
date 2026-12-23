@@ -1581,7 +1581,7 @@ fn queries_run_elsewhere_and_can_be_cancelled() {
     assert!(left.join().unwrap() < 20_000);
 }
 
-/// 压力再大也不拒绝查询,只是走得慢;歇着的时候照样能取消。
+/// 压力再大也不拒绝查询;歇着的时候照样能取消。歇多久见 `query::pause` 的用例。
 #[test]
 fn queries_slow_down_but_are_never_refused() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -1602,14 +1602,7 @@ fn queries_slow_down_but_are_never_refused() {
     i.flush_wait();
     rib.settle();
     p.set(PressureLevel::Critical, PressureLevel::Normal);
-    let t = Instant::now();
     assert_eq!(rib.query(Query::all(T0)).unwrap().count(), 5000);
-    // 每个分片约 10 批
-    assert!(
-        t.elapsed() >= Duration::from_millis(300),
-        "{:?}",
-        t.elapsed()
-    );
     // 只数个数的在分片里数,一批能走几千个前缀,本来就快
     assert_eq!(rib.query_count(Query::all(T0)).routes, 5000);
     // 取消随时生效
@@ -1852,5 +1845,71 @@ fn a_new_next_hop_after_quiet_updates_does_not_stall() {
         until("解析", || {
             gw_of(&rib, T0, &ip).as_deref() == Some("198.51.100.9")
         });
+    }
+}
+
+/// 对端发很多份各不相同的大属性(开了扩展报文,一份能到 64 KB)又撤掉:导入的一方不能一直攒着。
+#[test]
+fn big_attributes_are_not_hoarded() {
+    use std::sync::{Mutex, Weak};
+    type Seen = Arc<Mutex<Vec<Weak<RouteAttrs>>>>;
+    struct Tag(Seen);
+    impl RouteFilter for Tag {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            let c = AttrRef::Clist(&[(64496 << 16) | 1]);
+            let a = Arc::make_mut(&mut r.attrs);
+            a.put(AttrCode::BGP_COMMUNITY, AttrFlags(0xc0), c);
+            self.0.lock().unwrap().push(Arc::downgrade(&r.attrs));
+            Verdict::Accept
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "tag"
+        }
+    }
+    for size in [200, 60_000] {
+        let (rib, _) = rib(2, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        let seen = Seen::default();
+        let mut i = chan(&rib, 1, T0, |c| {
+            c.in_filter = FilterSpec::Filter(Arc::new(Tag(seen.clone())));
+        })
+        .importer();
+        let nets: Vec<String> = (0..3000)
+            .map(|k| format!("10.{}.{}.0/24", k / 256, k % 256))
+            .collect();
+        for (k, n) in nets.iter().enumerate() {
+            let mut a = attrs(100, "198.51.100.1");
+            let mut raw = vec![0u8; size];
+            raw[..4].copy_from_slice(&(k as u32).to_be_bytes());
+            let code = AttrCode::new(ProtoClass::Bgp, 200);
+            a.put(code, AttrFlags(0xc0), AttrRef::Opaque(&raw));
+            let a = Arc::new(a);
+            seen.lock().unwrap().push(Arc::downgrade(&a));
+            let src = i.source(0);
+            i.update(RouteUpdate {
+                net: net(n),
+                src,
+                attrs: Some(a),
+            });
+            assert!(i.flush());
+            // 用完就撤,表里也不留
+            send(&mut i, n, None);
+        }
+        rib.settle();
+        let mut held: Vec<ExtAttrs> = Vec::new();
+        for a in seen.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            if !held.iter().any(|x| x.ptr_eq(&a.ext)) {
+                held.push(a.ext.clone());
+            }
+        }
+        let bytes: usize = held.iter().map(ExtAttrs::heap_bytes).sum();
+        println!("每份 {size} 字节:留着 {} 份,{} KB", held.len(), bytes >> 10);
+        assert!(bytes < 1 << 20, "{bytes}");
     }
 }

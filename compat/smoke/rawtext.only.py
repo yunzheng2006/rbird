@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cases"))
 from common import head  # noqa: E402
@@ -26,12 +27,12 @@ def run(t):
     low = f"{a.dir}/r.ctl"
     d = t.dut(a, CONF + f'cli "{low}" {{ restrict }};\n')
     d("show status")
-    ro, echo, admin = lab.Ctl(low), lab.Ctl(low), d.ctl()
-    assert echo("echo all").code < 8000
+    ro, admin = lab.Ctl(low), d.ctl()
     stall = lambda: re.search(r"Longest stall: *(.*)", ro("show status load").text)[1]
     for cmd, name in CMDS.items():
-        # 别的事件偶尔更慢,多试几次,总有一次是它
-        for _ in range(200):
+        # 命令本身常常不到一毫秒,别的事件更慢;多试,总有一次是它
+        end = time.time() + 30
+        while time.time() < end:
             stall()
             admin(cmd)
             s = stall()
@@ -42,7 +43,11 @@ def run(t):
             raise AssertionError(f"{name}:没见到,最后是 {s}")
     msg = ro("show protocols all s1").text
     assert "[31mred" in msg and not BAD.search(msg), msg
-    # 转给只读会话的日志
+    # 转给只读会话的日志。上面重试的次数多,日志会挤掉,所以另开一个会话,每条再发一次
+    echo = lab.Ctl(low)
+    assert echo("echo all").code < 8000
+    for cmd in CMDS:
+        admin(cmd)
     seen = "\n".join(x for _, x in echo("show status"))
     assert "CLI: show route" in seen and "CLI: invalid command" in seen, seen[-500:]
     for x in (seen, d.log()):

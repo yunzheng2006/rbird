@@ -12,7 +12,6 @@ use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 use rbird_core::{BTime, Dest, Net, NextHops, Prefix4, Prefix6};
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,29 +47,8 @@ impl SyncStatus {
     }
 }
 
-/// 前缀来自路由表,不是攻击者能随意挑选碰撞的场合,用简单快速的乘法散列。
-#[derive(Default)]
-struct FastHasher(u64);
-impl Hasher for FastHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-    fn write(&mut self, b: &[u8]) {
-        for x in b {
-            self.write_u64((*x).into());
-        }
-    }
-    fn write_u8(&mut self, v: u8) {
-        self.write_u64(v.into());
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(v.into());
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
-type Map<K> = HashMap<K, Entry, BuildHasherDefault<FastHasher>>;
+/// 前缀是对端宣告来的,可以挑着凑碰撞,把写内核的线程拖慢:散列每次启动换一个随机种子。
+type Map<K> = HashMap<K, Entry, ahash::RandomState>;
 
 /// 一条应该在内核里的路由。全表时有上百万个,所以只有 8 字节。
 #[derive(Clone, Copy)]
@@ -1073,6 +1051,15 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+
+    /// 换个进程(这里是换张表)散列就不同,事先凑好的碰撞不管用。
+    #[test]
+    fn prefix_hashes_cannot_be_predicted() {
+        let (a, b) = (Map::<Prefix4>::default(), Map::<Prefix4>::default());
+        let p = |i: u32| Prefix4::new((0xc633_6400 + i).into(), 32).unwrap();
+        let same = |i: &u32| a.hasher().hash_one(p(*i)) == b.hasher().hash_one(p(*i));
+        assert_eq!((0..256).filter(same).count(), 0);
+    }
 
     /// 假内核:按 (前缀, metric) 存,语义照 Linux。
     #[derive(Default)]

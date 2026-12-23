@@ -69,9 +69,11 @@ def run(t):
     db(1, 5, ONE)
     db(2, 9, [["203.0.113.0/24", 24, 64501], ["198.51.100.0/24", 24, 64501]])
     serve(1, 8282, 2)
-    serve(2, 8283, 0)
     d = t.dut(a, DUT)
     n = lambda k: f" {k} networks in table r4" in d("show route table r4 count").text
+    # 两台都有的那条,先到的是最优:等第一台收完再开第二台,先后才固定
+    lab.wait_until("第一台同步", lambda: n(4), 30)
+    serve(2, 8283, 0)
     lab.wait_until("两台都同步", lambda: n(5) and d("show protocols").text.count("Established") >= 2, 30)
     t.peer(b, PEER)
     wait_from(d, "up", "203.0.113.0/24")
@@ -114,3 +116,11 @@ def run(t):
     serve(1, 8282, 1)
     snap("回来时最高版本 1", lambda: d("show protocols rpki1").text.count("Established"))
     t.rec("版本", [x for x in d("show protocols all rpki1").text.split("\n") if "version" in x])
+    # 反过来的次序:第二台先收完,第一台后到。两台都有的那条,最优要跟着换
+    for k in (1, 2):
+        d(f"disable rpki{k}")
+    lab.wait_until("表清空", lambda: n(0), 10)
+    d("enable rpki2")
+    lab.wait_until("第二台先同步", lambda: n(2), 30)
+    d("enable rpki1")
+    snap("第二台先到", lambda: n(5))

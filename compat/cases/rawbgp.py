@@ -11,6 +11,7 @@
   close / reset         关连接 / 发 RST
 """
 import json
+import re
 import socket
 import struct
 import sys
@@ -48,8 +49,23 @@ def update(b):
 EOR = {"v4": "收 UPDATE v4 撤销 - 属性 - 前缀 -", "v6": "收 UPDATE v6 撤销 - 属性 800f03000201[-] 前缀 -"}
 
 
+PLAIN = re.compile(r"(收 UPDATE v4 撤销 - 属性 \S.* 前缀 )(\S+)$")
+
+
+def merged(rows):
+    """属性相同的几条 v4 宣告合成一条:一批前缀装进几个报文取决于时机,不作要求。同一前缀重复发的照样留着两份。"""
+    out, by = [], {}
+    for y in rows:
+        m = PLAIN.match(y)
+        if m and m[2] != "-":
+            by.setdefault(m[1], []).extend(m[2].split(","))
+        else:
+            out.append(y)
+    return sorted(out + [k + ",".join(sorted(v)) for k, v in by.items()])
+
+
 def tidy(text):
-    """连着的几个 UPDATE:两个地址族分开列,族内排序;只另记 End-of-RIB 是不是该族的最后一个。"""
+    """连着的几个 UPDATE:两个地址族分开列,族内排序,同属性的前缀合并;只另记 End-of-RIB 是不是该族的最后一个。"""
     out, run = [], []
     for x in text.split("\n") + [None]:
         if x is not None and x.startswith("收 UPDATE"):
@@ -57,7 +73,7 @@ def tidy(text):
             continue
         for f, e in EOR.items():
             mine = [y for y in run if y.startswith(f"收 UPDATE {f} ")]
-            out += sorted(y for y in mine if y != e)
+            out += merged(y for y in mine if y != e)
             if e in mine:
                 out.append(f"{f} End-of-RIB {mine.count(e)} 个,在最后:{mine[-1] == e}")
         out += [x] if x is not None else []
@@ -78,9 +94,15 @@ def main():
     s, buf = None, b""
     log = open(out, "a", buffering=1)
     note = lambda x: log.write(x + "\n")
+    told = False  # 对方已经发过 NOTIFICATION
+
+    def cut(how):
+        # 发完 NOTIFICATION 就关连接,收缓冲里还有没读的内容时内核回 RST,否则是 EOF:只取决于我方后一个报文到得早晚,
+        # 两种实现都是这样关的。没收到 NOTIFICATION 就断的,怎么断的照记
+        note("断开(在 NOTIFICATION 之后)" if told else f"断开 {how}")
 
     def recv(secs):
-        nonlocal buf
+        nonlocal buf, told
         end, kas = time.monotonic() + secs, 0
         while time.monotonic() < end:
             while len(buf) >= 19:
@@ -95,6 +117,7 @@ def main():
                     continue
                 note(f"收 {NAMES.get(t, t)} {update(b) if t == 2 else b.hex()}")
                 if t == 3:
+                    told = True
                     return
             s.settimeout(max(0.01, end - time.monotonic()))
             try:
@@ -102,10 +125,10 @@ def main():
             except socket.timeout:
                 break
             except OSError as e:
-                note(f"断开 {type(e).__name__}")
+                cut(type(e).__name__)
                 return
             if not d:
-                note("断开 EOF")
+                cut("EOF")
                 return
             buf += d
 
@@ -113,7 +136,7 @@ def main():
         op, a = st[0], st[1:]
         try:
             if op in ("connect", "listen"):
-                buf = b""
+                buf, told = b"", False
                 if op == "connect":
                     end = time.monotonic() + 15
                     while True:

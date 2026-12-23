@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """限内存的过载:从启动起就关在自己的 cgroup 里灌全表,旁边另有程序抢内存抢 CPU(OVL-020…025、CMT-043)。
 
-  python3 -B compat/cases/load/memory.py [--routes 1000000] [--share 85] [--cpus 0] [--secs 120] [--json 文件]
+  python3 -B compat/cases/load/memory.py [--routes 1000000] [--room 8] [--cpus 0] [--secs 120] [--json 文件]
 
-先不限内存跑一遍,记下峰值和灌完后的全部路由;再把上限定成峰值的 --share%(装不下,必须靠过载保护),同一套配置重来:
+先不限内存跑一遍,记下峰值和灌完后的全部路由;再把上限定成峰值加 --room MB,同一套配置重来。抢占的程序自己就要十来 MB,
+所以余下的只有几 MB:刚好装得下,又一直停在"危急"(缺省不拒收、不丢弃,真装不下就该被杀,那由别的用例管):
 灌表、持续改动 --secs 秒,途中提交一份带倒计时的配置,看到点回退推迟没有;然后放开上限、停掉抢占的程序,
 等它自己补全,与第一遍逐条对照。--cpus N 再把 CPU 限到 N 核(OVL-025)。
 
@@ -62,6 +63,18 @@ def digest(d):
     return n, f"{total:032x}"
 
 
+class Boxed(lab.Daemon):
+    """在指定的组里启动。"""
+
+    def inside(self, g):
+        self.wrap = f"{self.dir}/start.sh"
+        with open(self.wrap, "w") as f:
+            f.write(f'#!/bin/sh\necho $$ > {g.path}/cgroup.procs\nexec {os.path.abspath(lab.rbird_path())} "$@"\n')
+        os.chmod(self.wrap, 0o755)
+
+    bin = property(lambda self: self.wrap)
+
+
 class Group:
     def __init__(self, name):
         self.path = f"/sys/fs/cgroup/rbird-{name}-{os.getpid()}"
@@ -94,17 +107,20 @@ def once(o, limit):
 protocol static x { ipv4; route 198.18.77.0/24 unreachable; }
 protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold time 90; connect delay time 1; ipv4 { import all; export where proto = "x"; }; }
 """)
-        d = a.daemon("rbird", DUT)
+        d = a.daemon("rbird", DUT, start=False)
+        d.__class__ = Boxed
         g = Group("limited" if limit else "free")
-        # 灌表之前就进组:灌完再移进去,已有的内存不算在组里,等于没限
         g.set("memory.swap.max", 0)
-        g.set("cgroup.procs", d.pid())
         hogs = []
         if limit:
             g.set("memory.max", f"{limit}M")
             if o.cpus:
                 g.set("cpu.max", f"{o.cpus * 100000} 100000")
-            for code in [MEMHOG % max(8, limit // 12)] + [CPUHOG] * (o.cpus or 1):
+        # 从第一条指令起就在组里:中途移进去的话,已有的内存不算,监视线程也还看着原来的组
+        d.inside(g)
+        d.start()
+        if limit:
+            for code in [MEMHOG % 4] + [CPUHOG] * (o.cpus or 1):
                 h = a.ask(op="spawn", argv=["python3", "-c", code], cwd="/", output="/dev/null")["pid"]
                 g.set("cgroup.procs", h)
                 hogs.append(h)
@@ -149,6 +165,8 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 loaded = now
             if loaded and back is None and now > loaded + min(20, o.secs / 3):
                 back = rollback(d) if limit else {}
+            if loaded is None and limit and int(now) % 10 == 0:
+                info["灌表途中"] = d("show status load").text[:400]
             if (loaded and now > loaded + o.secs) or now > 1200:
                 break
         ev = g.events()
@@ -227,7 +245,7 @@ def rollback(d):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=1000000)
-    ap.add_argument("--share", type=int, default=85)
+    ap.add_argument("--room", type=int, default=8)
     ap.add_argument("--cpus", type=int, default=0)
     ap.add_argument("--secs", type=int, default=120)
     ap.add_argument("--json")
@@ -237,7 +255,7 @@ def main():
     if not all(x for x, _ in ok0.values()):
         print("不限内存时就不过,后面没有意义:", {k: v for k, (v, _) in ok0.items()})
         sys.exit(2)
-    got, ok = once(o, free["进程峰值 MB"] * o.share // 100)
+    got, ok = once(o, free["进程峰值 MB"] + o.room)
     print("限内存:", json.dumps(got, ensure_ascii=False))
     ok["与没有压力时逐条相同"] = (got["摘要"] == free["摘要"], "OVL-024")
     for k, (good, rid) in ok.items():

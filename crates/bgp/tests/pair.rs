@@ -184,6 +184,26 @@ fn wrong_as_is_refused() {
     );
 }
 
+/// NOTIFICATION 一写完,会话马上就说不要这条连接了:守护进程据此当场关,不等前面的输出处理完。
+#[test]
+fn notification_is_followed_by_close_at_once() {
+    let mut p = pair(|_| {});
+    let (now, k) = (p.now, p.n[A].sock.unwrap());
+    let s = &mut p.n[A].s;
+    s.recv(now, k, &[0; 19]);
+    let mut o = vec![];
+    assert_eq!(s.transmit(now, k, &mut o, 4096), Transmit::Data);
+    assert_eq!(o[18], 3);
+    assert!(s.holds(k), "还没写出去,不能关");
+    assert_eq!(s.transmit(now, k, &mut vec![], 4096), Transmit::Idle);
+    assert!(!s.holds(k));
+    let outs: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+    let at = |f: &dyn Fn(&Output) -> bool| outs.iter().position(f).unwrap();
+    let close = at(&|x| matches!(x, Output::Close(i) if *i == k));
+    // 排在停止之后,所以不能等它
+    assert!(close > at(&|x| matches!(x, Output::State(ProtoState::Stop))));
+}
+
 #[test]
 fn two_byte_session_carries_big_asn() {
     let (mut a, mut b) = (config(A, [64496, 64497]), config(B, [64496, 64497]));
@@ -691,38 +711,81 @@ fn resend_end_needs_real_silence() {
     assert_eq!((p.n[B].recovered, end(&p)), (2, true));
 }
 
-/// 发送队列装不下整张表:先丢下的靠补发补齐,End-of-RIB 最后才发。
+/// 对端收得慢:照 `room` 说的给,但按整批给、每次都会多出一截(路由表就是这样)。
+/// 一条都不该丢,更不该整张表重发。
 #[test]
-fn overflow_is_fed_again() {
+fn a_slow_peer_is_fed_once() {
+    const BATCH: usize = 128;
     let mut p = Pair::new(config(A, E), config(B, E));
-    p.n[A].s = session_with(A, config(A, E), |x| x.tx_cap = 300);
+    p.n[A].s = session_with(A, config(A, E), |x| x.tx_cap = 3000);
     p.up(A, false);
     p.run(5);
     assert!(p.is_up());
-    let feed = |p: &mut Pair, initial| {
-        p.n[A].s.feed_begin(0, initial);
-        for i in 0..1000u32 {
+    p.n[A].s.feed_begin(0, true);
+    let (mut i, mut full) = (0u32, 0);
+    while i < 20_000 {
+        let room = p.n[A].s.room(0);
+        if room == 0 {
+            // 满了才让它发一点
+            full += 1;
+            p.step();
+            continue;
+        }
+        for _ in 0..room.min(256).next_multiple_of(BATCH) {
             let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
             p.announce(A, 0, &n, Some(static_route()), 0);
-            // 不看 room 硬塞,偶尔才发一点
-            if i % 100 == 99 {
-                p.step();
-            }
+            i += 1;
         }
-        p.n[A].s.feed_end(0);
-        p.drain(A);
-    };
-    feed(&mut p, true);
-    p.run(1);
-    let mut rounds = 0;
-    while !p.logged(B, "Got END-OF-RIB") {
-        rounds += 1;
-        assert!(rounds < 20, "补发没有收敛");
-        assert_eq!(p.n[A].feeds.len(), rounds, "丢下过就要求补发");
-        feed(&mut p, false);
-        p.run(1);
+        let held = p.n[A].s.info(p.now).channels[0].tx_pending.0;
+        assert!(held <= 3000 + 255 + BATCH, "{held}");
     }
-    assert_eq!(p.n[B].rib.len(), 1000);
+    p.n[A].s.feed_end(0);
+    p.drain(A);
+    p.run(1);
+    assert!(full > 3, "没有真的满过");
+    assert_eq!(p.n[A].feeds, [], "要求整张表重发");
+    assert!(p.logged(B, "Got END-OF-RIB"));
+    assert_eq!(p.n[B].rib.len(), i as usize);
+}
+
+/// 同上,开着 add-path:路由表按前缀数封批,一个前缀有几条路径就给几条。
+#[test]
+fn a_slow_add_path_peer_is_fed_once() {
+    for paths in [1, 8, 20, 32] {
+        slow_add_path(paths);
+    }
+}
+fn slow_add_path(paths: u32) {
+    let on = |h| {
+        let mut c = config(h, E);
+        c.channels[0].add_path = 3;
+        c
+    };
+    let mut p = Pair::new(on(A), on(B));
+    p.n[A].s = session_with(A, on(A), |x| x.tx_cap = 10_000);
+    p.up(A, false);
+    p.run(5);
+    assert!(p.is_up());
+    p.n[A].s.feed_begin(0, true);
+    let mut i = 0u32;
+    while i < 4_000 {
+        if p.n[A].s.room(0) == 0 {
+            p.step();
+            continue;
+        }
+        for _ in 0..128 {
+            let n = format!("10.{}.{}.0/24", i >> 8, i & 255);
+            for path in 0..paths {
+                p.announce(A, 0, &n, Some(static_route()), path);
+            }
+            i += 1;
+        }
+    }
+    p.n[A].s.feed_end(0);
+    p.drain(A);
+    p.run(1);
+    assert_eq!(p.n[A].feeds, [], "要求整张表重发");
+    assert_eq!(p.n[B].rib.len(), (i * paths) as usize);
 }
 
 /// 对端狂发刷新请求:一次下发期间不管来多少,只再补一遍。

@@ -338,7 +338,6 @@ pub struct BgpChannelInfo {
     // 以下 BIRD 没有,给过载保护的状态命令用
     pub intake: Intake,
     pub tx_pending: (usize, usize),
-    pub tx_overflow: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Stats {

@@ -6,7 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import exits, link, wait_from  # noqa: E402, F401
+from common import exits, first_feed, growth, link, wait_from  # noqa: E402, F401
 
 COVERS = ["SW-015", "SW-016", "BGP-010", "CFG-011", "CFG-015", "FLT-003", "FLT-023", "BGP-006", "BGP-014", "LOG-006"]
 MUTATE = ("(64500, 50, 64502) ~ bgp_large_community", "(64500, 50, 64503) ~ bgp_large_community")
@@ -218,5 +218,10 @@ def run(t):
     for c in ("show protocols", "show route for 203.0.113.0/24 all", "show route for 198.51.101.7 all", "show route count", "show status"):
         t.cmd(d, c)
     drop = re.compile("messages|elapsed")
-    t.times("协议详情", "\n".join(x for x in d("show protocols all rs64501x11v4").raw.split("\n") if not drop.search(x)))
+    # 首次下发途中导出的累计次数可以不同(CMD-029):遮掉累计,现存条数照比;之后每一步的增量都要一样
+    t.times("协议详情", first_feed("\n".join(x for x in d("show protocols all rs64501x11v4").raw.split("\n") if not drop.search(x))))
+    growth(t, d, [f"rs{m}x{k}{f}" for m, k in MEM.items() for f in ("v4", "v6")], [
+        ("另一个成员撤路由", lambda: (ps[64502]("disable v4"), ps[64502]("disable v6"))),
+        ("再宣告", lambda: (ps[64502]("enable v4"), ps[64502]("enable v6"))),
+    ])
     t.rec("状态日志", "\n".join(sorted({x.split("> ", 1)[1] for x in d.log().split("\n") if "rs64501x11v4" in x})))

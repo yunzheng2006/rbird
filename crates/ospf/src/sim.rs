@@ -1450,3 +1450,83 @@ fn flapping_an_interface_does_not_accumulate() {
         assert!(seen[5] - seen[0] < 1000, "{seen:?}");
     }
 }
+
+/// 0 号停住 `secs` 再恢复,期间收发全丢(整机停住)。
+fn stall(s: &mut Sim, secs: i64, gone: bool) {
+    let due = s.n[0].p.next_deadline().unwrap();
+    s.n[0].dead = true;
+    s.run(secs);
+    s.n[0].dead = false;
+    s.up[0] = !gone;
+    let now = s.now;
+    s.n[0].p.stalled(now, now.0 - due.0);
+    s.drain(0);
+}
+
+fn steady_pair(v2: bool, hello: u32, dead: u32) -> Sim {
+    let mut s = Sim::new(v2, 1);
+    for h in 0..2 {
+        let mut c = base(v2, h + 1);
+        let mut a = AreaConfig::new(RouterId(0));
+        let mut i = iface_cf("a", IfaceKind::Ptp, 10);
+        (i.hello, i.dead, i.wait) = (hello as u16, dead, dead);
+        a.ifaces.push(i);
+        c.areas.push(a);
+        s.add(c, &[("a", 0)], Limits::default());
+    }
+    s.run(90);
+    assert_eq!(s.fulls(), [1, 1]);
+    s
+}
+
+/// 等到 0 号没有邻居,返回过了多久。
+fn lost_after(s: &mut Sim) -> i64 {
+    let t = s.now;
+    while !s.n[0].p.neighs.is_empty() {
+        assert!(s.now.0 - t.0 < 100 * S, "一直没断");
+        s.run_ms(10);
+    }
+    s.now.0 - t.0
+}
+
+#[test]
+fn a_stall_of_our_own_gives_neighbors_two_more_hellos() {
+    // (hello, dead, 宽限)
+    for (hello, dead, grace) in [(10, 40, 20), (2, 8, 4), (1, 4, 3), (1, 2, 2)] {
+        for v2 in [true, false] {
+            // 链路好着:邻居不删,自己恢复到 Full
+            let mut s = steady_pair(v2, hello, dead);
+            stall(&mut s, 60, false);
+            for _ in 0..900 {
+                assert_eq!(s.n[0].p.neighs.len(), 1, "{hello} {dead}");
+                s.run_ms(100);
+            }
+            assert_eq!(s.fulls(), [1, 1]);
+            // 又有一次;这回对端真的没了,到期必断
+            stall(&mut s, 60, true);
+            assert_eq!(s.n[0].p.neighs.len(), 1);
+            let l = lost_after(&mut s);
+            assert!(
+                (grace * S..grace * S + 20_000).contains(&l),
+                "{hello} {dead}: {l}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_stalls_do_not_keep_a_dead_neighbor() {
+    // 一直停顿:宽限只有一次
+    let mut s = steady_pair(true, 2, 8);
+    stall(&mut s, 60, true);
+    s.up[0] = false;
+    stall(&mut s, 20, true);
+    assert!(s.n[0].p.neighs.is_empty());
+    // 短于失联时间的不给宽限:从最后一个 hello 起算,到点就断
+    let mut s = steady_pair(true, 2, 8);
+    s.up[0] = false;
+    for _ in 0..4 {
+        stall(&mut s, 3, true);
+    }
+    assert!(s.n[0].p.neighs.is_empty());
+}

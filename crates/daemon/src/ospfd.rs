@@ -173,6 +173,9 @@ struct Worker {
 const SLOTS: usize = 1024;
 /// 一次事件从一个套接字最多收多少个,收完让计时器和别的套接字跑一轮。
 const RX_TURN: usize = 32;
+/// 判邻居失联之前每个套接字最多收多少个。比接收缓冲装得下的多(每个至少占 768 字节),
+/// 所以醒来时已经在排队的一定读得完;之后才到的不算积压,被洪水冲时也不会一直收下去。
+const RX_DRAIN: usize = 4096;
 const EXPORT_TURN: usize = 256;
 const RETRY: i64 = 1000;
 
@@ -249,6 +252,14 @@ impl Worker {
                 self.log(BLevel::Error, format!("OSPF: {e}"));
                 return;
             }
+            // 要在收积压、判失联之前
+            let stall = self.r.stall();
+            if stall > 0 {
+                let now = BTime::now();
+                for x in &mut self.insts {
+                    x.p.stalled(now, stall);
+                }
+            }
             // 套接字先收,再处理到点的计时器:耽误过的话,邻居的 hello 其实已经到了
             for e in ev.drain(..) {
                 match e {
@@ -292,14 +303,17 @@ impl Worker {
 
     fn read(&mut self, t: Token) {
         let (serial, iface) = ((t.0 >> 32) as u32, IfaceId(t.0 as u32));
-        let Some(x) = self.insts.iter_mut().find(|x| x.serial == serial) else {
-            return;
-        };
+        if let Some(x) = self.insts.iter_mut().find(|x| x.serial == serial) {
+            Self::receive(x, &mut self.buf, iface, RX_TURN);
+        }
+    }
+
+    fn receive(x: &mut Inst, buf: &mut [u8], iface: IfaceId, most: usize) {
         let Some((k, _)) = x.socks.get(&iface) else {
             return;
         };
-        for _ in 0..RX_TURN {
-            let p = match k.recv(&mut self.buf) {
+        for _ in 0..most {
+            let p = match k.recv(buf) {
                 Ok(p) => p,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
                 Err(_) => return,
@@ -309,7 +323,7 @@ impl Worker {
                 src: p.src,
                 dst: p.dst.unwrap_or(p.src),
                 ttl: p.ttl,
-                data: self.buf.get(p.start..p.end).unwrap_or(&[]),
+                data: buf.get(p.start..p.end).unwrap_or(&[]),
             };
             x.p.rx(BTime::now(), r);
         }
@@ -317,10 +331,19 @@ impl Worker {
 
     /// 计时器、要发的包、路由进出。每轮每个实例都过一遍。
     fn settle(&mut self, i: usize) {
+        // 收空与判断用同一个时刻:中间又耽误了,留给下一轮判
+        let now = BTime::now();
         if let Some(x) = self.insts.get_mut(i) {
-            x.p.poll(BTime::now());
+            if x.p.inactivity_due(now) {
+                // 上面只收了这一批报了可读的,一次最多 64 个套接字、每个 `RX_TURN` 个报文
+                let l: Vec<IfaceId> = x.socks.keys().copied().collect();
+                for iface in l {
+                    Self::receive(x, &mut self.buf, iface, RX_DRAIN);
+                }
+            }
+            x.p.poll(now);
         }
-        self.export(i);
+        self.export(i, now);
         self.outputs(i);
         self.import(i);
     }
@@ -426,13 +449,12 @@ impl Worker {
     }
 
     /// 要引入的外部路由。
-    fn export(&mut self, i: usize) {
+    fn export(&mut self, i: usize, now: BTime) {
         let Some(x) = self.insts.get_mut(i).filter(|x| x.pending) else {
             return;
         };
         let mut ev = Vec::new();
         x.pending = x.exporter.poll(EXPORT_TURN, &mut ev);
-        let now = BTime::now();
         for e in ev {
             x.p.handle(
                 now,
