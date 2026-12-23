@@ -12,9 +12,11 @@ pub enum LogClass {
 /// 会被很多线程同时调用,**不得阻塞**:只能把文字放进队列。
 pub trait Sink: Sync {
     fn log(&self, class: LogClass, msg: &str);
-    /// 单元测试用的断言(`bt_assert`)。
+    /// 单元测试用的断言(`bt_assert`)。不收断言的返回假,过滤器按出错处理(与 BIRD 相同)。
     #[doc(hidden)]
-    fn assertion(&self, _ok: bool, _line: u32, _text: &str) {}
+    fn assertion(&self, _ok: bool, _line: u32, _text: &str) -> bool {
+        false
+    }
     /// 一条 ASPA 记录的上游列表。路由表还不支持 ASPA,只有测试实现它。
     #[doc(hidden)]
     fn aspa_providers(&self, _table: TableId, _asn: u32) -> Option<Vec<u32>> {
