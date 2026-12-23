@@ -100,6 +100,26 @@ fn wrong_as_is_refused() {
     );
 }
 
+/// NOTIFICATION 一写完,会话马上就说不要这条连接了:守护进程据此当场关,不等前面的输出处理完。
+#[test]
+fn notification_is_followed_by_close_at_once() {
+    let mut p = pair(|_| {});
+    let (now, k) = (p.now, p.n[A].sock.unwrap());
+    let s = &mut p.n[A].s;
+    s.recv(now, k, &[0; 19]);
+    let mut o = vec![];
+    assert_eq!(s.transmit(now, k, &mut o, 4096), Transmit::Data);
+    assert_eq!(o[18], 3);
+    assert!(s.holds(k), "还没写出去,不能关");
+    assert_eq!(s.transmit(now, k, &mut vec![], 4096), Transmit::Idle);
+    assert!(!s.holds(k));
+    let outs: Vec<_> = std::iter::from_fn(|| s.poll()).collect();
+    let at = |f: &dyn Fn(&Output) -> bool| outs.iter().position(f).unwrap();
+    let close = at(&|x| matches!(x, Output::Close(i) if *i == k));
+    // 排在停止之后,所以不能等它
+    assert!(close > at(&|x| matches!(x, Output::State(ProtoState::Stop))));
+}
+
 #[test]
 fn two_byte_session_carries_big_asn() {
     let (mut a, mut b) = (config(A, [64496, 64497]), config(B, [64496, 64497]));
