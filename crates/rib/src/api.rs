@@ -338,6 +338,9 @@ pub struct Tuning {
     pub export_batch: usize,
     /// 后台工作(完整下发、清理、重算)每次做多少个前缀,之后先看有没有新消息。
     pub quantum: usize,
+    /// 零散更新不超过这么多条、分片又闲着时,由投递的线程当场处理(见 [`Owed`](crate::Owed));
+    /// 0 表示一律交给分片线程。
+    pub direct: usize,
 }
 
 impl Default for Tuning {
@@ -348,6 +351,7 @@ impl Default for Tuning {
             export_window: 8,
             export_batch: 128,
             quantum: 512,
+            direct: 64,
         }
     }
 }

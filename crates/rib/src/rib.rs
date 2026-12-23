@@ -2,6 +2,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
+use crate::drive::ShardDriver;
 use crate::env::RibEnv;
 use crate::export::{Exporter, SubQueue};
 use crate::hash::Seeds;
@@ -354,6 +355,7 @@ impl Fence {
 /// 路由表总句柄。放进 `Arc` 共享;释放时停下所有分片线程。
 pub struct Rib {
     inner: Arc<Inner>,
+    drivers: Vec<Arc<ShardDriver>>,
     threads: Vec<JoinHandle<()>>,
     /// 还在跑的试算,退出时等它们回调完。
     trials: std::sync::Mutex<Vec<JoinHandle<()>>>,
@@ -363,18 +365,28 @@ impl Rib {
     pub fn new(cfg: RibConfig) -> Self {
         let inner = Inner::build(cfg);
         let n = inner.shards.len();
-        let mut threads = Vec::new();
+        let (mut threads, mut drivers) = (Vec::new(), Vec::new());
         for i in 0..n {
             let s = Shard::new(i, inner.clone());
-            threads.push(spawn(format!("rib-{i}"), move || s.run()));
+            let d = Arc::new(ShardDriver::new(s, inner.shards[i].clone()));
+            drivers.push(d.clone());
+            threads.push(spawn(format!("rib-{i}"), move || d.run()));
         }
         let a = Aux::new(inner.clone());
         threads.push(spawn("rib-aux".into(), move || a.run()));
         Self {
             inner,
+            drivers,
             threads,
             trials: std::sync::Mutex::default(),
         }
+    }
+
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.inner
+    }
+    pub(crate) fn drivers(&self) -> &[Arc<ShardDriver>] {
+        &self.drivers
     }
 
     pub fn shards(&self) -> usize {

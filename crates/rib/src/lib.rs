@@ -2,6 +2,7 @@
 
 mod api;
 mod channel;
+mod drive;
 mod env;
 mod export;
 mod hash;
@@ -21,6 +22,7 @@ mod trial;
 mod wave;
 
 pub use api::*;
+pub use drive::Owed;
 pub use env::RibEnv;
 pub use export::Exporter;
 pub use import::Importer;

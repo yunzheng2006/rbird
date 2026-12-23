@@ -1724,3 +1724,85 @@ fn shed_with_import_table_recovers_by_resend() {
     rib.set_intake(ChannelId(1), Intake::Open);
     assert_eq!(all(&mut a), (20, 30));
 }
+
+/// 安静投递一条,不处理。
+fn quiet(i: &mut Importer, owed: &mut Owed, n: &str, a: RouteAttrs) {
+    let src = i.source(0);
+    i.update(RouteUpdate {
+        net: net(n),
+        src,
+        attrs: Some(Arc::new(a)),
+    });
+    assert!(i.flush_direct(owed));
+}
+
+/// 条数从计数里看,不查表:查表会叫醒分片,就试不出有没有漏叫。
+fn routes(rib: &Rib, id: u32) -> u32 {
+    rib.channel_stats(ChannelId(id)).unwrap().imp_routes
+}
+
+/// 分片闲着时,`settle` 返回就已经进了表,不靠别的线程。
+#[test]
+fn a_few_updates_are_handled_on_the_spot() {
+    let (rib, _) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 100, T0, |_| {}).importer();
+    let mut owed = rib.owed();
+    let mut spot = 0;
+    for k in 0..200 {
+        let a = attrs(100, "198.51.100.1");
+        quiet(&mut i, &mut owed, &format!("10.0.{k}.0/24"), a);
+        owed.settle();
+        spot += (routes(&rib, 100) == k + 1) as u32;
+        until("进表", || routes(&rib, 100) == k + 1);
+    }
+    // 分片线程还没睡下、机器又忙时会让给它做,所以只要求有过
+    assert!(spot > 0);
+}
+
+/// 会话线程半路退出,没来得及处理:丢弃时叫醒分片,不滞留。
+#[test]
+fn dropped_debts_are_still_handled() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 100, T0, |_| {}).importer();
+    for k in 0..20 {
+        let mut owed = rib.owed();
+        let a = attrs(100, "198.51.100.1");
+        quiet(&mut i, &mut owed, &format!("10.0.{k}.0/24"), a);
+        drop(owed);
+        until("进表", || routes(&rib, 100) == k + 1);
+    }
+}
+
+/// 同一轮里先有零散更新、再来一个没见过的下一跳:等它解析时,前面那些不会把分片憋住。
+#[test]
+fn a_new_next_hop_after_quiet_updates_does_not_stall() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 100, T0, |_| {}).importer();
+    let mut igp = chan(&rib, 101, T0, |_| {}).importer();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(100, "198.51.100.9")));
+    rib.settle();
+    let mut owed = rib.owed();
+    for k in 0..20 {
+        let a = attrs(100, "198.51.100.1");
+        quiet(&mut i, &mut owed, &format!("10.1.{k}.0/24"), a);
+        let mut a = attrs(100, "198.51.100.1");
+        a.dest = Dest::None;
+        a.recursive = Some(Arc::new(Recursive {
+            table: T0,
+            via: format!("203.0.113.{}", k + 1).parse().unwrap(),
+            ll: None,
+            labels: Default::default(),
+        }));
+        let t = Instant::now();
+        quiet(&mut i, &mut owed, &format!("10.2.{k}.0/24"), a);
+        assert!(t.elapsed() < Duration::from_millis(400), "等满了时限");
+        owed.settle();
+        let ip = format!("10.2.{k}.1");
+        until("解析", || {
+            gw_of(&rib, T0, &ip).as_deref() == Some("198.51.100.9")
+        });
+    }
+}

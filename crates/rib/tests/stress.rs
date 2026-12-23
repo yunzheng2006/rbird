@@ -237,6 +237,7 @@ fn concurrent_writers() {
         export_window: 2,
         export_batch: 16,
         quantum: 64,
+        direct: 8,
     };
     let (rib, log) = rib(4, tuning);
     let rib = Arc::new(rib);
@@ -250,9 +251,11 @@ fn concurrent_writers() {
             .open_channel(ChannelConfig::new(ChannelId(w), ProtoId(w), "ipv4", T0))
             .unwrap()
             .importer();
+        let owed = rib.owed();
         writers.push(std::thread::spawn(move || {
             let g = &mut Rng(w as u64 + 99);
             let mut mine: BTreeMap<Net, u16> = BTreeMap::new();
+            let mut owed = owed;
             let src = im.source(0);
             let put = |im: &mut Importer, mine: &mut BTreeMap<Net, u16>, n, p: Option<u16>| {
                 match p {
@@ -271,6 +274,13 @@ fn concurrent_writers() {
                     let n = net(&format!("10.{}.{}.0/24", g.below(8), g.below(256)));
                     let p = g.chance(80).then(|| g.below(1000) as u16);
                     put(&mut im, &mut mine, n, p);
+                    // 零散地送,自己当场处理;有时忘了处理,由别的路径兜着
+                    if g.chance(20) {
+                        im.flush_direct(&mut owed);
+                        if g.chance(80) {
+                            owed.settle();
+                        }
+                    }
                 }
                 im.flush_wait();
                 if round % 10 == w as usize {

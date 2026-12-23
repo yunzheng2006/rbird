@@ -451,6 +451,17 @@ fn in_filter(variant: u32) -> FilterSpec {
     })
 }
 
+/// 送出攒着的;一半时候走当场处理的路,其中有时忘了处理。
+fn send(im: &mut Importer, owed: &mut Owed, g: &mut Rng) {
+    if g.chance(50) {
+        im.flush_direct(owed);
+        if g.chance(80) {
+            owed.settle();
+        }
+    }
+    im.flush_wait();
+}
+
 fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usize) {
     let g = &mut Rng(seed * 2_654_435_761 + 1);
     let tuning = Tuning {
@@ -459,6 +470,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         export_window: 1 + g.below(3) as u32,
         export_batch: 1 + g.below(16) as usize,
         quantum: 1 + g.below(16) as usize,
+        direct: [0, 2, 64][g.below(3) as usize],
     };
     let (rib, _) = rib(shards, tuning);
     for (t, n) in [(T0, "a"), (T1, "b")] {
@@ -505,6 +517,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         ProtoClass::Ospf,
         ProtoClass::Static,
     ];
+    let mut owed = rib.owed();
     let mut im = Vec::new();
     let mut peers = Vec::new();
     for (k, c) in classes.iter().enumerate() {
@@ -552,7 +565,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 // 刷新:开始之后只重发一部分,结束时其余的删掉
                 im[k].op(ChannelOp::RefreshBegin);
                 unsent[k] = truth[k].keys().copied().collect();
-                im[k].flush_wait();
+                send(&mut im[k], &mut owed, g);
                 for l in m.raw.get_mut(&ch).into_iter().flat_map(|x| x.values_mut()) {
                     l.iter_mut().for_each(|r| r.2 = true);
                 }
@@ -598,7 +611,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 assert!(rib.reconfigure_channel(c).unwrap().import);
                 assert!(im[k].start_reload());
                 while im[k].step_reload() {}
-                im[k].flush_wait();
+                send(&mut im[k], &mut owed, g);
                 for (n, l) in m.raw[&ch].clone() {
                     for (src, a, stale) in l {
                         if !stale {
@@ -625,7 +638,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                             m.apply(t, n, ch, classes[k], src, Some(a), variant[k]);
                         }
                     }
-                    im[k].flush_wait();
+                    send(&mut im[k], &mut owed, g);
                     rib.settle();
                     // 一条不少:开了 `import table` 的直接看那边
                     if let Some(raw) = m.raw.get(&ch) {
@@ -653,7 +666,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                     src,
                     attrs: a.clone().map(Arc::new),
                 });
-                im[k].flush_wait();
+                send(&mut im[k], &mut owed, g);
                 if m.raw_update(ch, n, src, a.as_ref()) {
                     m.apply(t, n, ch, classes[k], src, a, variant[k]);
                 }

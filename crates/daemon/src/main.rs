@@ -304,6 +304,7 @@ fn assemble(
     }
     let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
     rc.shards = pick(limits.shards, threads);
+    rc.tuning.direct = limits.direct;
     let pressure: Arc<Pressure> = rc.pressure.clone();
     let rib = Arc::new(Rib::new(rc));
     rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp::types::select::BgpOps));

@@ -25,6 +25,8 @@ pub struct Limits {
     /// 路由表分片数、BGP 线程数;0 = 自动,见 [`auto_threads`]。
     pub shards: usize,
     pub bgp_threads: usize,
+    /// 零散更新不超过这么多条时,由会话线程当场改路由表;0 = 总是交给分片线程。
+    pub direct: usize,
     /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
     pub shed: bool,
     /// 写内核路由最多占多少时间(千分之几):这把锁全机共用。
@@ -56,6 +58,7 @@ impl Default for Limits {
             lock_memory: LockMemory::Critical,
             shards: 0,
             bgp_threads: 0,
+            direct: 64,
             shed: false,
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
@@ -124,6 +127,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "reserve-cores" => l.sched.reserve_cores = num(v, 0, 64)? as usize,
         "shards" => l.shards = num(v, 0, 16)? as usize,
         "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
+        "direct-updates" => l.direct = num(v, 0, 1024)? as usize,
         "kernel-share" => l.kernel_share = percent(v)?.max(10),
         "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
         "kernel-lag-warning" => l.kernel_lag = time(v)?,

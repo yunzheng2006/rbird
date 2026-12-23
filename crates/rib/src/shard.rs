@@ -483,29 +483,7 @@ impl Shard {
         }
     }
 
-    /// 线程主循环。
-    pub fn run(mut self) {
-        let mb = self.rib.shards[self.id].clone();
-        let mut buf = Taken::default();
-        let mut next = Next::Idle;
-        loop {
-            buf.urgent.clear();
-            buf.main.clear();
-            let alive = match next {
-                Next::Busy => mb.take(&mut buf, 1024, false),
-                Next::Idle => mb.take(&mut buf, 1024, true),
-                Next::Sleep(d) => {
-                    mb.take_timeout(&mut buf, 1024, d);
-                    true
-                }
-            };
-            if !alive {
-                return;
-            }
-            next = self.step(&mut buf);
-        }
-    }
-
+    /// 处理取来的消息,再做一小段后台工作。必须整步跑完:末尾的记账、栅栏都在里面。
     pub fn step(&mut self, buf: &mut Taken<Tagged<Urgent>, Tagged<Msg>>) -> Next {
         self.now = BTime::now();
         let mut work = 0;

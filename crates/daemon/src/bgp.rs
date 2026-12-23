@@ -14,7 +14,9 @@ use rbird_bgp::{
 };
 use rbird_core::pressure::PressureLevel;
 use rbird_core::*;
-use rbird_rib::{ChannelConfig, ExportPolicy, Exporter, Importer, Intake, PreExport, Rib, Waker};
+use rbird_rib::{
+    ChannelConfig, ExportPolicy, Exporter, Importer, Intake, Owed, PreExport, Rib, Waker,
+};
 use rbird_sys::iface::Snapshot;
 use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
@@ -149,6 +151,8 @@ struct Worker {
     pressure: Arc<Pressure>,
     buf: Vec<u8>,
     syncs: Vec<Syncing>,
+    /// 这一轮里投给路由表、还没处理的零散更新。
+    owed: Owed,
     /// 从导出器取事件用,反复用。
     events: Vec<ExportEvent>,
     /// 开始处理当前这件事的时刻:一件事里不必反复问时钟。
@@ -157,6 +161,8 @@ struct Worker {
 
 /// 每个线程最多多少个通道。
 const SLOTS: usize = 16 * 1024;
+/// 主线程排着的消息少于这么多,才当场处理路由表。远小于队列上限。
+const MAIN_ROOM: usize = 256;
 const TX_CHUNK: usize = 64 * 1024;
 
 pub struct Pool {
@@ -217,6 +223,7 @@ impl Pool {
                 pressure: pressure.clone(),
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
+                owed: rib.owed(),
                 events: Vec::new(),
                 now: BTime::now(),
             };
@@ -292,6 +299,13 @@ impl Worker {
                     Event::Msg(m) => self.msg(m),
                 }
             }
+            // 路由表那边会用"等到有空位"的方式通知主线程(超限、清空),而主线程可能正等着
+            // 本线程答复。队列空着大半才当场做,否则交给分片线程
+            if self.main.gauge().len() < MAIN_ROOM {
+                self.owed.settle();
+            } else {
+                self.owed.hand_over();
+            }
             if !self.syncs.is_empty() {
                 self.answer();
             }
@@ -344,7 +358,7 @@ impl Worker {
         let mut blocked = false;
         for (i, c) in x.chans.iter_mut().enumerate() {
             let Some(c) = c else { continue };
-            let sent = c.importer.flush();
+            let sent = c.importer.flush_direct(&mut self.owed);
             blocked |= !sent;
             if sent && !c.replay {
                 // 送空过一次,放标记之前攒着的就都送出去了

@@ -2,6 +2,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
+use crate::drive::Owed;
 use crate::env::RibEnv;
 use crate::hash::Seeds;
 use crate::host::{Countdown, Host, HostState};
@@ -195,7 +196,7 @@ impl Importer {
         });
         if self.batch[s].len() >= self.rib.tuning.import_batch {
             self.seal(s);
-            self.send(s);
+            self.send(s, None);
         }
     }
 
@@ -481,10 +482,15 @@ impl Importer {
     }
 
     /// 返回真表示这个分片的都送出去了。
-    fn send(&mut self, s: usize) -> bool {
+    fn send(&mut self, s: usize, mut owed: Option<&mut Owed>) -> bool {
         let who = self.waker.as_ref().map(|w| (self.id, w));
+        let mb = &self.rib.shards[s];
         while let Some((n, m)) = self.backlog[s].pop_front() {
-            if let Err(m) = self.rib.shards[s].try_push(n, m, who) {
+            let sent = match &mut owed {
+                Some(o) => mb.try_push_quiet(n, m, who).map(|()| o.add(s, n)),
+                None => mb.try_push(n, m, who),
+            };
+            if let Err(m) = sent {
                 self.backlog[s].push_front((n, m));
                 return false;
             }
@@ -494,11 +500,25 @@ impl Importer {
 
     /// 送出攒着的。返回假:有分片忙不过来,先别再读对端的数据,等 waker 叫了再调。
     pub fn flush(&mut self) -> bool {
+        self.flush_to(None)
+    }
+
+    /// 同 [`flush`](Self::flush),但只有零散几条时不叫醒分片,记在 `owed` 里:本轮的事都做完后
+    /// 要调 [`Owed::settle`] 当场处理。
+    pub fn flush_direct(&mut self, owed: &mut Owed) -> bool {
+        let n: usize = self.batch.iter().map(Vec::len).sum();
+        let few = owed.fits(n)
+            && self.backlog.iter().all(VecDeque::is_empty)
+            && self.rib.pressure.level() == PressureLevel::Normal;
+        self.flush_to(few.then_some(owed))
+    }
+
+    fn flush_to(&mut self, mut owed: Option<&mut Owed>) -> bool {
         self.refresh();
         let mut ok = true;
         for s in 0..self.batch.len() {
             self.seal(s);
-            ok &= self.send(s);
+            ok &= self.send(s, owed.as_deref_mut());
         }
         self.blocked = !ok;
         ok

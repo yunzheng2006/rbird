@@ -4,7 +4,7 @@
 //! 次序保证:加急消息先入队、主道消息后入队时,一定先处理加急的。下一跳解析靠这一点
 //! 做到"路由用到某个下一跳之前,分片已经知道它"。
 
-use crate::sync::{lock, Condvar, Mutex};
+use crate::sync::{lock, Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ struct Inner<U, M> {
     waiting: Vec<(u64, Waker)>,
     closed: bool,
     sleeping: bool,
+    /// 没有新消息也要醒一次,见 [`Mailbox::kick`]。
+    kicked: bool,
 }
 
 pub(crate) struct Mailbox<U, M> {
@@ -32,12 +34,23 @@ pub(crate) struct Taken<U, M> {
     pub urgent: Vec<U>,
     pub main: Vec<M>,
 }
+impl<U, M> Taken<U, M> {
+    pub fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.main.is_empty()
+    }
+}
 impl<U, M> Default for Taken<U, M> {
     fn default() -> Self {
         Self {
             urgent: Vec::new(),
             main: Vec::new(),
         }
+    }
+}
+
+impl<U, M> Inner<U, M> {
+    fn idle(&self) -> bool {
+        !self.closed && !self.kicked && self.urgent.is_empty() && self.main.is_empty()
     }
 }
 
@@ -51,6 +64,7 @@ impl<U, M> Mailbox<U, M> {
                 waiting: Vec::new(),
                 closed: false,
                 sleeping: false,
+                kicked: false,
             }),
             cv: Condvar::new(),
             limit: limit.max(1),
@@ -65,10 +79,31 @@ impl<U, M> Mailbox<U, M> {
         m: impl Into<M>,
         who: Option<(u64, &Waker)>,
     ) -> Result<(), M> {
-        let m = m.into();
+        let g = self.put(cost, m.into(), who)?;
+        self.wake(g);
+        Ok(())
+    }
+
+    /// 同 [`try_push`](Self::try_push),但不叫醒对方。调用者之后必须自己把它处理掉,
+    /// 或者 [`kick`](Self::kick)。
+    pub fn try_push_quiet(
+        &self,
+        cost: usize,
+        m: impl Into<M>,
+        who: Option<(u64, &Waker)>,
+    ) -> Result<(), M> {
+        self.put(cost, m.into(), who).map(drop)
+    }
+
+    fn put(
+        &self,
+        cost: usize,
+        m: M,
+        who: Option<(u64, &Waker)>,
+    ) -> Result<MutexGuard<'_, Inner<U, M>>, M> {
         let mut g = lock(&self.inner);
         if g.closed {
-            return Ok(());
+            return Ok(g);
         }
         if g.load > 0 && g.load + cost > self.limit {
             if let Some((id, w)) = who {
@@ -76,12 +111,20 @@ impl<U, M> Mailbox<U, M> {
                     g.waiting.push((id, w.clone()));
                 }
             }
+            // 排着的可能全是安静投递的,还没叫过人;不叫就永远腾不出位置
+            self.wake(g);
             return Err(m);
         }
         g.load += cost;
         g.main.push_back((cost, m));
+        Ok(g)
+    }
+
+    /// 让收方醒一次,自己看看有什么要做。它正忙着也算数:忙完不会直接睡下。
+    pub fn kick(&self) {
+        let mut g = lock(&self.inner);
+        g.kicked = true;
         self.wake(g);
-        Ok(())
     }
 
     /// 控制消息:与主道保序,但不受上限约束(数量只与配置操作次数有关)。
@@ -107,7 +150,7 @@ impl<U, M> Mailbox<U, M> {
         true
     }
 
-    fn wake(&self, mut g: crate::sync::MutexGuard<'_, Inner<U, M>>) {
+    fn wake(&self, mut g: MutexGuard<'_, Inner<U, M>>) {
         let s = std::mem::take(&mut g.sleeping);
         drop(g);
         if s {
@@ -125,11 +168,60 @@ impl<U, M> Mailbox<U, M> {
         self.cv.notify_all();
     }
 
+    /// 等到有消息、被 [`kick`](Self::kick) 或关闭;只等,不取。
+    pub fn wait(&self) {
+        let mut g = lock(&self.inner);
+        while g.idle() {
+            g.sleeping = true;
+            g = match self.cv.wait(g) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+        g.kicked = false;
+    }
+
+    /// 同 [`wait`](Self::wait),但最多等 `d`。loom 没有时间,只为编译通过。
+    pub fn wait_timeout(&self, _d: std::time::Duration) {
+        #[cfg(loom)]
+        self.wait();
+        #[cfg(not(loom))]
+        {
+            let mut g = lock(&self.inner);
+            if g.idle() {
+                g.sleeping = true;
+                g = match self.cv.wait_timeout(g, _d) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+                g.sleeping = false;
+            }
+            g.kicked = false;
+        }
+    }
+
+    /// 排着的只有几条,合计不超过 `max`,而且每条都是 `ok` 认可的,就全部取走,返回真;
+    /// 有加急的、别的种类的,或者太多,就一条不动。
+    pub fn take_few(&self, out: &mut Taken<U, M>, max: usize, ok: impl Fn(&M) -> bool) -> bool {
+        let g = lock(&self.inner);
+        let few = !g.closed
+            && g.urgent.is_empty()
+            && !g.main.is_empty()
+            && g.load <= max
+            && g.main.iter().all(|m| ok(&m.1));
+        few && self.collect(g, out, max)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let g = lock(&self.inner);
+        g.urgent.is_empty() && g.main.is_empty()
+    }
+
     /// 取消息:全部加急的,加上主道里总条数约 `max` 的若干批。
     /// `wait` 为真时没有消息就睡下。返回假表示已关闭且取空。
     pub fn take(&self, out: &mut Taken<U, M>, max: usize, wait: bool) -> bool {
         let mut g = lock(&self.inner);
-        while wait && !g.closed && g.urgent.is_empty() && g.main.is_empty() {
+        while wait && g.idle() {
             g.sleeping = true;
             g = match self.cv.wait(g) {
                 Ok(g) => g,
@@ -161,7 +253,7 @@ impl<U, M> Mailbox<U, M> {
 
     fn collect(
         &self,
-        mut g: crate::sync::MutexGuard<'_, Inner<U, M>>,
+        mut g: MutexGuard<'_, Inner<U, M>>,
         out: &mut Taken<U, M>,
         max: usize,
     ) -> bool {
