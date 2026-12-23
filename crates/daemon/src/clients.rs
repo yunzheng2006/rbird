@@ -1,10 +1,8 @@
 //! 控制口的监听与连接。命令的执行在 `commands`。
 
-use crate::commands::{Held, KernelAsk};
-use crate::route::{Queued, Room, Running, Slot, Stream};
+use crate::route::RouteShow;
 use rbird_cli::Session;
 use rbird_conf::TimeFormat;
-use rbird_core::BTime;
 use rbird_sys::sock::{UnixListener, UnixStream};
 use rbird_sys::{log, Interest, Reactor, Token};
 use std::collections::HashMap;
@@ -13,28 +11,16 @@ use std::path::PathBuf;
 /// 连接的编号从这里起;监听口在 `LISTEN_BASE` 之后。
 pub const CLIENT_BASE: u64 = 1 << 40;
 pub const LISTEN_BASE: u64 = 1 << 36;
-/// 同时最多多少个控制连接:防止漏关的客户端耗尽描述符和内存。满了就先不接,新来的在
-/// 内核的监听队列里等,有人走了再接。
-const MAX_CLIENTS: usize = 512;
-/// 其中受限口最多占几个,主控制口总连得上。
-const MAX_RESTRICTED: usize = 384;
-/// 接不下新连接的警告至少隔这么久(微秒)。
-const WARN_GAP: i64 = 60_000_000;
+/// 同时最多多少个控制连接:防止漏关的客户端耗尽描述符。
+const MAX_CLIENTS: usize = 256;
 
 pub struct Client {
     pub s: Session,
     stream: UnixStream,
     interest: Interest,
     pub tf: Option<TimeFormat>,
-    // 下面几样每个连接至多一份,连接断开时一起丢掉,不会越积越多。
-    /// 等着开始的 `show route`。
-    pub queued: Option<Queued>,
-    /// 等前面的改动生效。
-    pub held: Option<Held>,
-    /// 等内核线程回答。
-    pub ask: Option<KernelAsk>,
-    /// 还没输出完的 `show route`;客户端断开时随之丢掉,查询线程就停了。
-    pub cont: Option<Stream>,
+    /// 还没输出完的 `show route`。
+    pub cont: Option<Box<RouteShow>>,
     /// 正在等内核写完。
     pub wait: Option<crate::settled::Wait>,
     /// 等着"自动回退"通知的那个连接。
@@ -49,10 +35,6 @@ struct Listen {
     restricted: bool,
     /// 命令行 `-s` 给的,不随配置变。
     main: bool,
-    /// 登记里现在有没有关掉读。关着时新连接在内核里等。
-    paused: bool,
-    /// 上次 `accept` 出错(多半是描述符用完),过一会儿再试。
-    failed: bool,
 }
 
 #[derive(Default)]
@@ -60,7 +42,6 @@ pub struct Clients {
     listen: Vec<Listen>,
     pub list: HashMap<u64, Client>,
     next: u64,
-    warned: Option<BTime>,
 }
 
 impl Clients {
@@ -86,11 +67,7 @@ impl Clients {
             token,
             restricted,
             main,
-            paused: false,
-            failed: false,
         });
-        // 连接已经满着时,新开的监听口也要先停
-        self.listening(r);
         Ok(())
     }
 
@@ -118,7 +95,6 @@ impl Clients {
                 }
             }
         }
-        self.listening(r);
     }
 
     pub fn close_all(&mut self) {
@@ -127,52 +103,25 @@ impl Clients {
         }
     }
 
-    fn full(&self, restricted: bool) -> bool {
-        let locked = || self.list.values().filter(|c| c.s.restricted).count();
-        self.list.len() >= MAX_CLIENTS || restricted && locked() >= MAX_RESTRICTED
-    }
-
-    /// 返回假:出错了,过一会儿要叫 [`Self::retry_accept`]。
-    pub fn accept<M>(&mut self, r: &Reactor<M>, token: Token) -> bool {
-        use std::io::ErrorKind as E;
-        let Some(at) = self.listen.iter().position(|l| l.token == token.0) else {
-            return true;
+    pub fn accept<M>(&mut self, r: &Reactor<M>, token: Token) {
+        let Some(l) = self.listen.iter().find(|l| l.token == token.0) else {
+            return;
         };
-        let mut why = None;
-        while let Some(l) = self.listen.get_mut(at) {
-            let restricted = l.restricted;
-            if self.full(restricted) {
-                why = Some("Too many control connections, new ones have to wait".into());
-                break;
+        while let Ok(stream) = l.sock.accept() {
+            if self.list.len() >= MAX_CLIENTS {
+                log!(Warn, "Too many control connections, dropping a new one");
+                continue;
             }
-            let Some(l) = self.listen.get_mut(at) else {
-                break;
-            };
-            let stream = match l.sock.accept() {
-                Ok(s) => s,
-                Err(e) if e.kind() == E::WouldBlock => break,
-                Err(e) if matches!(e.kind(), E::Interrupted | E::ConnectionAborted) => continue,
-                Err(e) => {
-                    // 连接还在队列里,不停下来就会一直空转
-                    l.failed = true;
-                    let e = rbird_sys::process::strerror(&e);
-                    why = Some(format!("Cannot accept a control connection: {e}"));
-                    break;
-                }
-            };
             self.next += 1;
             let id = CLIENT_BASE + self.next;
             if r.register(&stream, Token(id), Interest::READ).is_err() {
                 continue;
             }
             let c = Client {
-                s: Session::new(restricted),
+                s: Session::new(l.restricted),
                 stream,
                 interest: Interest::READ,
                 tf: None,
-                queued: None,
-                held: None,
-                ask: None,
                 cont: None,
                 wait: None,
                 wants_undo: false,
@@ -180,100 +129,6 @@ impl Clients {
             };
             self.list.insert(id, c);
         }
-        if let Some(w) = why {
-            let now = BTime::now();
-            if self.warned.is_none_or(|t| now.0 - t.0 > WARN_GAP) {
-                self.warned = Some(now);
-                log!(Warn, "{w}");
-            }
-        }
-        self.listening(r);
-        self.listen.get(at).is_none_or(|l| !l.failed)
-    }
-
-    pub fn retry_accept<M>(&mut self, r: &Reactor<M>) {
-        for l in &mut self.listen {
-            l.failed = false;
-        }
-        self.listening(r);
-    }
-
-    /// 按现在要不要接新连接,改监听口的登记。连接数、监听口有变化就要叫。
-    fn listening<M>(&mut self, r: &Reactor<M>) {
-        let full = [self.full(false), self.full(true)];
-        for l in &mut self.listen {
-            let pause = l.failed || full[usize::from(l.restricted)];
-            let want = Interest {
-                read: !pause,
-                write: false,
-            };
-            if pause != l.paused && r.modify(&l.sock, Token(l.token), want).is_ok() {
-                l.paused = pause;
-            }
-        }
-    }
-
-    fn drop_client<M>(&mut self, r: &Reactor<M>, id: u64) {
-        self.list.remove(&id);
-        self.update_echo();
-        self.listening(r);
-    }
-
-    /// `slot` 有人在等:占着这种名额、让查询停着等它收输出累计超过 `limit` 的,断开一个。
-    /// 先断受限口的,再断管理口的;同类里断最久的。
-    pub fn evict_stalled<M>(
-        &mut self,
-        r: &Reactor<M>,
-        slot: Slot,
-        room: Room,
-        running: &Running,
-        limit: i64,
-    ) {
-        let now = BTime::now();
-        let same =
-            |s: Slot| s.single == slot.single && (room != Room::NoRestricted || s.restricted);
-        let live = || {
-            self.list
-                .iter()
-                .filter_map(|(i, c)| Some((c.cont.as_ref()?, *i)))
-                .filter(|c| same(c.0.slot))
-        };
-        let taken: usize = [false, true]
-            .map(|restricted| Slot { restricted, ..slot })
-            .into_iter()
-            .filter(|s| same(*s))
-            .map(|s| running.of(s))
-            .sum();
-        // 有线程正在收尾,名额马上就空出来,不必再断一个
-        if live().count() < taken {
-            return;
-        }
-        let Some((restricted, _, id)) = live()
-            .map(|(s, i)| (s.slot.restricted, s.stalled(now), i))
-            .filter(|x| x.1 >= limit)
-            .max()
-        else {
-            return;
-        };
-        // 受限口里也有正拖着的,只是还没到时限:等它到了断它,先不动管理口的
-        if !restricted && live().any(|(s, _)| s.slot.restricted && s.blocked.is_some()) {
-            return;
-        }
-        log!(
-            Warn,
-            "Control client reads its output too slowly while others wait, closing it"
-        );
-        if let Some(c) = self.list.get_mut(&id) {
-            // 对方的缓冲区多半是满的,送得到就送,送不到也不等
-            c.s.cut_short(8015, "Output read too slowly while others wait, closing");
-            while let Ok(n) = c.stream.write(c.s.output()) {
-                c.s.sent(n);
-                if n == 0 || c.s.output().is_empty() {
-                    break;
-                }
-            }
-        }
-        self.drop_client(r, id);
     }
 
     pub fn read(&mut self, id: u64) {
@@ -310,7 +165,8 @@ impl Clients {
             }
         }
         if c.closed {
-            self.drop_client(r, id);
+            self.list.remove(&id);
+            self.update_echo();
             return false;
         }
         let want = Interest {

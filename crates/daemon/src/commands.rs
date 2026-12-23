@@ -2,13 +2,11 @@
 
 use crate::bgp::BgpMsg;
 use crate::clients::CLIENT_BASE;
-use crate::core::{
-    filter, Daemon, Outcome, Reconf, T_ACCEPT, T_KERNEL, T_PLAN, T_QUERY, T_SETTLE, T_UNDO, T_WAIT,
-};
+use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_SETTLE, T_UNDO, T_WAIT};
 use crate::listen::TOKEN_BASE;
 use crate::ospfd::OspfShow;
 use crate::proto::*;
-use crate::route::{pick, view, Line, Queued, Room, RouteShow, Slot, Stream, TableJob, STALLED};
+use crate::route::{pick, view, Line, RouteShow, Step, TableJob};
 use crate::settled::{self, Progress};
 use rbird_cli::command::{
     Command, ExportMode as Ex, Reload, ShowRoute, SymClass, SymTab, TableArg, Which,
@@ -25,32 +23,8 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 等内核线程回答多久(微秒)。
-const KERNEL_ANSWER: i64 = 500_000;
-
-/// 改动还没处理完,先等着的命令。
-pub struct Held {
-    c: Command,
-    at: BTime,
-    /// 等第几次改动处理完。
-    pub change: u64,
-}
-
-impl Held {
-    /// 分片忙不过来:看状态的等将近一秒就照答,查路由的等两秒。
-    fn due(&self) -> i64 {
-        let route = matches!(self.c, Command::ShowRoute(_));
-        self.at.0 + if route { 2_000_000 } else { 900_000 }
-    }
-}
-
-/// 等着知道内核还欠多少。
-pub struct KernelAsk {
-    seq: u64,
-    until: BTime,
-    /// 是 `wait` 到时没等到,不是单纯查看。
-    late: bool,
-}
+/// 一轮里给一个连接输出多少个前缀。
+const NETS_PER_TURN: usize = 128;
 
 /// `tm_format_time`:以前的时刻按墙上时间显示;太久以前的换第二种格式。
 pub fn show_time(f: &TimeFormat, t: BTime) -> String {
@@ -128,9 +102,7 @@ impl Daemon {
                 self.clients.read(t.0);
             }
         } else if t.0 >= crate::clients::LISTEN_BASE {
-            if !self.clients.accept(&self.r, t) {
-                self.after(T_ACCEPT, 1_000_000);
-            }
+            self.clients.accept(&self.r, t);
         } else if t.0 >= TOKEN_BASE {
             let v = self.listeners.accept(t);
             self.offer(v);
@@ -149,6 +121,7 @@ impl Daemon {
     /// 每轮事件之后:执行收到的命令、继续没输出完的、把应答写出去。
     pub fn serve_clients(&mut self) {
         let ids: Vec<u64> = self.clients.list.keys().copied().collect();
+        let mut again = false;
         for id in ids {
             if !self.clients.flush(&self.r, id) {
                 continue;
@@ -160,15 +133,22 @@ impl Daemon {
                 .get_mut(&id)
                 .and_then(|c| c.s.next_command())
             {
-                let (from, what) = (BTime::now(), i.first_words());
                 self.execute(id, i);
                 self.drain();
-                self.took(from, &what);
                 if !self.clients.flush(&self.r, id) {
                     break;
                 }
             }
             self.clients.flush(&self.r, id);
+            again |= self
+                .clients
+                .list
+                .get(&id)
+                .is_some_and(|c| c.cont.is_some() && c.s.has_room());
+        }
+        if again {
+            // 还有要输出的:处理完别的事件马上回来
+            self.after(T_CLI, 0);
         }
     }
 
@@ -213,62 +193,28 @@ impl Daemon {
     /// 这里主线程的改动要分片去做,查询又走加急道会越过它们,所以改动之后的第一次查询
     /// 先等一等。等待在别的线程里,主线程照常工作;分片忙不过来时最多等两秒。
     fn hold(&mut self, id: u64, c: Command) {
-        let change = self.changed;
-        if let Some(x) = self.clients.list.get_mut(&id) {
-            x.s.busy = true;
-            x.held = Some(Held {
-                c,
-                at: BTime::now(),
-                change,
+        self.held.push((id, c));
+        if let Some(c) = self.clients.list.get_mut(&id) {
+            c.s.busy = true;
+        }
+        let (rib, n, mb) = (self.rib.clone(), self.changed, self.r.mailbox());
+        let r = std::thread::Builder::new()
+            .name("settle".into())
+            .spawn(move || {
+                rib.settle();
+                let _ = mb.send_wait(rbird_sys::Lane::Control, crate::msg::Msg::Settled(n));
             });
-        }
-        // 等同一次改动的合用一个线程
-        if self.settling != change {
-            let (rib, mb) = (self.rib.clone(), self.r.mailbox());
-            let r = std::thread::Builder::new()
-                .name("settle".into())
-                .spawn(move || {
-                    rib.settle();
-                    let m = crate::msg::Msg::Settled(change);
-                    let _ = mb.send_wait(rbird_sys::Lane::Control, m);
-                });
-            match r {
-                Ok(_) => self.settling = change,
-                Err(_) => return self.release_held(|h| h.change == change),
-            }
-        }
-        self.settle_timer();
+        self.after(T_SETTLE, if r.is_ok() { 2_000_000 } else { 0 });
     }
 
-    fn settle_timer(&mut self) {
-        let held = self.clients.list.values().filter_map(|c| c.held.as_ref());
-        if let Some(t) = held.map(Held::due).min() {
-            self.after(T_SETTLE, (t - BTime::now().0).max(0));
-        }
-    }
-
-    pub fn settle_late(&mut self) {
-        let now = BTime::now().0;
-        self.release_held(|h| h.due() <= now);
-        self.settle_timer();
-    }
-
-    pub fn release_held(&mut self, which: impl Fn(&Held) -> bool) {
-        let mut go: Vec<_> = self
-            .clients
-            .list
-            .iter_mut()
-            .filter_map(|(id, x)| {
-                let h = x.held.take_if(|h| which(h))?;
+    pub fn release_held(&mut self) {
+        for (id, c) in std::mem::take(&mut self.held) {
+            if let Some(x) = self.clients.list.get_mut(&id) {
                 x.s.busy = false;
-                Some((h.at, *id, h.c))
-            })
-            .collect();
-        go.sort_by_key(|h| (h.0, h.1));
-        for (_, id, c) in go {
-            let mut o = Out::default();
-            self.query(id, c, &mut o);
-            self.write(id, o);
+                let mut o = Out::default();
+                self.query(id, c, &mut o);
+                self.write(id, o);
+            }
         }
     }
 
@@ -288,18 +234,20 @@ impl Daemon {
             Command::ShowStatus => self.show_status(id, o),
             Command::ShowMemory => self.show_memory(o),
             Command::ShowLoad => self.show_load(o),
-            Command::ShowKernel { wait: None } => self.ask_kernel(id, false),
+            Command::ShowKernel { wait: None } => self.show_kernel(o),
             Command::ShowKernel { wait: Some(n) } => self.wait_kernel(id, n, o),
             Command::ShowProtocols { which, all } => self.show_protocols(id, &which, all, o),
             Command::ShowInterfaces { summary } => self.show_interfaces(summary, o),
-            Command::ShowRoute(q) => {
-                self.query += 1;
-                if let Some(c) = self.clients.list.get_mut(&id) {
-                    c.s.busy = true;
-                    c.queued = Some(Queued { seq: self.query, q });
+            Command::ShowRoute(r) => match self.start_route(*r) {
+                Ok(s) => {
+                    if let Some(c) = self.clients.list.get_mut(&id) {
+                        c.cont = Some(Box::new(s));
+                        c.s.busy = true;
+                    }
+                    self.continue_route(id);
                 }
-                self.start_queries();
-            }
+                Err(e) => o.end(9001, e),
+            },
             Command::ShowSymbols { class: want, name } => {
                 if let Some(n) = name {
                     if let Some(s) = self.cfg.symbols.get(n.as_str()) {
@@ -675,8 +623,7 @@ impl Daemon {
     }
 
     /// 过载级别与原因、各处用量、哪些会话受限制(设计文档 5.3)。
-    fn show_load(&mut self, o: &mut Out) {
-        let stall = std::mem::take(&mut self.stall);
+    fn show_load(&self, o: &mut Out) {
         let mut row = |n: &str, v: String| o.more(30, format!("{n:<18}{v}"));
         match crate::overload::last() {
             Some(r) => {
@@ -706,29 +653,6 @@ impl Daemon {
             }
             None => row("Memory level:", "not measured yet".into()),
         }
-        row(
-            "Longest stall:",
-            match stall.0 {
-                0 => "none since last asked".into(),
-                us => format!("{} ms ({}) since last asked", us / 1000, stall.1),
-            },
-        );
-        row(
-            "Kernel backlog:",
-            match self.backlog.age(BTime::now()) {
-                None => "none".into(),
-                Some(us) => format!("{} routes, oldest {} ms", self.backlog.pending(), us / 1000),
-            },
-        );
-        let waiting = self.clients.list.values().filter(|c| c.queued.is_some());
-        row(
-            "Queries:",
-            format!(
-                "{} running, {} waiting",
-                self.running.total(),
-                waiting.count()
-            ),
-        );
         row("Route updates:", format!("{} waiting", self.rib.backlog()));
         let mut acc = self.limits_pressure().accounts();
         acc.sort();
@@ -755,97 +679,27 @@ impl Daemon {
         o.end(0, "");
     }
 
-    /// 问内核线程现在还欠多少。它可能正等着别的进程放开内核锁,所以主线程不等:
-    /// 半秒没回答就用上一次的数,并照实写出落后。
-    fn ask_kernel(&mut self, id: u64, late: bool) {
-        self.kernel_seq += 1;
-        let until = BTime(BTime::now().0 + KERNEL_ANSWER);
-        if let Some(c) = self.clients.list.get_mut(&id) {
-            c.s.busy = true;
-            c.ask = Some(KernelAsk {
-                seq: self.kernel_seq,
-                until,
-                late,
-            });
-        }
-        let m = crate::krt::KrtMsg::Progress(self.kernel_seq);
-        match self.krt.try_send(rbird_sys::Lane::Control, m) {
-            Ok(()) => self.kernel_timer(),
-            Err(_) => self.after(T_KERNEL, 0),
-        }
+    /// 各内核协议现在还欠多少。
+    fn kernel_progress(&self) -> Vec<(ProtoId, Progress)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = crate::krt::KrtMsg::Progress(tx);
+        let _ = self.krt.send_wait(rbird_sys::Lane::Control, m);
+        rx.recv().unwrap_or_default()
     }
 
-    /// 定到最早该答的那一个;后来的不能把前面的往后推。
-    fn kernel_timer(&mut self) {
-        let asks = self.clients.list.values().filter_map(|c| c.ask.as_ref());
-        if let Some(t) = asks.map(|a| a.until.0).min() {
-            self.after(T_KERNEL, (t - BTime::now().0).max(0));
-        }
-    }
-
-    pub fn kernel_progress(&mut self, seq: u64, v: Vec<(ProtoId, Progress)>) {
-        self.kernel_last = v;
-        self.answer_kernel(|a| a.seq <= seq, false);
-    }
-
-    pub fn kernel_silent(&mut self) {
-        let now = BTime::now();
-        self.answer_kernel(|a| a.until <= now, true);
-        self.kernel_timer();
-    }
-
-    /// `stuck`:内核线程没有回答,数是旧的。
-    fn answer_kernel(&mut self, which: impl Fn(&KernelAsk) -> bool, stuck: bool) {
-        let go: Vec<_> = self
-            .clients
-            .list
-            .iter_mut()
-            .filter_map(|(id, c)| {
-                let a = c.ask.take_if(|a| which(a))?;
-                c.s.busy = false;
-                Some((*id, a.late))
-            })
-            .collect();
-        let mut v = self.kernel_last.clone();
-        if stuck {
-            let age = self.backlog.age(BTime::now()).unwrap_or(KERNEL_ANSWER);
-            for (_, p) in &mut v {
-                // 卡着的时候又来了多少不知道,至少不能说写完了
-                p.pending = p.pending.max(1);
-                p.oldest = p.oldest.max(age);
-            }
-        }
-        for (id, late) in go {
-            let mut o = Out::default();
-            match late {
-                true => self.kernel_late(&v, &mut o),
-                false => self.show_kernel(&v, &mut o),
-            }
-            self.write(id, o);
-        }
-    }
-
-    fn show_kernel(&self, v: &[(ProtoId, Progress)], o: &mut Out) {
+    fn show_kernel(&self, o: &mut Out) {
+        let v = self.kernel_progress();
         for p in &self.protos {
             let rbird_conf::ProtoKind::Kernel(k) = &p.conf.kind else {
                 continue;
             };
             let head = format!("{:<10} table {:<10}", p.name, k.table_id);
             let line = match v.iter().find(|x| x.0 == p.id).map(|x| x.1) {
-                Some(x) if p.state == ProtoState::Up => {
+                Some(x) => {
                     let s = if x.pending == 0 { "synced" } else { "behind" };
-                    let wait = match x.pending {
-                        0 => String::new(),
-                        _ => format!(" oldest {} ms", x.oldest / 1000),
-                    };
-                    let (n, f) = (x.pending, x.failed);
-                    format!("{head} {s:<7} pending {n} failed {f}{wait}")
+                    format!("{head} {s:<7} pending {} failed {}", x.pending, x.failed)
                 }
-                // 起来了却不在名单里:刚起来,上一次的数里还没有它
-                None if p.state == ProtoState::Up => {
-                    format!("{head} behind  pending 1 failed 0 oldest 0 ms")
-                }
-                _ => format!("{head} down"),
+                None => format!("{head} down"),
             };
             o.more(31, line);
         }
@@ -906,37 +760,34 @@ impl Daemon {
     }
 
     pub fn kernel_waited(&mut self, id: u64, r: Option<Vec<(ProtoId, Progress)>>) {
+        let done = r.is_some();
+        // 没等到:给出现在还欠多少
+        let v = r.unwrap_or_else(|| self.kernel_progress());
+        let backlog = if done { 0 } else { self.rib.backlog() };
         let Some(c) = self.clients.list.get_mut(&id) else {
             return;
         };
         if c.wait.take().is_none() {
             return;
         }
-        let Some(v) = r else {
-            // 没等到:去问现在还欠多少
-            return self.ask_kernel(id, true);
-        };
         c.s.busy = false;
+        let sum = |f: fn(&Progress) -> usize| v.iter().map(|x| f(&x.1)).sum::<usize>();
+        let (pending, failed) = (sum(|p| p.pending) + backlog, sum(|p| p.failed));
         let mut o = Out::default();
-        match v.iter().map(|x| x.1.failed).sum::<usize>() {
-            0 => o.end(32, "Kernel routes are up to date"),
-            n => o.end(8013, format!("Kernel refused some routes, failed {n}")),
+        match (done, failed) {
+            (true, 0) => o.end(32, "Kernel routes are up to date"),
+            (true, n) => o.end(8013, format!("Kernel refused some routes, failed {n}")),
+            // 没走完就是没走完,数出来是 0 也不能当作写完
+            (false, 0) => o.end(
+                8012,
+                format!("Kernel routes are not up to date, pending {pending}"),
+            ),
+            (false, n) => o.end(
+                8012,
+                format!("Kernel routes are not up to date, pending {pending}, failed {n}"),
+            ),
         }
         self.write(id, o);
-    }
-
-    /// 到时没写完。没走完就是没走完,数出来是 0 也不能当作写完。
-    fn kernel_late(&self, v: &[(ProtoId, Progress)], o: &mut Out) {
-        let sum = |f: fn(&Progress) -> usize| v.iter().map(|x| f(&x.1)).sum::<usize>();
-        let pending = (sum(|p| p.pending) + self.rib.backlog()).max(1);
-        let failed = match sum(|p| p.failed) {
-            0 => String::new(),
-            n => format!(", failed {n}"),
-        };
-        o.end(
-            8012,
-            format!("Kernel routes are not up to date, pending {pending}{failed}"),
-        );
     }
 
     fn show_memory(&self, o: &mut Out) {
@@ -1719,7 +1570,7 @@ impl Daemon {
             return Err("No valid tables".into());
         }
 
-        let single = single(&a);
+        let single = a.addr.is_some() && a.addr_mode != rbird_cli::command::AddrMode::In;
         let mode: Option<Ex> = export.as_ref().map(|e| e.0);
         let mut jobs: VecDeque<TableJob> = tables
             .into_iter()
@@ -1785,115 +1636,35 @@ impl Daemon {
     }
 
     /// 接着输出一批 `show route`;输出够一轮就回去处理别的事件。
-    /// 客户端腾出了地方就让查询接着出。
     fn continue_route(&mut self, id: u64) {
-        if let Some(c) = self.clients.list.get_mut(&id).filter(|c| c.s.has_room()) {
-            if let Some(s) = &mut c.cont {
-                s.resume();
-            }
-        }
-    }
-
-    /// 有空位就开始排着的查询,先来的先。
-    pub fn start_queries(&mut self) {
-        // 每种名额各看各的:单个前缀的不等翻大表的,主控制口的不等受限口的
-        for single in [true, false] {
-            for restricted in [false, true] {
-                self.start_kind(Slot { single, restricted });
-            }
-        }
-    }
-
-    fn start_kind(&mut self, slot: Slot) {
-        loop {
-            let first = self
-                .clients
-                .list
-                .iter()
-                .filter_map(|(id, c)| Some((c.queued.as_ref()?, c.s.restricted, *id)))
-                .filter(|(q, r, _)| single(&q.q) == slot.single && *r == slot.restricted)
-                .map(|(q, _, id)| (q.seq, id))
-                .min();
-            let Some((_, id)) = first else { return };
-            let room = self.running.room(slot);
-            if room != Room::Yes {
-                // 名额全被不收输出的占着时,不能让排队的永远等下去
-                self.clients
-                    .evict_stalled(&self.r, slot, room, &self.running, STALLED);
-                self.after(T_QUERY, 1_000_000);
-                return;
-            }
-            let Some(c) = self.clients.list.get_mut(&id) else {
-                return;
-            };
-            let Some(q) = c.queued.take() else { return };
-            let f = c.tf.as_ref().unwrap_or(&self.cfg.timeformat.route).clone();
-            let r = match self.start_route(*q.q) {
-                Err(e) => Err((9001, e)),
-                Ok(s) => {
-                    let main = self.r.mailbox();
-                    Stream::spawn(s, id, q.seq, slot, main, move |t| show_time(&f, t))
-                        .map_err(|e| (8009, format!("Cannot start the query: {e}")))
-                }
-            };
-            let Some(c) = self.clients.list.get_mut(&id) else {
-                return;
-            };
-            match r {
-                Ok(s) => {
-                    c.cont = Some(s);
-                    self.running.take(slot);
-                }
-                Err((code, e)) => {
-                    c.s.busy = false;
-                    c.s.reply(code, &e);
-                }
-            }
-        }
-    }
-
-    pub fn query_ended(&mut self, s: Slot) {
-        self.running.give(s);
-        self.start_queries();
-    }
-
-    pub fn rows(&mut self, id: u64, query: u64, lines: Vec<Line>, last: Option<Line>) {
-        let Some(c) = self.clients.list.get_mut(&id) else {
+        let Some(c) = self.clients.list.get_mut(&id).filter(|c| c.s.has_room()) else {
             return;
         };
-        let Some(s) = c.cont.as_mut().filter(|s| s.query == query) else {
-            return;
+        let Some(mut s) = c.cont.take() else { return };
+        let f = c.tf.as_ref().unwrap_or(&self.cfg.timeformat.route);
+        let mut lines = Vec::new();
+        let mut last = Line(0, String::new());
+        let step = if Arc::ptr_eq(&s.cfg, &self.cfg) {
+            s.step(NETS_PER_TURN, &|t| show_time(f, t), &mut lines, &mut last)
+        } else {
+            last = Line(8004, "Stopped due to reconfiguration".into());
+            Step::Done
         };
-        let stale = !Arc::ptr_eq(&s.cfg, &self.cfg);
-        let last = match stale {
-            true => Some(Line(8004, "Stopped due to reconfiguration".into())),
-            false => {
-                for l in &lines {
-                    c.s.more(l.0, &l.1);
-                }
-                last
-            }
-        };
-        match last {
-            Some(l) => {
-                c.cont = None;
-                c.s.busy = false;
-                c.s.reply(l.0, &l.1);
-            }
-            None => {
-                s.owed += 1;
-                s.blocked = s.blocked.or(Some(BTime::now()));
-                if self.clients.flush(&self.r, id) {
-                    self.continue_route(id);
-                }
-            }
+        let done = matches!(step, Step::Done);
+        if done && s.gap(&last) {
+            lines.push(Line(1007, String::new()));
+        }
+        for l in &lines {
+            c.s.more(l.0, &l.1);
+        }
+        if done {
+            c.s.reply(last.0, &last.1);
+            c.s.busy = false;
+        } else {
+            c.cont = Some(s);
+            self.clients.flush(&self.r, id);
         }
     }
-}
-
-/// 只看一个前缀的。
-fn single(a: &ShowRoute) -> bool {
-    a.addr.is_some() && a.addr_mode != rbird_cli::command::AddrMode::In
 }
 
 fn limit(o: &mut Out, name: &str, l: &rbird_conf::Limit, hit: bool) {

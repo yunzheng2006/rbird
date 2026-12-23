@@ -31,8 +31,6 @@ pub struct Limits {
     pub kernel_share: u32,
     /// 每批写内核的目标耗时,微秒。
     pub kernel_batch: i64,
-    /// 内核写入落后这么久就告警,微秒;之后每翻一倍再告警一次。
-    pub kernel_lag: i64,
     /// 不经两次确认就应用配置的途径(脚本里的 `configure`、SIGHUP)一律拒绝。
     pub strict: bool,
     /// 配置版本存在哪里;不写按控制口的路径取默认位置。
@@ -60,7 +58,6 @@ impl Default for Limits {
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
             kernel_batch: 2000,
-            kernel_lag: 10_000_000,
             strict: false,
             state_dir: None,
             history: 20,
@@ -126,7 +123,6 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
         "kernel-share" => l.kernel_share = percent(v)?.max(10),
         "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
-        "kernel-lag-warning" => l.kernel_lag = time(v)?,
         "config-mode" => {
             l.strict = match v {
                 "compat" => false,

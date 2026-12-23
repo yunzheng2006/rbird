@@ -29,42 +29,14 @@ pub enum Msg {
     Pressure(crate::overload::Report),
     /// 第几次改动之前送进路由表的都处理完了。
     Settled(u64),
-    /// `show route` 的一批输出;带着结尾行的是最后一批。
-    Rows {
-        client: u64,
-        query: u64,
-        lines: Vec<crate::route::Line>,
-        last: Option<crate::route::Line>,
-    },
-    /// 一个查询线程结束了。
-    QueryEnded(crate::route::Slot),
     /// 排在它前面的都处理过了:放开发送端就是答复。
     Mark(#[allow(dead_code)] std::sync::mpsc::Sender<()>),
     /// `show status kernel wait` 的结果;`None` 是到时没等到。
     KernelWaited(u64, Option<Vec<(ProtoId, crate::settled::Progress)>>),
-    /// 内核线程对第几次询问的回答。
-    KernelProgress(u64, Vec<(ProtoId, crate::settled::Progress)>),
     /// 某个计划的宣告试算完了。
     Trial(u64, Vec<rbird_rib::TrialResult>),
     /// 日志线程以外产生的日志,转给控制口的 `echo`。
     Echo(u32, String),
-}
-
-impl Msg {
-    /// 给 `show status load` 看主线程停在哪里。
-    pub fn name(&self) -> &'static str {
-        match self {
-            Msg::Ifaces(..) => "interface change",
-            Msg::Flushed(_) => "table flushed",
-            Msg::Bgp(..) => "BGP state",
-            Msg::Igp(..) => "protocol state",
-            Msg::RoaChanged(_) => "ROA change",
-            Msg::LimitHit(..) => "route limit",
-            Msg::Pressure(_) => "load level",
-            Msg::Rows { .. } => "query output",
-            _ => "message",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

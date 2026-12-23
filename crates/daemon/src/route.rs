@@ -1,14 +1,10 @@
 //! `show route`:选表、逐个前缀输出,对照 `nest/rt-show.c`。
 
-use crate::msg::Msg;
 use rbird_conf::Config;
 use rbird_core::*;
 use rbird_rib::{ExportView, Pick, Query, QueryIter, Rib, Shown, Totals};
 use rbird_sys::krt::SyncStatus;
-use rbird_sys::{Lane, Mailbox};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 pub struct TableJob {
@@ -39,160 +35,6 @@ pub struct RouteShow {
     /// 接口名,开始时取一份。
     pub ifaces: HashMap<IfIndex, String>,
     pub names: HashMap<ProtoId, Arc<str>>,
-}
-
-/// 一批输出多少个前缀。
-const BATCH: usize = 64;
-/// 客户端来不及收时,最多攒几批没送出去的。
-const AHEAD: usize = 2;
-/// 客户端让查询停下来等它收输出,前后加起来这么久、又有别人在排队,就断开它(微秒)。
-pub const STALLED: i64 = 30_000_000;
-/// 同时最多几个查询在跑,其余在各自的连接里等。只看一个前缀的很快,另有同样多的名额。
-const MAX_QUERIES: usize = 16;
-/// 其中受限口最多占几个:它占不满,主控制口总有名额。
-const MAX_RESTRICTED: usize = 12;
-
-/// 一个查询占的是哪种名额。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Slot {
-    pub single: bool,
-    pub restricted: bool,
-}
-
-/// 各种名额已经用掉多少。
-#[derive(Default)]
-pub struct Running([[usize; 2]; 2]);
-
-impl Running {
-    pub fn total(&self) -> usize {
-        self.0.as_flattened().iter().sum()
-    }
-    pub fn of(&self, s: Slot) -> usize {
-        self.0[usize::from(s.single)][usize::from(s.restricted)]
-    }
-    pub fn take(&mut self, s: Slot) {
-        self.0[usize::from(s.single)][usize::from(s.restricted)] += 1;
-    }
-    pub fn give(&mut self, s: Slot) {
-        self.0[usize::from(s.single)][usize::from(s.restricted)] -= 1;
-    }
-    pub fn room(&self, s: Slot) -> Room {
-        let all: usize = self.0[usize::from(s.single)].iter().sum();
-        if s.restricted && self.of(s) >= MAX_RESTRICTED {
-            Room::NoRestricted
-        } else if all >= MAX_QUERIES {
-            Room::None
-        } else {
-            Room::Yes
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Room {
-    Yes,
-    /// 要等随便哪一个结束。
-    None,
-    /// 要等受限口的一个结束。
-    NoRestricted,
-}
-
-/// 排着队的查询。只留命令本身:真正开始时才取接口、协议的快照。
-pub struct Queued {
-    pub seq: u64,
-    pub q: Box<rbird_cli::command::ShowRoute>,
-}
-
-/// 主线程手里的一头。查询在自己的线程里跑:分片忙的时候要等,条件又可能要翻完整张表才有结果,
-/// 这些都不能让主线程陪着——别的命令(看邻居、看会话)要随时能答。
-pub struct Stream {
-    pub query: u64,
-    pub slot: Slot,
-    pub cfg: Arc<Config>,
-    /// 让查询线程再出一批;丢掉它就是叫停。
-    more: Sender<()>,
-    /// 收下了但还没叫它接着出的批数。
-    pub owed: usize,
-    /// 从什么时候起停下来等客户端收。
-    pub blocked: Option<BTime>,
-    /// 以前几次一共等了多久(微秒)。只看最近一次的话,每次收一点就能一直占着名额。
-    waited: i64,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        // 正翻着表的也马上停
-        self.cancel.store(true, Relaxed);
-    }
-}
-
-impl Stream {
-    pub fn resume(&mut self) {
-        if let Some(t) = self.blocked.take() {
-            self.waited += BTime::now().0 - t.0;
-        }
-        for _ in 0..std::mem::take(&mut self.owed) {
-            let _ = self.more.send(());
-        }
-    }
-
-    /// 前后一共等了客户端多久。
-    pub fn stalled(&self, now: BTime) -> i64 {
-        self.waited + self.blocked.map_or(0, |t| now.0 - t.0)
-    }
-
-    /// 起查询线程。结果由 `Msg::Rows` 送回。
-    pub fn spawn(
-        mut s: RouteShow,
-        client: u64,
-        query: u64,
-        slot: Slot,
-        main: Mailbox<Msg>,
-        time: impl Fn(BTime) -> String + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let (more, go) = channel();
-        for _ in 0..AHEAD {
-            let _ = more.send(());
-        }
-        let cfg = s.cfg.clone();
-        let cancel: Arc<AtomicBool> = Arc::default();
-        for j in &mut s.jobs {
-            j.q.cancel = Some(cancel.clone());
-        }
-        std::thread::Builder::new()
-            .name("query".into())
-            .spawn(move || {
-                while go.recv().is_ok() {
-                    let mut lines = Vec::new();
-                    let mut last = Line(0, String::new());
-                    let done = matches!(s.step(BATCH, &time, &mut lines, &mut last), Step::Done);
-                    if done && s.gap(&last) {
-                        lines.push(Line(1007, String::new()));
-                    }
-                    let m = Msg::Rows {
-                        client,
-                        query,
-                        lines,
-                        last: done.then_some(last),
-                    };
-                    if main.send_wait(Lane::Data, m).is_err() || done {
-                        break;
-                    }
-                }
-                let _ = main.send_wait(Lane::Data, Msg::QueryEnded(slot));
-            })?;
-        Ok(Self {
-            query,
-            slot,
-            cfg,
-            more,
-            owed: 0,
-            blocked: None,
-            waited: 0,
-            cancel,
-        })
-    }
 }
 
 pub enum Step {
@@ -239,9 +81,8 @@ impl RouteShow {
                 }
                 let it = match self.rib.query(j.q.clone()) {
                     Ok(it) => it,
-                    // 不会发生:任何级别都不拒绝,只放慢。真发生了也要说出来,空着会被当成没有路由
                     Err(_) => {
-                        *last = Line(8009, "Query failed".into());
+                        *last = Line(8009, "Overloaded, full table walk refused".into());
                         self.jobs.clear();
                         return Step::Done;
                     }

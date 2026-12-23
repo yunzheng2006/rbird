@@ -76,15 +76,13 @@ impl Outcome {
 pub const T_UNDO: TimerId = TimerId(1);
 pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
+pub const T_CLI: TimerId = TimerId(4);
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
 /// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
 const F_STATIC_BFD: u32 = 0;
 pub const T_SETTLE: TimerId = TimerId(7);
 pub const T_WAIT: TimerId = TimerId(8);
-pub const T_QUERY: TimerId = TimerId(4);
-pub const T_KERNEL: TimerId = TimerId(9);
-pub const T_ACCEPT: TimerId = TimerId(10);
 pub const TOK_SIGNAL: Token = Token(0);
 
 pub struct Daemon {
@@ -132,11 +130,6 @@ pub struct Daemon {
     todo: VecDeque<ProtoId>,
     /// 刚起来的 direct,等 `todo` 做完再报。
     late: Vec<ProtoId>,
-    /// 正在跑的查询线程;等着开始的记在各自的连接里。
-    pub running: crate::route::Running,
-    pub query: u64,
-    /// 主线程最久的一次停顿(微秒)和当时在做什么;看过就清零。
-    pub stall: (i64, String),
     gr: Gr,
     pressure: Arc<Pressure>,
     pub overload: Control,
@@ -146,12 +139,8 @@ pub struct Daemon {
     /// 主线程对路由表的改动次数,以及其中已经处理完的。
     pub changed: u64,
     pub settled: u64,
-    /// 已经有线程在等第几次改动处理完。
-    pub settling: u64,
-    /// 内核写入落后多少,内核线程写、谁都能读。
-    pub backlog: Arc<crate::settled::Backlog>,
-    pub kernel_seq: u64,
-    pub kernel_last: Vec<(ProtoId, crate::settled::Progress)>,
+    /// 等改动处理完才执行的查询。
+    pub held: Vec<(u64, rbird_cli::Command)>,
     /// 最近一次级别变化。
     pub report: Option<Report>,
 }
@@ -173,7 +162,6 @@ pub struct Parts {
     pub rib: Arc<Rib>,
     pub ifmon: Mailbox<IfMsg>,
     pub krt: Mailbox<KrtMsg>,
-    pub backlog: Arc<crate::settled::Backlog>,
     pub bgp: Pool,
     pub hub: Arc<BfdHub>,
     pub ospf: Mailbox<OspfMsg>,
@@ -317,10 +305,7 @@ impl Daemon {
             planning: Vec::new(),
             changed: 0,
             settled: 0,
-            settling: 0,
-            backlog: p.backlog,
-            kernel_seq: 0,
-            kernel_last: Vec::new(),
+            held: Vec::new(),
             r: p.r,
             signals: p.signals,
             rib: p.rib,
@@ -355,9 +340,6 @@ impl Daemon {
             limit_down: Vec::new(),
             todo: VecDeque::new(),
             late: Vec::new(),
-            running: Default::default(),
-            query: 0,
-            stall: Default::default(),
             gr,
             pressure: p.pressure,
         }
@@ -1886,13 +1868,6 @@ impl Daemon {
                 return;
             }
             for e in ev.drain(..) {
-                let from = BTime::now();
-                let what = match &e {
-                    Event::Msg(m) => m.name(),
-                    Event::Timer(_) => "timer",
-                    Event::Flag(_) => "BFD state",
-                    Event::Io { .. } => "socket",
-                };
                 match e {
                     Event::Msg(m) => self.msg(m),
                     Event::Timer(t) => self.timer(t),
@@ -1918,18 +1893,9 @@ impl Daemon {
                     }
                 }
                 self.drain();
-                self.took(from, what);
             }
             self.maybe_done();
             self.serve_clients();
-        }
-    }
-
-    /// 记下主线程最久的一次停顿:这期间谁的命令都不答。
-    pub fn took(&mut self, from: BTime, what: &str) {
-        let us = BTime::now().0 - from.0;
-        if us > self.stall.0 {
-            self.stall = (us, what.into());
         }
     }
 
@@ -1981,10 +1947,7 @@ impl Daemon {
     fn timer(&mut self, t: TimerId) {
         match t {
             T_LOAD => self.overload_step(),
-            T_SETTLE => self.settle_late(),
-            T_QUERY => self.start_queries(),
-            T_KERNEL => self.kernel_silent(),
-            T_ACCEPT => self.clients.retry_accept(&self.r),
+            T_SETTLE => self.release_held(),
             T_WAIT => self.start_waits(),
             T_PLAN => {
                 // 试算早该到期了:不让发命令的人一直等
@@ -2091,19 +2054,10 @@ impl Daemon {
             Msg::RoaChanged(t) => self.roa_changed(t),
             Msg::Settled(n) => {
                 self.settled = self.settled.max(n);
-                let n = self.settled;
-                self.release_held(|h| h.change <= n);
+                self.release_held();
             }
             Msg::Mark(_) => {}
-            Msg::Rows {
-                client,
-                query,
-                lines,
-                last,
-            } => self.rows(client, query, lines, last),
-            Msg::QueryEnded(s) => self.query_ended(s),
             Msg::KernelWaited(id, r) => self.kernel_waited(id, r),
-            Msg::KernelProgress(n, v) => self.kernel_progress(n, v),
             Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
             Msg::Pressure(r) => {
                 let level = r.mem.0.max(r.cpu.0);

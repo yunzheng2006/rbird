@@ -41,16 +41,6 @@ pub struct Session {
 /// 流水线发来的命令最多攒这么多,再多就先不读套接字。
 const MAX_PENDING: usize = 64;
 
-impl Input {
-    /// 前三个词,写日志、统计用;后面的参数可能很长。
-    pub fn first_words(&self) -> String {
-        match self {
-            Input::Line(l) => l.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
-            Input::TooLong => "overlong command".into(),
-        }
-    }
-}
-
 impl Session {
     /// `restricted` 是配置里 `cli … { restrict; }` 的监听口。
     pub fn new(restricted: bool) -> Self {
@@ -95,13 +85,6 @@ impl Session {
     pub fn reply(&mut self, code: u16, msg: &str) {
         self.line(&format!("{code:04} "), msg, true);
         self.last_reply = 0;
-    }
-    /// 就此打住:没送完的只留到当前这一行,换成一句说明。
-    pub fn cut_short(&mut self, code: u16, msg: &str) {
-        let line = self.tx.iter().position(|b| *b == b'\n');
-        self.tx.truncate(line.map_or(0, |n| n + 1));
-        self.lines.clear();
-        self.reply(code, msg);
     }
     /// 后面还有的应答行(`cli_msg(负数, …)`)。同编号的后续行只以空格开头。
     pub fn more(&mut self, code: u16, msg: &str) {
@@ -243,19 +226,6 @@ mod tests {
         assert_eq!(s.next_command(), None);
         s.busy = false;
         assert_eq!(s.next_command(), Some(Input::Line("foo".into())));
-    }
-
-    #[test]
-    fn cut_short_keeps_lines_whole() {
-        let mut s = Session::new(false);
-        drain(&mut s);
-        s.more(1007, "first");
-        s.more(1007, "second");
-        s.sent(7);
-        s.cut_short(8015, "bye");
-        assert_eq!(drain(&mut s), "rst\n8015 bye\n");
-        s.cut_short(8015, "bye");
-        assert_eq!(drain(&mut s), "8015 bye\n");
     }
 
     #[test]

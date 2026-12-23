@@ -900,15 +900,6 @@ impl<K: KernelIo> Syncer<K> {
     pub fn count(&self, id: KrtId) -> usize {
         self.tables.get(&id).map_or(0, Table::len)
     }
-    /// 清空、补缺这些大活还剩多少条。
-    pub fn left(&self) -> usize {
-        let one = |w: &Work| match w {
-            Work::Clear { rest, redo, .. } => rest.len() + redo.len(),
-            Work::Purge { rest, redo, .. } => rest.len() + redo.len(),
-            Work::Fill { rest, redo, .. } => rest.len() + redo.len(),
-        };
-        self.work.iter().map(one).sum()
-    }
     /// (内核还没确认的, 内核拒绝的)条数。逐条数,只在有人问的时候用。
     pub fn unsynced(&self, id: KrtId) -> (usize, usize) {
         let Some(t) = self.tables.get(&id) else {

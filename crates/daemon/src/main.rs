@@ -312,27 +312,13 @@ fn assemble(
     m.table.flush();
     let ifaces = m.table.snapshot();
     let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
-    let backlog: Arc<settled::Backlog> = Arc::default();
-    let krt = krt::spawn(
-        mb.clone(),
-        limits.kernel_share,
-        limits.kernel_batch,
-        policy,
-        backlog.clone(),
-    )?;
+    let krt = krt::spawn(mb.clone(), limits.kernel_share, limits.kernel_batch, policy)?;
     let n = pick(limits.bgp_threads, threads);
     let rpki = rpkid::spawn(mb.clone(), rib.clone(), policy)?;
     let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, &hub, policy)?;
-    // 只看会话线程(分片自己另报)。内核线程排队多半是在等别人放开全机共用的内核锁,主线程排队
-    // 多半是在读配置,都不是 CPU 不够;算进来会把一台好好的机器判成过载,白白减速十几秒
-    let gauges = bgp.workers.iter().map(|w| w.gauge()).collect();
-    overload::monitor(
-        &limits,
-        pressure.clone(),
-        gauges,
-        mb.clone(),
-        backlog.clone(),
-    )?;
+    let mut gauges = vec![mb.gauge(), krt.gauge()];
+    gauges.extend(bgp.workers.iter().map(|w| w.gauge()));
+    overload::monitor(&limits, pressure.clone(), gauges, mb.clone())?;
     Ok(Daemon::new(Parts {
         args,
         limits,
@@ -341,7 +327,6 @@ fn assemble(
         rib,
         ifmon,
         krt,
-        backlog,
         bgp,
         hub,
         ospf,

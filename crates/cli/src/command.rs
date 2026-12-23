@@ -299,11 +299,10 @@ impl<'a> P<'a> {
                 });
             };
             let t = body.get(..n).unwrap_or("");
-            let t = match c {
-                '"' => Tok::Text(t),
-                _ if self.st.class(t).is_some() => Tok::Quoted(t),
-                // 单引号里不是已定义的名字:BIRD 接着按关键字找,与不加引号一样
-                _ => Tok::Word(t),
+            let t = if c == '"' {
+                Tok::Text(t)
+            } else {
+                Tok::Quoted(t)
             };
             return Ok((t, at + n + 2));
         }
@@ -412,7 +411,9 @@ impl<'a> P<'a> {
             }
             Tok::Word(w) | Tok::Quoted(w) => match self.st.class(w) {
                 Some(_) => "CF_SYM_KNOWN".into(),
-                None if self.st.is_keyword(w) => w.to_ascii_uppercase(),
+                None if self.st.is_keyword(w) && !matches!(t, Tok::Quoted(_)) => {
+                    w.to_ascii_uppercase()
+                }
                 None => "CF_SYM_UNDEFINED".into(),
             },
         };
@@ -468,14 +469,6 @@ impl<'a> P<'a> {
             return Ok(Some(s.into()));
         }
         Ok(None)
-    }
-    /// 命令末尾可有可无的说明。
-    fn reason(&mut self) -> R<Option<String>> {
-        let t = self.opt_text()?;
-        if t.is_none() && !matches!(self.scan()?.0, Tok::End) {
-            return self.unexpected(&["END", "TEXT"]);
-        }
-        Ok(t)
     }
     fn number(&mut self) -> R<u32> {
         let (t, end) = self.scan()?;
@@ -578,9 +571,9 @@ impl<'a> P<'a> {
                 }
                 Command::GracefulRestart
             }
-            "enable" => Command::Enable(self.which(PATT)?, self.reason()?),
-            "disable" => Command::Disable(self.which(PATT)?, self.reason()?),
-            "restart" => Command::Restart(self.which(PATT)?, self.reason()?),
+            "enable" => Command::Enable(self.which(PATT)?, self.opt_text()?),
+            "disable" => Command::Disable(self.which(PATT)?, self.opt_text()?),
+            "restart" => Command::Restart(self.which(PATT)?, self.opt_text()?),
             "reload" => {
                 let dir = if self.eat("in")? {
                     Reload::In
@@ -600,8 +593,6 @@ impl<'a> P<'a> {
                         let c = self.channel_name()?;
                         return Ok(Command::DebugChannel(p.clone(), c, self.mask(&DEBUG)?));
                     }
-                    let mask = self.mask_or(&DEBUG, &["'.'"])?;
-                    return Ok(Command::Debug(who, mask));
                 }
                 Command::Debug(who, self.mask(&DEBUG)?)
             }
@@ -1102,10 +1093,6 @@ impl<'a> P<'a> {
 
     /// `all | off | { a, b, … }`
     fn mask(&mut self, names: &[(&str, u32)]) -> R<u32> {
-        self.mask_or(names, &[])
-    }
-    /// `more`:这个位置还允许的别的记号,报错时要列出来。
-    fn mask_or(&mut self, names: &[(&str, u32)], more: &[&str]) -> R<u32> {
         if self.eat("all")? {
             return Ok(!0);
         }
@@ -1113,7 +1100,7 @@ impl<'a> P<'a> {
             return Ok(0);
         }
         if !self.eat_char('{')? {
-            return self.unexpected(&[more, &["OFF", "'{'", "ALL"]].concat());
+            return self.unexpected(&["OFF", "'{'", "ALL"]);
         }
         let mut m = 0;
         loop {
@@ -1391,13 +1378,6 @@ mod tests {
             ("show symbols nosuch", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("show interfaces foo", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or SUMMARY"),
             ("show roa", "syntax error, unexpected ROA"),
-            ("disable 'in'", "syntax error, unexpected IN, expecting CF_SYM_KNOWN or TEXT or ALL"),
-            ("reload 'in'", "syntax error, unexpected END, expecting CF_SYM_KNOWN or TEXT or ALL"),
-            ("show protocols 'nosuch'", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END or CF_SYM_KNOWN or TEXT or ALL"),
-            ("disable all s1", "syntax error, unexpected CF_SYM_KNOWN, expecting END or TEXT"),
-            ("disable all \"x\" s1", "syntax error, unexpected CF_SYM_KNOWN, expecting END"),
-            ("debug s1 nope", "syntax error, unexpected CF_SYM_UNDEFINED, expecting '.' or OFF or '{' or ALL"),
-            ("debug all nope", "syntax error, unexpected CF_SYM_UNDEFINED, expecting OFF or '{' or ALL"),
             ("eval", "syntax error, unexpected END"),
             ("reload nosuch", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("echo { debug } 10", "Invalid log buffer size"),
