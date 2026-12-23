@@ -7,6 +7,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
+use crate::clue::{Clues, Seen, Want};
 use crate::export::{Batch, NetState, Pass, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
@@ -221,6 +222,8 @@ struct Chan {
     /// 从清理到的那一轮算起,又开始了几轮。轮次只有 8 位,不能让它绕回来。
     begins: u32,
     raw: Option<Raw>,
+    /// 是 pipe 的一侧时,见 [`Gate::want`]。
+    want: Option<Want>,
 }
 
 /// `import table`:过滤前的路由。和主表共用路由条目和属性的存放处,没被过滤器改过的
@@ -317,6 +320,8 @@ struct Gate {
     policy: Arc<dyn ExportPolicy>,
     /// 协议只看来历,而且过滤器必拒 BGP 来的(OSPF 只引入本机地址时就是这样)。
     no_bgp: bool,
+    /// 过滤器只可能收下中了这几条线索之一的;`None` 是说不准。
+    want: Option<Want>,
     /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
     memo: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
 }
@@ -329,12 +334,27 @@ struct Origin<'a> {
     attr: u32,
 }
 impl Gate {
-    fn blocks(&self, o: Origin<'_>, attrs: &AttrTab) -> Pass {
+    /// `seen`:这条路由查过的线索,各订阅接着用。
+    fn blocks(
+        &self,
+        o: Origin<'_>,
+        attrs: &AttrTab,
+        clues: &Clues,
+        net: impl FnOnce() -> Net,
+        seen: &mut Seen,
+    ) -> Pass {
         if self.never(o) {
             Pass::Rejected
         // 直接看路由自己的来源,不从有没有对端去推
         } else if self.no_bgp && attrs.arc(o.attr).source == RtsSource::Bgp {
             Pass::Filtered
+        } else if let Some(want) = self.want {
+            let a = attrs.arc(o.attr);
+            // 协议检查过不了的要另外计数,交给那边去判
+            match !seen.any(clues, want, &net(), &a.ext) && self.policy.passes(o.src, a) {
+                true => Pass::Filtered,
+                false => Pass::Unknown,
+            }
         } else {
             Pass::Unknown
         }
@@ -467,6 +487,7 @@ pub(crate) struct Shard {
     attrs: AttrTab,
     srcs: SrcTab,
     hosts: Vec<HostSlot>,
+    clues: Clues,
     ops: Arc<OpsTable>,
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
@@ -536,6 +557,7 @@ impl Shard {
             attrs: AttrTab::default(),
             srcs: SrcTab::new(seeds),
             hosts: Vec::new(),
+            clues: Clues::default(),
             ops: rib.ops(),
             jobs: VecDeque::new(),
             nhu: None,
@@ -745,6 +767,7 @@ impl Shard {
                     reported: 0,
                     begins: 0,
                     raw,
+                    want: None,
                 }));
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
@@ -763,6 +786,7 @@ impl Shard {
                 for (x, y) in [(a, b), (b, a)] {
                     if let Some(t) = self.table_of(x) {
                         self.tab_mut(t).pipes.push((x, y));
+                        self.pipe_want(x);
                         self.add_job(x, JobKind::PipeFeed { to: y });
                     }
                 }
@@ -1059,6 +1083,7 @@ impl Shard {
             *was = on;
         }
         self.set_gate(sub);
+        self.pipe_want(ch);
     }
 
     // ---- 取用 ----
@@ -2003,7 +2028,7 @@ impl Shard {
             }
         };
         let origin = (nb != NONE && best_moved).then(|| from(nb));
-        let attrs = &self.attrs;
+        let (attrs, clues, mut seen) = (&self.attrs, &self.clues, Seen::default());
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every) {
             for &id in &tab.subs {
@@ -2012,7 +2037,9 @@ impl Shard {
                 };
                 let hit = match s.mode {
                     ExportMode::Optimal => {
-                        let blocked = |g: &Gate| origin.map(|o| g.blocks(o, attrs));
+                        let net_of = || tab.nets.net(net);
+                        let blocked =
+                            |g: &Gate| Some(g.blocks(origin?, attrs, clues, net_of, &mut seen));
                         best_moved && !s.skip(me, net, blocked, false)
                     }
                     ExportMode::Any => {
@@ -2116,7 +2143,7 @@ impl Shard {
         let (Some(Some(fc)), Some(dst)) = (self.chans.get(from.index()), self.table_of(to)) else {
             return;
         };
-        let l = fc.l.clone();
+        let (l, want) = (fc.l.clone(), fc.want);
         let (fsh, fcfg) = (&l.sh, &l.cfg);
         let st = &fsh.stats[self.id];
         inc(if new != NONE {
@@ -2134,7 +2161,12 @@ impl Shard {
                     self.trace_pipe(from, "rejected by protocol", &n, new);
                 }
             } else {
-                pass = self.pipe_filter(fcfg, new, n);
+                let o = self.rtes.get(new).attr;
+                let ext = &self.attrs.arc(o).ext;
+                let none = |w| !Seen::default().any(&self.clues, w, &n, ext);
+                if !want.is_some_and(none) {
+                    pass = self.pipe_filter(fcfg, new, n);
+                }
                 if pass.is_none() {
                     inc(&st.exp_updates_filtered);
                     if fcfg.trace_filters {
@@ -2387,6 +2419,7 @@ impl Shard {
 
     /// 通道的配置换了、或刚开始导出:重新看能不能就地挡下。
     fn set_gate(&mut self, sub: u32) {
+        let want = self.sub_want(sub);
         let Some(Some(s)) = self.subs.get_mut(sub as usize) else {
             return;
         };
@@ -2399,8 +2432,55 @@ impl Shard {
                     policy: c.l.cfg.policy.clone(),
                     no_bgp: c.l.cfg.policy.origin_only()
                         && c.l.cfg.out_filter.rejects_source(RtsSource::Bgp),
+                    want,
                     memo: RefCell::default(),
                 });
+    }
+
+    /// 现在有哪几条线索有人用。
+    fn live_clues(&self, but: Option<u32>) -> Want {
+        let subs = self
+            .subs
+            .iter()
+            .enumerate()
+            .filter(|x| Some(x.0 as u32) != but);
+        let gates = subs.filter_map(|x| x.1.as_ref()?.gate.as_ref()?.want);
+        let pipes = self.chans.iter().flatten().filter_map(|c| c.want);
+        gates.chain(pipes).fold(0, |a, w| a | w)
+    }
+    fn sub_want(&mut self, sub: u32) -> Option<Want> {
+        let s = self.subs.get(sub as usize)?.as_ref()?;
+        let c = self.chans.get(s.ch?.index())?.as_ref()?;
+        let v = c.l.cfg.out_filter.clues(self.v6(s.table)?)?;
+        let live = self.live_clues(Some(sub));
+        self.clues.add(v, live)
+    }
+    /// 只装 IPv6、只装 IPv4;别的表为 `None`。
+    fn v6(&self, t: TableId) -> Option<bool> {
+        match self.tables.get(t.index())?.as_ref()?.cfg.net_type {
+            NetType::Ip4 => Some(false),
+            NetType::Ip6 => Some(true),
+            _ => None,
+        }
+    }
+    /// pipe 送出方向的线索。
+    fn pipe_want(&mut self, ch: ChannelId) {
+        let get = |s: &mut Self| {
+            let c = s.chans.get(ch.index())?.as_ref()?;
+            let (t, cfg) = (c.table, &c.l.cfg);
+            let on = s.tab(t).pipes.iter().any(|p| p.0 == ch) && !cfg.trace_filters;
+            let v = cfg.out_filter.clues(s.v6(t).filter(|_| on)?)?;
+            let live = s.live_clues(None);
+            s.clues.add(v, live)
+        };
+        // 先放掉旧的
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.want = None;
+        }
+        let want = get(self);
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.want = want;
+        }
     }
 
     /// `r` 是有效的路由或 `NONE`。
@@ -2422,7 +2502,8 @@ impl Shard {
         let g = s.gate.as_ref()?;
         let r = self.tab(s.table).nets.head(net);
         let o = self.origin(if self.valid(r) { r } else { NONE })?;
-        Some(g.blocks(o, &self.attrs))
+        let net_of = || self.tab(s.table).nets.net(net);
+        Some(g.blocks(o, &self.attrs, &self.clues, net_of, &mut Seen::default()))
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。

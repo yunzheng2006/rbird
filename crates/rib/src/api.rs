@@ -47,6 +47,14 @@ impl FilterSpec {
             Self::Filter(f) => f.name(),
         }
     }
+    /// 见 [`RouteFilter::clues`]。
+    pub fn clues(&self, v6: bool) -> Option<Vec<Clue>> {
+        match self {
+            Self::Accept => None,
+            Self::Reject => Some(Vec::new()),
+            Self::Filter(f) => f.clues(v6),
+        }
+    }
     /// 见 [`RouteFilter::rejects_source`]。
     pub fn rejects_source(&self, s: RtsSource) -> bool {
         match self {
@@ -104,6 +112,11 @@ pub trait ExportPolicy: Send + Sync {
     /// 这样的通道,过滤器凭来源就必拒的路由也由路由表线程就地计数,不把协议线程叫醒。
     fn origin_only(&self) -> bool {
         false
+    }
+    /// `never` 已经答过假的:[`preexport`](Self::preexport) 会不会返回 `Process`,也就是要不要过
+    /// 过滤器。路由表线程用它给就地挡下的路由分清是协议拒绝还是过滤器拒绝,拿不准就答假。
+    fn passes(&self, _src: ProtoId, _attrs: &RouteAttrs) -> bool {
+        self.origin_only()
     }
 }
 

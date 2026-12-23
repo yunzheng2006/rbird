@@ -288,7 +288,11 @@ pub struct ExportRules {
 impl ExportRules {
     /// 假:协议拒绝(`PreExport::Reject`),不必过过滤器。
     pub fn allows(&self, r: &Route) -> bool {
-        preexport(&self.x, &self.cf, self.af, r, r.attrs.bgp.as_deref())
+        self.passes(r.src.proto, &r.attrs)
+    }
+    /// 同上,还没拼成路由时用。
+    pub fn passes(&self, src: ProtoId, a: &RouteAttrs) -> bool {
+        preexport(&self.x, &self.cf, self.af, src, &a.ext, a.bgp.as_deref())
     }
     /// 只凭来历就能断定 [`allows`](Self::allows) 必定答假。
     pub fn never(&self, src: ProtoId, peer: Option<&PeerRef>) -> bool {
