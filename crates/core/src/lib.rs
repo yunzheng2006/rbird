@@ -36,8 +36,11 @@ pub use time::BTime;
 #[cfg(test)]
 mod tests {
     /// 每份属性都要付的固定开销;变大要有理由。
+    ///
+    /// 136 加上 `Arc` 的两个计数是 152,glibc 按"申请量加 8、向上取整到 16"给 160,和 128 时同一档。
+    /// 现在各字段合计 129;超过 136 就跳到 176,每份都多付 16 字节。
     #[test]
     fn attrs_stay_small() {
-        assert!(std::mem::size_of::<super::RouteAttrs>() <= 128);
+        assert!(std::mem::size_of::<super::RouteAttrs>() <= 136);
     }
 }
