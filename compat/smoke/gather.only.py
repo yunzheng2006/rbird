@@ -1,4 +1,4 @@
-"""内核写入攒小批:每秒 500 条变化时写入线程醒得少;撤销和默认路由不等;孤零零的一条马上写;灌表不变慢。
+"""内核写入攒小批:每秒 500 条变化时写入线程醒得少;撤销(有没有别的顶上都算)和默认路由不等;孤零零的一条马上写;灌表不变慢。
 同一个程序,拿 `kernel-gather-time = 0`(不攒)作对照。只跑 rbird。"""
 import json
 import os
@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 
 CONF = head() + """protocol bgp up { local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; passive; ipv4 { import all; export none; }; }
-protocol kernel k4 { kernel table 3100; metric 640; scan time 600; ipv4 { export all; }; }
+ALTprotocol kernel k4 { kernel table 3100; metric 640; scan time 600; ipv4 { export all; }; }
 """
 # 对端:灌 N 条,然后每秒 RATE 条地改属性;其间隔一阵撤一条、改一次默认路由,自己看内核表过多久跟上
 FEED = r'''
@@ -57,6 +57,10 @@ print(json.dumps(marks), flush=True)
 sys.stdin.readline()
 '''
 N, RATE, SECS = 200000, 500, 20
+# 撤的那些里一半另有一条差一些的顶上
+ALT = [N - 1 - m for m in range(2, 40, 2)]
+name4 = lambda v: f"{20 + (v >> 16)}.{v >> 8 & 255}.{v & 255}.0/24"
+CONF = CONF.replace("ALT", "protocol static alt { ipv4 { preference 50; }; " + " ".join(f"route {name4(v)} via 192.0.2.3;" for v in ALT) + " }\n")
 
 
 def run(t):
@@ -99,7 +103,8 @@ def run(t):
                 seen.append((time.mktime(h) + float("0." + w2[0].split(".")[1]), w2[1]))
         late = {}
         for kind, at, v in marks:
-            p = "default" if kind == "默认" else f"{20 + (v >> 16)}.{v >> 8 & 255}.{v & 255}.0/24"
+            p = "default" if kind == "默认" else name4(v)
+            kind = "换备用" if kind == "撤销" and v in ALT else kind
             hit = [x for x, y in seen if x > at - 0.001 and p in y.split() and (kind != "撤销" or y.startswith("Deleted"))]
             late.setdefault(kind, []).append(round((min(hit) - at) * 1000, 1) if hit else None)
         f.stdin.close()
