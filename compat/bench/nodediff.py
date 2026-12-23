@@ -398,6 +398,10 @@ def swap(a):
             note(f"{tag} BGP 全部建立")
             shape.quiet(d.pid, 8)
             note(f"{tag} 停稳(含判定用的 8 秒)")
+            for t in re.findall(r"^\s*(?:roa[46]|ipv[46]) table (\w+)", c.text, re.M) + ["master4", "master6"]:
+                n = re.findall(r"(\d+) of (\d+) routes", ask(f"show route table {t} count"))
+                say(f"{tag}:表 {t} 有 {n[-1][1] if n else '?'} 条")
+            say(f"{tag}:RPKI 会话 " + "、".join(" ".join(x.split()[:1] + x.split()[3:4] + x.split()[5:]) for x in ask("show protocols").splitlines() if " RPKI " in x))
             if box:
                 lim = a.limit or 1
                 rss, all_ = shape.rss(d.pid)["VmRSS"], int(mem("memory.current")[0]) / (1 << 20)
