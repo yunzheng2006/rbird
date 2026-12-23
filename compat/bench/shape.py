@@ -85,8 +85,14 @@ class Ns:
 
 
 def veth(a, x, b, y):
-    a.sh(f"ip link add {x} mtu 1420 type veth peer name {y} mtu 1420 netns {b.p.pid}; ip link set {x} up")
+    # 地址固定:链路本地地址由它来,每次不同的话两次运行的下一跳没法比
+    veth.n += 1
+    m = lambda k: f"02:00:00:00:{veth.n:02x}:{k:02x}"
+    a.sh(f"ip link add {x} mtu 1420 address {m(1)} type veth peer name {y} mtu 1420 address {m(2)} netns {b.p.pid}; ip link set {x} up")
     b.sh(f"ip link set {y} up")
+
+
+veth.n = 0
 
 
 def blocks(s, head):
@@ -386,6 +392,7 @@ def main():
     p.add_argument("--secs", type=float, default=600)
     p.add_argument("--set", default="")
     p.add_argument("--perf", default="", help="最后一档采样,写到这个文件")
+    p.add_argument("--dump", default="", help="灌完、停稳、重放之前,把结果逐条存到这个目录:路由表与内核(bestdiff.py)、各对端实际收到的内容。两种程序各存一份再比")
     p.add_argument("--keep", default="", help="结束时把被测的日志拷到这里")
     a = p.parse_args()
     tmp = tempfile.mkdtemp(prefix="shape-")
@@ -401,6 +408,8 @@ def main():
             o = shape.get(k, {})
             at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
             nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
+            if a.dump:
+                o = {**o, "keep": 1}
             opts = [f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items() if x != "share"]
             feeds[k] = Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, *opts)
         print(json.dumps({"dut": a.dut, "bgp": len(c.bgp), "ospf": len(c.ospf), "roa": roa.total, "feed": {k: f.total for k, f in feeds.items() if f.total}}), flush=True)
@@ -441,6 +450,12 @@ def main():
         got = {k: f.count()[1] for k, f in feeds.items()}
         print(json.dumps({"load_s": round(took, 1), "cpu_s": round(sum(ran(pid)[0].values()) - before, 1), "ginst": count.since(i0, count.now())[0], **rss(pid), **{k + "_ms": v for k, v in sn.take().items()},
                           "kernel": kernel(pid), "sent_to": got, "routes": ctl(sock, "show route count").strip().splitlines()}, ensure_ascii=False), flush=True)
+        if a.dump:
+            subprocess.run([*net.d.pre, sys.executable, os.path.join(HERE, "../bestdiff.py"), "dump", sock, a.dump], check=True)
+            for k, f in feeds.items():
+                f.cmd(f"dump {a.dump}/to-{k}")
+            print(json.dumps({"dump": {k: int(f.want("dumped", 300)[1]) for k, f in feeds.items()}}), flush=True)
+            quiet(pid)
         drops = lambda: len(re.findall(r"changed state from (?:Full|Up) to|Hold timer expired|Error: |Received: ", open(log).read())) + sum(l[0] == "closed" for f in feeds.values() for l in f.lines)
         src = [(k, o["share"]) for k, o in shape.items() if o.get("share")]
         first = next(k for k, _ in src if c.bgp[k]["af"] == "4")

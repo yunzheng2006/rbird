@@ -10,9 +10,9 @@
 //!   `<目录>/vrp`:真实前缀与起源里约 55% 有 ROA,其中约 1% 起源对不上。
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
-//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`。标准输入一行一个命令,见 [`peer`]。
+//!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -383,6 +383,7 @@ fn wall() -> f64 {
 /// - `rate N`:每秒改 N 条前缀,用这个对端的真实更新循环放,每圈属性都不同;0 停。不等做完。
 /// - `probe <v4 网段>`:轮流宣告、撤销这个 /24,回 `probe <1 宣告|0 撤销> <发出的墙上时间>`。
 /// - `count`:回 `count <收到的 UPDATE> <其中的前缀> <已按 rate 发出的前缀>`。
+/// - `dump <文件>`:此刻被测向它宣告着的全部路由,一行一条:前缀、下一跳、按编号排好的属性(都是十六进制)。
 /// - `drop`:断开。
 fn peer(a: &[String]) {
     let local: SocketAddr = a[0].parse().unwrap();
@@ -444,6 +445,8 @@ fn peer(a: &[String]) {
 
     let listener = TcpListener::bind(local).unwrap_or_else(|e| panic!("{local}: {e}"));
     let conn: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    let held: Held = Arc::default();
+    let keep = o.contains_key("keep");
     let seen: Arc<[AtomicU64; 3]> = Arc::default();
     let rate: Arc<AtomicU64> = Arc::default();
     let send = {
@@ -488,7 +491,7 @@ fn peer(a: &[String]) {
         });
     }
     {
-        let (conn, seen) = (conn.clone(), seen.clone());
+        let (conn, seen, held) = (conn.clone(), seen.clone(), held.clone());
         std::thread::spawn(move || {
             for s in listener.incoming() {
                 let Ok(mut s) = s else { continue };
@@ -500,7 +503,8 @@ fn peer(a: &[String]) {
                     continue;
                 }
                 let (c, conn, seen) = (s.try_clone().unwrap(), conn.clone(), seen.clone());
-                std::thread::spawn(move || reader(s, c, conn, seen));
+                let held = keep.then(|| held.clone());
+                std::thread::spawn(move || reader(s, c, conn, seen, held));
             }
         });
     }
@@ -534,6 +538,15 @@ fn peer(a: &[String]) {
                 let g = |i: usize| seen[i].load(Relaxed);
                 println!("count {} {} {}", g(0), g(1), g(2));
             }
+            ["dump", path] => {
+                let g = held.lock().unwrap();
+                let mut w = BufWriter::new(File::create(path).unwrap());
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                for ((v6, n), a) in g.iter() {
+                    writeln!(w, "{} {} {}", if *v6 { 6 } else { 4 }, hex(n), a).unwrap();
+                }
+                println!("dumped {}", g.len());
+            }
             ["drop"] => {
                 *conn.lock().unwrap() = None;
                 println!("dropped");
@@ -543,7 +556,54 @@ fn peer(a: &[String]) {
     }
 }
 
-fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen: Arc<[AtomicU64; 3]>) {
+/// 收到、还没撤的路由:(是不是 v6, 前缀) -> 写好的属性。
+type Held = Arc<Mutex<BTreeMap<(bool, Vec<u8>), Arc<str>>>>;
+
+/// 把一个 UPDATE 记进去。属性按编号排,不计长度字段的写法。
+fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
+    let mut x = Rd(b);
+    let l = x.n(2)?;
+    for n in nets(x.take(l)?) {
+        h.remove(&(false, n.to_vec()));
+    }
+    let l = x.n(2)?;
+    let mut l = attrs(x.take(l)?);
+    l.sort_by_key(|x| x.1);
+    let (mut text, mut new) = (String::new(), vec![(false, x.0)]);
+    for (f, c, v) in l {
+        let mut r = Rd(v);
+        let mut show = v;
+        if matches!(c, 14 | 15) {
+            let v6 = r.n(3)? >> 8 == 2;
+            if c == 15 {
+                for n in nets(r.0) {
+                    h.remove(&(v6, n.to_vec()));
+                }
+                continue;
+            }
+            let l = r.n(1)?;
+            show = r.take(l)?;
+            r.take(1)?;
+            new.push((v6, r.0));
+        }
+        text += &format!("{c}/{:x}=", f & 0xe0);
+        show.iter().for_each(|x| text += &format!("{x:02x}"));
+        text.push(' ');
+    }
+    let text: Arc<str> = text.into();
+    for (v6, b) in new {
+        for n in nets(b) {
+            h.insert((v6, n.to_vec()), text.clone());
+        }
+    }
+    Some(())
+}
+
+fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen: Arc<[AtomicU64; 3]>, held: Option<Held>) {
+    // 重连后从头算
+    if let Some(h) = &held {
+        h.lock().unwrap().clear();
+    }
     let mut r = BufReader::with_capacity(1 << 18, s);
     let mut h = [0; 19];
     let mut up = false;
@@ -559,6 +619,9 @@ fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen:
                 println!("connected");
             }
             2 => {
+                if let Some(h) = &held {
+                    hold(&mut h.lock().unwrap(), &b);
+                }
                 let mut x = Rd(&b);
                 let mut n = 0;
                 let _ = (|| {
