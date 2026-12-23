@@ -42,6 +42,17 @@ impl NetKind {
             NetKind::Aspa => "aspa",
         }
     }
+    pub fn from_core(t: NetType) -> NetKind {
+        match t {
+            NetType::Ip4 => NetKind::Ip4,
+            NetType::Ip6 => NetKind::Ip6,
+            NetType::Vpn4 => NetKind::Vpn4,
+            NetType::Vpn6 => NetKind::Vpn6,
+            NetType::Roa4 => NetKind::Roa4,
+            NetType::Roa6 => NetKind::Roa6,
+            NetType::Mpls => NetKind::Mpls,
+        }
+    }
     /// 路由表支持的类型。
     pub fn core(self) -> Option<NetType> {
         Some(match self {
@@ -122,15 +133,7 @@ pub fn fmt_rd(rd: u64) -> String {
 impl FNet {
     pub fn kind(&self) -> NetKind {
         match self {
-            FNet::Core(n) => match n.net_type() {
-                NetType::Ip4 => NetKind::Ip4,
-                NetType::Ip6 => NetKind::Ip6,
-                NetType::Vpn4 => NetKind::Vpn4,
-                NetType::Vpn6 => NetKind::Vpn6,
-                NetType::Roa4 => NetKind::Roa4,
-                NetType::Roa6 => NetKind::Roa6,
-                NetType::Mpls => NetKind::Mpls,
-            },
+            FNet::Core(n) => NetKind::from_core(n.net_type()),
             FNet::Flow(f) if f.ipv6 => NetKind::Flow6,
             FNet::Flow(_) => NetKind::Flow4,
             FNet::Sadr { .. } => NetKind::Ip6Sadr,

@@ -27,50 +27,16 @@ impl Rng {
     }
 }
 
-/// 表键用的哈希。键来自对端时最多让查找变慢,而待发队列本身有上限(路由表大小)。
-#[derive(Clone, Copy, Default)]
-pub struct Hasher(u64);
-
-impl Hasher {
-    #[inline]
-    fn mix(&mut self, v: u64) {
-        let m = (self.0 ^ v) as u128 * 0x9e37_79b9_7f4a_7c15u128;
-        self.0 = (m >> 64) as u64 ^ m as u64;
-    }
-}
-
-impl std::hash::Hasher for Hasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, b: &[u8]) {
-        let (c, r) = b.as_chunks::<8>();
-        for x in c {
-            self.mix(u64::from_le_bytes(*x));
-        }
-        let mut last = [0u8; 8];
-        last[..r.len()].copy_from_slice(r);
-        self.mix(u64::from_le_bytes(last) ^ (b.len() as u64) << 56);
-    }
-    fn write_u8(&mut self, v: u8) {
-        self.mix(v as u64)
-    }
-    fn write_u16(&mut self, v: u16) {
-        self.mix(v as u64)
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.mix(v as u64)
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.mix(v)
-    }
-    fn write_usize(&mut self, v: usize) {
-        self.mix(v as u64)
-    }
+/// 本进程的哈希状态,密钥每次启动随机。
+///
+/// 键来自对端(前缀、属性)的表都要用它:固定常数的哈希能被刻意构造出大量碰撞,把查找拖成
+/// 逐个比对。选 ahash 是因为快:一条 IPv4 前缀 8.7 ns,标准库的 SipHash 是 39 ns,
+/// 不带密钥的乘法哈希是 6.3 ns;180 字节的属性分别是 26、84、45 ns。
+pub fn state() -> &'static ahash::RandomState {
+    static S: std::sync::OnceLock<ahash::RandomState> = std::sync::OnceLock::new();
+    S.get_or_init(ahash::RandomState::new)
 }
 
 pub fn hash<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
-    let mut h = Hasher(0x51_7c_c1_b7_27_22_0a_95);
-    v.hash(&mut h);
-    std::hash::Hasher::finish(&h)
+    state().hash_one(v)
 }

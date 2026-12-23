@@ -1,0 +1,446 @@
+//! 查询(`show route`)。分批向分片取,过滤和格式化在调用方线程里做。
+
+use crate::api::*;
+use crate::channel::ChannelShared;
+use crate::env::RibEnv;
+use crate::export::{OutRules, OutVerdict};
+use crate::rib::Inner;
+use crate::shard::Urgent;
+use crate::sync::lock;
+use rbird_core::*;
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+
+/// 查哪些前缀。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    /// 正好这个前缀。
+    Exact(Net),
+    /// 覆盖它的最长前缀(`for`)。
+    Longest(Net),
+    /// 落在范围内的(`in`);`None` 是全部。
+    Within(Option<Net>),
+}
+
+/// `export / preexport / noexport / exported <协议>`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExportView {
+    /// 过了协议检查、过滤之前。
+    PreExport,
+    /// 现在能过出方向过滤器的。
+    Export,
+    /// 过不了出方向过滤器的。
+    NoExport,
+    /// 实际宣告着的。
+    Exported,
+}
+
+#[derive(Clone)]
+pub struct Query {
+    pub table: TableId,
+    pub pick: Pick,
+    /// 只看这个协议产生的。
+    pub proto: Option<ProtoId>,
+    /// 只看最优的。
+    pub primary: bool,
+    /// 看被入方向过滤器拒绝而留着的。
+    pub filtered: bool,
+    pub export: Option<(ChannelId, ExportView)>,
+    /// `where` / `filter`。
+    pub filter: Option<Arc<dyn RouteFilter>>,
+    pub router_id: RouterId,
+    /// 前缀之间按 BIRD 的次序(固定哈希升序)给出。只对不超过 [`BIRD_ORDER_MAX`] 个前缀的表
+    /// 有效;更大的表次序不定——要先收齐再排,太占内存。
+    pub bird_order: bool,
+}
+
+/// 见 [`Query::bird_order`]。
+pub const BIRD_ORDER_MAX: u64 = 16 * 1024;
+
+impl Query {
+    pub fn all(table: TableId) -> Self {
+        Self {
+            table,
+            pick: Pick::Within(None),
+            proto: None,
+            primary: false,
+            filtered: false,
+            export: None,
+            filter: None,
+            router_id: RouterId(0),
+            bird_order: false,
+        }
+    }
+}
+
+/// 查询结果里的一条。
+#[derive(Clone, Debug)]
+pub struct Shown {
+    /// 过滤器可能改过属性(与 BIRD 一样,显示改过的)。
+    pub route: Route,
+    /// 表里的最优路由(`*`)。
+    pub best: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShownNet {
+    pub net: Net,
+    /// 按表内次序,最优在前。
+    pub routes: Vec<Shown>,
+}
+
+/// `show route count` 的三个数:`shown of routes for networks`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Totals {
+    pub shown: u64,
+    pub routes: u64,
+    pub networks: u64,
+}
+
+/// 压力大,拒绝全表遍历。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Overloaded;
+
+// ---- 分片一侧 ----
+
+pub(crate) struct Scan {
+    pub table: TableId,
+    pub pick: Pick,
+    pub at: u32,
+    pub max: usize,
+    pub proto: Option<ProtoId>,
+    pub primary: bool,
+    pub filtered: bool,
+    pub count_only: bool,
+    pub to: Sender<ScanReply>,
+}
+impl Scan {
+    pub fn reply(&self, r: ScanReply) {
+        // 查询方可能已经放弃
+        let _ = self.to.send(r);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScanReply {
+    pub shard: usize,
+    pub nets: Vec<NetView>,
+    /// 还没走完时,下次从哪开始。
+    pub next: Option<u32>,
+    pub shown: u64,
+    pub routes: u64,
+    pub networks: u64,
+}
+
+pub(crate) struct NetView {
+    pub shard: u16,
+    pub id: u32,
+    pub net: Net,
+    /// 这个前缀下符合 `filtered` 的条数,包括没带回来的。
+    pub total: u32,
+    pub routes: Vec<Found>,
+}
+
+pub(crate) struct Found {
+    pub route: Route,
+    pub best: bool,
+    pub mergable: bool,
+    #[allow(dead_code)]
+    pub nh_group: Option<NhGroup>,
+}
+
+// ---- 调用方一侧 ----
+
+/// 逐个前缀给出结果。随时可以丢掉,分片上不留任何东西。
+pub struct QueryIter {
+    rib: Arc<Inner>,
+    q: Query,
+    env: RibEnv,
+    export: Option<(Arc<ChannelShared>, Arc<ChannelConfig>, ExportView)>,
+    shard: usize,
+    at: u32,
+    ready: VecDeque<NetView>,
+    totals: Totals,
+    done: bool,
+    sort: bool,
+}
+
+/// BIRD 的 `net_hash()`(`lib/net.h`)。只用来排输出次序,不用来建表。
+fn bird_hash(n: &Net) -> u32 {
+    const P: u64 = 2_902_958_171;
+    let fold = |v: u64| (v >> 32) as u32 ^ v as u32;
+    let mul = |v: u32| v.wrapping_mul(P as u32);
+    let w6 = |p: &Prefix6| {
+        let v = p.bits();
+        [
+            (v >> 96) as u32,
+            (v >> 64) as u32,
+            (v >> 32) as u32,
+            v as u32,
+        ]
+    };
+    // 逐字累乘:`((a0*P + a1)*P + ...)*P`
+    let acc = |ws: &[u32], a: u64| {
+        ws.iter()
+            .fold(a, |a, w| a.wrapping_add(*w as u64).wrapping_mul(P))
+    };
+    let len = |l: u8| (l as u32) << 26;
+    let h4 = |p: &Prefix4| mul(p.bits()) ^ len(p.plen());
+    let h6 = |p: &Prefix6| fold(acc(&w6(p), 0)) ^ len(p.plen());
+    let rd = |r: &Rd, a: u64| fold(acc(&[r.0 as u32, (r.0 >> 32) as u32], a));
+    match n {
+        Net::Ip4(p) | Net::Roa4 { prefix: p, .. } => h4(p),
+        Net::Ip6(p) | Net::Roa6 { prefix: p, .. } => h6(p),
+        Net::Vpn4(r, p) => rd(r, acc(&[p.bits()], 0) ^ len(p.plen()) as u64),
+        Net::Vpn6(r, p) => rd(r, acc(&w6(p), 0) ^ len(p.plen()) as u64),
+        Net::Mpls(l) => mul(*l),
+    }
+}
+
+impl QueryIter {
+    pub(crate) fn new(rib: Arc<Inner>, q: Query) -> Self {
+        let export = q
+            .export
+            .and_then(|(c, v)| rib.channel(c).map(|s| (s.clone(), s.cfg(), v)));
+        let sort = q.bird_order
+            && matches!(q.pick, Pick::Within(_))
+            && rib.table_len(q.table) <= BIRD_ORDER_MAX;
+        Self {
+            sort,
+            env: RibEnv::new(rib.clone()),
+            // 指定了通道而通道不在,就什么也不显示
+            done: q.export.is_some() && export.is_none(),
+            rib,
+            q,
+            export,
+            shard: 0,
+            at: 0,
+            ready: VecDeque::new(),
+            totals: Totals::default(),
+        }
+    }
+
+    /// 到目前为止的三个数;遍历完才是最终值。
+    pub fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    fn request(&self, shard: usize, at: u32, to: Sender<ScanReply>, count_only: bool) {
+        self.rib.shards[shard].push_urgent(Urgent::Scan(Scan {
+            table: self.q.table,
+            pick: self.q.pick,
+            at,
+            max: 256,
+            // 指定通道时要看到全部,才知道"第一条"是哪条
+            // 最长匹配则要先定前缀,再看协议
+            proto: self
+                .q
+                .proto
+                .filter(|_| self.export.is_none() && !matches!(self.q.pick, Pick::Longest(_))),
+            primary: self.q.primary,
+            filtered: self.q.filtered,
+            count_only,
+            to,
+        }));
+    }
+
+    fn fetch(&mut self) {
+        let (tx, rx) = channel();
+        match self.q.pick {
+            Pick::Exact(n) => {
+                self.done = true;
+                self.request(self.rib.shard_of(&n), 0, tx, false);
+                if let Ok(r) = rx.recv() {
+                    self.ready.extend(r.nets);
+                }
+            }
+            Pick::Longest(_) => {
+                self.done = true;
+                for s in 0..self.rib.shards.len() {
+                    self.request(s, 0, tx.clone(), false);
+                }
+                drop(tx);
+                let best = rx.iter().flat_map(|r| r.nets).max_by_key(|n| n.net.plen());
+                self.ready.extend(best);
+            }
+            Pick::Within(_) => {
+                self.request(self.shard, self.at, tx, false);
+                let next = match rx.recv() {
+                    Ok(r) => {
+                        let nets = r.nets.len() as u64;
+                        let sent: u64 = r.nets.iter().map(|n| n.total as u64).sum();
+                        self.ready.extend(r.nets);
+                        // 一条都没带回来的前缀,也要算进总数
+                        self.totals.routes += r.routes - sent;
+                        self.totals.networks += r.networks - nets;
+                        r.next
+                    }
+                    Err(_) => {
+                        self.done = true;
+                        None
+                    }
+                };
+                match next {
+                    Some(at) => self.at = at,
+                    None => {
+                        self.at = 0;
+                        self.shard += 1;
+                        self.done |= self.shard >= self.rib.shards.len();
+                    }
+                }
+            }
+        }
+    }
+
+    /// 只要三个数。没有过滤条件时在分片里数,不搬路由。
+    pub(crate) fn count(mut self) -> Totals {
+        let plain = self.export.is_none()
+            && self.q.filter.is_none()
+            && matches!(self.q.pick, Pick::Within(_));
+        if !plain || self.done {
+            while self.next().is_some() {}
+            return self.totals;
+        }
+        let (tx, rx) = channel();
+        let mut left = self.rib.shards.len();
+        // 各分片同时数,每个同一时刻只有一个请求
+        for s in 0..left {
+            self.request(s, 0, tx.clone(), true);
+        }
+        let mut t = Totals::default();
+        while left > 0 {
+            let Ok(r) = rx.recv() else {
+                break;
+            };
+            t.shown += r.shown;
+            t.routes += r.routes;
+            t.networks += r.networks;
+            match r.next {
+                Some(at) => self.request(r.shard, at, tx.clone(), true),
+                None => left -= 1,
+            }
+        }
+        t
+    }
+
+    /// `rt_show_net()`
+    fn show(&mut self, n: NetView) -> Option<ShownNet> {
+        self.totals.routes += n.total as u64;
+        self.totals.networks += (n.total > 0) as u64;
+        let mut out = Vec::new();
+        let mut pass = false;
+        for i in 0..n.routes.len() {
+            if pass {
+                break;
+            }
+            let f = &n.routes[i];
+            let mut r = f.route.clone();
+            if let Some((ch, cfg, view)) = &self.export {
+                let rules = OutRules {
+                    cfg,
+                    env: &self.env,
+                    silent: true,
+                };
+                match view {
+                    ExportView::Exported => {
+                        if !lock(&ch.sent).has(cfg.mode, n.shard, n.id, r.src, f.best) {
+                            continue;
+                        }
+                    }
+                    ExportView::Export if matches!(cfg.mode, ExportMode::Merged(_)) => {
+                        let ExportMode::Merged(limit) = cfg.mode else {
+                            continue;
+                        };
+                        pass = true;
+                        let OutVerdict::Pass(mut b) = rules.run(r) else {
+                            continue;
+                        };
+                        let rest = n.routes[i + 1..]
+                            .iter()
+                            .filter(|x| x.mergable)
+                            .map(|x| x.route.clone());
+                        rules.merge(&mut b, rest, limit);
+                        r = b;
+                    }
+                    _ => {
+                        if matches!(cfg.mode, ExportMode::Optimal | ExportMode::Merged(_)) {
+                            pass = true;
+                        }
+                        let pre = cfg.policy.preexport(&r);
+                        if matches!(pre, PreExport::Reject | PreExport::Drop) {
+                            continue;
+                        }
+                        if *view != ExportView::PreExport {
+                            let orig = r.clone();
+                            let ok = match rules.run(r) {
+                                OutVerdict::Pass(x) => {
+                                    r = x;
+                                    true
+                                }
+                                _ => {
+                                    r = orig;
+                                    false
+                                }
+                            };
+                            if ok != (*view == ExportView::Export) {
+                                continue;
+                            }
+                            if ok && cfg.mode == ExportMode::Accepted {
+                                pass = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.q.proto.is_some_and(|p| p != r.src.proto) {
+                continue;
+            }
+            if let Some(f) = &self.q.filter {
+                let ctx = FilterCtx {
+                    proto: r.src.proto,
+                    router_id: self.q.router_id,
+                    silent: false,
+                    env: &self.env,
+                };
+                if f.run(&ctx, &mut r) != Verdict::Accept {
+                    continue;
+                }
+            }
+            out.push(Shown {
+                route: r,
+                best: f.best,
+            });
+        }
+        self.totals.shown += out.len() as u64;
+        (!out.is_empty()).then_some(ShownNet {
+            net: n.net,
+            routes: out,
+        })
+    }
+}
+
+impl Iterator for QueryIter {
+    type Item = ShownNet;
+    fn next(&mut self) -> Option<ShownNet> {
+        loop {
+            while let Some(n) = self.ready.pop_front() {
+                if let Some(s) = self.show(n) {
+                    return Some(s);
+                }
+            }
+            if self.done {
+                return None;
+            }
+            self.fetch();
+            if std::mem::take(&mut self.sort) {
+                while !self.done {
+                    self.fetch();
+                }
+                self.ready
+                    .make_contiguous()
+                    .sort_by_cached_key(|n| bird_hash(&n.net));
+            }
+        }
+    }
+}

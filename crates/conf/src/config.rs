@@ -45,6 +45,8 @@ pub struct Config {
     /// 所有函数、命名过滤器和匿名过滤器的字节码。用 `rbird_filter::compile` 取可执行的过滤器。
     pub program: Arc<Program>,
     pub warnings: Vec<Warning>,
+    /// 解析期求值时 `print` 的输出和运行时错误(BIRD 写进日志)。
+    pub messages: Vec<String>,
     /// 顶层符号,供 `show symbols` 和控制口里的过滤器表达式用。
     pub symbols: Arc<HashMap<Arc<str>, Symbol>>,
     /// 顶层符号的定义顺序。
@@ -473,7 +475,7 @@ pub struct BgpConfig {
     /// 0 表示取 hold time 的三分之一。
     pub keepalive_time: u32,
     pub min_keepalive_time: u32,
-    /// `None` 表示取 hold time 的两倍。
+    /// `None` 表示没写,取 hold time 的两倍。
     pub send_hold_time: Option<u32>,
     pub connect_delay_time: u32,
     pub connect_retry_time: u32,

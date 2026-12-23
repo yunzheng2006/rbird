@@ -1,5 +1,30 @@
 //! 路由表:分片、选路、pipe、递归下一跳、ROA。用法见 `docs/modules/rib.md`。
 
 mod api;
+mod channel;
+mod env;
+mod export;
+mod hash;
+mod host;
+mod import;
+mod mailbox;
+mod nets;
+mod ops;
+mod query;
+mod rib;
+mod roa;
+mod shard;
+mod slab;
+mod sync;
+mod tabs;
 
 pub use api::*;
+pub use env::RibEnv;
+pub use export::Exporter;
+pub use import::Importer;
+pub use mailbox::Waker;
+pub use ops::{OspfOps, StaticOps};
+pub use query::{
+    ExportView, Overloaded, Pick, Query, QueryIter, Shown, ShownNet, Totals, BIRD_ORDER_MAX,
+};
+pub use rib::{Changed, Channel, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};

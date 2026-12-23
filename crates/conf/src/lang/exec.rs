@@ -24,8 +24,13 @@ use std::sync::Arc;
 pub const MAX_CALLS: usize = 4096;
 /// 值栈上限(BIRD 是 4096,同样不检查)。
 pub const MAX_STACK: usize = 8192;
-/// 一次执行里函数调用与循环迭代的总次数上限。BIRD 没有这个限制;正常过滤器离它差几个数量级。
-pub const MAX_STEPS: u32 = 10_000_000;
+/// 一次执行的工作量上限:每次函数调用、每次循环迭代算 1,一次处理整条列表的操作
+/// (`~`、`add`、`delete`、`filter`、`prepend`、`print` 等)按走过的元素数算。
+///
+/// BIRD 没有这个限制,只会一直算下去。取值依据:扩展报文(64 KB)里最多一万六千个 ASN 或团体,
+/// 过滤器里就算有几千次对它的检查,也在这个数以内;普通报文只有它的十六分之一。
+/// `case` 和前缀集合是二分或查树,与集合大小无关,不计入。
+pub const MAX_STEPS: usize = 100_000_000;
 
 /// MPLS 隐式空标签。
 const MPLS_NULL: u32 = 3;
@@ -145,6 +150,7 @@ struct State<'a> {
     scope: Option<Scope>,
     /// 改过标签:递归路由自带的标签也要跟着换。
     relabel: bool,
+    steps: usize,
     out: String,
 }
 
@@ -176,6 +182,7 @@ impl<'a> State<'a> {
             unlink: false,
             scope: None,
             relabel: false,
+            steps: 0,
             out: String::new(),
         }
     }
@@ -214,7 +221,6 @@ impl<'a> State<'a> {
     ) -> Result<End<'a>, String> {
         // (调用者, 返回地址, 调用者的帧底)
         let mut calls: SmallVec<[(&'a Unit, usize, usize); 4]> = SmallVec::new();
-        let mut steps = 0u32;
         let mut base = 0usize;
         s.resize(unit.slots as usize, Value::Void);
 
@@ -241,28 +247,40 @@ impl<'a> State<'a> {
                 Op::Bin(op) => {
                     let b = pop!(s);
                     let a = pop!(s);
+                    self.charge(work(&a, &b))?;
                     s.push(ops::bin(op, &a, &b)?);
                 }
                 Op::Un(op) => {
                     let a = pop!(s);
+                    self.charge(weight(&a))?;
                     s.push(ops::un(op, &a)?);
                 }
                 Op::EqC(i) => {
-                    let r = pop!(s).same(&u.consts[i as usize]);
-                    s.push(Value::Bool(r));
+                    let v = pop!(s);
+                    self.charge(weight(&v))?;
+                    s.push(Value::Bool(v.same(&u.consts[i as usize])));
                 }
                 Op::NeqC(i) => {
-                    let r = pop!(s).same(&u.consts[i as usize]);
-                    s.push(Value::Bool(!r));
+                    let v = pop!(s);
+                    self.charge(weight(&v))?;
+                    s.push(Value::Bool(!v.same(&u.consts[i as usize])));
                 }
-                Op::MatchC(i) => match pop!(s).in_range(&u.consts[i as usize]) {
-                    Some(r) => s.push(Value::Bool(r)),
-                    None => return Err("~ applied on unknown type pair".into()),
-                },
-                Op::InC(i) => match u.consts[i as usize].in_range(&pop!(s)) {
-                    Some(r) => s.push(Value::Bool(r)),
-                    None => return Err("~ applied on unknown type pair".into()),
-                },
+                Op::MatchC(i) => {
+                    let (v, c) = (pop!(s), &u.consts[i as usize]);
+                    self.charge(work(&v, c))?;
+                    match v.in_range(c) {
+                        Some(r) => s.push(Value::Bool(r)),
+                        None => return Err("~ applied on unknown type pair".into()),
+                    }
+                }
+                Op::InC(i) => {
+                    let (v, c) = (pop!(s), &u.consts[i as usize]);
+                    self.charge(work(c, &v))?;
+                    match c.in_range(&v) {
+                        Some(r) => s.push(Value::Bool(r)),
+                        None => return Err("~ applied on unknown type pair".into()),
+                    }
+                }
                 Op::NetIn(i) => {
                     let (_, n) = self.rte()?;
                     let Value::PrefixSet(t) = &u.consts[i as usize] else {
@@ -331,13 +349,10 @@ impl<'a> State<'a> {
                     self.ea_store(e, None);
                 }
                 Op::Call(f) => {
-                    steps += 1;
+                    self.charge(1)?;
                     let next = &self.host.prog.units[f as usize];
                     if calls.len() >= MAX_CALLS || s.len() + next.slots as usize > MAX_STACK {
                         return Err("Too deep recursion".into());
-                    }
-                    if steps > MAX_STEPS {
-                        return Err("Filter runs too long".into());
                     }
                     calls.push((u, *pc, base));
                     base = s
@@ -368,33 +383,32 @@ impl<'a> State<'a> {
                 Op::ForInit(v) => {
                     let at = base + v as usize;
                     s[at] = pop!(s);
-                    s[at + 1] = Value::Int(0);
+                    s[at + 1] = Value::Rd(0);
                 }
                 Op::ForNext(v) => {
-                    steps += 1;
-                    if steps > MAX_STEPS {
-                        return Err("Filter runs too long".into());
-                    }
+                    self.charge(1)?;
                     let at = base + v as usize;
-                    let Value::Int(n) = s[at + 1] else {
+                    // 游标放在第二个槽里:列表是下标,路径见 `path_step`
+                    let Value::Rd(cur) = s[at + 1] else {
                         return Err("Broken loop state".into());
                     };
-                    let i = n as usize;
-                    let x = match &s[at] {
-                        Value::Path(p) => aspath::asns(p).nth(i).map(Value::Int),
-                        Value::Clist(l) => l.get(i).map(|x| Value::Pair(*x)),
-                        Value::Eclist(l) => l.get(i).map(|x| Value::Ec(*x)),
-                        Value::Lclist(l) => l.get(i).map(|x| Value::Lc(*x)),
+                    let i = cur as usize;
+                    let next = match &s[at] {
+                        Value::Path(p) => path_step(p, cur).map(|(a, c)| (Value::Int(a), c)),
+                        Value::Clist(l) => l.get(i).map(|x| (Value::Pair(*x), cur + 1)),
+                        Value::Eclist(l) => l.get(i).map(|x| (Value::Ec(*x), cur + 1)),
+                        Value::Lclist(l) => l.get(i).map(|x| (Value::Lc(*x), cur + 1)),
                         v => return type_err("FOR_NEXT", "bgppath", v),
                     };
-                    if let Some(x) = x {
+                    if let Some((x, cur)) = next {
+                        s[at + 1] = Value::Rd(cur);
                         s[at + 2] = x;
-                        s[at + 1] = Value::Int(n + 1);
                         *pc += 1;
                     }
                 }
                 Op::Print => {
                     let v = pop!(s);
+                    self.charge(weight(&v))?;
                     if self.host.verbose && self.out.len() < MAX_LIST {
                         self.out.push_str(&v.format());
                     }
@@ -457,6 +471,16 @@ impl<'a> State<'a> {
             }
         }
         Ok(End::Value(Value::Void))
+    }
+
+    /// 记工作量,超过上限按运行时错误结束。
+    #[inline]
+    fn charge(&mut self, n: usize) -> Result<(), String> {
+        self.steps += n;
+        if self.steps > MAX_STEPS {
+            return Err("Filter runs too long".into());
+        }
+        Ok(())
     }
 
     #[inline]
@@ -800,6 +824,53 @@ fn to_attr<'v>(e: &Ea, v: &'v Value<'_>) -> Option<AttrRef<'v>> {
         Value::Str(s) => AttrRef::Str(s),
         _ => return None,
     })
+}
+
+/// 走一遍这个值要看多少个元素;标量和集合(二分查找)为 0。
+#[inline]
+fn weight(v: &Value<'_>) -> usize {
+    match v {
+        Value::Path(p) => p.len() / 4,
+        Value::Clist(l) => l.len(),
+        Value::Eclist(l) => l.len(),
+        Value::Lclist(l) => l.len(),
+        Value::Str(s) => s.len() / 16,
+        Value::Bytes(b) => b.len() / 16,
+        _ => 0,
+    }
+}
+/// 两个操作数的工作量:列表对列表(并、交、差)是乘积,路径对掩码也是。
+#[inline]
+fn work(a: &Value<'_>, b: &Value<'_>) -> usize {
+    match (a, b) {
+        (Value::Path(_), Value::PathMask(m)) => weight(a).saturating_mul(m.len()),
+        _ => match (weight(a), weight(b)) {
+            (0, n) | (n, 0) => n,
+            (n, m) => n.saturating_mul(m),
+        },
+    }
+}
+
+/// 从游标处取路径的下一个 ASN,常数时间。游标高 32 位是字节偏移,低 32 位是本段还剩几个。
+fn path_step(p: &[u8], cur: u64) -> Option<(u32, u64)> {
+    let (mut at, mut left) = ((cur >> 32) as usize, cur as u32);
+    while left == 0 {
+        // 段头:类型、个数。坏段当作路径到此为止,与 aspath::segments 相同
+        let [kind, n] = *p.get(at..at + 2)? else {
+            return None;
+        };
+        let len = n as usize * 4;
+        if !(aspath::SET..=aspath::CONFED_SET).contains(&kind) || p.len() < at + 2 + len {
+            return None;
+        }
+        at += 2;
+        left = n as u32;
+    }
+    let a = p.get(at..at + 4)?.try_into().ok()?;
+    Some((
+        u32::from_be_bytes(a),
+        ((at + 4) as u64) << 32 | (left - 1) as u64,
+    ))
 }
 
 /// `aspa_check()`。返回 `ASPA_UNKNOWN` / `VALID` / `INVALID`(0 / 1 / 2)。

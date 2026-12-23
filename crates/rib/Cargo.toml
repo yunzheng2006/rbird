@@ -5,10 +5,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+ahash.workspace = true
 hashbrown.workspace = true
 smallvec.workspace = true
+
+[dev-dependencies]
+rbird-bgp-types = { path = "../bgp-types" }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

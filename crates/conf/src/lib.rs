@@ -2,9 +2,6 @@
 //!
 //! 入口是 [`parse`] / [`parse_with`],结果是 [`Config`]。可执行的过滤器由 `rbird-filter` 给出。
 
-// 解析器进来之前有一批函数还没人调用
-#![allow(dead_code)]
-
 pub mod cli;
 pub mod config;
 pub mod diff;
@@ -15,7 +12,7 @@ pub(crate) mod parser;
 pub mod testing;
 
 pub use config::*;
-pub use parser::Symbol;
+pub use parser::{custom_attr_name, Symbol};
 use std::path::Path;
 
 /// 配置错误。显示格式与 BIRD 相同:`文件:行:列 说明`。
@@ -47,4 +44,13 @@ pub fn parse(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
 /// 内容没变的大集合也直接共用,新旧两份同时在内存里时不会翻倍。
 pub fn parse_with(path: impl AsRef<Path>, prev: Option<&Config>) -> Result<Config, ConfigError> {
     parser::parse_file(path.as_ref(), prev, false)
+}
+
+/// 解析内存里的文字。`name` 用于报错,`include` 的相对路径也以它为准。
+pub fn parse_text(
+    name: &str,
+    text: impl Into<Vec<u8>>,
+    prev: Option<&Config>,
+) -> Result<Config, ConfigError> {
+    parser::parse_text(name, text.into(), prev, false)
 }

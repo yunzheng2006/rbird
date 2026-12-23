@@ -348,3 +348,62 @@ fn next_hop(
     }
     Ok(local)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::{base, T};
+    use rbird_bgp_types::aspath::{CONFED_SEQUENCE, SEQUENCE};
+
+    fn export(cf: &mut BgpConfig, path: &[u8]) -> String {
+        cf.finalize(&T).unwrap();
+        let x = ExportCtx {
+            proto: ProtoId(1),
+            is_interior: cf.is_interior(),
+            public_as: 64496,
+            rr_cluster_id: 0,
+            remote_ip: "192.0.2.2".parse().unwrap(),
+            iface: None,
+            as4: true,
+            peer_llgr_aware: true,
+        };
+        let nh = Nh {
+            addr: "192.0.2.1".parse().unwrap(),
+            ll: None,
+        };
+        let ch = ExportChan {
+            af: Af::IPV4,
+            ext_next_hop: false,
+            next_hop: nh,
+        };
+        let mut r = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+        r.put(
+            AttrCode::BGP_AS_PATH,
+            AttrFlags(0x40),
+            AttrRef::AsPath(path),
+        );
+        let a = update_attrs(&x, cf, &cf.channels[0], &ch, &r, None).unwrap();
+        aspath::format(a.path().unwrap())
+    }
+
+    /// 联盟段出联盟时的处理,逐种会话对照 `bgp_update_attrs()`。
+    #[test]
+    fn confederation_segments() {
+        let p = aspath::prepend_kind(&[], SEQUENCE, 64510);
+        let p = aspath::prepend_kind(&p, CONFED_SEQUENCE, 65001);
+        assert_eq!(
+            export(&mut base(64496, 64497), &p),
+            "64496 64510",
+            "普通 eBGP 去掉"
+        );
+        let mut member = base(65002, 65003);
+        member.confederation = 64496;
+        member.confederation_member = true;
+        assert_eq!(export(&mut member, &p), "(64496 65001) 64510");
+        // BIRD 2.17.5 算出了剥掉联盟段的路径却没写回属性(attrs.c 的 bgp_update_attrs),
+        // 所以发给 rs client 的路径里带着联盟内部的 AS。以 BIRD 为准,见 docs/modules/bgp.md
+        let mut rs = base(64496, 64497);
+        rs.rs_client = true;
+        assert_eq!(export(&mut rs, &p), "(65001) 64510");
+    }
+}

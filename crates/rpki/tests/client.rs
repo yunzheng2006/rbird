@@ -1,0 +1,351 @@
+//! 客户端对着一个假的缓存服务器跑。
+
+use rbird_core::*;
+use rbird_rpki::pdu::Pdu;
+use rbird_rpki::*;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+struct H {
+    c: Rpki,
+    now: BTime,
+    sock: Option<SockId>,
+    state: ProtoState,
+    roas: BTreeSet<String>,
+    stale: Option<BTreeSet<String>>,
+    sent: Vec<Vec<u8>>,
+    log: Vec<String>,
+    connects: usize,
+}
+
+impl H {
+    fn new(f: impl Fn(&mut RpkiConfig)) -> H {
+        let mut cf = RpkiConfig {
+            host: "192.0.2.1".into(),
+            roa4: true,
+            roa6: true,
+            ..Default::default()
+        };
+        f(&mut cf);
+        cf.check().unwrap();
+        let mut h = H {
+            c: Rpki::new("rpki1", Arc::new(cf), [100; 2], 0xff),
+            now: BTime(SEC),
+            sock: None,
+            state: ProtoState::Down,
+            roas: BTreeSet::new(),
+            stale: None,
+            sent: vec![],
+            log: vec![],
+            connects: 0,
+        };
+        h.c.start(h.now);
+        h.drain();
+        h
+    }
+    fn drain(&mut self) {
+        while let Some(o) = self.c.poll() {
+            match o {
+                Output::State(s) => {
+                    self.state = s;
+                    if s == ProtoState::Down {
+                        self.roas.clear();
+                        self.c.start(self.now);
+                    }
+                }
+                Output::Connect(s) => {
+                    self.sock = Some(s);
+                    self.connects += 1;
+                }
+                Output::Close(s) => {
+                    if self.sock == Some(s) {
+                        self.sock = None;
+                    }
+                }
+                Output::Send(_, d) => self.sent.push(d),
+                Output::Route(_, n, a) => {
+                    let n = n.to_string();
+                    if let Some(s) = &mut self.stale {
+                        s.remove(&n);
+                    }
+                    if a.is_some() {
+                        self.roas.insert(n);
+                    } else {
+                        self.roas.remove(&n);
+                    }
+                }
+                Output::Channel(Chan::Roa4, ChannelOp::RefreshBegin) => {
+                    self.stale = Some(self.roas.clone())
+                }
+                Output::Channel(Chan::Roa4, ChannelOp::RefreshEnd) => {
+                    for n in self.stale.take().unwrap() {
+                        self.roas.remove(&n);
+                    }
+                }
+                Output::Channel(..) => {}
+                Output::Log(_, l) => self.log.push(l),
+            }
+        }
+    }
+    fn connect(&mut self) {
+        let s = self.sock.unwrap();
+        self.c.connected(self.now, s);
+        self.drain();
+    }
+    fn rx(&mut self, ver: u8, p: &[Pdu]) {
+        let d: Vec<u8> = p.iter().flat_map(|p| p.encode(ver)).collect();
+        for c in d.chunks(7) {
+            let Some(s) = self.sock else { return };
+            self.c.recv(self.now, s, c);
+            self.drain();
+        }
+    }
+    fn run(&mut self, secs: i64) {
+        let end = self.now.0 + secs * SEC;
+        while let Some(t) = self.c.next_timeout().filter(|t| t.0 <= end) {
+            self.now = BTime(t.0.max(self.now.0));
+            self.c.timeout(self.now, false);
+            self.drain();
+        }
+        self.now = BTime(end);
+    }
+    fn last(&self) -> Pdu<'_> {
+        Pdu::decode(self.sent.last().unwrap()).unwrap()
+    }
+}
+const SEC: i64 = 1_000_000;
+
+fn roa(add: bool, ip: &str, len: u8, max_len: u8, asn: u32) -> Pdu<'static> {
+    let ip = ip.parse().unwrap();
+    Pdu::Prefix {
+        add,
+        ip,
+        len,
+        max_len,
+        asn,
+    }
+}
+fn eod(serial: u32, timers: Option<[u32; 3]>) -> Pdu<'static> {
+    Pdu::EndOfData {
+        session: 7,
+        serial,
+        timers,
+    }
+}
+const RESP: Pdu<'static> = Pdu::CacheResponse { session: 7 };
+
+fn synced(ver: u8) -> H {
+    let mut h = H::new(|_| {});
+    h.connect();
+    assert_eq!(h.last(), Pdu::ResetQuery);
+    let t = (ver > 0).then_some([100, 20, 900]);
+    h.rx(
+        ver,
+        &[
+            RESP,
+            roa(true, "192.0.2.0", 24, 24, 64496),
+            roa(true, "198.51.100.0", 24, 25, 64497),
+            roa(true, "2001:db8::", 32, 48, 64496),
+            eod(1, t),
+        ],
+    );
+    h
+}
+
+#[test]
+fn full_then_incremental() {
+    for ver in [0, 1, 2] {
+        let mut h = synced(ver);
+        assert_eq!(h.c.status(), "Established");
+        assert_eq!(h.roas.len(), 3, "版本 {ver}:{:?}", h.log);
+        h.rx(
+            ver,
+            &[Pdu::SerialNotify {
+                session: 7,
+                serial: 2,
+            }],
+        );
+        assert_eq!(
+            h.last(),
+            Pdu::SerialQuery {
+                session: 7,
+                serial: 1
+            }
+        );
+        assert_eq!(h.sent.last().unwrap()[0], ver, "版本降下来了");
+        h.rx(
+            ver,
+            &[
+                RESP,
+                roa(false, "192.0.2.0", 24, 24, 64496),
+                eod(2, (ver > 0).then_some([100, 20, 900])),
+            ],
+        );
+        assert_eq!(h.roas.len(), 2);
+        let mut out = vec![];
+        h.c.show(h.now, &mut |_, l| out.push(l.to_string()));
+        assert!(out.contains(&"  Serial number:    2".into()));
+        assert!(out.contains(&format!("  Protocol version: {ver}")));
+        assert!(out.contains(&"  Retry timer     : ---".into()), "{out:#?}");
+    }
+}
+
+#[test]
+fn periodic_refresh_and_expiry() {
+    let mut h = synced(1);
+    let n = h.sent.len();
+    h.run(101);
+    assert_eq!(h.sent.len(), n + 1, "到刷新时间就问");
+    // 服务器不再应答:重连不上,过期后清空
+    h.run(700);
+    assert_eq!(h.roas.len(), 3);
+    h.run(300);
+    assert!(h.roas.is_empty());
+    assert!(h.log.iter().any(|l| l.contains("All ROAs expired")));
+}
+
+#[test]
+fn reconnect_does_full_sync_and_prunes() {
+    let mut h = synced(1);
+    let s = h.sock.unwrap();
+    h.c.closed(h.now, s, "Connection reset by peer");
+    h.drain();
+    assert_eq!(h.state, ProtoState::Start);
+    assert_eq!(h.roas.len(), 3, "断线时先留着");
+    h.run(21);
+    h.connect();
+    assert_eq!(h.last(), Pdu::ResetQuery);
+    h.rx(
+        1,
+        &[
+            RESP,
+            roa(true, "192.0.2.0", 24, 24, 64496),
+            roa(true, "2001:db8::", 32, 48, 64496),
+            eod(9, Some([100, 20, 900])),
+        ],
+    );
+    assert_eq!(h.roas.len(), 2);
+}
+
+#[test]
+fn cache_reset_and_no_data() {
+    let mut h = synced(1);
+    h.rx(
+        1,
+        &[
+            Pdu::SerialNotify {
+                session: 7,
+                serial: 5,
+            },
+            Pdu::CacheReset,
+        ],
+    );
+    assert_eq!(h.c.status(), "No-Increment-Update-Available");
+    h.run(21);
+    assert_eq!(h.last(), Pdu::ResetQuery);
+    h.rx(
+        1,
+        &[Pdu::Error {
+            code: 2,
+            pdu: &[],
+            text: b"wait",
+        }],
+    );
+    assert_eq!(h.c.status(), "Cache-Error-No-Data-Available");
+    assert_eq!(h.roas.len(), 3);
+}
+
+#[test]
+fn version_errors() {
+    // 服务器拒绝版本 2,报它支持的 1:马上重连
+    let mut h = H::new(|_| {});
+    h.connect();
+    h.rx(
+        1,
+        &[Pdu::Error {
+            code: 4,
+            pdu: &[],
+            text: b"",
+        }],
+    );
+    assert_eq!(h.connects, 2);
+    h.connect();
+    assert_eq!(h.sent.last().unwrap()[0], 1);
+    // 低于最低版本
+    let mut h = H::new(|c| c.min_version = 1);
+    h.connect();
+    h.rx(0, &[RESP]);
+    assert!(matches!(h.last(), Pdu::Error { code: 4, .. }));
+    // 致命错误后隔一秒再连,不来回猛连
+    assert_eq!(h.connects, 1);
+    h.run(2);
+    assert_eq!(h.connects, 2);
+}
+
+#[test]
+fn corrupt_data_is_refused() {
+    for bad in [
+        roa(true, "192.0.2.0", 25, 24, 1),
+        roa(true, "192.0.2.0", 24, 33, 1),
+    ] {
+        let mut h = H::new(|_| {});
+        h.connect();
+        h.rx(1, &[RESP, bad]);
+        assert!(matches!(h.last(), Pdu::Error { code: 0, .. }));
+        assert!(h.roas.is_empty());
+    }
+    let mut h = synced(1);
+    h.rx(1, &[Pdu::CacheResponse { session: 8 }]);
+    assert!(matches!(h.last(), Pdu::Error { code: 0, .. }));
+}
+
+#[test]
+fn reconfigure() {
+    let mut h = synced(1);
+    let mut cf = (**h.c.config()).clone();
+    cf.port = 3323;
+    assert_eq!(
+        h.c.reconfigure(h.now, cf.clone().into()),
+        Reconfigure::Restart
+    );
+    cf.port = 323;
+    cf.ignore_max_length = true;
+    assert_eq!(h.c.reconfigure(h.now, cf.into()), Reconfigure::Applied);
+    h.drain();
+    assert_eq!(h.last(), Pdu::ResetQuery);
+    h.rx(
+        1,
+        &[
+            RESP,
+            roa(true, "192.0.2.0", 24, 24, 64496),
+            eod(3, Some([100, 20, 900])),
+        ],
+    );
+    assert_eq!(h.roas.iter().next().unwrap(), "192.0.2.0/24-32 AS64496");
+}
+
+#[test]
+fn garbage_never_panics_or_grows() {
+    let mut x = 1u64;
+    let mut r = move |n: u64| {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) % n
+    };
+    for _ in 0..3000 {
+        let mut h = H::new(|_| {});
+        h.connect();
+        for _ in 0..20 {
+            let mut p = vec![r(4) as u8, r(13) as u8, 0, r(9) as u8];
+            let n = 8 + r(40) as u32;
+            let claimed = if r(10) == 0 { r(1 << 32) as u32 } else { n };
+            p.extend(claimed.to_be_bytes());
+            p.extend((8..n).map(|_| if r(3) == 0 { r(256) as u8 } else { 0 }));
+            let Some(s) = h.sock else { break };
+            h.c.recv(h.now, s, &p);
+            h.drain();
+        }
+        h.run(3000);
+    }
+}

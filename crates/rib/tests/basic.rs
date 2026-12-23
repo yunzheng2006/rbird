@@ -1,0 +1,572 @@
+mod common;
+use common::*;
+use rbird_core::*;
+use rbird_rib::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn table(rib: &Rib, id: TableId, name: &str, t: NetType) {
+    rib.create_table(id, TableConfig::new(name, t)).unwrap();
+}
+fn chan(rib: &Rib, id: u32, t: TableId, f: impl FnOnce(&mut ChannelConfig)) -> Channel {
+    rib.add_proto(ProtoId(id), &format!("p{id}"), ProtoClass::Static);
+    let mut c = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv4", t);
+    f(&mut c);
+    rib.open_channel(c).unwrap()
+}
+fn send(i: &mut Importer, n: &str, a: Option<RouteAttrs>) {
+    let src = i.source(0);
+    i.update(RouteUpdate {
+        net: net(n),
+        src,
+        attrs: a.map(Arc::new),
+    });
+    assert!(i.flush());
+}
+fn gw_of(rib: &Rib, t: TableId, ip: &str) -> Option<String> {
+    let r = rib.lookup(t, ip.parse().unwrap())?;
+    Some(match &r.attrs.dest {
+        Dest::Unicast(n) => n
+            .iter()
+            .map(|h| h.gw.map_or("direct".into(), |g| g.to_string()))
+            .collect::<Vec<_>>()
+            .join(","),
+        d => d.as_str().into(),
+    })
+}
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(5), "等不到:{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn best_replace_withdraw() {
+    let (rib, _) = rib(3, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = [100, 101].map(|i| chan(&rib, i, T0, |_| {}));
+    let [mut a, mut b] = [c[0].importer(), c[1].importer()];
+    send(&mut a, "192.0.2.0/24", Some(attrs(100, "198.51.100.1")));
+    send(&mut b, "192.0.2.0/24", Some(attrs(200, "198.51.100.2")));
+    rib.settle();
+    assert_eq!(gw_of(&rib, T0, "192.0.2.9").unwrap(), "198.51.100.2");
+    let s = rib.channel_stats(ChannelId(101)).unwrap();
+    assert_eq!((s.imp_routes, s.pref_routes), (1, 1));
+    assert_eq!(rib.channel_stats(ChannelId(100)).unwrap().pref_routes, 0);
+    send(&mut b, "192.0.2.0/24", None);
+    send(&mut b, "192.0.2.0/24", None);
+    rib.settle();
+    assert_eq!(gw_of(&rib, T0, "192.0.2.9").unwrap(), "198.51.100.1");
+    let s = rib.channel_stats(ChannelId(101)).unwrap();
+    assert_eq!(
+        (
+            s.imp_withdraws_received,
+            s.imp_withdraws_accepted,
+            s.imp_withdraws_ignored
+        ),
+        (2, 1, 1)
+    );
+    send(&mut a, "192.0.2.0/24", Some(attrs(100, "198.51.100.1")));
+    send(&mut a, "127.0.0.0/8", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(100)).unwrap();
+    assert_eq!((s.imp_updates_ignored, s.imp_updates_invalid), (1, 1));
+}
+
+#[test]
+fn export_follows_filter_and_refeed() {
+    let (rib, _) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..50 {
+        send(
+            &mut i,
+            &format!("10.0.{k}.0/24"),
+            Some(attrs(100 + k, "198.51.100.1")),
+        );
+    }
+    let even = || filter("even", |_, r| r.attrs.preference % 2 == 0);
+    let out = chan(&rib, 2, T0, |c| c.out_filter = even());
+    let mut e = out.exporter(no_waker());
+    let mut p = Peer::default();
+    e.start();
+    p.apply(collect(&rib, &mut e));
+    assert_eq!((p.have.len(), p.feeds.clone()), (25, vec![(1, true)]));
+    // 内容变得过不了:撤销
+    send(&mut i, "10.0.0.0/24", Some(attrs(7, "198.51.100.1")));
+    p.apply(collect(&rib, &mut e));
+    assert_eq!(p.have.len(), 24);
+    // 换过滤器后重发:原来的撤,新的加
+    let mut c = (*rib.channel_config(ChannelId(2)).unwrap()).clone();
+    assert_eq!(rib.reconfigure_channel(c.clone()), Ok(Changed::default()));
+    c.out_filter = filter("odd", |_, r| r.attrs.preference % 2 == 1);
+    assert!(rib.reconfigure_channel(c).unwrap().export);
+    e.refeed();
+    p.apply(collect(&rib, &mut e));
+    assert_eq!(p.have.len(), 26);
+    assert!(p.have.values().all(|r| r.attrs.preference % 2 == 1));
+    assert_eq!(rib.channel_stats(ChannelId(2)).unwrap().exp_routes, 26);
+    // 单条重发:有就重报,没有就不出声
+    e.resend(net("10.0.1.0/24"));
+    e.resend(net("203.0.113.0/24"));
+    let ev = collect(&rib, &mut e);
+    assert_eq!(ev.len(), 1);
+    p.apply(ev);
+    let q = |v| {
+        rib.query_count(Query {
+            export: Some((ChannelId(2), v)),
+            ..Query::all(T0)
+        })
+        .shown
+    };
+    assert_eq!(
+        [
+            ExportView::PreExport,
+            ExportView::Export,
+            ExportView::NoExport,
+            ExportView::Exported
+        ]
+        .map(q),
+        [50, 26, 24, 26]
+    );
+}
+
+/// 不取事件时分片不堵,同一前缀的变化合并;撤销先到。
+#[test]
+fn slow_consumer_coalesces() {
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(1, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    let mut p = Peer::default();
+    p.apply(collect(&rib, &mut e));
+    for round in 0..200u16 {
+        for k in 0..30 {
+            send(
+                &mut i,
+                &format!("10.0.{k}.0/24"),
+                Some(attrs(round, "198.51.100.1")),
+            );
+        }
+    }
+    for k in 20..30 {
+        send(&mut i, &format!("10.0.{k}.0/24"), None);
+    }
+    let ev = collect(&rib, &mut e);
+    assert!(ev.len() < 60, "{}", ev.len());
+    p.apply(ev);
+    assert_eq!(p.have.len(), 20);
+    assert!(p.have.values().all(|r| r.attrs.preference == 199));
+}
+
+#[test]
+fn limits() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let block = |n| {
+        Some(Limit {
+            max: n,
+            action: LimitAction::Block,
+        })
+    };
+    let mut i = chan(&rib, 1, T0, |c| c.limits.import = block(10)).importer();
+    let mut e = chan(&rib, 2, T0, |c| {
+        c.out_filter = FilterSpec::Accept;
+        c.limits.export = block(4);
+    })
+    .exporter(no_waker());
+    e.start();
+    for k in 0..40 {
+        send(
+            &mut i,
+            &format!("10.0.{k}.0/24"),
+            Some(attrs(100, "198.51.100.1")),
+        );
+    }
+    let mut p = Peer::default();
+    p.apply(collect(&rib, &mut e));
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!((s.imp_routes, s.imp_updates_ignored), (10, 30));
+    assert_eq!(p.have.len(), 4);
+    let mut l = log.limits.lock().unwrap().clone();
+    l.sort_by_key(|x| x.0);
+    assert_eq!(
+        l,
+        [
+            (ChannelId(1), LimitDir::Import),
+            (ChannelId(2), LimitDir::Export)
+        ]
+    );
+    // 撤掉几条也不放开,直到重置
+    let had: Vec<Net> = dump(&rib, T0).into_keys().collect();
+    for n in &had[..5] {
+        send(&mut i, &n.to_string(), None);
+    }
+    send(&mut i, "10.1.0.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 5);
+    i.reset_limits();
+    send(&mut i, "10.1.0.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 6);
+}
+
+#[test]
+fn refresh_and_flush() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let a = || Some(attrs(100, "198.51.100.1"));
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), a());
+    }
+    i.op(ChannelOp::RefreshBegin);
+    for k in 0..5 {
+        send(&mut i, &format!("10.0.{k}.0/24"), a());
+    }
+    rib.settle();
+    assert_eq!(dump(&rib, T0).len(), 20);
+    i.op(ChannelOp::RefreshEnd);
+    rib.settle();
+    assert_eq!(dump(&rib, T0).len(), 5);
+    // 清空途中新来的不受影响
+    i.op(ChannelOp::Flush);
+    send(&mut i, "10.9.0.0/24", a());
+    until("清空", || !log.flushed.lock().unwrap().is_empty());
+    rib.settle();
+    assert_eq!(dump(&rib, T0).len(), 1);
+    assert_eq!(rib.delete_table(T0), Err(RibError::InUse));
+    i.op(ChannelOp::Flush);
+    until("清空", || log.flushed.lock().unwrap().len() == 2);
+    drop(i);
+    rib.close_channel(ChannelId(1)).unwrap();
+    rib.delete_table(T0).unwrap();
+}
+
+/// 递归下一跳:新路由一进表就带着解析结果;IGP 变了跟着变;解析不到变不可达而不是撤销。
+#[test]
+fn recursive_next_hop() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp", NetType::Ip4);
+    let ifc = Iface {
+        index: IfIndex(1),
+        name: "eth0".into(),
+        flags: IfaceFlags {
+            admin_up: true,
+            multiaccess: true,
+            ..Default::default()
+        },
+        addrs: vec![IfaceAddr::new("198.51.100.254".parse().unwrap(), 24, None)],
+        ..Default::default()
+    };
+    rib.iface_event(&IfaceEvent::Update(Arc::new(ifc)));
+    let mut igp = chan(&rib, 1, T1, |_| {}).importer();
+    let mut ibgp = chan(&rib, 2, T0, |_| {}).importer();
+    let metric = |gw: &str, m| {
+        let mut a = attrs(150, gw);
+        a.put(AttrCode::IGP_METRIC, AttrFlags::NONE, AttrRef::U32(m));
+        Some(a)
+    };
+    let via = |gw: &str| {
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+        a.recursive = Some(Arc::new(Recursive {
+            table: T1,
+            via: gw.parse().unwrap(),
+            ll: None,
+            labels: Default::default(),
+        }));
+        Some(a)
+    };
+    send(&mut igp, "203.0.113.0/24", metric("198.51.100.1", 10));
+    rib.settle();
+    send(&mut ibgp, "10.0.0.0/8", via("203.0.113.7"));
+    rib.settle();
+    let r = rib.lookup(T0, "10.1.1.1".parse().unwrap()).unwrap();
+    assert_eq!(gw_of(&rib, T0, "10.1.1.1").unwrap(), "198.51.100.1");
+    assert_eq!(r.attrs.igp_metric, 10);
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    let mut p = Peer::default();
+    p.apply(collect(&rib, &mut e));
+    // 更具体的出现、消失
+    send(&mut igp, "203.0.113.7/32", metric("198.51.100.2", 5));
+    until("更具体", || {
+        gw_of(&rib, T0, "10.1.1.1").unwrap() == "198.51.100.2"
+    });
+    let ev = collect(&rib, &mut e);
+    let ExportEvent::Route(c) = &ev[0] else {
+        panic!()
+    };
+    assert!(c.replaces && c.nh_group.is_some());
+    assert_eq!(c.new.as_ref().unwrap().attrs.igp_metric, 5);
+    p.apply(ev);
+    send(&mut igp, "203.0.113.7/32", None);
+    until("退回", || {
+        gw_of(&rib, T0, "10.1.1.1").unwrap() == "198.51.100.1"
+    });
+    send(&mut igp, "203.0.113.0/24", None);
+    until("不可达", || {
+        gw_of(&rib, T0, "10.1.1.1").unwrap() == "unreachable"
+    });
+    p.apply(collect(&rib, &mut e));
+    assert_eq!(p.have.len(), 1);
+    // 直连网段:下一跳就是自己;本机地址则拒绝
+    let mut dev = attrs(240, "0.0.0.1");
+    dev.dest = Dest::device(IfIndex(1));
+    dev.source = RtsSource::Device;
+    send(&mut igp, "198.51.100.0/24", Some(dev));
+    send(&mut ibgp, "10.0.0.0/8", via("198.51.100.77"));
+    send(&mut ibgp, "11.0.0.0/8", via("198.51.100.254"));
+    until("直连", || {
+        gw_of(&rib, T0, "10.1.1.1").unwrap() == "198.51.100.77"
+    });
+    until("本机地址", || {
+        gw_of(&rib, T0, "11.1.1.1").unwrap() == "unreachable"
+    });
+    assert!(log
+        .warns
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|w| w == "Next hop address 198.51.100.254 is a local address of iface eth0"));
+    // 递归路由不能再拿来解析
+    send(&mut ibgp, "12.0.0.0/8", {
+        let mut a = via("10.5.5.5").unwrap();
+        a.recursive = Some(Arc::new(Recursive {
+            table: T0,
+            ..(**a.recursive.as_ref().unwrap()).clone()
+        }));
+        Some(a)
+    });
+    rib.settle();
+    assert_eq!(gw_of(&rib, T0, "12.0.0.1").unwrap(), "unreachable");
+}
+
+#[test]
+fn pipe_both_ways_no_loop() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "other", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    let mut b = chan(&rib, 2, T1, |_| {}).importer();
+    send(&mut a, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.add_proto(ProtoId(9), "pipe1", ProtoClass::Pipe);
+    let cfg = PipeConfig {
+        proto: ProtoId(9),
+        router_id: RouterId(1),
+        primary: ChannelId(10),
+        primary_table: T0,
+        peer: ChannelId(11),
+        peer_table: T1,
+        import: FilterSpec::Accept,
+        export: filter("x", |_, r| {
+            Arc::make_mut(&mut r.attrs).preference = 55;
+            true
+        }),
+        import_limit: None,
+        export_limit: None,
+        trace_routes: false,
+        trace_filters: false,
+    };
+    rib.open_pipe(cfg.clone()).unwrap();
+    send(&mut b, "10.0.1.0/24", Some(attrs(100, "198.51.100.2")));
+    send(&mut a, "10.0.2.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    let (t0, t1) = (dump(&rib, T0), dump(&rib, T1));
+    assert_eq!((t0.len(), t1.len()), (3, 3));
+    let r = &t1[&net("10.0.0.0/24")][0];
+    assert_eq!(
+        (r.src.proto, r.sender, r.attrs.preference),
+        (ProtoId(1), ChannelId(11), 55)
+    );
+    // 来源不变:`show route protocol p2` 在两张表里都找得到
+    let n = rib.query_count(Query {
+        proto: Some(ProtoId(2)),
+        ..Query::all(T0)
+    });
+    assert_eq!((n.shown, n.routes, n.networks), (1, 3, 3));
+    // 同一来源再从另一条 pipe 进来:报冲突,不覆盖
+    rib.add_proto(ProtoId(8), "pipe2", ProtoClass::Pipe);
+    rib.open_pipe(PipeConfig {
+        proto: ProtoId(8),
+        primary: ChannelId(12),
+        peer: ChannelId(13),
+        ..cfg.clone()
+    })
+    .unwrap();
+    rib.settle();
+    assert!(log
+        .warns
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|w| w.starts_with("Pipe collision detected when sending 10.0.0.0/24 to table other")));
+    same(&t1, &dump(&rib, T1));
+    rib.close_pipe(ProtoId(8)).unwrap();
+    until("pipe2 清空", || log.flushed.lock().unwrap().len() == 2);
+    // 换过滤器
+    rib.reconfigure_pipe(PipeConfig {
+        export: FilterSpec::Reject,
+        ..cfg
+    })
+    .unwrap();
+    rib.settle();
+    assert_eq!(dump(&rib, T1).len(), 1);
+    assert_eq!(dump(&rib, T0).len(), 3);
+    rib.close_pipe(ProtoId(9)).unwrap();
+    until("pipe1 清空", || log.flushed.lock().unwrap().len() == 4);
+    assert_eq!((dump(&rib, T0).len(), dump(&rib, T1).len()), (2, 1));
+}
+/// 每个前缀的条数和属性都一致。
+fn same(a: &BTreeMap<Net, Vec<Route>>, b: &BTreeMap<Net, Vec<Route>>) {
+    assert!(a.keys().eq(b.keys()));
+    for (k, v) in a {
+        assert_eq!(v.len(), b[k].len(), "{k}");
+        assert!(v.iter().zip(&b[k]).all(|(x, y)| *x.attrs == *y.attrs));
+    }
+}
+
+#[test]
+fn roa_snapshot_reaches_filters() {
+    let (rib, log) = rib(2, Tuning::default());
+    let mut c = TableConfig::new("r4", NetType::Roa4);
+    c.min_settle = BTime(20_000);
+    rib.create_table(T1, c).unwrap();
+    let mut i = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let n = net("192.0.2.0/24");
+    assert_eq!(env.roa_check(T1, &n, 64496), RoaResult::Unknown);
+    let src = i.source(0);
+    let roa = Net::Roa4 {
+        prefix: Prefix4::new("192.0.2.0".parse().unwrap(), 24).unwrap(),
+        max_len: 24,
+        asn: 64496,
+    };
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    i.update(RouteUpdate {
+        net: roa,
+        src,
+        attrs: Some(a),
+    });
+    i.flush();
+    until("ROA 生效", || {
+        env.roa_check(T1, &n, 64496) == RoaResult::Valid
+    });
+    assert_eq!(env.roa_check(T1, &n, 64497), RoaResult::Invalid);
+    until("安静后通知", || {
+        log.roa.lock().unwrap().as_slice() == [T1]
+    });
+    i.update(RouteUpdate {
+        net: roa,
+        src,
+        attrs: None,
+    });
+    i.flush();
+    until("ROA 撤销", || {
+        env.roa_check(T1, &n, 64497) == RoaResult::Unknown
+    });
+}
+
+/// 丢弃:只丢另有去路的;停收期间已有路由照常更新、撤销。
+#[test]
+fn shedding_keeps_sole_paths() {
+    let (rib, _) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    let mut b = chan(&rib, 2, T0, |_| {}).importer();
+    let at = |p| Some(attrs(p, "198.51.100.1"));
+    for k in 0..10 {
+        send(&mut a, &format!("10.0.{k}.0/24"), at(200));
+        if k < 4 {
+            send(&mut b, &format!("10.0.{k}.0/24"), at(100));
+        }
+    }
+    rib.settle();
+    rib.shed(ChannelId(1));
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!((s.imp_routes, s.shed_routes), (6, 4));
+    assert_eq!(dump(&rib, T0).len(), 10);
+    send(&mut a, "10.0.0.0/24", at(200)); // 已丢的不再收
+    send(&mut a, "10.0.9.0/24", at(150)); // 还在的照常更新
+    send(&mut a, "10.0.8.0/24", None);
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 5);
+    assert_eq!(
+        rib.lookup(T0, "10.0.9.1".parse().unwrap())
+            .unwrap()
+            .attrs
+            .preference,
+        150
+    );
+    // 有别处来的默认路由,就都有去路了
+    send(&mut b, "0.0.0.0/0", at(100));
+    rib.settle();
+    rib.shed(ChannelId(1));
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 0);
+    rib.set_intake(ChannelId(1), Intake::Open);
+    send(&mut a, "10.0.0.0/24", at(200));
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 1);
+}
+
+#[test]
+fn merged_and_accepted_modes() {
+    let (rib, _) = rib(2, Tuning::default());
+    let mut c = TableConfig::new("master4", NetType::Ip4);
+    c.sorted = true;
+    rib.create_table(T0, c).unwrap();
+    let mut im: Vec<Importer> = (1..4)
+        .map(|k| chan(&rib, k, T0, |_| {}).importer())
+        .collect();
+    let mut m = chan(&rib, 8, T0, |c| {
+        c.out_filter = FilterSpec::Accept;
+        c.mode = ExportMode::Merged(2);
+    })
+    .exporter(no_waker());
+    let mut s = chan(&rib, 9, T0, |c| {
+        c.out_filter = filter("low", |_, r| r.attrs.preference < 200);
+        c.mode = ExportMode::Accepted;
+    })
+    .exporter(no_waker());
+    m.start();
+    s.start();
+    let (mut pm, mut ps) = (Peer::default(), Peer::default());
+    for (k, gw) in ["198.51.100.3", "198.51.100.1", "198.51.100.2"]
+        .iter()
+        .enumerate()
+    {
+        send(&mut im[k], "10.0.0.0/24", Some(attrs(100, gw)));
+    }
+    pm.apply(collect(&rib, &mut m));
+    let hops = |p: &Peer| {
+        let r = p.have.values().next().unwrap();
+        r.attrs
+            .dest
+            .next_hops()
+            .iter()
+            .map(|n| n.gw.unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hops(&pm), ["198.51.100.1", "198.51.100.2"]);
+    // 非最优的一条变了,合并结果也要更新
+    send(&mut im[1], "10.0.0.0/24", None);
+    pm.apply(collect(&rib, &mut m));
+    assert_eq!(hops(&pm), ["198.51.100.2", "198.51.100.3"]);
+    // 最优的过不了过滤器:退到下一条
+    send(&mut im[1], "10.0.0.0/24", Some(attrs(250, "198.51.100.9")));
+    ps.apply(collect(&rib, &mut s));
+    assert_eq!(hops(&ps).len(), 1);
+    assert_ne!(hops(&ps), ["198.51.100.9"]);
+}

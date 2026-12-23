@@ -1,0 +1,644 @@
+//! 导出:分片 → 通道的有限队列,以及通道一侧的过滤和"宣告过什么"的记录。
+
+use crate::api::*;
+use crate::channel::ChannelShared;
+use crate::env::RibEnv;
+use crate::mailbox::Waker;
+use crate::rib::Inner;
+use crate::shard::{Msg, Urgent};
+use crate::slab::PagedBits;
+use crate::sync::{lock, Mutex};
+use rbird_core::*;
+use smallvec::SmallVec;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+
+pub(crate) struct RouteOut {
+    pub attrs: Arc<RouteAttrs>,
+    pub src: RouteSrc,
+    pub sender: ChannelId,
+    pub lastmod: BTime,
+    pub nh: Option<NhGroup>,
+}
+
+/// 一个前缀此刻的样子。`Optimal` 最多一条;其余模式是全部有效(或可合并)的,最优在前。
+pub(crate) struct NetState {
+    /// 分片内的编号。
+    pub id: u32,
+    pub net: Net,
+    pub routes: SmallVec<[RouteOut; 1]>,
+    /// 来自完整下发:内容没变也要重发。
+    pub feed: bool,
+}
+
+pub(crate) struct Batch {
+    pub gen: u32,
+    pub items: Vec<NetState>,
+    pub feed_end: Option<u32>,
+}
+
+struct QueueInner<B> {
+    q: VecDeque<(usize, B)>,
+    out: Box<[u32]>,
+    stalled: Box<[bool]>,
+}
+
+/// 一个订阅的队列。每个分片最多压 `window` 批,满了分片就不再取,变化留在它的待发集合里合并。
+pub(crate) struct Queue<B> {
+    inner: Mutex<QueueInner<B>>,
+    window: u32,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl<B> Queue<B> {
+    pub fn new(shards: usize, window: u32) -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                q: VecDeque::new(),
+                out: vec![0; shards].into(),
+                stalled: vec![false; shards].into(),
+            }),
+            window: window.max(1),
+            waker: Mutex::new(None),
+        }
+    }
+    pub fn set_waker(&self, w: Option<Waker>) {
+        *lock(&self.waker) = w;
+    }
+    /// 分片问还能不能放。不能时记下来,有空位了由 [`pop`](Self::pop) 的调用者去叫。
+    pub fn credit(&self, shard: usize) -> bool {
+        let mut g = lock(&self.inner);
+        let ok = g.out[shard] < self.window;
+        g.stalled[shard] = !ok;
+        ok
+    }
+    pub fn push(&self, shard: usize, b: B) {
+        let mut g = lock(&self.inner);
+        g.out[shard] += 1;
+        let first = g.q.is_empty();
+        g.q.push_back((shard, b));
+        drop(g);
+        if first {
+            let w = lock(&self.waker).clone();
+            if let Some(w) = w {
+                w();
+            }
+        }
+    }
+    /// 取一批。最后一个返回值:要不要去叫醒那个分片。
+    pub fn pop(&self) -> Option<(usize, B, bool)> {
+        let mut g = lock(&self.inner);
+        let (s, b) = g.q.pop_front()?;
+        g.out[s] -= 1;
+        let wake = g.stalled[s] && g.out[s] <= self.window / 2;
+        if wake {
+            g.stalled[s] = false;
+        }
+        Some((s, b, wake))
+    }
+    pub fn is_empty(&self) -> bool {
+        lock(&self.inner).q.is_empty()
+    }
+}
+
+pub(crate) struct SubQueue {
+    pub id: u32,
+    q: Queue<Batch>,
+}
+impl std::ops::Deref for SubQueue {
+    type Target = Queue<Batch>;
+    fn deref(&self) -> &Queue<Batch> {
+        &self.q
+    }
+}
+impl SubQueue {
+    pub fn new(id: u32, shards: usize, window: u32) -> Self {
+        Self {
+            id,
+            q: Queue::new(shards, window),
+        }
+    }
+}
+
+/// `Any` / `Accepted` 模式下宣告过的一条:来源,以及过滤前的属性(判断变没变)。
+type Sent = SmallVec<[(RouteSrc, Arc<RouteAttrs>); 2]>;
+
+/// 宣告过什么。`Optimal` / `Merged` 每个前缀只要 1 位。
+#[derive(Default)]
+pub(crate) struct Exported {
+    bits: Vec<PagedBits>,
+    many: HashMap<(u16, u32), Sent>,
+}
+
+impl Exported {
+    /// `show route exported`
+    pub fn has(&self, mode: ExportMode, shard: u16, id: u32, src: RouteSrc, best: bool) -> bool {
+        match mode {
+            ExportMode::Any | ExportMode::Accepted => self
+                .many
+                .get(&(shard, id))
+                .is_some_and(|v| v.iter().any(|x| x.0 == src)),
+            _ => best && self.bits.get(shard as usize).is_some_and(|b| b.test(id)),
+        }
+    }
+    fn any(&self) -> bool {
+        !self.many.is_empty() || self.bits.iter().any(|b| b.iter().next().is_some())
+    }
+}
+
+/// 出方向的规则:协议检查加过滤器。`show route export` 也用它。
+pub(crate) struct OutRules<'a> {
+    pub cfg: &'a ChannelConfig,
+    pub env: &'a RibEnv,
+    pub silent: bool,
+}
+
+pub(crate) enum OutVerdict {
+    Pass(Route),
+    /// 协议拒绝;参数是要不要写跟踪。
+    Rejected(bool),
+    Filtered,
+}
+
+impl OutRules<'_> {
+    pub fn run(&self, r: Route) -> OutVerdict {
+        match self.cfg.policy.preexport(&r) {
+            PreExport::Accept => return OutVerdict::Pass(r),
+            PreExport::Reject => return OutVerdict::Rejected(true),
+            PreExport::Drop => return OutVerdict::Rejected(false),
+            PreExport::Process => {}
+        }
+        match &self.cfg.out_filter {
+            FilterSpec::Accept => OutVerdict::Pass(r),
+            FilterSpec::Reject => OutVerdict::Filtered,
+            FilterSpec::Filter(f) => {
+                let mut r = r;
+                let ctx = FilterCtx {
+                    proto: self.cfg.proto,
+                    router_id: self.cfg.router_id,
+                    silent: self.silent,
+                    env: self.env,
+                };
+                match f.run(&ctx, &mut r) {
+                    Verdict::Accept => OutVerdict::Pass(r),
+                    _ => OutVerdict::Filtered,
+                }
+            }
+        }
+    }
+
+    /// `rt_export_merged()`:`best` 已经通过;把其余可合并、也能通过的下一跳并进来。
+    pub fn merge(&self, best: &mut Route, rest: impl Iterator<Item = Route>, limit: u8) {
+        if !best.attrs.dest.is_reachable() {
+            return;
+        }
+        let mut nhs: NextHops = NextHops::new();
+        let silent = OutRules {
+            silent: true,
+            ..*self
+        };
+        for r in rest {
+            if let OutVerdict::Pass(r) = silent.run(r) {
+                merge_hops(&mut nhs, r.attrs.dest.next_hops(), limit);
+            }
+        }
+        if nhs.is_empty() {
+            return;
+        }
+        merge_hops(&mut nhs, best.attrs.dest.next_hops(), limit);
+        if nhs.len() > 1 {
+            let a = Arc::make_mut(&mut best.attrs);
+            a.dest = Dest::Unicast(nhs);
+        }
+    }
+}
+
+/// `nexthop_merge()`:两个有序表归并、去重,最多留 `limit` 个。
+fn merge_hops(a: &mut NextHops, b: &[NextHop], limit: u8) {
+    a.extend(b.iter().cloned());
+    a.sort_by(|x, y| x.order(y));
+    a.dedup_by(|x, y| x.order(y).is_eq());
+    a.truncate(limit as usize);
+}
+
+/// 通道的导出一侧,归发报文的线程所有。
+pub struct Exporter {
+    rib: Arc<Inner>,
+    ch: Arc<ChannelShared>,
+    cfg: Arc<ChannelConfig>,
+    version: u32,
+    q: Arc<SubQueue>,
+    sent: Arc<Mutex<Exported>>,
+    env: RibEnv,
+    gen: u32,
+    feed: u32,
+    /// 这次下发还差几个分片。
+    feed_left: usize,
+    running: bool,
+    /// 还没报出去的 `FeedBegin`。
+    begin: Option<ExportEvent>,
+}
+
+impl Exporter {
+    pub(crate) fn new(rib: Arc<Inner>, ch: Arc<ChannelShared>, waker: Waker) -> Self {
+        let sent = ch.sent.clone();
+        {
+            let mut g = lock(&sent);
+            *g = Exported::default();
+            g.bits.resize_with(rib.shards.len(), PagedBits::default);
+        }
+        let q = Arc::new(SubQueue::new(
+            ch.sub,
+            rib.shards.len(),
+            rib.tuning.export_window,
+        ));
+        q.set_waker(Some(waker));
+        Self {
+            env: RibEnv::new(rib.clone()),
+            version: ch.version.load(Acquire),
+            cfg: ch.cfg(),
+            gen: rib.next_gen(),
+            rib,
+            ch,
+            q,
+            sent,
+            feed: 0,
+            feed_left: 0,
+            running: false,
+            begin: None,
+        }
+    }
+
+    pub fn channel(&self) -> ChannelId {
+        self.ch.id
+    }
+
+    /// 开始导出:先完整下发一遍,之后跟着变化。已经开始了就等于 [`refeed`](Self::refeed)。
+    pub fn start(&mut self) {
+        let initial = !self.running;
+        self.feed += 1;
+        self.feed_left = self.rib.shards.len();
+        self.running = true;
+        self.ch.export.reset();
+        self.begin = Some(ExportEvent::FeedBegin {
+            feed: self.feed,
+            initial,
+        });
+        for s in &self.rib.shards {
+            s.push_control(Msg::SubStart {
+                q: self.q.clone(),
+                table: self.cfg.table,
+                mode: self.cfg.mode,
+                gen: self.gen,
+                feed: self.feed,
+            });
+        }
+    }
+
+    /// 重新下发:内容没变也再报一次;现在过不了过滤器的会撤销。
+    pub fn refeed(&mut self) {
+        if self.running {
+            self.start();
+        }
+    }
+
+    /// 重发单个前缀的当前状态。表里没有时也会给一个撤销(如果宣告过)。
+    pub fn resend(&mut self, net: Net) {
+        if !self.running {
+            return;
+        }
+        let s = self.rib.shard_of(&net);
+        self.rib.shards[s].push_control(Msg::Resend {
+            sub: self.ch.sub,
+            net,
+        });
+    }
+
+    /// 停止导出,忘掉宣告过什么;不发撤销(会话断了,对端自己会清)。
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.running = false;
+        self.gen = self.rib.next_gen();
+        self.begin = None;
+        self.feed_left = 0;
+        for s in &self.rib.shards {
+            s.push_control(Msg::SubStop(self.ch.sub));
+        }
+        while self.q.pop().is_some() {}
+        let mut g = lock(&self.sent);
+        g.many.clear();
+        for b in &mut g.bits {
+            *b = PagedBits::default();
+        }
+        self.ch.exp().exp_routes.store(0, Relaxed);
+    }
+
+    /// 正在完整下发。
+    pub fn is_feeding(&self) -> bool {
+        self.feed_left > 0
+    }
+
+    /// 取事件追加到 `out`,凑到 `max` 条左右为止(按批取,可能略多)。返回真表示还有,应再调。
+    pub fn poll(&mut self, max: usize, out: &mut Vec<ExportEvent>) -> bool {
+        if !self.running {
+            return false;
+        }
+        let v = self.ch.version.load(Acquire);
+        if v != self.version {
+            self.version = v;
+            self.cfg = self.ch.cfg();
+        }
+        out.extend(self.begin.take());
+        let base = out.len();
+        let sent = self.sent.clone();
+        while out.len() - base < max {
+            let Some((shard, b, wake)) = self.q.pop() else {
+                return false;
+            };
+            if wake {
+                self.rib.shards[shard].push_urgent(Urgent::Ready(self.ch.sub));
+            }
+            if b.gen != self.gen {
+                continue;
+            }
+            {
+                let mut g = lock(&sent);
+                for n in b.items {
+                    self.net(&mut g, shard, n, out);
+                }
+            }
+            if b.feed_end == Some(self.feed) && self.feed_left > 0 {
+                self.feed_left -= 1;
+                if self.feed_left == 0 {
+                    out.push(ExportEvent::FeedEnd { feed: self.feed });
+                }
+            }
+        }
+        !self.q.is_empty()
+    }
+
+    fn net(&self, g: &mut Exported, shard: usize, n: NetState, out: &mut Vec<ExportEvent>) {
+        let st = self.ch.exp();
+        let route = |r: &RouteOut| Route {
+            net: n.net,
+            src: r.src,
+            sender: r.sender,
+            attrs: r.attrs.clone(),
+            lastmod: r.lastmod,
+            filtered: false,
+        };
+        let key = (shard as u16, n.id);
+        match self.cfg.mode {
+            ExportMode::Optimal | ExportMode::Merged(_) => {
+                let had = g.bits[shard].test(n.id);
+                let mut nh = None;
+                let new = match n.routes.first() {
+                    None => {
+                        inc(&st.exp_withdraws_received);
+                        None
+                    }
+                    Some(r) => {
+                        inc(&st.exp_updates_received);
+                        let mut p = self.filter(route(r));
+                        if let Some(x) = &mut p {
+                            if let ExportMode::Merged(limit) = self.cfg.mode {
+                                self.rules()
+                                    .merge(x, n.routes[1..].iter().map(route), limit);
+                            }
+                            nh = same_hops(r, x);
+                        }
+                        p
+                    }
+                };
+                match self.notify(n.net, None, new, had, nh, out) {
+                    Some(true) => {
+                        g.bits[shard].set(n.id);
+                    }
+                    Some(false) => {
+                        g.bits[shard].clear(n.id);
+                    }
+                    None => {}
+                }
+            }
+            ExportMode::Accepted => {
+                inc(if n.routes.is_empty() {
+                    &st.exp_withdraws_received
+                } else {
+                    &st.exp_updates_received
+                });
+                let old = g.many.get(&key).and_then(|v| v.first()).cloned();
+                let mut new = None;
+                for r in &n.routes {
+                    if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r)) {
+                        return; // 仍是原来那条
+                    }
+                    if let Some(p) = self.filter(route(r)) {
+                        new = Some((same_hops(r, &p), (r.src, r.attrs.clone()), p));
+                        break;
+                    }
+                }
+                let (nh, mark, new) = match new {
+                    Some((nh, m, p)) => (nh, Some(m), Some(p)),
+                    None => (None, None, None),
+                };
+                match self.notify(n.net, None, new, old.is_some(), nh, out) {
+                    Some(true) => {
+                        g.many.insert(key, mark.into_iter().collect());
+                    }
+                    Some(false) => {
+                        g.many.remove(&key);
+                    }
+                    None => {}
+                }
+            }
+            ExportMode::Any => {
+                let mut olds = g.many.remove(&key).unwrap_or_default();
+                let mut now = Sent::new();
+                for r in &n.routes {
+                    let i = olds.iter().position(|o| o.0 == r.src);
+                    let old = i.map(|i| olds.swap_remove(i));
+                    if let Some(o) = &old {
+                        if !n.feed && unchanged(o, r) {
+                            now.extend(old);
+                            continue;
+                        }
+                    }
+                    inc(&st.exp_updates_received);
+                    let new = self.filter(route(r));
+                    let nh = new.as_ref().and_then(|p| same_hops(r, p));
+                    if self.notify(n.net, Some(r.src), new, old.is_some(), nh, out) == Some(true) {
+                        now.push((r.src, r.attrs.clone()));
+                    }
+                }
+                for o in olds {
+                    inc(&st.exp_withdraws_received);
+                    self.notify(n.net, Some(o.0), None, true, None, out);
+                }
+                if !now.is_empty() {
+                    g.many.insert(key, now);
+                }
+            }
+        }
+    }
+
+    fn rules(&self) -> OutRules<'_> {
+        OutRules {
+            cfg: &self.cfg,
+            env: &self.env,
+            silent: false,
+        }
+    }
+
+    /// `export_filter()`
+    fn filter(&self, r: Route) -> Option<Route> {
+        let st = self.ch.exp();
+        let (net, src) = (r.net, r.src);
+        let text = match self.rules().run(r) {
+            OutVerdict::Pass(r) => return Some(r),
+            OutVerdict::Rejected(trace) => {
+                inc(&st.exp_updates_rejected);
+                trace.then_some("rejected by protocol")
+            }
+            OutVerdict::Filtered => {
+                inc(&st.exp_updates_filtered);
+                Some("filtered out")
+            }
+        };
+        if let (Some(t), true) = (text, self.cfg.trace_filters) {
+            self.rib.hooks.trace(self.ch.id, true, t, &net, src);
+        }
+        None
+    }
+
+    /// `do_rt_notify()`。返回之后这一条是不是"宣告着";`None` 表示没有变化。
+    fn notify(
+        &self,
+        net: Net,
+        path: Option<RouteSrc>,
+        new: Option<Route>,
+        had: bool,
+        nh_group: Option<NhGroup>,
+        out: &mut Vec<ExportEvent>,
+    ) -> Option<bool> {
+        if new.is_none() && !had {
+            return None;
+        }
+        let st = self.ch.exp();
+        if let (Some(l), Some(r), false) = (self.cfg.limits.export, &new, had) {
+            let n = st.exp_routes.load(Relaxed);
+            let hit = || self.rib.hooks.limit_hit(self.ch.id, LimitDir::Export, l);
+            if self.ch.export.check(l, n, hit) {
+                inc(&st.exp_updates_rejected);
+                if self.cfg.trace_filters {
+                    self.rib
+                        .hooks
+                        .trace(self.ch.id, true, "rejected [limit]", &net, r.src);
+                }
+                return None;
+            }
+        }
+        inc(if new.is_some() {
+            &st.exp_updates_accepted
+        } else {
+            &st.exp_withdraws_accepted
+        });
+        if had {
+            dec(&st.exp_routes);
+        }
+        if new.is_some() {
+            inc(&st.exp_routes);
+        }
+        if let (true, Some(r)) = (self.cfg.trace_routes, &new) {
+            let t = if had { "replaced" } else { "added" };
+            self.rib.hooks.trace(self.ch.id, true, t, &net, r.src);
+        }
+        let up = new.is_some();
+        out.push(ExportEvent::Route(RouteChange {
+            net,
+            path,
+            new,
+            replaces: had,
+            nh_group,
+        }));
+        Some(up)
+    }
+
+    /// 宣告着任何东西没有。
+    pub fn has_exported(&self) -> bool {
+        lock(&self.sent).any()
+    }
+}
+
+impl Drop for Exporter {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn unchanged(o: &(RouteSrc, Arc<RouteAttrs>), r: &RouteOut) -> bool {
+    o.0 == r.src && (Arc::ptr_eq(&o.1, &r.attrs) || *o.1 == *r.attrs)
+}
+
+/// 过滤器没动下一跳时,保留下一跳组编号。
+fn same_hops(r: &RouteOut, p: &Route) -> Option<NhGroup> {
+    r.nh.filter(|_| Arc::ptr_eq(&r.attrs, &p.attrs) || r.attrs.dest == p.attrs.dest)
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    /// 窗口为 1:分片被挡住后一定会被叫醒,事件不丢、不乱序;通道一侧也不会漏掉唤醒。
+    #[test]
+    fn stalled_shard_is_woken() {
+        loom::model(|| {
+            let q = loom::sync::Arc::new(Queue::<u8>::new(1, 1));
+            let bell = loom::sync::Arc::new((
+                loom::sync::Mutex::new((false, false)),
+                loom::sync::Condvar::new(),
+            ));
+            let b2 = bell.clone();
+            q.set_waker(Some(Arc::new(move || {
+                b2.0.lock().unwrap().0 = true;
+                b2.1.notify_all();
+            })));
+            let (p, b) = (q.clone(), bell.clone());
+            let t = loom::thread::spawn(move || {
+                for i in 0..2 {
+                    while !p.credit(0) {
+                        let mut g = b.0.lock().unwrap();
+                        while !g.1 {
+                            g = b.1.wait(g).unwrap();
+                        }
+                        g.1 = false;
+                    }
+                    p.push(0, i);
+                }
+            });
+            let mut got = vec![];
+            while got.len() < 2 {
+                match q.pop() {
+                    Some((_, x, wake)) => {
+                        got.push(x);
+                        if wake {
+                            bell.0.lock().unwrap().1 = true;
+                            bell.1.notify_all();
+                        }
+                    }
+                    None => {
+                        let mut g = bell.0.lock().unwrap();
+                        while !g.0 {
+                            g = bell.1.wait(g).unwrap();
+                        }
+                        g.0 = false;
+                    }
+                }
+            }
+            assert_eq!(got, [0, 1]);
+            t.join().unwrap();
+        });
+    }
+}

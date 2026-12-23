@@ -3,8 +3,13 @@
 //! 属性相同的前缀挂在同一个桶里一起发;同一前缀再次变化时原地换桶,不排队。
 //! 撤销单独一桶,总是先发。
 //!
-//! 上限:等着**发布**的前缀不超过 [`Queue::cap`]。超过后新来的发布直接丢掉,
-//! 记下 `overflow`,等队列排空后由会话要求重新下发一遍;撤销从不丢,
+//! 上限(来自对端的东西不能让它无限增长):
+//! - 等着**发布**的前缀不超过 `cap`;
+//! - 桶一空就释放,所以桶数不会超过前缀数;
+//! - 存活桶的属性总字节不超过 `attr_cap`。
+//!
+//! 超过任何一条,这次发布就丢掉(该前缀若已在队列里也一并取出,不能发旧属性),
+//! 记下 `overflow`,等队列排空后由会话要求重新下发一遍。撤销从不丢,
 //! 它的个数不会超过对端已经收到的前缀数。
 
 use crate::af::Af;
@@ -14,7 +19,6 @@ use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
 use rbird_bgp_types::util::hash;
 use rbird_core::{ExtAttrs, Net};
-use std::collections::VecDeque;
 
 const NIL: u32 = u32::MAX;
 /// 撤销桶的编号。
@@ -32,6 +36,9 @@ struct Bucket {
     hash: u64,
     head: u32,
     tail: u32,
+    /// 发送次序链表。
+    prev: u32,
+    next: u32,
 }
 
 pub struct Queue {
@@ -41,10 +48,13 @@ pub struct Queue {
     bk: Vec<Bucket>,
     bk_free: Vec<u32>,
     bk_index: HashTable<u32>,
-    order: VecDeque<u32>,
+    first: u32,
+    last: u32,
+    attr_bytes: usize,
     reach: usize,
     unreach: usize,
     pub cap: usize,
+    pub attr_cap: usize,
     pub overflow: bool,
 }
 
@@ -61,6 +71,8 @@ pub struct Write {
 }
 
 const HEADER: usize = 19;
+/// 待发属性总字节的上限。全表约有几十万种属性、每种一两百字节,但同时在队列里的只有一部分。
+const ATTR_CAP: usize = 32 << 20;
 
 fn empty_bucket(attrs: ExtAttrs, hash: u64) -> Bucket {
     Bucket {
@@ -68,6 +80,8 @@ fn empty_bucket(attrs: ExtAttrs, hash: u64) -> Bucket {
         hash,
         head: NIL,
         tail: NIL,
+        prev: NIL,
+        next: NIL,
     }
 }
 fn px_hash(net: &Net, id: u32) -> u64 {
@@ -83,7 +97,10 @@ impl Queue {
             bk: vec![empty_bucket(ExtAttrs::default(), 0)],
             bk_free: vec![],
             bk_index: HashTable::new(),
-            order: VecDeque::new(),
+            first: NIL,
+            last: NIL,
+            attr_bytes: 0,
+            attr_cap: ATTR_CAP,
             reach: 0,
             unreach: 0,
             cap,
@@ -91,7 +108,9 @@ impl Queue {
         }
     }
     pub fn clear(&mut self) {
+        let attr_cap = self.attr_cap;
         *self = Queue::new(self.cap);
+        self.attr_cap = attr_cap;
     }
     /// 等着发布的和等着撤销的前缀数。
     pub fn pending(&self) -> (usize, usize) {
@@ -119,6 +138,32 @@ impl Queue {
             self.reach -= 1;
         }
     }
+    /// 桶空了就马上释放。不能等轮到它再说:同一前缀反复换属性时会攒下无数空桶。
+    fn release(&mut self, b: u32) {
+        if b != WITHDRAW && self.bk[b as usize].head == NIL {
+            self.free_bucket(b);
+        }
+    }
+    /// 把桶接到发送次序的末尾 / 从中摘掉。
+    fn enqueue(&mut self, b: u32) {
+        let last = std::mem::replace(&mut self.last, b);
+        (self.bk[b as usize].prev, self.bk[b as usize].next) = (last, NIL);
+        match last {
+            NIL => self.first = b,
+            l => self.bk[l as usize].next = b,
+        }
+    }
+    fn dequeue(&mut self, b: u32) {
+        let (prev, next) = (self.bk[b as usize].prev, self.bk[b as usize].next);
+        match prev {
+            NIL => self.first = next,
+            p => self.bk[p as usize].next = next,
+        }
+        match next {
+            NIL => self.last = prev,
+            n => self.bk[n as usize].prev = prev,
+        }
+    }
     fn link(&mut self, i: u32, bucket: u32) {
         let tail = std::mem::replace(&mut self.bk[bucket as usize].tail, i);
         let p = &mut self.px[i as usize];
@@ -134,15 +179,19 @@ impl Queue {
         }
     }
 
-    fn bucket(&mut self, attrs: ExtAttrs) -> u32 {
+    /// 属性相同的桶;没有就新建。属性总量超限时返回 `None`。
+    fn bucket(&mut self, attrs: ExtAttrs) -> Option<u32> {
         let h = hash(&attrs);
         let bk = &self.bk;
-        if let Some(i) = self.bk_index.find(h, |i| {
-            let b = &bk[*i as usize];
-            b.hash == h && b.attrs == attrs
-        }) {
-            return *i;
+        let same = |i: &u32| bk[*i as usize].hash == h && bk[*i as usize].attrs == attrs;
+        if let Some(i) = self.bk_index.find(h, same) {
+            return Some(*i);
         }
+        let bytes = attrs.heap_bytes();
+        if self.attr_bytes + bytes > self.attr_cap {
+            return None;
+        }
+        self.attr_bytes += bytes;
         let b = empty_bucket(attrs, h);
         let i = match self.bk_free.pop() {
             Some(i) => {
@@ -156,10 +205,12 @@ impl Queue {
         };
         let bk = &self.bk;
         self.bk_index.insert_unique(h, i, |i| bk[*i as usize].hash);
-        self.order.push_back(i);
-        i
+        self.enqueue(i);
+        Some(i)
     }
     fn free_bucket(&mut self, i: u32) {
+        self.dequeue(i);
+        self.attr_bytes -= self.bk[i as usize].attrs.heap_bytes();
         let h = self.bk[i as usize].hash;
         if let Ok(e) = self.bk_index.find_entry(h, |x| *x == i) {
             e.remove();
@@ -174,16 +225,26 @@ impl Queue {
         let px = &self.px;
         let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == net;
         let found = self.px_index.find(h, same).copied();
-        if attrs.is_some() && found.is_none() && self.reach >= self.cap {
+        let b = match attrs {
+            None => Some(WITHDRAW),
+            Some(_) if found.is_none() && self.reach >= self.cap => None,
+            Some(a) => self.bucket(a),
+        };
+        let Some(b) = b else {
             self.overflow = true;
+            if let Some(i) = found {
+                self.remove(i);
+            }
             return false;
-        }
-        // 先取桶再摘链:换到同一个桶时也要挪到队尾,和 BIRD 一致
-        let b = attrs.map_or(WITHDRAW, |a| self.bucket(a));
+        };
         let i = match found {
             Some(i) => {
+                // 换到同一个桶时也要挪到队尾,和 BIRD 一致
+                let old = self.px[i as usize].bucket;
                 self.unlink(i);
-                i
+                self.link(i, b);
+                self.release(old);
+                return true;
             }
             None => {
                 let p = Px {
@@ -193,7 +254,7 @@ impl Queue {
                     prev: NIL,
                     next: NIL,
                 };
-                let i = match self.px_free.pop() {
+                match self.px_free.pop() {
                     Some(i) => {
                         self.px[i as usize] = p;
                         i
@@ -202,27 +263,38 @@ impl Queue {
                         self.px.push(p);
                         self.px.len() as u32 - 1
                     }
-                };
-                let px = &self.px;
-                let f = |i: &u32| px_hash(&px[*i as usize].net, px[*i as usize].id);
-                self.px_index.insert_unique(h, i, f);
-                i
+                }
             }
         };
+        let px = &self.px;
+        let f = |i: &u32| px_hash(&px[*i as usize].net, px[*i as usize].id);
+        self.px_index.insert_unique(h, i, f);
         self.link(i, b);
         true
     }
 
-    fn pop(&mut self, bucket: u32) -> Option<(Net, u32)> {
-        let i = self.bk[bucket as usize].head;
-        let p = self.px.get(i as usize)?;
-        let (net, id) = (p.net, p.id);
+    /// 把一个前缀从队列里去掉。
+    fn remove(&mut self, i: u32) {
+        let b = self.px[i as usize].bucket;
+        self.forget(i);
+        self.release(b);
+    }
+    /// 同上,但不释放空桶。
+    fn forget(&mut self, i: u32) -> (Net, u32) {
+        let (net, id) = (self.px[i as usize].net, self.px[i as usize].id);
         self.unlink(i);
         if let Ok(e) = self.px_index.find_entry(px_hash(&net, id), |x| *x == i) {
             e.remove();
         }
         self.px_free.push(i);
-        Some((net, id))
+        (net, id)
+    }
+
+    fn pop(&mut self, bucket: u32) -> Option<(Net, u32)> {
+        match self.bk[bucket as usize].head {
+            NIL => None,
+            i => Some(self.forget(i)),
+        }
     }
 
     fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize) {
@@ -263,13 +335,10 @@ impl Queue {
                 self.shrink();
                 return true;
             }
-            let Some(b) = self.order.pop_front() else {
+            let b = self.first;
+            if b == NIL {
                 self.shrink();
                 return false;
-            };
-            if self.bk[b as usize].head == NIL {
-                self.free_bucket(b);
-                continue;
             }
             o.extend_from_slice(&[0, 0, 0, 0]);
             let attrs = std::mem::take(&mut self.bk[b as usize].attrs);
@@ -315,7 +384,9 @@ impl Queue {
             if self.bk[b as usize].head == NIL {
                 self.free_bucket(b);
             } else {
-                self.order.push_back(b);
+                // 轮到别的桶,免得一大桶占着不放
+                self.dequeue(b);
+                self.enqueue(b);
             }
             return true;
         }
@@ -331,9 +402,9 @@ impl Queue {
     /// 排空后把大块内存还回去。
     fn shrink(&mut self) {
         if self.is_empty() && self.px.capacity() > 1024 {
-            let (cap, overflow) = (self.cap, self.overflow);
-            *self = Queue::new(cap);
-            self.overflow = overflow;
+            let (attr_cap, overflow) = (self.attr_cap, self.overflow);
+            *self = Queue::new(self.cap);
+            (self.attr_cap, self.overflow) = (attr_cap, overflow);
         }
     }
 }
@@ -413,6 +484,53 @@ mod tests {
         }
         let (r, u) = drain(&mut q, &W);
         assert_eq!((r.len(), u.len()), (10, 10));
+    }
+
+    /// 前缀数固定、属性不断变:桶和内存都不能涨。
+    #[test]
+    fn churn_does_not_grow() {
+        let mut q = Queue::new(1000);
+        let mut steady = 0;
+        for i in 0..600_000u32 {
+            assert!(q.push(net(1 + i % 100), 0, Some(attrs(i))));
+            if i == 1000 {
+                steady = q.heap_bytes();
+            }
+        }
+        assert_eq!(q.pending(), (100, 0));
+        assert_eq!(q.bk.len() - 1 - q.bk_free.len(), 100, "存活的桶");
+        assert_eq!(q.bk_index.len(), 100);
+        // 哈希表的可用容量会随墓碑略有起伏
+        assert!(
+            q.heap_bytes() <= steady + 1024,
+            "{} > {steady}",
+            q.heap_bytes()
+        );
+        let (r, _) = drain(&mut q, &W);
+        assert_eq!(r.len(), 100);
+        assert_eq!(q.attr_bytes, 0);
+    }
+
+    #[test]
+    fn attribute_bytes_are_capped() {
+        let mut q = Queue::new(1 << 20);
+        q.attr_cap = 10 * attrs(0).heap_bytes();
+        for i in 0..50 {
+            q.push(net(1 + i), 0, Some(attrs(i)));
+        }
+        assert_eq!(q.pending().0, 10);
+        assert!(q.overflow);
+        // 已在队列里的换成放不下的属性:不能留着旧属性发出去
+        assert!(!q.push(net(1), 0, Some(attrs(100))));
+        assert_eq!(q.pending().0, 9);
+        assert!(
+            q.push(net(1), 0, Some(attrs(5))),
+            "腾出地方、属性已有的照收"
+        );
+        assert!(q.push(net(2), 0, None));
+        let (r, u) = drain(&mut q, &W);
+        assert_eq!((r.len(), u.len()), (9, 1));
+        assert_eq!(q.attr_bytes, 0);
     }
 
     #[test]
