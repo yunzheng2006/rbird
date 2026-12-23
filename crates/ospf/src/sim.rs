@@ -1380,3 +1380,73 @@ fn fix(v2: bool, d: &mut Vec<u8>) {
         d[12..14].copy_from_slice(&(!(s as u16)).to_be_bytes());
     }
 }
+
+/// 本线程手上还没释放的堆字节数。
+mod live {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local!(static LIVE: Cell<i64> = const { Cell::new(0) });
+    struct Counting;
+    fn add(n: i64) {
+        let _ = LIVE.try_with(|x| x.set(x.get() + n));
+    }
+    // SAFETY: 只在测试里用;参数原样转给系统分配器,约束由它保证。
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            add(l.size() as i64);
+            // SAFETY: 同上。
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            add(-(l.size() as i64));
+            // SAFETY: 同上。
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+    #[global_allocator]
+    static G: Counting = Counting;
+    pub fn bytes() -> i64 {
+        LIVE.with(Cell::get)
+    }
+}
+
+/// 接口反复断开又接上,手上的内存不能越来越多。
+#[test]
+fn flapping_an_interface_does_not_accumulate() {
+    for v2 in [true, false] {
+        let mut s = Sim::new(v2, 2);
+        s.check = false;
+        for h in 0..2 {
+            let mut c = base(v2, h + 1);
+            let mut a = AreaConfig::new(RouterId(0));
+            for n in ["a", "b"] {
+                let mut i = iface_cf(n, IfaceKind::Ptp, 10);
+                i.bfd = true;
+                a.ifaces.push(i);
+            }
+            c.areas.push(a);
+            s.add(c, &[("a", 0), ("b", 1)], Limits::default());
+        }
+        s.run(60);
+        let mut seen = vec![];
+        for round in 1..=600 {
+            for up in [false, true] {
+                let mut d = s.n[0].ports[1].dev.clone();
+                (d.flags.up, d.flags.link_up) = (up, up);
+                s.up[1] = up;
+                let e = IfaceEvent::Update(Arc::new(d));
+                s.n[0].p.handle(s.now, Input::Iface(e));
+                s.run(15);
+            }
+            s.n.iter_mut().for_each(|n| n.logs = vec![]);
+            if round % 100 == 0 {
+                assert_eq!(s.fulls(), [2, 2]);
+                s.q.shrink_to_fit();
+                seen.push(live::bytes());
+            }
+        }
+        // 头一百轮里各种缓冲长到够用为止;之后只有 `seen` 自己会长一点
+        assert!(seen[5] - seen[0] < 1000, "{seen:?}");
+    }
+}
