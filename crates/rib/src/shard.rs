@@ -3222,6 +3222,7 @@ impl Shard {
                         v.routes.push(Found {
                             route: self.route(r, net, attrs),
                             best: r == head,
+                            pflags: e.pflags,
                             mergable: r == head || self.mergable(head, r),
                             nh_group,
                         });

@@ -149,6 +149,15 @@ def alone(p):
     return flag(p, "ALONE")
 
 
+# 对时间敏感,或要用整台机器的:与别的任务同机跑会受影响,排队时归独占(虚拟机上的 /root/lab/q.py)
+TIMED = re.compile(r"cases/(bfd|load|interop)/|cases/bgp/(graceful|faults|combo|limitrush|limitgone|roarush|slowpeer)|cases/ospf/(restart|garbage)|cases/edge/change|cases/rpki/life"
+                   r"|cases/kernel/(overrun|restart|settled)|cases/cli/slow|smoke/(gr|bfdsrc|sync|limitfeed|bigquery|kernellock|clients|load)")
+
+
+def exclusive(p):
+    return alone(p) or TIMED.search(os.path.abspath(p)) is not None
+
+
 def child(p, argv):
     """另起一个进程只跑这一个用例,返回 (结果, 输出)。"""
     fd, out = tempfile.mkstemp(suffix=".json")
@@ -225,6 +234,10 @@ def main():
     cases, result, times = find(o.cases), {}, {}
     if not cases:
         sys.exit("没有匹配的用例")
+    left = []
+    if os.environ.get("Q_LANE") == "shared" and not os.environ.get("COMPAT_CHILD"):
+        left = [p for p in cases if exclusive(p)]
+        cases = [p for p in cases if p not in left]
     if "rbird" in o.impl or o.impl == "both" and not (o.twice or o.mutate):
         lab.rbird_path()  # 找不到就在这里退出,不要等到子进程里
 
@@ -259,7 +272,11 @@ def main():
     if o.json:
         with open(o.json, "w") as f:
             json.dump(result, f, ensure_ascii=False, indent=1)
-    sys.exit(bool(bad))
+    if left:
+        print("没跑(要独占,请用独占档另跑):", *map(title, left))
+    if bad and os.environ.get("Q_LANE") == "shared" and not os.environ.get("COMPAT_CHILD"):
+        print("共享档里没过的,先用独占档单独重跑再判:", *(k for k, v in result.items() if v != "pass"))
+    sys.exit(1 if bad else 4 if left else 0)
 
 
 if __name__ == "__main__":

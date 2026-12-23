@@ -695,7 +695,17 @@ impl Worker {
                 break;
             }
             match x.s.transmit(now, id, &mut c.out, TX_CHUNK) {
-                Transmit::Idle if c.out.is_empty() => break,
+                Transmit::Idle if c.out.is_empty() => {
+                    if !x.s.holds(id) {
+                        // 刚发完 NOTIFICATION:紧接着就关。留到轮到 `Close` 时再关的话,中间要写
+                        // 日志、停通道,对端这时发来的东西没人读,关闭就成了 RST(BIRD 也是写完就关)
+                        let token = c.token;
+                        x.conns.remove(&id);
+                        self.tokens.remove(&token);
+                        return;
+                    }
+                    break;
+                }
                 t => last = t == Transmit::Last,
             }
         }

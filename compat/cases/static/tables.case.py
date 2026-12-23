@@ -68,7 +68,15 @@ def run(t):
         t.routes(w + ":eBGP 对端", pc("show route all").raw)
 
     snap("开始")
-    t.rec("告警", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log().split("\n") if re.search("<(WARN|ERR|BUG)>", x)})))
+    warn = lambda text: sorted({re.sub(r"^\S+ \S+ ", "", x) for x in text.split("\n") if re.search("<(WARN|ERR|BUG)>", x)})
+    # 启动时"成环"那句报不报,取决于路由先到还是第二条 pipe 先开;起来之后再走一遍,每条都要一样
+    t.rec("告警", "\n".join(x for x in warn(d.log()) if "Pipe loop" not in x))
+    n = len(d.log())
+    d("disable la")
+    time.sleep(1)
+    d("enable la")
+    time.sleep(1.5)
+    t.rec("成环的路由撤掉再来:告警", "\n".join(warn(d.log()[n:])))
     a.ip("link set eth0 down")
     snap("第一条出口断")
     a.ip("link set eth1 down")

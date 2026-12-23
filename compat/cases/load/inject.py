@@ -74,13 +74,16 @@ def session():
     s.setblocking(False)
     rx, tx, up, last_ka, last_save = b"", b"", False, time.monotonic(), 0.0
     n = (len(NLRI) + GROUP - 1) // GROUP
-    pos, order = 0, None
+    pos, order, out = 0, None, 0
+    last = [0] * n  # 每组最后一次宣告的版本:停下来以后,被测的表必须正好是这个样子
+    st.update(ann=0, wd=0)  # 发出的宣告、撤销(按前缀计)
     while True:
         now = time.monotonic()
         if up and now - last_ka > 20:
             tx += msg(4)
             last_ka = now
-        if now - last_save > 1:
+        if now - last_save > 0.5:
+            st["out_mb"] = round(out / 1e6, 1)
             save()
             last_save = now
         if up and len(tx) < 1 << 18:
@@ -88,7 +91,8 @@ def session():
                 st["phase"] = "load"
                 for _ in range(200):
                     if pos < n:
-                        tx += announce(pos)
+                        tx += announce(pos, last[pos])
+                        st["ann"] += GROUP
                         pos += 1
                 st["sent"] = min(pos * GROUP, len(NLRI))
                 if pos == n:
@@ -107,8 +111,17 @@ def session():
                     st["rounds"] += 1
                     for _ in range(100):
                         i = order[(st["rounds"] * 100 + _) % n]
-                        tx += withdraw(i) if random.random() < 0.2 else b""
+                        if random.random() < 0.2:
+                            tx += withdraw(i)
+                            st["wd"] += GROUP
                         tx += announce(i, st["rounds"])
+                        last[i] = st["rounds"]
+                        st["ann"] += GROUP
+                elif not tx and st.get("last_at") != (st["rounds"], st.get("refresh")):
+                    with open(STATE + ".last.new", "w") as f:
+                        json.dump(last, f)
+                    os.rename(STATE + ".last.new", STATE + ".last")
+                    st["last_at"] = (st["rounds"], st.get("refresh"))
         r, w, _ = select.select([s], [s] if tx else [], [], 0.05)
         if r:
             d = s.recv(1 << 16)
@@ -129,12 +142,17 @@ def session():
                     st["withdraws_in"] += struct.unpack("!H", b[:2])[0] > 0
                 elif t == 5:
                     pos = 0  # 路由刷新:从头再发一遍
+                    st["refresh_at"], st["resent_at"], out = time.time(), None, 0
                     st["refresh"] = st.get("refresh", 0) + 1
                 elif t == 3:
                     st["notify"] = [b[0], b[1]]
         if w:
             k = s.send(tx[: 1 << 16])
             tx = tx[k:]
+            out += k
+            if pos == n and not tx and st.get("refresh_at") and not st.get("resent_at"):
+                st["resent_at"], st["resent_mb"] = time.time(), round(out / 1e6, 1)
+                save()
 
 
 while True:

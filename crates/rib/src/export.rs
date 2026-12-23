@@ -288,6 +288,7 @@ impl Exported {
                             filtered: false,
                         },
                         best: i == 0,
+                        pflags: 0,
                         mergable: false,
                         nh_group: None,
                     })

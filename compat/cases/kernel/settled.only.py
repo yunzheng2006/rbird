@@ -154,13 +154,22 @@ def run(t):
     need(slow < 1 and len(res) == 5 and max(res) < 8000, f"等待期间别的客户端最慢 {slow:.2f} 秒,五个等待的结果 {res}")
     fds = lambda: len(os.listdir(f"/proc/{d.pid()}/fd"))
     f0 = fds()
+    look = lambda: sorted((os.readlink(f"/proc/{d.pid()}/fd/{x}"), x) for x in os.listdir(f"/proc/{d.pid()}/fd") if os.path.lexists(f"/proc/{d.pid()}/fd/{x}"))
+    v0, at0 = look(), len(d.log())
     d.write(conf(nets(20, 100)))
     d("configure")
     cs = [d.ctl() for _ in range(5)]
     for c in cs:
         c.send(f"{WAIT} timeout 60")
         c.close()
-    lab.wait_until("断开的收回", lambda: fds() <= f0, 20)
+    try:
+        lab.wait_until("断开的收回", lambda: fds() <= f0, 20)
+    except Exception:
+        v1 = look()
+        print("描述符", f0, len(v1), "多", [x for x in v1 if x not in v0], "少", [x for x in v0 if x not in v1])
+        print(a.sh(["ss", "-xanp"], check=False)[-2500:], a.sh(["ss", "-tanp"], check=False))
+        print(d.log()[max(0, at0 - 600):][:3000], d("show status load").text, d("show protocols").text)
+        raise
     stop = threading.Event()
 
     def churn():

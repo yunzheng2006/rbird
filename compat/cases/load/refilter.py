@@ -1,0 +1,158 @@
+"""改过滤器后全表重算完要多久:只改导入、只改导出、两边一起改,从 configure 到对端收齐全部新属性。
+
+  python3 -B compat/cases/load/refilter.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--import-table] [--rounds 2] [--json 文件]
+结构:灌表对端(自制)→ 被测 → 接收对端(自制,数每个前缀最新的导入、导出版本)。两个对端都不绑核,被测和抢占程序绑在同样几个核上。
+守护进程自己一个 cgroup,与 systemd 服务一样;内存上限按核数给:线程数同时看核数和内存上限,给小了 4 核也只开一个线程。rbird 每秒记一次过载级别;两边都每秒记对端发出与收到的字节,看有没有被限速。
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
+import lab  # noqa: E402
+from common import head, link  # noqa: E402
+from stress import HOG  # noqa: E402
+
+
+def conf(i, e, table):
+    return head(1) + f"""
+filter imp {{
+  if net.len > 24 || bgp_path ~ [= * 64500 * =] then reject;
+  bgp_large_community.delete([(64500, *, *)]);
+  bgp_local_pref = 100;
+  bgp_large_community.add((64500, 101, {i}));
+  accept;
+}}
+filter exp {{
+  if proto != "full" then reject;
+  bgp_large_community.add((64500, 102, {e}));
+  accept;
+}}
+protocol bgp full {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64501; hold time 240; ipv4 {{ {"import table on;" if table else ""} import filter imp; export none; }}; }}
+protocol bgp sink {{ local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64502; hold time 240; ipv4 {{ import none; export filter exp; }}; }}
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--impl", required=True)
+    ap.add_argument("--routes", type=int, default=1000000)
+    ap.add_argument("--cpus", type=int, default=2)
+    ap.add_argument("--hog", action="store_true")
+    ap.add_argument("--import-table", action="store_true")
+    ap.add_argument("--rounds", type=int, default=2)
+    ap.add_argument("--mem", help="守护进程的内存上限;4 核给 2G 时 rbird 默认只开一个会话线程和一个分片")
+    ap.add_argument("--json")
+    o = ap.parse_args()
+    out, cg = [], f"/sys/fs/cgroup/compat-refilter-{os.getpid()}"
+    with lab.Lab() as l:
+        a, f, s = (l.node(x) for x in "afs")
+        link(a, f, "f0", "f0", ["192.0.2.5/30"], ["192.0.2.6/30"], 1)
+        link(a, s, "s0", "s0", ["192.0.2.9/30"], ["192.0.2.10/30"], 2)
+        os.mkdir(cg)
+        with open(f"/proc/{a.p.pid}/cgroup") as fh:
+            home = "/sys/fs/cgroup" + fh.read().strip().split("::", 1)[1]
+        for k, v in (("memory.swap.max", "0"), ("memory.max", o.mem or ("2G" if o.cpus < 3 else "6G")), ("cgroup.procs", str(a.p.pid))):
+            with open(f"{cg}/{k}", "w") as fh:
+                fh.write(v)
+        # 先绑核再启动:线程数是启动时按可用核数定的,启动后再绑就成了"大机器的线程数挤在小机器上"
+        cpus = sorted(os.sched_getaffinity(0))[: o.cpus]
+        whole = os.sched_getaffinity(a.p.pid)
+        os.sched_setaffinity(a.p.pid, cpus)
+        d = a.daemon(o.impl, conf(1, 1, o.import_table))
+        os.sched_setaffinity(a.p.pid, whole)
+        with open(f"{home}/cgroup.procs", "w") as fh:
+            fh.write(str(a.p.pid))
+        pid = d.pid()
+        print(o.impl, "线程数", len(os.listdir(f"/proc/{pid}/task")), flush=True)
+        got, src = f"{s.dir}/sink", f"{f.dir}/inj"
+
+        def read(p):
+            try:
+                with open(p) as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                return {}
+
+        def want(i, e):
+            with open(got + ".want.new", "w") as fh:
+                fh.write(f"{i} {e}")
+            os.rename(got + ".want.new", got + ".want")
+
+        want(1, 1)
+        with open(src + ".cmd", "w") as fh:
+            fh.write("quiet")
+        s.ask(op="spawn", argv=["python3", "-B", f"{HERE}/sink.py", "192.0.2.10", "64502", "192.0.2.9", got], cwd="/", output=f"{s.dir}/err")
+        f.ask(op="spawn", argv=["python3", "-B", f"{HERE}/inject.py", "192.0.2.6", "64501", "192.0.2.5", str(o.routes), src], cwd="/", output=f"{f.dir}/err")
+        full = lambda i, e: (x := read(got)).get("match") == o.routes and tuple(x["want"]) == (i, e)
+        lab.wait_until("首次下发完", lambda: full(1, 1), 300, 0.2)
+        if o.hog:
+            for _ in range(o.cpus):
+                a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
+        time.sleep(15)  # 等级别回到平时
+
+        def threads():
+            v = {}
+            for th in os.listdir(f"/proc/{pid}/task"):
+                try:
+                    with open(f"/proc/{pid}/task/{th}/stat") as fh:
+                        name, w = fh.read().split("(", 1)[1].rsplit(")", 1)
+                except OSError:
+                    continue
+                w = w.split()
+                v[name] = v.get(name, 0) + (int(w[11]) + int(w[12])) / os.sysconf("SC_CLK_TCK")
+            return v
+
+        i = e = 1
+        for r in range(o.rounds):
+            for kind in ("导入", "导出", "一起"):
+                i, e = i + (kind != "导出"), e + (kind != "导入")
+                want(i, e)
+                d.write(conf(i, e, o.import_table))
+                k0, b0, t0, w0, curve = threads(), read(got).get("mb", 0), time.monotonic(), time.time(), []
+                d("configure")
+                tick = 0.0
+                while not (done := full(i, e)) and time.monotonic() - t0 < 180:
+                    now = time.monotonic() - t0
+                    if now >= tick:
+                        tick = now + 1
+                        x = read(src)
+                        sent = x.get("out_mb") if x.get("refresh_at", 0) > w0 - 1 else 0
+                        lv = ""
+                        if o.impl == "rbird":
+                            try:
+                                lv = " ; ".join(y.strip() for y in d("show status load").text.split("\n") if y.strip())[:400]
+                            except (OSError, lab.Fail):
+                                lv = "没答"
+                        curve.append((round(now, 1), sent, round(read(got).get("mb", 0) - b0, 1), read(got).get("match"), lv))
+                    time.sleep(0.1)
+                wall = time.monotonic() - t0
+                k1, x = threads(), read(src)
+                used = {n: round(v - k0.get(n, 0), 2) for n, v in k1.items() if v - k0.get(n, 0) >= 0.05}
+                res = {"改": kind, "第几遍": r + 1, "秒": round(wall, 1) if done else None, "CPU 秒": round(sum(used.values()), 1), "各线程": used, "曲线": curve}
+                if x.get("refresh_at", 0) > w0 - 1:
+                    res["对端重发"] = {"第几秒收到请求": round(x["refresh_at"] - w0, 1), "第几秒发完": x.get("resent_at") and round(x["resent_at"] - w0, 1), "MB": x.get("resent_mb")}
+                out.append(res)
+                print(o.impl, f"{o.cpus} 核", "抢占" if o.hog else "不抢占", kind, res["秒"] if done else "180 秒没完", "秒;CPU", res["CPU 秒"], "秒;", res.get("对端重发", ""), used, flush=True)
+                time.sleep(12)
+        levels = [x for x in d.log().split("\n") if "Load level" in x]
+        if o.json:
+            with open(o.json, "w") as fh:
+                json.dump({"impl": o.impl, "cpus": o.cpus, "hog": o.hog, "table": o.import_table, "runs": out, "levels": levels}, fh, ensure_ascii=False, indent=1)
+        l.close()
+        for _ in range(100):
+            try:
+                os.rmdir(cg)
+                break
+            except OSError:
+                time.sleep(0.1)
+        # 环境已经关过,直接退出,别让 with 再关一次
+        sys.stdout.flush()
+        os._exit(any(x["秒"] is None for x in out))
+
+
+if __name__ == "__main__":
+    main()

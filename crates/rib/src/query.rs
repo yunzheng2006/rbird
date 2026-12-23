@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 查哪些前缀。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +101,8 @@ pub struct Shown {
     pub route: Route,
     /// 表里的最优路由(`*`)。
     pub best: bool,
+    /// 协议自用的标志位(见 [`RouteView::pflags`]),只供显示:BGP 的组内落选要在优先级后加 `-`。
+    pub pflags: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +170,7 @@ pub(crate) struct NetView {
 pub(crate) struct Found {
     pub route: Route,
     pub best: bool,
+    pub pflags: u8,
     pub mergable: bool,
     #[allow(dead_code)]
     pub nh_group: Option<NhGroup>,
@@ -188,6 +192,21 @@ pub struct QueryIter {
     sort: bool,
     /// `show route in` 在有 `trie` 的表里按前缀次序走。
     by_prefix: bool,
+    /// 上一批从什么时候开始的。
+    since: Option<Instant>,
+}
+
+/// 压力大时两批之间歇多久。`worked`:上一批连等分片带过滤用了多久。
+///
+/// 按干活的时间折算,查询因此最多慢一倍。原来每批固定歇 5 或 20 毫秒,一百万个前缀约四千批,
+/// 光歇就要 20 到 80 秒,而最需要看清状况的正是这时候。查询本身几乎不占内存,只是占处理器。
+fn pause(level: PressureLevel, worked: Duration) -> Duration {
+    let (part, most) = match level {
+        PressureLevel::Normal | PressureLevel::Elevated => return Duration::ZERO,
+        PressureLevel::High => (2, 5),
+        PressureLevel::Critical => (1, 20),
+    };
+    (worked / part).min(Duration::from_millis(most))
 }
 
 /// BIRD 的 `net_hash()`(`lib/net.h`)。只用来排输出次序,不用来建表。
@@ -241,6 +260,7 @@ impl QueryIter {
         Self {
             sort,
             by_prefix,
+            since: None,
             env: RibEnv::new(rib.clone()),
             // 指定了通道而通道不在,就什么也不显示
             done: q.export.is_some() && export.is_none(),
@@ -324,16 +344,14 @@ impl QueryIter {
         c.is_some_and(|c| c.load(Relaxed))
     }
 
-    /// 压力大时,遍历的各批之间歇一会儿。一百万个前缀约四千批:三档分别多花约 4、20、80 秒。
-    /// 一次最多歇 20 毫秒,取消最迟这么久之后生效。
-    fn pace(&self) {
-        let ms = match self.rib.pressure.level() {
-            PressureLevel::Normal => return,
-            PressureLevel::Elevated => 1,
-            PressureLevel::High => 5,
-            PressureLevel::Critical => 20,
-        };
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+    /// 压力大时,遍历的各批之间歇一会儿,把分片和处理器让给收发路由。
+    fn pace(&mut self) {
+        let worked = self.since.map_or(Duration::ZERO, |t| t.elapsed());
+        let d = pause(self.rib.pressure.level(), worked);
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+        self.since = Some(Instant::now());
     }
 
     fn fetch(&mut self) {
@@ -505,6 +523,7 @@ impl QueryIter {
             out.push(Shown {
                 route: r,
                 best: f.best,
+                pflags: f.pflags,
             });
         }
         self.totals.shown += out.len() as u64;
@@ -539,6 +558,26 @@ impl Iterator for QueryIter {
                     nets.sort_by_cached_key(|n| bird_hash(&n.net));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 压力大时歇的时间不超过干活的时间,总共最多慢一倍:一批很快就歇得很短。
+    #[test]
+    fn pauses_follow_the_work() {
+        let us = Duration::from_micros;
+        for (level, want) in [
+            (PressureLevel::Normal, [0, 0, 0]),
+            (PressureLevel::Elevated, [0, 0, 0]),
+            (PressureLevel::High, [100, 2000, 5000]),
+            (PressureLevel::Critical, [200, 4000, 20_000]),
+        ] {
+            let got = [200, 4000, 900_000].map(|w| pause(level, us(w)));
+            assert_eq!(got, want.map(us), "{level:?}");
         }
     }
 }

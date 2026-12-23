@@ -44,4 +44,12 @@ def run(t):
     got = out()
     if got.count("UPDATE") < 4:
         raise AssertionError(got)
-    t.rec("对端收到的", got)
+    # 同一批里不同前缀谁先发不作要求(RIB-011),连着的几条 UPDATE 排序后再比;各阶段的先后照比
+    rows, batch = [], []
+    for x in got.split("\n") + [""]:
+        if " UPDATE " in x and "[-]" not in x:
+            batch.append(x)
+        else:
+            rows += sorted(batch) + [x]
+            batch = []
+    t.rec("对端收到的", "\n".join(rows))

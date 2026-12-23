@@ -353,7 +353,7 @@ impl RouteShow {
                 "{net:<20} {} [{proto} {}{from}]{mark}{}",
                 a.dest.as_str(),
                 time(r.lastmod),
-                info(a)
+                info(a, s.pflags)
             ),
         ));
         for h in hops {
@@ -401,9 +401,12 @@ impl RouteShow {
 }
 
 /// 行尾的优先级等信息(各协议的 `get_route_info`)。
-fn info(a: &RouteAttrs) -> String {
+fn info(a: &RouteAttrs, pflags: u8) -> String {
     match a.source {
-        RtsSource::Bgp => rbird_bgp::show::route_info(a, &a.dest, a.igp_metric, false),
+        RtsSource::Bgp => {
+            let lost = pflags & rbird_bgp::types::select::SUPPRESSED != 0;
+            rbird_bgp::show::route_info(a, &a.dest, a.igp_metric, lost)
+        }
         RtsSource::Ospf | RtsSource::OspfIa | RtsSource::OspfExt1 | RtsSource::OspfExt2 => {
             rbird_ospf::route_info(a)
         }

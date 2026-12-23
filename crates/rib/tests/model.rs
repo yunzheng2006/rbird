@@ -727,6 +727,17 @@ fn check(
             assert_eq!(got, want, "{at} 表 {t} {n}");
         }
         assert!(have.is_empty(), "{at} 多出 {have:?}");
+        // 显示用的标志位(组内落选)
+        for n in rib.query(Query::all(id)).unwrap() {
+            let got: Vec<_> = n.routes.iter().map(|r| r.pflags).collect();
+            let l = m.t[t][&n.net].iter().filter(|r| !r.filtered);
+            assert_eq!(
+                got,
+                l.map(|r| r.pflags).collect::<Vec<_>>(),
+                "{at} 表 {t} {}",
+                n.net
+            );
+        }
     }
     for (ch, raw) in &m.raw {
         let q = Query {
