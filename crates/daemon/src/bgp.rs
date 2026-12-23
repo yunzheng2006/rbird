@@ -19,7 +19,7 @@ use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -66,6 +66,8 @@ pub enum BgpMsg {
     Debug(ProtoId, u32),
     /// 平滑重启恢复结束,放开推迟的导出。
     GrDone,
+    /// 各会话手里攒着的都送进路由表之后答复。
+    Sync(Sender<()>),
 }
 
 struct Rules(ExportRules);
@@ -120,6 +122,9 @@ struct Sess {
 /// 限速计时器:会话编号加上它。
 const THROTTLE: u64 = 1 << 32;
 
+/// 等着的人,和他还在等的通道。
+type Syncing = (Sender<()>, HashSet<(ProtoId, usize)>);
+
 struct Worker {
     r: Reactor<BgpMsg>,
     main: Mailbox<Msg>,
@@ -138,6 +143,7 @@ struct Worker {
     ifaces: rbird_bgp::neigh::Ifaces,
     pressure: Arc<Pressure>,
     buf: Vec<u8>,
+    syncs: Vec<Syncing>,
 }
 
 /// 每个线程最多多少个通道。
@@ -201,6 +207,7 @@ impl Pool {
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
                 buf: vec![0; 64 * 1024],
+                syncs: Vec::new(),
             };
             let warn = |w: &str| log!(Warn, "{w}");
             let class = rbird_sys::thread::Class::Worker;
@@ -273,7 +280,26 @@ impl Worker {
                     Event::Msg(m) => self.msg(m),
                 }
             }
+            if !self.syncs.is_empty() {
+                self.answer();
+            }
         }
+    }
+
+    /// 答复等着各会话送完的人。
+    fn answer(&mut self) {
+        let sess = &self.sess;
+        self.syncs.retain_mut(|(tx, left)| {
+            // 通道关了就没有可等的:关之前已经送完
+            left.retain(|(p, i)| {
+                let c = sess.get(p).and_then(|x| x.chans.get(*i));
+                c.is_some_and(Option::is_some)
+            });
+            if left.is_empty() {
+                let _ = tx.send(());
+            }
+            !left.is_empty()
+        });
     }
 
     fn notify(&self, p: ProtoId, n: BgpNotice) {
@@ -304,8 +330,16 @@ impl Worker {
             return;
         };
         let mut blocked = false;
-        for c in x.chans.iter_mut().flatten() {
-            blocked |= !c.importer.flush();
+        for (i, c) in x.chans.iter_mut().enumerate() {
+            let Some(c) = c else { continue };
+            let sent = c.importer.flush();
+            blocked |= !sent;
+            if sent && !c.replay {
+                // 送空过一次,放标记之前攒着的就都送出去了
+                for w in &mut self.syncs {
+                    w.1.remove(&(p, i));
+                }
+            }
         }
         let was = std::mem::replace(&mut x.blocked, blocked);
         match x.s.next_timeout() {
@@ -944,6 +978,16 @@ impl Worker {
                     x.templates = channels;
                 }
                 self.with(proto, |s, now| s.start(now, ifs, gr_recovery));
+            }
+            BgpMsg::Sync(tx) => {
+                let busy = self.sess.iter().flat_map(|(p, x)| {
+                    let busy = |c: &Chan| c.replay || c.importer.is_blocked();
+                    let v = x.chans.iter().enumerate();
+                    v.filter(move |(_, c)| c.as_ref().is_some_and(busy))
+                        .map(|(i, _)| (*p, i))
+                });
+                let busy = busy.collect();
+                self.syncs.push((tx, busy));
             }
             BgpMsg::Acquired(p) => {
                 self.with(p, |s, now| s.acquired(now));

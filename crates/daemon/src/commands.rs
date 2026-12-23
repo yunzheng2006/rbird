@@ -2,11 +2,12 @@
 
 use crate::bgp::BgpMsg;
 use crate::clients::CLIENT_BASE;
-use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_SETTLE, T_UNDO};
+use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_SETTLE, T_UNDO, T_WAIT};
 use crate::listen::TOKEN_BASE;
 use crate::ospfd::OspfShow;
 use crate::proto::*;
 use crate::route::{pick, view, Line, RouteShow, Step, TableJob};
+use crate::settled::{self, Progress};
 use rbird_cli::command::{
     Command, ExportMode as Ex, Reload, ShowRoute, SymClass, SymTab, TableArg, Which,
 };
@@ -68,6 +69,9 @@ impl SymTab for Syms<'_> {
             },
             _ => None,
         }
+    }
+    fn is_keyword(&self, w: &str) -> bool {
+        rbird_conf::is_keyword(w)
     }
     fn filter_len(&self, text: &str) -> Result<usize, String> {
         rbird_conf::cli::parse_filter(self.0, text)
@@ -230,6 +234,8 @@ impl Daemon {
             Command::ShowStatus => self.show_status(id, o),
             Command::ShowMemory => self.show_memory(o),
             Command::ShowLoad => self.show_load(o),
+            Command::ShowKernel { wait: None } => self.show_kernel(o),
+            Command::ShowKernel { wait: Some(n) } => self.wait_kernel(id, n, o),
             Command::ShowProtocols { which, all } => self.show_protocols(id, &which, all, o),
             Command::ShowInterfaces { summary } => self.show_interfaces(summary, o),
             Command::ShowRoute(r) => match self.start_route(*r) {
@@ -673,6 +679,117 @@ impl Daemon {
         o.end(0, "");
     }
 
+    /// 各内核协议现在还欠多少。
+    fn kernel_progress(&self) -> Vec<(ProtoId, Progress)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = crate::krt::KrtMsg::Progress(tx);
+        let _ = self.krt.send_wait(rbird_sys::Lane::Control, m);
+        rx.recv().unwrap_or_default()
+    }
+
+    fn show_kernel(&self, o: &mut Out) {
+        let v = self.kernel_progress();
+        for p in &self.protos {
+            let rbird_conf::ProtoKind::Kernel(k) = &p.conf.kind else {
+                continue;
+            };
+            let head = format!("{:<10} table {:<10}", p.name, k.table_id);
+            let line = match v.iter().find(|x| x.0 == p.id).map(|x| x.1) {
+                Some(x) => {
+                    let s = if x.pending == 0 { "synced" } else { "behind" };
+                    format!("{head} {s:<7} pending {} failed {}", x.pending, x.failed)
+                }
+                None => format!("{head} down"),
+            };
+            o.more(31, line);
+        }
+        o.end(0, "");
+    }
+
+    /// 等到收到命令之前已收下的变化都写进内核。见 `settled.rs`。
+    fn wait_kernel(&mut self, id: u64, secs: u32, o: &mut Out) {
+        let n = self.clients.list.values().filter(|c| c.wait.is_some());
+        if n.count() >= settled::MAX_WAITS {
+            return o.end(8014, "Too many clients are waiting for the kernel");
+        }
+        let us = match secs {
+            0 => settled::GLANCE,
+            n => i64::from(n) * 1_000_000,
+        };
+        if let Some(c) = self.clients.list.get_mut(&id) {
+            c.s.busy = true;
+            c.wait = Some(settled::Wait::new(id, BTime(BTime::now().0 + us)));
+        }
+        self.start_waits();
+    }
+
+    /// 重配置做完了就开始等;没做完的只看有没有到时。
+    pub fn start_waits(&mut self) {
+        let now = BTime::now();
+        let ready = !self.configuring;
+        let (mut late, mut next) = (Vec::new(), None::<BTime>);
+        for (id, c) in &mut self.clients.list {
+            let Some(w) = c.wait.as_mut().filter(|w| w.queued) else {
+                continue;
+            };
+            if now >= w.deadline {
+                late.push(*id);
+            } else if ready {
+                w.queued = false;
+                let p = settled::Parts {
+                    main: self.r.mailbox(),
+                    bgp: self.bgp.workers.clone(),
+                    ospf: self.ospf.clone(),
+                    rpki: self.rpki.clone(),
+                    krt: self.krt.clone(),
+                    rib: self.rib.clone(),
+                };
+                if settled::spawn(p, w).is_err() {
+                    late.push(*id);
+                }
+            } else {
+                next = Some(next.map_or(w.deadline, |n| n.min(w.deadline)));
+            }
+        }
+        if let Some(t) = next {
+            self.after(T_WAIT, t.0 - now.0);
+        }
+        for id in late {
+            self.kernel_waited(id, None);
+        }
+    }
+
+    pub fn kernel_waited(&mut self, id: u64, r: Option<Vec<(ProtoId, Progress)>>) {
+        let done = r.is_some();
+        // 没等到:给出现在还欠多少
+        let v = r.unwrap_or_else(|| self.kernel_progress());
+        let backlog = if done { 0 } else { self.rib.backlog() };
+        let Some(c) = self.clients.list.get_mut(&id) else {
+            return;
+        };
+        if c.wait.take().is_none() {
+            return;
+        }
+        c.s.busy = false;
+        let sum = |f: fn(&Progress) -> usize| v.iter().map(|x| f(&x.1)).sum::<usize>();
+        let (pending, failed) = (sum(|p| p.pending) + backlog, sum(|p| p.failed));
+        let mut o = Out::default();
+        match (done, failed) {
+            (true, 0) => o.end(32, "Kernel routes are up to date"),
+            (true, n) => o.end(8013, format!("Kernel refused some routes, failed {n}")),
+            // 没走完就是没走完,数出来是 0 也不能当作写完
+            (false, 0) => o.end(
+                8012,
+                format!("Kernel routes are not up to date, pending {pending}"),
+            ),
+            (false, n) => o.end(
+                8012,
+                format!("Kernel routes are not up to date, pending {pending}, failed {n}"),
+            ),
+        }
+        self.write(id, o);
+    }
+
     fn show_memory(&self, o: &mut Out) {
         // 分类和 BIRD 一样,数字来自各模块的记账;"开销"一栏没有对应的东西,记 0
         let acc = self.limits_pressure().accounts();
@@ -884,7 +1001,14 @@ impl Daemon {
                 _ => o.end(8003, "No protocols match"),
             };
         }
-        let status = self.bgp_status(&ids);
+        let mut status = self.bgp_status(&ids);
+        for (id, s) in &mut status {
+            // 正在停:会话线程那边已经收拾完了,主线程还没收到它的报告
+            let p = self.protos.iter().find(|p| p.id == *id);
+            if s.is_empty() && p.is_some_and(|p| p.state == ProtoState::Stop) {
+                *s = format!("{:<14}", "Idle");
+            }
+        }
         let cfg = self.cfg.clone();
         let f = self.tf(client, &cfg.timeformat.protocol).clone();
         o.more(

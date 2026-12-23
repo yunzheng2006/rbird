@@ -22,7 +22,7 @@ pub struct Report {
     pub sample: Sample,
 }
 
-/// 最近一次采样,给 `show load` 看。级别没变时不通知主线程,所以单独放一份。
+/// 最近一次采样,给 `show status load` 看。级别没变时不通知主线程,所以单独放一份。
 static LAST: Mutex<Option<Report>> = Mutex::new(None);
 
 pub fn last() -> Option<Report> {

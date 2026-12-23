@@ -21,6 +21,8 @@ pub struct Client {
     pub tf: Option<TimeFormat>,
     /// 还没输出完的 `show route`。
     pub cont: Option<Box<RouteShow>>,
+    /// 正在等内核写完。
+    pub wait: Option<crate::settled::Wait>,
     /// 等着"自动回退"通知的那个连接。
     wants_undo: bool,
     closed: bool,
@@ -121,6 +123,7 @@ impl Clients {
                 interest: Interest::READ,
                 tf: None,
                 cont: None,
+                wait: None,
                 wants_undo: false,
                 closed: false,
             };

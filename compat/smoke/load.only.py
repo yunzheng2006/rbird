@@ -1,4 +1,4 @@
-"""`show load`:没有压力时的内容;受限模式下也能用;原有命令的输出不受影响。"""
+"""`show status load`:没有压力时的内容;受限模式下也能用;原有命令的输出不受影响。"""
 
 
 def run(t):
@@ -9,7 +9,7 @@ def run(t):
     import time
 
     time.sleep(0.6)  # 监视线程每 200 ms 采样一次
-    r = d("show load")
+    r = d("show status load")
     print(r.raw)
     assert r[0][0] == 30 and r[-1][0] == 0, r.raw
     for w in ("Memory level:", "CPU level:", "Memory:", "Queue delay:", "Route updates:", "Usage:"):
@@ -19,5 +19,5 @@ def run(t):
         assert w not in r.text, w
     s = d.ctl()
     s("restrict")
-    assert s("show load")[-1][0] == 0
+    assert s("show status load")[-1][0] == 0
     s.close()

@@ -146,6 +146,8 @@ struct Table {
     /// 第几轮扫描,从 1 起。
     epoch: u64,
     status: Arc<SyncStatus>,
+    /// 这一轮扫到的、不该在内核里的(前缀、metric)。扫完再删:内核按地址次序吐,照着这个次序删最慢。
+    stale: Vec<(Net, u32)>,
 }
 
 impl Table {
@@ -261,6 +263,14 @@ enum Work {
         hopeless: u32,
         left: usize,
     },
+    /// 删掉扫描发现的残留。
+    Purge {
+        id: KrtId,
+        cfg: KrtConfig,
+        rest: std::vec::IntoIter<(Net, u32)>,
+        redo: Vec<(Net, u32)>,
+        tries: u32,
+    },
     /// 补上内核里缺的。
     Fill {
         id: KrtId,
@@ -355,6 +365,7 @@ impl<K: KernelIo> Syncer<K> {
                 ready: false,
                 initialized: false,
                 scanning: false,
+                stale: Vec::new(),
                 epoch: 0,
                 status: status.clone(),
             },
@@ -382,13 +393,22 @@ impl<K: KernelIo> Syncer<K> {
         };
         let v4 = t.v4.iter().map(|(p, e)| (Net::Ip4(*p), e.attrs));
         let v6 = t.v6.iter().map(|(p, e)| (Net::Ip6(*p), e.attrs));
-        let all: Vec<_> = v4.chain(v6).collect();
+        let mut all: Vec<_> = v4.chain(v6).collect();
+        shuffle(&mut all);
+        // 扫描途中就停:已经发现的残留也要删,不删的话没人记得它们
+        let write = flush && t.initialized;
+        if write {
+            self.purge(id, t.cfg, t.stale);
+        } else {
+            let gone = |w: &Work| matches!(w, Work::Purge { id: i, .. } if *i == id);
+            self.work.retain(|w| !gone(w));
+        }
         self.work.push_back(Work::Clear {
             id,
             cfg: t.cfg,
             rest: all.into_iter(),
             // 第一轮对账之前没写过东西,也就没有可删的
-            write: flush && t.initialized,
+            write,
             redo: Vec::new(),
             tries: 0,
             hopeless: 0,
@@ -408,6 +428,7 @@ impl<K: KernelIo> Syncer<K> {
         match self.work.pop_front() {
             None => Step::Idle,
             Some(w @ Work::Clear { .. }) => self.step_clear(w),
+            Some(w @ Work::Purge { .. }) => self.step_purge(w),
             Some(w @ Work::Fill { .. }) => self.step_fill(w),
         }
     }
@@ -476,6 +497,75 @@ impl<K: KernelIo> Syncer<K> {
             *left += drop.len();
             for (_, i) in drop {
                 self.attrs.release(i);
+            }
+        }
+        self.work.push_front(w);
+        Step::Retry
+    }
+
+    fn purge(&mut self, id: KrtId, cfg: KrtConfig, mut stale: Vec<(Net, u32)>) {
+        if stale.is_empty() {
+            return;
+        }
+        shuffle(&mut stale);
+        self.work.push_back(Work::Purge {
+            id,
+            cfg,
+            rest: stale.into_iter(),
+            redo: Vec::new(),
+            tries: 0,
+        });
+    }
+
+    fn step_purge(&mut self, mut w: Work) -> Step {
+        let Work::Purge {
+            id,
+            cfg,
+            rest,
+            redo,
+            tries,
+        } = &mut w
+        else {
+            return Step::Idle;
+        };
+        let mut chunk = std::mem::take(redo);
+        while chunk.len() < self.batch_msgs {
+            let Some(x) = rest.next() else { break };
+            chunk.push(x);
+        }
+        if chunk.is_empty() {
+            return Step::More;
+        }
+        for (k, (n, m)) in chunk.iter().enumerate() {
+            let e = self.tables.get_mut(id).and_then(|t| t.get(n));
+            let e = e.map(|e| (e.synced, e.attrs));
+            let want = e.and_then(|(s, i)| Some((s, self.attrs.get(i)?)));
+            // 扫过之后又要了这条,键也一样:残留挡着,新的没写进去,就换掉它
+            let want = want.filter(|w| kernel_metric(n, w.1.metric) == kernel_metric(n, *m));
+            if want.as_ref().is_some_and(|w| w.0) {
+                continue;
+            }
+            let old = KAttrs::new(Dest::None, *m);
+            self.push(Who::Clear(k), Op::Delete, n, cfg.table, &old);
+            if let Some((_, a)) = want {
+                self.push(Who::Route(*id, *n), Op::Add, n, cfg.table, &a);
+            }
+        }
+        self.flush();
+        let bad = std::mem::take(&mut self.clear_bad);
+        if bad.is_empty() {
+            *tries = 0;
+            self.work.push_front(w);
+            return Step::More;
+        }
+        let at = |k: &usize| chunk.get(*k).copied();
+        *redo = bad.iter().filter_map(at).collect();
+        *tries += 1;
+        if *tries >= TRIES {
+            *tries = 0;
+            // 这一小批先放下,通知会安排重新扫描,到时再删
+            for (n, _) in redo.drain(..) {
+                self.notices.push(Notice::Stuck(n, self.clear_errno));
             }
         }
         self.work.push_front(w);
@@ -696,7 +786,7 @@ impl<K: KernelIo> Syncer<K> {
         let cfg = self.tables.get(&id).map(|t| t.cfg);
         let pending = |w: &Work| match w {
             Work::Fill { id: i, .. } => *i == id,
-            Work::Clear { cfg: c, .. } => Some(*c) == cfg,
+            Work::Clear { cfg: c, .. } | Work::Purge { cfg: c, .. } => Some(*c) == cfg,
         };
         if self.work.iter().any(pending) {
             return None;
@@ -723,7 +813,7 @@ impl<K: KernelIo> Syncer<K> {
         let (mark, seen, table) = (t.mark(), t.epoch as u8, t.cfg.table);
         let Some(e) = t.get(&r.net) else {
             // 上一个进程留下的,或者本轮刚撤销的(再删一次无害)
-            self.push(Who::Delete(r.net), Op::Delete, &r.net, table, &r.attrs);
+            t.stale.push((r.net, r.attrs.metric));
             return None;
         };
         if e.changed == mark {
@@ -734,7 +824,9 @@ impl<K: KernelIo> Syncer<K> {
         let want = self.attrs.get(idx)?;
         if kernel_metric(&r.net, want.metric) != kernel_metric(&r.net, r.attrs.metric) {
             // 同一前缀、别的 metric:在内核里是另一条路由
-            self.push(Who::Delete(r.net), Op::Delete, &r.net, table, &r.attrs);
+            if let Some(t) = self.tables.get_mut(&req.id) {
+                t.stale.push((r.net, r.attrs.metric));
+            }
             return None;
         }
         // 自己写成功过的,与 BIRD 一样只比去向;否则(刚启动)全比,一致就不重写
@@ -769,8 +861,10 @@ impl<K: KernelIo> Syncer<K> {
             return;
         }
         t.scanning = false;
+        // 没扫完整也照样清:扫到了就是真的在
+        let (cfg, stale) = (t.cfg, std::mem::take(&mut t.stale));
         if !complete || !t.ready {
-            // 扫描途中攒下的清理照样发出去
+            self.purge(req.id, cfg, stale);
             self.flush();
             return;
         }
@@ -797,6 +891,8 @@ impl<K: KernelIo> Syncer<K> {
                 tries: 0,
             });
         }
+        // 先补后删:缺的比多余的要紧
+        self.purge(req.id, cfg, stale);
         self.flush();
     }
 
@@ -804,8 +900,30 @@ impl<K: KernelIo> Syncer<K> {
     pub fn count(&self, id: KrtId) -> usize {
         self.tables.get(&id).map_or(0, Table::len)
     }
+    /// (内核还没确认的, 内核拒绝的)条数。逐条数,只在有人问的时候用。
+    pub fn unsynced(&self, id: KrtId) -> (usize, usize) {
+        let Some(t) = self.tables.get(&id) else {
+            return (0, 0);
+        };
+        let failed = t.status.failed_count();
+        let all = t.v4.values().chain(t.v6.values());
+        let left = all.filter(|e| !e.synced).count();
+        (left.saturating_sub(failed), failed)
+    }
     pub fn is_initialized(&self, id: KrtId) -> bool {
         self.tables.get(&id).is_some_and(|t| t.initialized)
+    }
+}
+
+/// 打乱次序。内核删 IPv4 路由时要在同一个大节点里往后找,按地址从小到大删是最坏情形,
+/// 实测慢几十倍;哈希表的遍历次序也可能跟着地址走,不能指望它。
+fn shuffle<T>(v: &mut [T]) {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ v.len() as u64;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
     }
 }
 
@@ -1367,6 +1485,51 @@ mod tests {
     }
 
     /// 清空途中哪一批失败、怎么失败,最后内核里都不能剩下我们的路由。
+    #[test]
+    fn bulk_deletes_do_not_follow_address_order() {
+        let up = |v: Vec<(Op, Net)>| {
+            let v: Vec<_> = v.into_iter().filter(|o| o.0 == Op::Delete).collect();
+            let n = v.windows(2).filter(|w| w[0].1 < w[1].1).count();
+            assert_eq!(v.len(), 60);
+            assert!((18..42).contains(&n), "相邻两条里有 {n} 对是从小到大的");
+        };
+        // 扫描发现的残留,内核按地址次序给出
+        let mut r = Rig::new();
+        for i in 0..60 {
+            r.preload(i, via(2, 0), RTPROT_BIRD);
+        }
+        r.s.feed_end(ID);
+        r.sync();
+        assert!(r.dump().is_empty());
+        up(r.take_ops());
+        // 整表清空
+        for i in 0..60 {
+            r.set(i, Some(via(2, 0)));
+        }
+        r.take_ops();
+        r.s.remove(ID, true);
+        r.finish();
+        up(r.take_ops());
+    }
+
+    #[test]
+    fn a_leftover_does_not_block_a_route_wanted_later() {
+        let mut r = Rig::new();
+        r.s.feed_end(ID);
+        r.sync();
+        r.preload(1, via(9, 0), RTPROT_BIRD);
+        let q = r.s.begin_scan(ID).unwrap();
+        for x in r.dump() {
+            r.s.scanned(&q, x);
+        }
+        // 残留还没删,这时又要这条
+        r.set(1, Some(via(2, 0)));
+        r.s.end_scan(&q, true);
+        r.finish();
+        assert_eq!(r.dump()[0].attrs, *via(2, 0));
+        r.s.notices.clear();
+    }
+
     #[test]
     fn clearing_survives_failures() {
         for errno in [libc::ENOBUFS, libc::EBUSY, libc::ENOMEM] {

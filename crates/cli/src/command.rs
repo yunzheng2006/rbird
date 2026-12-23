@@ -24,6 +24,10 @@ pub trait SymTab {
     fn net_const(&self, name: &str) -> Option<(Net, bool)>;
     /// `where …` / `filter …` 片段:检查并返回用掉的字节数,或错误文字。
     fn filter_len(&self, text: &str) -> Result<usize, String>;
+    /// 是不是配置语言的关键字。只影响报错里的记号名:控制口和配置共用一套词法。
+    fn is_keyword(&self, _word: &str) -> bool {
+        false
+    }
 }
 
 /// 协议的选择方式(`proto_patt`)。
@@ -129,8 +133,15 @@ pub struct TimeFormat {
 pub enum Command {
     ShowStatus,
     ShowMemory,
-    /// rbird 自己的:过载级别、各处用量、受限制的会话。
+    /// rbird 自己的命令都挂在 `show status` 下:官方 birdc 对 `show 新词` 会在本地拒绝,
+    /// `show status 任意词` 才会原样发过来。
+    ///
+    /// 过载级别、各处用量、受限制的会话。
     ShowLoad,
+    /// 内核路由写完了没有。`wait` 是最多等多少秒,`None` 只看现状。
+    ShowKernel {
+        wait: Option<u32>,
+    },
     ShowProtocols {
         which: Which,
         all: bool,
@@ -381,6 +392,9 @@ impl<'a> P<'a> {
             Tok::Word(w) if KEYWORDS.contains(&w) => w.to_ascii_uppercase(),
             Tok::Word(w) | Tok::Quoted(w) => match self.st.class(w) {
                 Some(_) => "CF_SYM_KNOWN".into(),
+                None if self.st.is_keyword(w) && !matches!(t, Tok::Quoted(_)) => {
+                    w.to_ascii_uppercase()
+                }
                 None => "CF_SYM_UNDEFINED".into(),
             },
         };
@@ -625,9 +639,23 @@ impl<'a> P<'a> {
             return self.unexpected(&[]);
         };
         Ok(match w {
-            "status" => Command::ShowStatus,
+            "status" => {
+                if self.eat("load")? {
+                    Command::ShowLoad
+                } else if self.eat("kernel")? {
+                    let mut wait = None;
+                    if self.eat("wait")? {
+                        wait = Some(10);
+                        if self.eat("timeout")? {
+                            wait = Some(self.number()?);
+                        }
+                    }
+                    Command::ShowKernel { wait }
+                } else {
+                    Command::ShowStatus
+                }
+            }
             "memory" => Command::ShowMemory,
-            "load" => Command::ShowLoad,
             "protocols" => {
                 let all = self.eat("all")?;
                 let which = if let Some(t) = self.opt_text()? {
@@ -1406,7 +1434,10 @@ mod tests {
             "configure timeout 60",
             "configure confirm",
             "configure undo",
-            "show load",
+            "show status load",
+            "show status kernel",
+            "show status kernel wait",
+            "show status kernel wait timeout 0",
             "enable b1",
             "disable b1",
             "restart b1",

@@ -3,6 +3,7 @@
 
 use crate::learn::{Change, Learn, ScanMsg};
 use crate::msg::Msg;
+use crate::settled::Progress;
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
 use rbird_sys::krt::{
@@ -36,6 +37,8 @@ pub enum KrtMsg {
         hurry: bool,
     },
     Debug(ProtoId, u32),
+    /// 平滑重启恢复结束。
+    GrDone,
     /// 出方向过滤器换了,重新下发。
     Refeed(ProtoId),
     /// `learn`:入方向过滤器换了,重新扫描并全部重报。
@@ -50,6 +53,12 @@ pub enum KrtMsg {
     Changed(Vec<KRoute>),
     /// 内核丢了通知。
     Lost,
+    /// 学来的都送进路由表之后答复。
+    Learned(Sender<()>),
+    /// 各协议还欠多少,马上答。
+    Progress(Sender<Vec<(ProtoId, Progress)>>),
+    /// 现在排在导出队列里的都写完、有了结果之后答复。
+    Sync(Sender<Vec<(ProtoId, Progress)>>),
 }
 
 pub struct Start {
@@ -63,6 +72,8 @@ pub struct Start {
     pub slot: u32,
     pub debug: u32,
     pub exporter: Exporter,
+    /// 平滑重启恢复中,等 [`KrtMsg::GrDone`] 才开始导出。
+    pub gr_wait: bool,
     pub learn: Option<(Learn, Importer)>,
     /// 表已被别的协议占用时返回它的编号。
     pub reply: Sender<Result<Arc<SyncStatus>, ProtoId>>,
@@ -92,6 +103,7 @@ struct Proto {
     learn: Option<Learning>,
     /// 扫描途中又要扫:扫完马上再来一遍。
     again: bool,
+    gr_wait: bool,
 }
 
 impl Proto {
@@ -120,6 +132,12 @@ impl Learning {
     }
 }
 
+/// 一个等着"写完"的:每个协议的导出队列标记,过了一个去掉一个。
+struct Syncing {
+    marks: HashMap<ProtoId, u64>,
+    reply: Sender<Vec<(ProtoId, Progress)>>,
+}
+
 struct Worker {
     r: Reactor<KrtMsg>,
     main: Mailbox<Msg>,
@@ -134,6 +152,8 @@ struct Worker {
     /// 连续几次写内核出问题,决定隔多久重新对账。
     failures: u32,
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
+    learned: Vec<Sender<()>>,
+    syncing: Vec<Syncing>,
 }
 
 /// 节流计时器;其余编号是协议号。
@@ -181,6 +201,8 @@ pub fn spawn(
         waiting: Vec::new(),
         failures: 0,
         cache: HashMap::new(),
+        learned: Vec::new(),
+        syncing: Vec::new(),
     };
     w.s.set_batch_time(batch);
     spawn("krt", Class::Worker, policy, warn, move || w.run())?;
@@ -353,7 +375,58 @@ impl Worker {
             self.s.flush();
             self.work();
             self.report();
+            self.answer();
         }
+    }
+
+    /// 答复等着的人。每轮之后看一眼:平常没人等,不花时间。
+    fn answer(&mut self) {
+        if !self.learned.is_empty() {
+            let mut idle = true;
+            for l in self.protos.values_mut().filter_map(|p| p.learn.as_mut()) {
+                // 换了过滤器还没重学完的也算没完
+                idle &= l.importer.flush() && !l.known.reload;
+            }
+            if idle {
+                for tx in self.learned.drain(..) {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        if self.syncing.is_empty() {
+            return;
+        }
+        for w in &mut self.syncing {
+            w.marks.retain(|id, m| {
+                let p = self.protos.get(id);
+                p.is_some_and(|p| !p.exporter.passed(*m))
+            });
+        }
+        // 清空、补缺都做完了,暂时的错误也重试过了,才知道结果
+        let ready = |id: &ProtoId| self.s.is_initialized(kid(*id));
+        if self.s.busy() || self.failures > 0 || !self.protos.keys().all(ready) {
+            return;
+        }
+        let (done, rest) = std::mem::take(&mut self.syncing)
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| w.marks.is_empty());
+        self.syncing = rest;
+        if done.is_empty() {
+            return;
+        }
+        let v = self.progress();
+        for w in done {
+            let _ = w.reply.send(v.clone());
+        }
+    }
+
+    fn progress(&self) -> Vec<(ProtoId, Progress)> {
+        let one = |(id, p): (&ProtoId, &Proto)| {
+            let (pending, failed) = self.s.unsynced(kid(*id));
+            let pending = pending + p.exporter.pending();
+            (*id, Progress { pending, failed })
+        };
+        self.protos.iter().map(one).collect()
     }
 
     /// 记下写内核的问题,需要的话安排重新对账。
@@ -363,14 +436,15 @@ impl Worker {
         let mut resync = false;
         for n in std::mem::take(&mut self.s.notices) {
             match n {
-                Notice::Failed(net, e) => {
+                // 文字与官方相同,不带前缀;哪些没写进去看 `show status kernel`
+                Notice::Failed(_, e) => {
                     // 暂时的问题很快再试;配置造成的(比如网关不可达)等平常的扫描
                     resync |= transient(e);
-                    log_rl!(RL, Warn, "Netlink: {net}: {}", text(e));
+                    log_rl!(RL, Warn, "Netlink: {}", text(e));
                 }
-                Notice::Stuck(net, e) => {
+                Notice::Stuck(_, e) => {
                     resync = true;
-                    log_rl!(RL, Err, "Netlink: Cannot remove {net}: {}", text(e));
+                    log_rl!(RL, Warn, "Netlink: {}", text(e));
                 }
                 Notice::Overrun => {
                     resync = true;
@@ -468,8 +542,11 @@ impl Worker {
                             }
                         }),
                         again: false,
+                        gr_wait: s.gr_wait,
                     };
-                    p.exporter.start();
+                    if !p.gr_wait {
+                        p.exporter.start();
+                    }
                     self.protos.insert(s.proto, p);
                     self.watch();
                     self.export(s.proto);
@@ -507,6 +584,19 @@ impl Worker {
             KrtMsg::Debug(p, d) => {
                 if let Some(x) = self.protos.get_mut(&p) {
                     x.debug = d;
+                }
+            }
+            KrtMsg::GrDone => {
+                let v = self.protos.iter_mut().filter(|(_, p)| p.gr_wait);
+                let ids: Vec<_> = v
+                    .map(|(id, p)| {
+                        p.gr_wait = false;
+                        p.exporter.start();
+                        *id
+                    })
+                    .collect();
+                for p in ids {
+                    self.export(p);
                 }
             }
             KrtMsg::Refeed(p) => {
@@ -594,6 +684,15 @@ impl Worker {
                         l.submit(v);
                     }
                 }
+            }
+            KrtMsg::Learned(tx) => self.learned.push(tx),
+            KrtMsg::Progress(tx) => {
+                let _ = tx.send(self.progress());
+            }
+            KrtMsg::Sync(reply) => {
+                let mark = |(id, p): (&ProtoId, &mut Proto)| (*id, p.exporter.mark());
+                let marks = self.protos.iter_mut().map(mark).collect();
+                self.syncing.push(Syncing { marks, reply });
             }
             KrtMsg::Lost => {
                 static RL: RateLimit = RateLimit::new();

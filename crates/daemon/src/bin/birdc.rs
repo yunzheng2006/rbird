@@ -38,7 +38,6 @@ const COMMANDS: &[&str] = &[
     "show bfd sessions",
     "show interfaces",
     "show interfaces summary",
-    "show load",
     "show memory",
     "show ospf",
     "show ospf interface",
@@ -51,6 +50,9 @@ const COMMANDS: &[&str] = &[
     "show route",
     "show static",
     "show status",
+    "show status kernel",
+    "show status kernel wait",
+    "show status load",
     "show symbols",
     "timeformat",
 ];

@@ -89,6 +89,8 @@ pub enum OspfMsg {
     Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
     /// 计算线程送回的结果。内部用。
     SpfDone(u32, Box<SpfJob>),
+    /// 已排上和正在算的都算完、结果都送进路由表之后答复。
+    Sync(Sender<()>),
 }
 
 /// 主线程用:取一个实例的 `show ospf …`。
@@ -160,6 +162,8 @@ struct Worker {
     serial: u32,
     ifaces: Snapshot,
     buf: Vec<u8>,
+    /// 等着的人,和每个实例(按启动编号)的标记。
+    syncs: Vec<(Sender<()>, HashMap<u32, u64>)>,
 }
 
 /// 最多多少个实例。
@@ -212,6 +216,7 @@ pub fn spawn(
         serial: 0,
         ifaces: Arc::default(),
         buf: vec![0; 65536],
+        syncs: Vec::new(),
     };
     spawn_thread("ospf", Class::Critical, policy, warn, move || w.run(lock))?;
     Ok(mb)
@@ -253,7 +258,29 @@ impl Worker {
             for i in 0..self.insts.len() {
                 self.settle(i);
             }
+            if !self.syncs.is_empty() {
+                self.answer();
+            }
         }
+    }
+
+    /// 答复等着的人。
+    fn answer(&mut self) {
+        let insts = &self.insts;
+        // 停下的实例:清空请求也要送完
+        let closing = !self.closing.is_empty();
+        self.syncs.retain_mut(|(tx, marks)| {
+            marks.retain(|serial, m| {
+                let x = insts.iter().find(|x| x.serial == *serial);
+                // `import` 每轮把结果取完才停;分片忙时没取完,等下一轮
+                x.is_some_and(|x| !x.p.calc_passed(*m) || x.importer.is_blocked())
+            });
+            let done = marks.is_empty() && !closing;
+            if done {
+                let _ = tx.send(());
+            }
+            !done
+        });
     }
 
     fn at(&self, p: ProtoId) -> Option<usize> {
@@ -529,6 +556,11 @@ impl Worker {
                     Some((p, x.p.status().to_string()))
                 });
                 let _ = tx.send(r.collect());
+            }
+            OspfMsg::Sync(tx) => {
+                let mark = |x: &mut Inst| (x.serial, x.p.calc_mark());
+                let marks = self.insts.iter_mut().map(mark).collect();
+                self.syncs.push((tx, marks));
             }
             OspfMsg::SpfDone(serial, j) => {
                 if let Some(x) = self.insts.iter_mut().find(|x| x.serial == serial) {

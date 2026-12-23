@@ -29,6 +29,10 @@ pub enum Msg {
     Pressure(crate::overload::Report),
     /// 第几次改动之前送进路由表的都处理完了。
     Settled(u64),
+    /// 排在它前面的都处理过了:放开发送端就是答复。
+    Mark(#[allow(dead_code)] std::sync::mpsc::Sender<()>),
+    /// `show status kernel wait` 的结果;`None` 是到时没等到。
+    KernelWaited(u64, Option<Vec<(ProtoId, crate::settled::Progress)>>),
     /// 某个计划的宣告试算完了。
     Trial(u64, Vec<rbird_rib::TrialResult>),
     /// 日志线程以外产生的日志,转给控制口的 `echo`。
@@ -75,7 +79,12 @@ impl Hooks {
 
 impl RibHooks for Hooks {
     fn warn(&self, msg: &str) {
-        log!(Warn, "{msg}");
+        // BIRD 里 pipe 撞上或成环是错误级
+        if msg.starts_with("Pipe ") {
+            log!(Err, "{msg}");
+        } else {
+            log!(Warn, "{msg}");
+        }
     }
     fn limit_hit(&self, channel: ChannelId, dir: LimitDir, limit: Limit) {
         self.must(Msg::LimitHit(channel, dir, limit));

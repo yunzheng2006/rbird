@@ -82,6 +82,7 @@ pub const T_PLAN: TimerId = TimerId(6);
 /// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
 const F_STATIC_BFD: u32 = 0;
 pub const T_SETTLE: TimerId = TimerId(7);
+pub const T_WAIT: TimerId = TimerId(8);
 pub const TOK_SIGNAL: Token = Token(0);
 
 pub struct Daemon {
@@ -127,6 +128,8 @@ pub struct Daemon {
     limit_down: Vec<(ProtoId, Down)>,
     /// 状态变化引出的后续动作,逐个处理,避免递归。
     todo: VecDeque<ProtoId>,
+    /// 刚起来的 direct,等 `todo` 做完再报。
+    late: Vec<ProtoId>,
     gr: Gr,
     pressure: Arc<Pressure>,
     pub overload: Control,
@@ -307,6 +310,7 @@ impl Daemon {
             slots: vec![false; crate::krt::MAX_KRT],
             limit_down: Vec::new(),
             todo: VecDeque::new(),
+            late: Vec::new(),
             gr,
             pressure: p.pressure,
         }
@@ -951,6 +955,9 @@ impl Daemon {
                 _ => {}
             }
         }
+        if !self.configuring {
+            self.start_waits();
+        }
     }
 
     pub fn shutdown(&mut self, graceful: bool) {
@@ -975,6 +982,17 @@ impl Daemon {
         for k in self.ids(|p| matches!(p.driver, Driver::Kernel(_))) {
             self.replace(k, None, why);
         }
+        // 会话接着停,并等它们处理完。别的协议先停的话:撤销会赶在断开之前发给对端,平滑重启时
+        // 对端就不替我们留路由了;device 一停,会话又会以为是邻居没了,报错的原因就不对
+        for b in self.ids(|p| matches!(p.driver, Driver::Bgp)) {
+            self.replace(b, None, why);
+        }
+        self.drain();
+        let (tx, rx) = channel();
+        self.bgp
+            .broadcast(|| BgpMsg::Status(Vec::new(), tx.clone()));
+        drop(tx);
+        while rx.recv().is_ok() {}
         for p in self.ids(|p| p.reconfiguring.as_ref().is_none_or(Option::is_some)) {
             self.replace(p, None, why);
         }
@@ -1125,6 +1143,9 @@ impl Daemon {
         while let Some(id) = self.todo.pop_front() {
             self.step(id);
         }
+        for id in std::mem::take(&mut self.late) {
+            self.refresh_local(id);
+        }
     }
 
     /// `proto_rethink_goal`
@@ -1242,7 +1263,11 @@ impl Daemon {
                     }
                 }
                 self.warn_roa(id, |_| true);
-                self.refresh_local(id);
+                match conf.kind {
+                    // BIRD 等这一轮都起来了才报接口地址:后面起来的协议把它当作变化,不是首次下发
+                    ProtoKind::Direct(_) => self.late.push(id),
+                    _ => self.refresh_local(id),
+                }
             }
             ProtoKind::Kernel(k) => {
                 self.set_state(id, ProtoState::Start);
@@ -1268,9 +1293,14 @@ impl Daemon {
                     self.create_session(&self.protos[at]);
                 }
                 let gr_recovery = self.gr.init;
+                // 恢复期里每个通道都要等:收齐对端的路由,或者知道等不来了
+                let lock = gr_recovery && b.gr_mode != rbird_conf::GrMode::Off;
                 self.set_state(id, ProtoState::Start);
                 if let Some(p) = self.proto(id) {
                     p.waiting = true;
+                    for c in &mut p.chans {
+                        c.gr_lock = lock;
+                    }
                 }
                 self.bgp.send(
                     id,
@@ -1487,6 +1517,8 @@ impl Daemon {
             slot: slot as u32,
             debug: conf.debug,
             exporter,
+            // 恢复结束才往内核写:在那之前表里还不全,对账会把旧路由删掉
+            gr_wait: self.gr.init && k.graceful_restart,
             learn,
             reply: tx,
         }));
@@ -1539,6 +1571,8 @@ impl Daemon {
                     Down::OutLimit { restart } => Shutdown::OutLimit { restart },
                 };
                 self.bgp.send(id, BgpMsg::Stop(id, s));
+                // 会话线程随后报 down;在那之前就该显示正在停
+                self.set_state(id, ProtoState::Stop);
                 return;
             }
             Driver::Ospf | Driver::Bfd | Driver::Rpki => {
@@ -1750,7 +1784,12 @@ impl Daemon {
             }
             self.restart(id, Down::CmdRestart);
         }
-        for p in self.ids(|p| matches!(p.driver, Driver::Static(_) | Driver::Direct(_))) {
+        // 接口网段先报,静态路由后算:BIRD 的静态路由要等事件回调才重新宣告。同优先级时
+        // 谁先进表谁是最优,次序不能反
+        for p in self.ids(|p| matches!(p.driver, Driver::Direct(_))) {
+            self.refresh_local(p);
+        }
+        for p in self.ids(|p| matches!(p.driver, Driver::Static(_))) {
             self.refresh_local(p);
         }
     }
@@ -1843,6 +1882,7 @@ impl Daemon {
         match t {
             T_LOAD => self.overload_step(),
             T_SETTLE => self.release_held(),
+            T_WAIT => self.start_waits(),
             T_PLAN => {
                 // 试算早该到期了:不让发命令的人一直等
                 for id in self.planning.iter().map(|w| w.plan).collect::<Vec<_>>() {
@@ -1950,6 +1990,8 @@ impl Daemon {
                 self.settled = self.settled.max(n);
                 self.release_held();
             }
+            Msg::Mark(_) => {}
+            Msg::KernelWaited(id, r) => self.kernel_waited(id, r),
             Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
             Msg::Pressure(r) => {
                 let level = r.mem.0.max(r.cpu.0);
@@ -1997,6 +2039,11 @@ impl Daemon {
     fn bgp_notice(&mut self, id: ProtoId, n: BgpNotice) {
         match n {
             BgpNotice::State(s) => {
+                // 叫它停之前发出的,过时了
+                let stopping = self.proto(id).is_some_and(|p| p.state == ProtoState::Stop);
+                if stopping && matches!(s, ProtoState::Start | ProtoState::Up) {
+                    return;
+                }
                 if s == ProtoState::Start {
                     // 对端平滑重启:路由留着,通道退回 start(`proto_pause_channels`)
                     for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
@@ -2020,6 +2067,7 @@ impl Daemon {
                             };
                         }
                     }
+                    self.gr_check();
                 }
                 self.set_state(id, s);
             }
@@ -2093,10 +2141,7 @@ impl Daemon {
                 if let Some(x) = self.proto(id).and_then(|p| p.chans.get_mut(c)) {
                     x.gr_lock = false;
                 }
-                if self.gr.active && self.gr_locks() == 0 {
-                    self.r.timers.cancel(T_GR);
-                    self.gr_done();
-                }
+                self.gr_check();
             }
         }
     }
@@ -2211,6 +2256,13 @@ impl Daemon {
             .filter(|c| c.gr_lock)
             .count()
     }
+    /// 没有要等的了,恢复提前结束。
+    fn gr_check(&mut self) {
+        if self.gr.active && self.gr_locks() == 0 {
+            self.r.timers.cancel(T_GR);
+            self.gr_done();
+        }
+    }
     fn gr_done(&mut self) {
         log!(Info, "Graceful restart done");
         self.gr.active = false;
@@ -2218,6 +2270,7 @@ impl Daemon {
             c.gr_lock = false;
         }
         self.bgp.broadcast(|| BgpMsg::GrDone);
+        let _ = self.krt.send_wait(Lane::Control, KrtMsg::GrDone);
     }
     /// `show status` 里的几行。
     pub fn gr_status(&self) -> Option<(usize, i64, u32)> {

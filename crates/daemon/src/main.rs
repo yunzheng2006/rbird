@@ -27,6 +27,7 @@ mod overload;
 mod proto;
 mod route;
 mod rpkid;
+mod settled;
 mod statics;
 mod txn;
 mod versions;
