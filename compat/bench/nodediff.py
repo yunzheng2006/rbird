@@ -13,6 +13,7 @@
      --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
      --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值与出现时刻、换页、有没有被杀,停手后再等同样久看回落多少;--churn-rate 可给几档,逗号分开;档写 reset / cease 是喂全表的 eBGP 对端断开(直接断、或先发通知)再连上,整表换成新属性重灌;--back 换回来之后同样来一遍。
      --flow:换的时候真的发包穿过被测,看断没断、断多久,并列出骨干邻居何时掉、何时回来。--hog 30:同一个核上另有一个进程占三成 CPU。
+     --only:只跑现用的那个,报完条数与内存就停,用来核对数据集。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -399,8 +400,11 @@ def swap(a):
             shape.quiet(d.pid, 8)
             note(f"{tag} 停稳(含判定用的 8 秒)")
             for t in re.findall(r"^\s*(?:roa[46]|ipv[46]) table (\w+)", c.text, re.M) + ["master4", "master6"]:
-                n = re.findall(r"(\d+) of (\d+) routes", ask(f"show route table {t} count"))
-                say(f"{tag}:表 {t} 有 {n[-1][1] if n else '?'} 条")
+                n = re.search(r"of (\d+) routes for (\d+) networks", ask(f"show route table {t} count"))
+                say(f"{tag}:表 {t} 有 " + (f"{n[1]} 条、{n[2]} 个前缀" if n else "?"))
+            for x in ask("show memory").splitlines()[1:]:
+                if x.strip():
+                    say(f"{tag}:{' '.join(x.split())}")
             say(f"{tag}:RPKI 会话 " + "、".join(" ".join(x.split()[:1] + x.split()[3:4] + x.split()[5:]) for x in ask("show protocols").splitlines() if " RPKI " in x))
             if box:
                 lim = a.limit or 1
@@ -477,6 +481,8 @@ def swap(a):
             box_ = f"import time\nwhile 1:\n t=time.monotonic()+{a.hog / 1000}\n while time.monotonic()<t: pass\n time.sleep({(100 - a.hog) / 1000})"
             shape.spawn([*(["taskset", "-c", a.cpus] if a.cpus else []), sys.executable, "-c", box_])
         dut = up(a.dut, "1-旧")
+        if a.only:
+            return
         flow = Flow(shape, net, os.environ["UPLINK"]) if a.flow else None
         if a.avail:
             cap()
@@ -940,6 +946,7 @@ q.add_argument("--avail", type=int, default=0)
 q.add_argument("--swap", type=int, default=0)
 q.add_argument("--churn", type=int, default=0)
 q.add_argument("--flow", action="store_true")
+q.add_argument("--only", action="store_true")
 q.add_argument("--hog", type=int, default=0)
 q.add_argument("--churn-rate", default="500,20000,reset,cease")
 q.add_argument("--limit", type=int, default=0)
