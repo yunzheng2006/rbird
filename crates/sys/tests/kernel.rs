@@ -188,10 +188,17 @@ fn real_kernel_round_trip() {
         r.sync(id);
         r.sync(id);
     }
+    // 反证:最后自己加一条,听到的必须正好是它。一条都没听到,说明旁听没起来或输出没写出来,
+    // 那前面的"没动过"就不算数。这里总共十来条,撑不满它的接收缓冲
+    ip("route add 198.51.119.0/24 via 192.0.2.9 table 1001 proto static");
     std::thread::sleep(std::time::Duration::from_millis(300));
     mon.kill().unwrap();
     let out = mon.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "对账不该改动内核");
+    let heard = String::from_utf8_lossy(&out.stdout);
+    let heard: Vec<_> = heard.lines().collect();
+    assert_eq!(heard.len(), 1, "对账不该改动内核:{heard:?}");
+    assert!(heard[0].starts_with("198.51.119.0/24"), "{heard:?}");
+    ip("route del 198.51.119.0/24 table 1001");
 
     // IPv6 从带网关换成不可达:要删了重加,不能变成两条
     let n = p6("2001:db8:1::", 48);
