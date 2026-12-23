@@ -1,4 +1,4 @@
-"""孤岛撤宣告整套:多级 pipe、嵌套探针、递归、dest 过滤。"""
+"""条件宣告:多级 pipe、嵌套探针、递归、dest 过滤。"""
 import os
 import sys
 
