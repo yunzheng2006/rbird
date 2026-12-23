@@ -60,9 +60,7 @@ def once(o, squeeze):
         for i, s in enumerate(states):
             with open(s + ".cmd", "w") as fh:
                 fh.write("quiet")
-            f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
-        # /sys/class/net 看到的是整台机器的网卡,/proc/net 才是这个命名空间的
-        rx = lambda: int(re.search(r"f0: *(\d+)", a.sh(["cat", "/proc/net/dev"]))[1])
+            f.ask(op="spawn", argv=["env", f"INJECT_GROUP={o.group}", "python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
         def got():
             # 一条命令取全部会话的计数,是同一刻的;逐个 show route count 每次都要扫一遍几百万条,又慢又错开
             n, at = {}, None
@@ -74,22 +72,31 @@ def once(o, squeeze):
             return [n.get(f"s{i}", 0) for i in range(o.sessions)]
 
         lab.wait_until("都建立", lambda: d("show protocols").text.count("Established") == o.sessions, 60)
-        t0, samples, spread = time.monotonic(), [], []
+        t0, samples = time.monotonic(), []
         while time.monotonic() - t0 < 600:
             n = got()
-            samples.append((time.monotonic() - t0, rx()))
+            samples.append((time.monotonic() - t0, n))
             if min(n) >= o.routes:
                 break
-            if max(n) > o.routes // 5:
-                spread.append((min(n), max(n)))
-            time.sleep(1)
-        info["收齐秒数"] = round(time.monotonic() - t0, 1)
-        # 开头几秒是各套接字的接收缓冲在装,不算;线上字节含 TCP/IP 头,留一成
-        mid = [x for x in samples if x[0] > 5][:-1]
-        rate = max(((y[1] - x[1]) / (y[0] - x[0]) for x, y in zip(mid, mid[5:])), default=0)
-        info["采样次数"] = len(samples)
+            time.sleep(0.3)
+        info["收齐秒数"], info["采样次数"] = round(samples[-1][0], 1), len(samples)
+        # 读进来多少按进表的条数折算。网卡上的字节数不行:几十 MB 都在内核的接收缓冲里等着,还没读
+        each = sum(json.load(open(s))["out_mb"] for s in states) * 1e6 / o.routes / o.sessions
+        info["每条路由字节"] = round(each, 1)
+        fast, fair = [], []
+        for a, (t, n) in enumerate(samples):
+            # 至少隔 3 秒的下一次;每个会话都还有得收的那些段才看快慢是否相近
+            nxt = next((x for x in samples[a:] if x[0] - t >= 3), None)
+            if not nxt:
+                break
+            step = [y - x for x, y in zip(n, nxt[1])]
+            fast.append(sum(step) * each / (nxt[0] - t))
+            if t > 1 and max(nxt[1]) < o.routes:
+                fair.append((round(min(step) / max(max(step), 1), 2), step))
+        rate = max(fast, default=0)
         info["合计最快 KB/秒"] = round(rate / 1024)
-        info["进度(最慢, 最快)"] = spread[len(spread) // 2] if spread else None
+        info["都在收时,最慢的是最快的几成"] = min((x[0] for x in fair), default=None)
+        info["这样的段数"] = len(fair)
         st = [json.load(open(s)) for s in states]
         load = d("show status load").text
         with open(d.log_path) as fh:
@@ -104,10 +111,10 @@ def once(o, squeeze):
             ok["重载不重复提示"] = fh.read().count("without receive or import limit") == 1
         if squeeze:
             ok["一直是危急"] = "memory critical" in d.log() and "critical" in load.split("\n")[0]
-            ok["合计速率不超过上限"] = len(mid) > 6 and rate <= TOTAL * 1.1
-            # 从开始收到一半的那几次看:最慢的不能落下太多
-            lo, hi = info["进度(最慢, 最快)"] or (0, 1)
-            ok["没有饿着的会话"] = lo >= hi * 0.6
+            # 一开始各给八分之一秒的量,份额按上一刻等着的人数分,留两成
+            ok["合计速率不超过上限"] = len(fast) > 5 and rate <= TOTAL * 1.2
+            ok["限速真的在管"] = rate > 0 and info["收齐秒数"] >= o.sessions * o.routes * each / TOTAL * 0.7
+            ok["没有饿着的会话"] = len(fair) > 3 and info["都在收时,最慢的是最快的几成"] >= 0.6
         info["摘要"] = [digest(d, f"s{i}") for i in range(o.sessions)]
         if d.pid():
             d.stop(timeout=60)
@@ -118,6 +125,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sessions", type=int, default=20)
     ap.add_argument("--routes", type=int, default=200000)
+    ap.add_argument("--group", type=int, default=3, help="每条 UPDATE 几个前缀;少一些报文就多,限速的那段才够长")
     ap.add_argument("--json")
     o = ap.parse_args()
     free, ok0 = once(o, False)
