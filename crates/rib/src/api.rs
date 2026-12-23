@@ -286,8 +286,12 @@ stats! {
     exp_withdraws_accepted,
     /// `import table` 里的条数(BIRD 没有这一项;接收上限数的就是它)。
     raw_routes,
-    /// 因内存压力拒收或丢掉的路由(BIRD 没有这一项)。非 0 时,压力解除后要请对端重发。
+    /// 因内存压力拒收或丢掉过多少次(BIRD 没有这一项)。只增不减。
     shed_routes,
+    /// 其中现在还缺着的条数:对端宣告着、表里却没有。补齐、对端撤销、会话断开都会减下来。
+    missing_routes,
+    /// 不是 0:缺得太多没有逐条记,`missing_routes` 是"至少这么多",对端完整重发一遍才会清掉。
+    missing_partial,
 }
 
 /// 只有一个写者的计数:读改写不用原子指令。
@@ -341,6 +345,8 @@ pub struct Tuning {
     /// 零散更新不超过这么多条、分片又闲着时,由投递的线程当场处理(见 [`Owed`](crate::Owed));
     /// 0 表示一律交给分片线程。
     pub direct: usize,
+    /// 因内存压力没进表的路由,每个通道每个分片最多逐条记多少;再多只记"至少这么多、明细不全"。
+    pub max_missing: usize,
 }
 
 impl Default for Tuning {
@@ -352,6 +358,8 @@ impl Default for Tuning {
             export_batch: 128,
             quantum: 512,
             direct: 64,
+            // 散列表正好 4096 格
+            max_missing: 3584,
         }
     }
 }

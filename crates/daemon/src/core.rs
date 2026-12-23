@@ -75,6 +75,10 @@ impl Outcome {
     }
 }
 
+/// 有人打开了拒收或丢弃。
+pub const MAY_LOSE: &str =
+    "Refusing routes under memory pressure is enabled, routing tables may become incomplete";
+
 pub const T_UNDO: TimerId = TimerId(1);
 pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
@@ -142,6 +146,7 @@ pub struct Daemon {
     gr: Gr,
     pressure: Arc<Pressure>,
     pub overload: Control,
+    pub losses: crate::overload::Losses,
     pub children: Children,
     pub txn: Txn,
     /// 等试算结果的 `configure plan`。
@@ -311,7 +316,8 @@ impl Daemon {
         };
         Self {
             args: p.args,
-            overload: Control::new(p.limits.shed),
+            overload: Control::new(p.limits.refuse, p.limits.shed),
+            losses: Default::default(),
             children: Children::new(p.limits.dynamic),
             report: None,
             txn: p.txn,
@@ -400,6 +406,9 @@ impl Daemon {
         self.drain();
         self.end_starting();
         warn_ties(&cfg, true);
+        if self.overload.may_lose() {
+            log!(Warn, "{MAY_LOSE}");
+        }
         self.configuring = false;
         if self.gr.init {
             log!(Info, "Graceful restart started");
@@ -970,6 +979,29 @@ impl Daemon {
     }
 
     /// 内存危急时限制 eBGP 收新路由,缓过来再一个一个放开。
+    /// 因内存压力没进表、现在还缺着的:通道和条数。
+    pub fn missing(&self) -> Vec<(ChannelId, u32)> {
+        if !self.overload.may_lose() {
+            return Vec::new();
+        }
+        let all = self.protos.iter().flat_map(|p| &p.chans).map(|c| c.id);
+        all.filter_map(|c| {
+            let n = self.rib.channel_stats(c)?.missing_routes;
+            (n > 0).then_some((c, n))
+        })
+        .collect()
+    }
+
+    /// 缺着的条数怎么说:明细不全时只知道至少几条。
+    pub fn missing_text(&self, c: ChannelId, n: u32) -> String {
+        let part = |s: rbird_rib::ChannelStats| s.missing_partial > 0;
+        if self.rib.channel_stats(c).is_some_and(part) {
+            format!("at least {n}")
+        } else {
+            n.to_string()
+        }
+    }
+
     fn overload_step(&mut self) {
         let mem = self.pressure.parts().0;
         let ebgp = |c: ChannelId| {
@@ -990,12 +1022,32 @@ impl Daemon {
             .map(|c| c.0)
             .filter(|c| ebgp(*c))
             .collect();
-        for a in self.overload.step(BTime::now(), mem, &list) {
+        let lost = self.missing();
+        for (c, n) in self.losses.update(&lost) {
+            let Some((p, name)) = self.find_channel(c) else {
+                continue;
+            };
+            let up = p
+                .chans
+                .iter()
+                .any(|x| x.id == c && x.state == ChannelState::Up);
+            let p = p.name.clone();
+            match n {
+                // 会话断了,不是补齐了
+                0 if !up => {}
+                0 => log!(Info, "{p}.{name}: Table is complete again"),
+                n => log!(
+                    Warn,
+                    "{p}.{name}: Table is INCOMPLETE, {} routes refused or dropped under memory pressure",
+                    self.missing_text(c, n)
+                ),
+            }
+        }
+        let of = |c: ChannelId| lost.iter().find(|x| x.0 == c).map_or(0, |x| x.1);
+        for a in self.overload.step(BTime::now(), mem, &list, of) {
             let (Act::Close(c) | Act::Shed(c) | Act::Reopen(c)) = a;
-            let found = self.protos.iter_mut().find_map(|p| {
+            let found = self.protos.iter().find_map(|p| {
                 let i = p.chans.iter().position(|x| x.id == c)?;
-                // 放开后要等会话说补齐了才不算降级
-                p.chans[i].degraded = true;
                 Some((p.id, i))
             });
             if let Some((id, i)) = found {
@@ -1003,7 +1055,7 @@ impl Daemon {
                 self.bgp.send(id, BgpMsg::Limit(id, i, a));
             }
         }
-        if self.overload.busy() {
+        if self.overload.busy() || self.losses.any() {
             self.after(T_LOAD, 1_000_000);
         }
     }
@@ -1177,7 +1229,6 @@ impl Daemon {
                             | Driver::Ospf
                             | Driver::Kernel(_)
                     ),
-                    degraded: false,
                     rate_only: false,
                     hit: [false; 3],
                     early: [false; 3],
@@ -2076,7 +2127,6 @@ impl Daemon {
                             _ => ChannelState::Down,
                         };
                         x.open = false;
-                        x.degraded = false;
                         owner = Some(p.id);
                     }
                 }
@@ -2212,7 +2262,6 @@ impl Daemon {
                         c.open = true;
                         c.reloadable = o.reloadable;
                         // 会话重新建立,对端会从头发一遍
-                        c.degraded = o.limited;
                         c.rate_only = false;
                         // 上次的清掉;这次的可能比"通道开了"先到
                         c.hit = std::mem::take(&mut c.early);
@@ -2229,16 +2278,14 @@ impl Daemon {
                 }
             }
             BgpNotice::Recovered(i) => {
-                if let Some(c) = self.proto(id).and_then(|p| p.chans.get_mut(i)) {
-                    c.degraded = false;
-                    let c = c.id;
-                    self.overload.recovered(c);
+                if let Some(c) = self.proto(id).and_then(|p| p.chans.get(i)).map(|c| c.id) {
+                    self.overload.recovered(BTime::now(), c);
+                    self.after(T_LOAD, 1_000_000);
                 }
             }
             BgpNotice::ShedRefused(i) => {
                 if let Some(c) = self.proto(id).and_then(|p| p.chans.get_mut(i)) {
                     c.rate_only = true;
-                    c.degraded = false;
                     let c = c.id;
                     self.overload.gone(c);
                 }
@@ -2583,7 +2630,6 @@ mod tests {
             gr_lock: false,
             open: false,
             reloadable,
-            degraded: false,
             rate_only: false,
             hit: [false; 3],
             early: [false; 3],

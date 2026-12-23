@@ -562,6 +562,11 @@ fn shed_and_recover() {
         assert_eq!(p.n[B].recovered, usize::from(enhanced));
         p.run(40);
         assert_eq!(p.n[B].recovered, 1);
+        // 不标明起止的对端,由会话给出重发的头尾
+        let resend = [ChannelOp::ResendBegin, ChannelOp::ResendEnd];
+        let ops = p.n[B].ops.iter().filter(|o| resend.contains(o));
+        let want: &[_] = if enhanced { &[] } else { &resend };
+        assert!(ops.eq(want), "{:?}", p.n[B].ops);
     }
     let mut p = pair(|c| c.enable_refresh = false);
     let now = p.now;

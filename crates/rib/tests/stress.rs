@@ -238,6 +238,7 @@ fn concurrent_writers() {
         export_batch: 16,
         quantum: 64,
         direct: 8,
+        max_missing: 5,
     };
     let (rib, log) = rib(4, tuning);
     let rib = Arc::new(rib);

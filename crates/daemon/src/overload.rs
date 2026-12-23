@@ -66,6 +66,7 @@ pub fn monitor(
             if changed {
                 p.set(mem.level, cpu.level);
             }
+            p.set_now(judge_memory(&x, &th).0, judge_cpu(&x, &th).0);
             let r = Report {
                 mem: (mem.level, mem.reason),
                 cpu: (cpu.level, cpu.reason),
@@ -141,15 +142,18 @@ pub enum Act {
     Reopen(ChannelId),
 }
 
-/// 哪些 eBGP 通道被限制、下一步对谁做什么。
+/// 哪些 eBGP 通道被限制、下一步对谁做什么。拒收和丢弃都要手工打开;没打开时什么都不做,只靠放慢读取。
 #[derive(Debug, Default)]
 pub struct Control {
+    allow_refuse: bool,
     allow_shed: bool,
     /// 停收新前缀的,按停收的先后。
     pub closed: Vec<ChannelId>,
     pub shed: Vec<ChannelId>,
     /// 正在向对端取回的那一个;取完才轮到下一个。
     recovering: Option<ChannelId>,
+    /// 说是取回完了、还没核对缺不缺的,和核对的时刻。
+    check: Vec<(ChannelId, i64)>,
     next: i64,
     /// 短时间内反复到危急的次数。
     flaps: u32,
@@ -157,30 +161,48 @@ pub struct Control {
     calmed: i64,
 }
 
+/// 取回完了到核对之间等多久:最后一批可能还排在路由表那边。
+const CHECK_GAP: i64 = 2_000_000;
+
 impl Control {
-    pub fn new(allow_shed: bool) -> Self {
+    pub fn new(allow_refuse: bool, allow_shed: bool) -> Self {
         Self {
+            allow_refuse: allow_refuse || allow_shed,
             allow_shed,
             ..Self::default()
         }
     }
 
+    /// 表可能不完整:有人打开了拒收或丢弃。
+    pub fn may_lose(&self) -> bool {
+        self.allow_refuse
+    }
+
     /// 还有事要做,过一会儿再调 [`step`](Self::step)。
     pub fn busy(&self) -> bool {
-        self.critical || !self.closed.is_empty() || self.recovering.is_some()
+        self.critical
+            || !self.closed.is_empty()
+            || self.recovering.is_some()
+            || !self.check.is_empty()
     }
 
     /// 通道关了:限制跟着没了,重新打开时另算。
     pub fn gone(&mut self, c: ChannelId) {
         self.closed.retain(|x| *x != c);
         self.shed.retain(|x| *x != c);
-        self.recovered(c);
-    }
-
-    /// 路由补齐了。
-    pub fn recovered(&mut self, c: ChannelId) {
+        self.check.retain(|x| x.0 != c);
         if self.recovering == Some(c) {
             self.recovering = None;
+        }
+    }
+
+    /// 会话说取回完了。真补齐没有,过一会儿看缺的条数。
+    pub fn recovered(&mut self, now: BTime, c: ChannelId) {
+        if self.recovering == Some(c) {
+            self.recovering = None;
+        }
+        if !self.closed.contains(&c) && !self.check.iter().any(|x| x.0 == c) {
+            self.check.push((c, now.0 + CHECK_GAP));
         }
     }
 
@@ -193,9 +215,19 @@ impl Control {
 
     /// `ebgp`:现在开着、会话没有拒绝过限制的 eBGP 通道,占内存多的在前。
     /// 对端不支持刷新的会拒绝:拒收或丢掉的路由再也要不回来,那种会话只限速。
-    pub fn step(&mut self, now: BTime, mem: Level, ebgp: &[ChannelId]) -> Vec<Act> {
+    /// `missing`:某个通道现在还缺几条。
+    pub fn step(
+        &mut self,
+        now: BTime,
+        mem: Level,
+        ebgp: &[ChannelId],
+        missing: impl Fn(ChannelId) -> u32,
+    ) -> Vec<Act> {
         let now = now.0;
         let mut out = Vec::new();
+        if !self.allow_refuse {
+            return out;
+        }
         if mem == Level::Critical {
             if !self.critical {
                 self.critical = true;
@@ -206,6 +238,7 @@ impl Control {
             }
             // 正在取回的也要停下
             self.recovering = None;
+            self.check.clear();
             for c in ebgp {
                 if !self.closed.contains(c) {
                     self.closed.push(*c);
@@ -226,6 +259,17 @@ impl Control {
             self.calmed = now;
             self.next = now + self.gap();
         }
+        // 取回过了还缺的,排回去再取;直到补齐
+        let closed = &mut self.closed;
+        self.check.retain(|(c, at)| {
+            if now < *at {
+                return true;
+            }
+            if missing(*c) > 0 && !closed.contains(c) {
+                closed.push(*c);
+            }
+            false
+        });
         // 高位时维持现状;回到偏高以下才一个一个放开,占内存少的先来
         if mem < Level::High && now >= self.next && self.recovering.is_none() {
             let pick = ebgp.iter().rev().find(|c| self.closed.contains(c)).copied();
@@ -246,8 +290,38 @@ impl Control {
     }
 }
 
+/// 有路由因内存压力没进表时写日志:一出现就写,之后每翻一倍再写,补齐了也写。
+#[derive(Debug, Default)]
+pub struct Losses(Vec<(ChannelId, u32)>);
+
+impl Losses {
+    /// 现在缺着的通道和条数;返回要写日志的(0 是补齐了)。
+    pub fn update(&mut self, now: &[(ChannelId, u32)]) -> Vec<(ChannelId, u32)> {
+        let mut say = Vec::new();
+        self.0.retain(|(c, _)| {
+            let still = now.iter().any(|x| x.0 == *c);
+            if !still {
+                say.push((*c, 0));
+            }
+            still
+        });
+        for (c, n) in now {
+            match self.0.iter_mut().find(|x| x.0 == *c) {
+                Some(x) if *n >= x.1.saturating_mul(2) => x.1 = *n,
+                Some(_) => continue,
+                None => self.0.push((*c, *n)),
+            }
+            say.push((*c, *n));
+        }
+        say
+    }
+    pub fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
 /// 一轮里最多从一个会话读多少,读完先照顾别的会话。
-pub fn read_turn(level: Level) -> usize {
+fn read_turn(level: Level) -> usize {
     match level {
         Level::Normal => 256 << 10,
         Level::Elevated => 64 << 10,
@@ -255,14 +329,25 @@ pub fn read_turn(level: Level) -> usize {
     }
 }
 
-/// 会话的读取速率(字节每秒),`None` 不限。累计由会话的令牌桶做,低于它的保底速率时按保底算。
+/// 现在该怎么读一个会话:一轮读多少;每秒最多读多少(`None` 不限)。
+/// 限速只看内存:CPU 紧张时每轮少读一点,早些换别的会话,但不限速。
+pub fn reading(p: &Pressure, internal: bool) -> (usize, Option<u32>) {
+    let (mem, cpu) = p.now();
+    (read_turn(mem.max(cpu)), read_rate(mem, internal))
+}
+
+/// 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存:CPU 紧张时少读一点就换别的会话,不限速。
+/// 累计由会话的令牌桶做,低于它的保底速率时按保底算。
 /// iBGP 不减速:骨干路由最后才让。
-pub fn read_rate(level: Level, internal: bool) -> Option<u32> {
+///
+/// 同机别的程序占着内存时可能长时间停在危急,所以危急时也要跟得上平常的变化:一条更新约 100 字节,
+/// 256 KB 是每秒两千多条。全是新路由时每秒多占几百 KB,有时间腾。
+fn read_rate(level: Level, internal: bool) -> Option<u32> {
     match level {
         _ if internal => None,
         Level::Normal | Level::Elevated => None,
-        Level::High => Some(512 << 10),
-        Level::Critical => Some(64 << 10),
+        Level::High => Some(1 << 20),
+        Level::Critical => Some(256 << 10),
     }
 }
 
@@ -292,85 +377,182 @@ mod tests {
     #[test]
     fn sheds_only_when_allowed_and_one_at_a_time() {
         let ch = ids(&[1, 2]);
-        let mut c = Control::new(false);
+        let mut c = Control::new(true, false);
         let at = |s: i64| BTime(s * S);
         assert_eq!(
-            c.step(at(1), Level::Critical, &ch),
+            c.step(at(1), Level::Critical, &ch, |_| 0),
             [Act::Close(ch[0]), Act::Close(ch[1])]
         );
         for t in 2..100 {
-            assert!(c.step(at(t), Level::Critical, &ch).is_empty());
+            assert!(c.step(at(t), Level::Critical, &ch, |_| 0).is_empty());
         }
-        let mut c = Control::new(true);
-        c.step(at(1), Level::Critical, &ch);
-        assert!(c.step(at(5), Level::Critical, &ch).is_empty());
-        assert_eq!(c.step(at(6), Level::Critical, &ch), [Act::Shed(ch[0])]);
-        assert!(c.step(at(7), Level::Critical, &ch).is_empty());
-        assert_eq!(c.step(at(11), Level::Critical, &ch), [Act::Shed(ch[1])]);
+        let mut c = Control::new(true, true);
+        c.step(at(1), Level::Critical, &ch, |_| 0);
+        assert!(c.step(at(5), Level::Critical, &ch, |_| 0).is_empty());
+        assert_eq!(
+            c.step(at(6), Level::Critical, &ch, |_| 0),
+            [Act::Shed(ch[0])]
+        );
+        assert!(c.step(at(7), Level::Critical, &ch, |_| 0).is_empty());
+        assert_eq!(
+            c.step(at(11), Level::Critical, &ch, |_| 0),
+            [Act::Shed(ch[1])]
+        );
     }
 
     #[test]
     fn reopens_gradually_and_slower_after_flapping() {
         let ch = ids(&[1, 2]);
-        let mut c = Control::new(false);
+        let mut c = Control::new(true, false);
         let at = |s: i64| BTime(s * S);
-        c.step(at(1), Level::Critical, &ch);
-        assert!(c.step(at(2), Level::High, &ch).is_empty());
-        assert!(c.step(at(20), Level::High, &ch).is_empty(), "高位不放开");
-        assert_eq!(c.step(at(21), Level::Elevated, &ch), [Act::Reopen(ch[1])]);
-        assert!(c.step(at(22), Level::Normal, &ch).is_empty());
+        c.step(at(1), Level::Critical, &ch, |_| 0);
+        assert!(c.step(at(2), Level::High, &ch, |_| 0).is_empty());
         assert!(
-            c.step(at(60), Level::Normal, &ch).is_empty(),
+            c.step(at(20), Level::High, &ch, |_| 0).is_empty(),
+            "高位不放开"
+        );
+        assert_eq!(
+            c.step(at(21), Level::Elevated, &ch, |_| 0),
+            [Act::Reopen(ch[1])]
+        );
+        assert!(c.step(at(22), Level::Normal, &ch, |_| 0).is_empty());
+        assert!(
+            c.step(at(60), Level::Normal, &ch, |_| 0).is_empty(),
             "前一个还没取完"
         );
-        c.recovered(ch[1]);
-        assert_eq!(c.step(at(61), Level::Normal, &ch), [Act::Reopen(ch[0])]);
+        c.recovered(at(60), ch[1]);
+        assert_eq!(
+            c.step(at(61), Level::Normal, &ch, |_| 0),
+            [Act::Reopen(ch[0])]
+        );
         assert!(c.busy());
-        c.recovered(ch[0]);
+        c.recovered(at(61), ch[0]);
+        assert!(c.busy(), "还没核对");
+        assert!(c.step(at(64), Level::Normal, &ch, |_| 0).is_empty());
         assert!(!c.busy());
         // 很快又到危急:冷却加倍
-        c.step(at(70), Level::Critical, &ch);
-        assert!(c.step(at(71), Level::Normal, &ch).is_empty());
-        assert!(c.step(at(77), Level::Normal, &ch).is_empty());
-        assert_eq!(c.step(at(81), Level::Normal, &ch), [Act::Reopen(ch[1])]);
+        c.step(at(70), Level::Critical, &ch, |_| 0);
+        assert!(c.step(at(71), Level::Normal, &ch, |_| 0).is_empty());
+        assert!(c.step(at(77), Level::Normal, &ch, |_| 0).is_empty());
+        assert_eq!(
+            c.step(at(81), Level::Normal, &ch, |_| 0),
+            [Act::Reopen(ch[1])]
+        );
     }
 
     /// 断开重连后,限制要重新上,也要重新放开。
     #[test]
     fn a_reopened_channel_is_limited_again() {
         let ch = ids(&[1]);
-        let mut c = Control::new(true);
+        let mut c = Control::new(true, true);
         let at = |s: i64| BTime(s * S);
-        assert_eq!(c.step(at(1), Level::Critical, &ch), [Act::Close(ch[0])]);
-        assert_eq!(c.step(at(6), Level::Critical, &ch), [Act::Shed(ch[0])]);
+        assert_eq!(
+            c.step(at(1), Level::Critical, &ch, |_| 0),
+            [Act::Close(ch[0])]
+        );
+        assert_eq!(
+            c.step(at(6), Level::Critical, &ch, |_| 0),
+            [Act::Shed(ch[0])]
+        );
         c.gone(ch[0]);
         assert!(c.closed.is_empty() && c.shed.is_empty());
         assert_eq!(
-            c.step(at(12), Level::Critical, &ch),
+            c.step(at(12), Level::Critical, &ch, |_| 0),
             [Act::Close(ch[0]), Act::Shed(ch[0])]
         );
         // 会话线程打开时已经限制住的:不重复动作,但记得放开
         c.gone(ch[0]);
         c.opened_closed(ch[0]);
-        assert!(c.step(at(13), Level::Critical, &ch).is_empty());
-        c.step(at(14), Level::Normal, &ch);
-        assert_eq!(c.step(at(30), Level::Normal, &ch), [Act::Reopen(ch[0])]);
-        c.recovered(ch[0]);
+        assert!(c.step(at(13), Level::Critical, &ch, |_| 0).is_empty());
+        c.step(at(14), Level::Normal, &ch, |_| 0);
+        assert_eq!(
+            c.step(at(30), Level::Normal, &ch, |_| 0),
+            [Act::Reopen(ch[0])]
+        );
+        c.recovered(at(30), ch[0]);
+        c.step(at(33), Level::Normal, &ch, |_| 0);
         assert!(!c.busy());
+    }
+
+    /// 缺省:到了危急也什么都不拒、不丢。
+    #[test]
+    fn nothing_is_refused_unless_asked() {
+        let ch = ids(&[1, 2]);
+        let mut c = Control::new(false, false);
+        for t in 1..200 {
+            let a = c.step(BTime(t * S), Level::Critical, &ch, |_| 0);
+            assert!(a.is_empty() && !c.busy() && !c.may_lose());
+        }
+        assert!(Control::new(true, false).may_lose() && Control::new(false, true).may_lose());
+    }
+
+    /// 取回一遍之后还缺:接着再取,直到一条不缺。
+    #[test]
+    fn asks_again_until_nothing_is_missing() {
+        let ch = ids(&[1]);
+        let mut c = Control::new(true, false);
+        let at = |s: i64| BTime(s * S);
+        c.step(at(1), Level::Critical, &ch, |_| 0);
+        let mut left = 3;
+        let mut asked = 0;
+        for t in 2..600 {
+            for a in c.step(at(t), Level::Normal, &ch, |_| left) {
+                assert_eq!(a, Act::Reopen(ch[0]));
+                asked += 1;
+                left -= 1;
+                c.recovered(at(t), ch[0]);
+            }
+            if !c.busy() {
+                break;
+            }
+        }
+        assert_eq!((asked, left), (3, 0));
+        assert!(!c.busy());
+    }
+
+    #[test]
+    fn losses_are_logged_when_they_appear_double_and_end() {
+        let [a, b] = [ChannelId(1), ChannelId(2)];
+        let mut l = Losses::default();
+        assert!(l.update(&[]).is_empty() && !l.any());
+        assert_eq!(l.update(&[(a, 5)]), [(a, 5)]);
+        assert!(l.update(&[(a, 9)]).is_empty());
+        assert_eq!(l.update(&[(a, 10), (b, 1)]), [(a, 10), (b, 1)]);
+        assert_eq!(l.update(&[(b, 1)]), [(a, 0)]);
+        assert_eq!(l.update(&[]), [(b, 0)]);
+        assert!(!l.any());
     }
 
     /// 会话暂时不在名单里(比如平滑重启中)不等于限制没了。
     #[test]
     fn a_channel_missing_from_the_list_stays_recorded() {
         let ch = ids(&[1]);
-        let mut c = Control::new(false);
-        c.step(BTime(S), Level::Critical, &ch);
-        assert!(c.step(BTime(20 * S), Level::Normal, &[]).is_empty());
-        assert!(c.step(BTime(40 * S), Level::Normal, &[]).is_empty());
+        let mut c = Control::new(true, false);
+        c.step(BTime(S), Level::Critical, &ch, |_| 0);
+        assert!(c.step(BTime(20 * S), Level::Normal, &[], |_| 0).is_empty());
+        assert!(c.step(BTime(40 * S), Level::Normal, &[], |_| 0).is_empty());
         assert_eq!(
-            c.step(BTime(60 * S), Level::Normal, &ch),
+            c.step(BTime(60 * S), Level::Normal, &ch, |_| 0),
             [Act::Reopen(ch[0])]
         );
+    }
+
+    #[test]
+    fn a_busy_cpu_does_not_slow_reading() {
+        let p = Pressure::default();
+        let calm = reading(&p, false);
+        assert_eq!(calm.1, None);
+        for cpu in [Level::Elevated, Level::High, Level::Critical] {
+            p.set_now(Level::Normal, cpu);
+            let r = reading(&p, false);
+            assert_eq!(r.1, None, "CPU {cpu:?}、内存正常时不限速");
+            assert!(r.0 < calm.0, "只是每轮少读一点");
+        }
+        p.set_now(Level::High, Level::Normal);
+        assert!(reading(&p, false).1.is_some());
+        // 压力一过马上恢复
+        p.set_now(Level::Normal, Level::Normal);
+        assert_eq!(reading(&p, false), calm);
     }
 
     #[test]
