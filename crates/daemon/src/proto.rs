@@ -1,0 +1,120 @@
+//! 协议实例在主线程里的状态。
+
+use crate::direct::Direct;
+use crate::statics::Static;
+use rbird_conf::{Config, ProtoConfig};
+use rbird_core::*;
+use rbird_rib::Importer;
+use std::sync::Arc;
+
+/// 一份配置里的某个协议。连同整份配置一起持有,过滤器的编号才有意义。
+#[derive(Clone)]
+pub struct Conf {
+    pub all: Arc<Config>,
+    at: usize,
+}
+impl Conf {
+    pub fn new(all: &Arc<Config>, at: usize) -> Self {
+        Self {
+            all: all.clone(),
+            at,
+        }
+    }
+}
+impl std::ops::Deref for Conf {
+    type Target = ProtoConfig;
+    fn deref(&self) -> &ProtoConfig {
+        &self.all.protos[self.at]
+    }
+}
+
+pub struct Chan {
+    pub id: ChannelId,
+    pub state: ChannelState,
+    pub importer: Option<Importer>,
+    /// 平滑重启恢复要等它。
+    pub gr_lock: bool,
+    /// `c->reloadable`:入方向能重新来一遍。
+    pub reloadable: bool,
+    /// 过载时丢过或拒收过路由,还没补齐。
+    pub degraded: bool,
+    /// 会话拒绝过限制收路由,只限速。
+    pub rate_only: bool,
+    /// 上限到过没有(接收、导入、导出)。通道关了还留着给 `show protocols all` 看。
+    pub hit: [bool; 3],
+}
+
+pub enum Driver {
+    Device,
+    Direct(Direct),
+    Static(Static),
+    /// 参数是唤醒标志位。
+    Kernel(Option<u32>),
+    Pipe,
+    Bgp,
+}
+
+/// 为什么停(`down_code`)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Down {
+    CfRemove,
+    CfDisable,
+    CfRestart,
+    CmdDisable,
+    CmdRestart,
+    CmdShutdown,
+    Graceful,
+    RxLimit { restart: bool },
+    InLimit { restart: bool },
+    OutLimit { restart: bool },
+}
+
+pub struct Proto {
+    pub id: ProtoId,
+    pub name: Arc<str>,
+    pub conf: Conf,
+    pub state: ProtoState,
+    /// 起来过、还没清理完(`p->active`)。
+    pub active: bool,
+    pub disabled: bool,
+    pub message: Option<String>,
+    pub debug: u32,
+    pub since: BTime,
+    pub chans: Vec<Chan>,
+    pub driver: Driver,
+    pub down: Option<Down>,
+    /// 等停下来换配置;`Some(None)` 是停下来就删除。
+    pub reconfiguring: Option<Option<Conf>>,
+    /// 内核协议、BGP 会话还没报告停下。
+    pub waiting: bool,
+    pub logged: &'static str,
+    /// 会话建立时 `vrf` 设备的编号。
+    pub vrf: rbird_bgp::neigh::Vrf,
+}
+
+impl Proto {
+    /// `proto_state_name`
+    pub fn state_name(&self) -> &'static str {
+        match self.state {
+            ProtoState::Down if self.active => "flush",
+            s => s.as_str(),
+        }
+    }
+    pub fn chan(&mut self, id: ChannelId) -> Option<&mut Chan> {
+        self.chans.iter_mut().find(|c| c.id == id)
+    }
+    /// 没有还活动着的通道。
+    pub fn quiet(&self) -> bool {
+        !self.waiting && self.chans.iter().all(|c| c.state == ChannelState::Down)
+    }
+    pub fn class(&self) -> ProtoClass {
+        match self.driver {
+            Driver::Device => ProtoClass::Device,
+            Driver::Direct(_) => ProtoClass::Direct,
+            Driver::Static(_) => ProtoClass::Static,
+            Driver::Kernel(_) => ProtoClass::Kernel,
+            Driver::Pipe => ProtoClass::Pipe,
+            Driver::Bgp => ProtoClass::Bgp,
+        }
+    }
+}

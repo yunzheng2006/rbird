@@ -5,8 +5,8 @@
 构建机上(先编译,再 `CAPS=1` 运行,后者没有网络):
 
 ```
-rbx.sh <工作树> "cargo build --release -p rbird"
-CAPS=1 rbx.sh <工作树> "python3 -B compat/run.py [片段 …]"
+cargo build --release -p rbird
+python3 -B compat/run.py [片段 …]        # 要有网络权限,放在独立的网络命名空间里
 ```
 
 | 选项 | 用途 |

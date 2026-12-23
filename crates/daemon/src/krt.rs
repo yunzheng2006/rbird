@@ -1,0 +1,401 @@
+//! 内核写入线程:收各内核协议的导出事件,批量写内核,定期对账。
+//! 扫描在另一个线程上读,读完一批送回来。
+
+use crate::msg::Msg;
+use rbird_core::*;
+use rbird_rib::{ExportPolicy, Exporter, PreExport};
+use rbird_sys::krt::{scan, KrtConfig, KrtId, NetlinkIo, Notice, ScanRequest, SyncStatus, Syncer};
+use rbird_sys::log::RateLimit;
+use rbird_sys::nl::route::{KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX};
+use rbird_sys::nl::{Socket, RX_BUF};
+use rbird_sys::{log, log_rl, Event, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId};
+use std::collections::HashMap;
+use std::io;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+/// 最多同时有多少个内核协议:每个占一个唤醒标志。
+pub const MAX_KRT: usize = 1024;
+
+pub enum KrtMsg {
+    Start(Box<Start>),
+    /// 停止。`flush`:从内核里清掉;做完回 `Msg::KrtStopped`。
+    Stop {
+        proto: ProtoId,
+        flush: bool,
+    },
+    Debug(ProtoId, u32),
+    /// 出方向过滤器换了,重新下发。
+    Refeed(ProtoId),
+    Scanned(ScanRequest, Vec<KRoute>),
+    ScanDone(ScanRequest, io::Result<bool>),
+}
+
+pub struct Start {
+    pub proto: ProtoId,
+    pub name: Arc<str>,
+    pub cfg: KrtConfig,
+    /// 0 表示用路由自带的 `krt_metric`。
+    pub metric: u32,
+    /// 0 表示只在启动时扫描。
+    pub scan_time: u32,
+    pub slot: u32,
+    pub debug: u32,
+    pub exporter: Exporter,
+    /// 表已被别的协议占用时返回它的编号。
+    pub reply: Sender<Result<Arc<SyncStatus>, ProtoId>>,
+}
+
+/// 内核协议的出方向规则(`krt_preexport`)。
+pub struct KrtPolicy(pub ProtoId);
+impl ExportPolicy for KrtPolicy {
+    fn preexport(&self, r: &Route) -> PreExport {
+        // 自己从内核学来的不写回去;没有去向的内核表示不了
+        if r.src.proto == self.0 || matches!(r.attrs.dest, Dest::None) {
+            PreExport::Reject
+        } else {
+            PreExport::Process
+        }
+    }
+}
+
+struct Proto {
+    name: Arc<str>,
+    metric: u32,
+    scan_time: u32,
+    slot: u32,
+    debug: u32,
+    exporter: Exporter,
+}
+
+struct Worker {
+    r: Reactor<KrtMsg>,
+    main: Mailbox<Msg>,
+    s: Syncer<NetlinkIo>,
+    scanner: Mailbox<ScanRequest>,
+    protos: HashMap<ProtoId, Proto>,
+    slots: HashMap<u32, ProtoId>,
+    /// 相同属性只转换一次:全表的路由常常只有几百种内核属性。
+    cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
+}
+
+const CACHE_MAX: usize = 4096;
+
+/// 起两个线程,返回写入线程的邮箱。
+pub fn spawn(
+    main: Mailbox<Msg>,
+    policy: rbird_sys::thread::SchedPolicy,
+) -> io::Result<Mailbox<KrtMsg>> {
+    use rbird_sys::thread::{spawn, Class};
+    let warn = |w: &str| log!(Warn, "{w}");
+    let (r, mb) = Reactor::new(ReactorSize {
+        queue: 256,
+        flags: MAX_KRT,
+        preallocate: false,
+    })?;
+    let (sr, scanner) = Reactor::new(ReactorSize {
+        queue: MAX_KRT,
+        ..Default::default()
+    })?;
+    let sock = Socket::open(0)?;
+    if sock.set_strict().is_err() {
+        log!(
+            Warn,
+            "KRT: Netlink strict checking failed, will scan all tables at once"
+        );
+    }
+    let back = mb.clone();
+    spawn("krt-scan", Class::Worker, policy, warn, move || {
+        scan_loop(sr, sock, back)
+    })?;
+    let w = Worker {
+        r,
+        main,
+        s: Syncer::new(NetlinkIo::new()?),
+        scanner,
+        protos: HashMap::new(),
+        slots: HashMap::new(),
+        cache: HashMap::new(),
+    };
+    spawn("krt", Class::Worker, policy, warn, move || w.run())?;
+    Ok(mb)
+}
+
+fn scan_loop(mut r: Reactor<ScanRequest>, sock: Socket, back: Mailbox<KrtMsg>) {
+    let mut buf = vec![0; RX_BUF];
+    let mut seq = 0u32;
+    let mut ev = Vec::new();
+    loop {
+        if let Err(e) = r.poll(&mut ev) {
+            log!(Err, "KRT: scanner: {e}");
+            return;
+        }
+        for e in ev.drain(..) {
+            let Event::Msg(q) = e else { continue };
+            seq = seq.wrapping_add(1);
+            // 写入线程从不等扫描线程,所以这里可以等它腾出队列
+            let done = scan(&sock, &q, seq, &mut buf, 256, |v| {
+                let _ = back.send_wait(Lane::Data, KrtMsg::Scanned(q, v));
+            });
+            if let Err(SendError::Closed(_)) = back.send_wait(Lane::Data, KrtMsg::ScanDone(q, done))
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// 路由属性里和内核有关的部分(`nl_send_route`)。
+pub fn kernel_attrs(a: &RouteAttrs, metric: u32) -> KAttrs {
+    let mut k = KAttrs::new(a.dest.clone(), metric);
+    for e in a.ext.iter() {
+        if e.code.is_custom() || e.code.class_id() != ProtoClass::Kernel as u8 {
+            continue;
+        }
+        match (e.code, e.value) {
+            (AttrCode::KRT_METRIC, v) if metric == 0 => k.metric = v.as_u32().unwrap_or(0),
+            (AttrCode::KRT_PREFSRC, AttrRef::Ip(ip)) => k.prefsrc = Some(ip),
+            (AttrCode::KRT_REALM, v) => k.realm = v.as_u32().unwrap_or(0),
+            (AttrCode::KRT_SCOPE, v) => k.scope = v.as_u32().map(|s| s as u8),
+            (c, v) => {
+                let id = c.id().wrapping_sub(AttrCode::KRT_METRICS.id());
+                match v {
+                    AttrRef::Str(s) if id == RTAX_CC_ALGO => {
+                        k.metrics.push(Metric::CcAlgo(s.into()))
+                    }
+                    AttrRef::U32(v) | AttrRef::Bitfield(v) if id > 0 && id < RTAX_MAX => {
+                        k.metrics.push(Metric::Num(id, v))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    k
+}
+
+fn kid(p: ProtoId) -> KrtId {
+    KrtId(p.0)
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut ev = Vec::new();
+        loop {
+            if let Err(e) = self.r.poll(&mut ev) {
+                log!(Err, "KRT: {e}");
+                return;
+            }
+            for e in ev.drain(..) {
+                let r = match e {
+                    Event::Msg(m) => self.msg(m),
+                    Event::Flag(s) => match self.slots.get(&s) {
+                        Some(p) => self.export(*p),
+                        None => Ok(()),
+                    },
+                    Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
+                    Event::Io { .. } => Ok(()),
+                };
+                self.check(r);
+            }
+            let r = self.s.flush();
+            self.check(r);
+            self.report();
+        }
+    }
+
+    fn check(&self, r: io::Result<()>) {
+        static RL: RateLimit = RateLimit::new();
+        if let Err(e) = r {
+            log_rl!(RL, Err, "KRT: Netlink: {e}");
+        }
+    }
+
+    fn report(&mut self) {
+        static RL: RateLimit = RateLimit::new();
+        let mut resync = false;
+        for n in std::mem::take(&mut self.s.notices) {
+            match n {
+                Notice::Failed(net, e) => {
+                    let e = rbird_sys::process::strerror(&io::Error::from_raw_os_error(e));
+                    log_rl!(RL, Warn, "Netlink: {net}: {e}");
+                }
+                Notice::Overrun => resync = true,
+            }
+        }
+        if resync {
+            log_rl!(RL, Warn, "Kernel dropped some netlink messages, resyncing");
+            let now = BTime::now().0;
+            for p in self.protos.keys() {
+                self.r
+                    .timers
+                    .set(TimerId(p.0.into()), BTime(now + 1_000_000));
+            }
+        }
+    }
+
+    fn msg(&mut self, m: KrtMsg) -> io::Result<()> {
+        match m {
+            KrtMsg::Start(s) => {
+                let r = self.s.add(kid(s.proto), s.cfg).map_err(|k| ProtoId(k.0));
+                let ok = r.is_ok();
+                let _ = s.reply.send(r);
+                if ok {
+                    self.slots.insert(s.slot, s.proto);
+                    let mut p = Proto {
+                        name: s.name,
+                        metric: s.metric,
+                        scan_time: s.scan_time,
+                        slot: s.slot,
+                        debug: s.debug,
+                        exporter: s.exporter,
+                    };
+                    p.exporter.start();
+                    self.protos.insert(s.proto, p);
+                    return self.export(s.proto);
+                }
+            }
+            KrtMsg::Stop { proto, flush } => {
+                if let Some(mut p) = self.protos.remove(&proto) {
+                    p.exporter.stop();
+                    self.slots.remove(&p.slot);
+                    // 先释放导出端,主线程随后才能关通道
+                    drop(p);
+                    self.r.timers.cancel(TimerId(proto.0.into()));
+                    self.cache.clear();
+                    let r = self.s.remove(kid(proto), flush);
+                    let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
+                    return r;
+                }
+                let _ = self.main.send_wait(Lane::Control, Msg::KrtStopped(proto));
+            }
+            KrtMsg::Debug(p, d) => {
+                if let Some(x) = self.protos.get_mut(&p) {
+                    x.debug = d;
+                }
+            }
+            KrtMsg::Refeed(p) => {
+                if let Some(x) = self.protos.get_mut(&p) {
+                    x.exporter.refeed();
+                }
+                return self.export(p);
+            }
+            KrtMsg::Scanned(q, v) => {
+                for r in v {
+                    // `learn` 还没做:别人写的路由只看不管
+                    self.s.scanned(&q, r)?;
+                }
+            }
+            KrtMsg::ScanDone(q, r) => {
+                let complete = match r {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log!(Err, "KRT: Scan of table {} failed: {e}", q.cfg.table);
+                        false
+                    }
+                };
+                self.s.end_scan(&q, complete)?;
+                let p = ProtoId(q.id.0);
+                if let Some(x) = self.protos.get(&p) {
+                    // 没扫完整的一秒后重来,不等下个周期
+                    let next = if complete { x.scan_time.into() } else { 1 };
+                    if next > 0 {
+                        let at = BTime(BTime::now().0 + next * 1_000_000);
+                        self.r.timers.set(TimerId(p.0.into()), at);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_scan(&mut self, p: ProtoId) -> io::Result<()> {
+        if self.protos.contains_key(&p) {
+            if let Some(q) = self.s.begin_scan(kid(p))? {
+                // 每个协议同时只有一个扫描,队列按协议数留够了
+                let _ = self.scanner.try_send(Lane::Control, q);
+            }
+        }
+        Ok(())
+    }
+
+    fn export(&mut self, id: ProtoId) -> io::Result<()> {
+        let Some(p) = self.protos.get_mut(&id) else {
+            return Ok(());
+        };
+        let mut ev = Vec::new();
+        let more = p.exporter.poll(512, &mut ev);
+        let mut ready = false;
+        for e in ev {
+            match e {
+                ExportEvent::Route(c) => {
+                    let new = c.new.map(|r| {
+                        let key = Arc::as_ptr(&r.attrs) as usize;
+                        if let Some((_, m, k)) = self.cache.get(&key) {
+                            if *m == p.metric {
+                                return k.clone();
+                            }
+                        }
+                        if self.cache.len() >= CACHE_MAX {
+                            self.cache.clear();
+                        }
+                        let k = Arc::new(kernel_attrs(&r.attrs, p.metric));
+                        // 连同原件一起留着,指针才不会被别的属性复用
+                        self.cache.insert(key, (r.attrs, p.metric, k.clone()));
+                        k
+                    });
+                    self.s.set(kid(id), c.net, new)?;
+                }
+                ExportEvent::FeedBegin { .. } => {}
+                ExportEvent::FeedEnd { .. } => ready = true,
+            }
+        }
+        if more {
+            // 让计时、停止等控制消息有机会先处理
+            self.r.mailbox().set_flag(p.slot);
+        }
+        if ready {
+            let name = p.name.clone();
+            self.s.feed_end(kid(id));
+            if !self.s.is_initialized(kid(id)) {
+                if p.debug & rbird_conf::debug::EVENTS != 0 {
+                    log!(Trace, "{name}: Scanning routing table");
+                }
+                return self.start_scan(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_attributes_come_from_route_attributes() {
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+        let src: std::net::IpAddr = [192, 0, 2, 1].into();
+        let none = AttrFlags::NONE;
+        a.put(AttrCode::KRT_PREFSRC, none, AttrRef::Ip(src));
+        a.put(AttrCode::KRT_METRIC, none, AttrRef::U32(55));
+        a.put(
+            AttrCode(AttrCode::KRT_METRICS.0 + 2),
+            none,
+            AttrRef::U32(1400),
+        );
+        a.put(
+            AttrCode(AttrCode::KRT_METRICS.0 + 16),
+            none,
+            AttrRef::Str("bbr"),
+        );
+        a.put(AttrCode::BGP_MED, none, AttrRef::U32(9));
+        let k = kernel_attrs(&a, 32);
+        assert_eq!((k.metric, k.prefsrc), (32, Some(src)));
+        assert_eq!(
+            k.metrics,
+            [Metric::Num(2, 1400), Metric::CcAlgo("bbr".into())]
+        );
+        assert_eq!(kernel_attrs(&a, 0).metric, 55);
+    }
+}
