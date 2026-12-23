@@ -963,6 +963,52 @@ fn replay_never_overwrites_newer() {
     assert!(!chan(&rib, 2, T0, |_| {}).importer().start_reload());
 }
 
+/// 下一跳变了的排在大批新增前面:晚了流量还在往坏的下一跳送。
+#[test]
+fn next_hop_changes_go_first() {
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(1, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp", NetType::Ip4);
+    let mut igp = chan(&rib, 1, T1, |_| {}).importer();
+    let mut i = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.1")));
+    let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+    a.recursive = Some(Arc::new(Recursive {
+        table: T1,
+        via: "203.0.113.7".parse().unwrap(),
+        ll: None,
+        labels: Default::default(),
+    }));
+    send(&mut i, "192.0.2.0/24", Some(a));
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    let mut p = Peer::default();
+    p.apply(collect(&rib, &mut e));
+    // 不取的时候来了一批新前缀,然后 IGP 换了下一跳
+    for k in 0..100 {
+        send(
+            &mut i,
+            &format!("10.0.{k}.0/24"),
+            Some(attrs(100, "198.51.100.1")),
+        );
+    }
+    rib.settle();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.2")));
+    rib.settle();
+    let ev = collect(&rib, &mut e);
+    let at = ev
+        .iter()
+        .position(|x| matches!(x, ExportEvent::Route(c) if c.net == net("192.0.2.0/24")));
+    // 前面只有停取之前已经排好的那一批
+    assert!(at.is_some_and(|n| n <= 4), "{at:?}");
+    assert_eq!(ev.len(), 101);
+}
+
 /// 平滑重启回来 add-path 可能变了:通道留着,导出停着时可以换方式,正在导出时不行。
 #[test]
 fn export_mode_changes_only_while_stopped() {
