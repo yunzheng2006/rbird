@@ -262,6 +262,8 @@ pub fn check_protocols(c: &Config) -> Result<(), String> {
                     return bad(&e);
                 }
             }
+            // 守护进程里还没接上
+            ProtoKind::Bmp(_) => return bad("Protocol bmp is not supported yet"),
             _ => {}
         }
         if p.channels.iter().any(|c| c.mpls.is_some()) {
@@ -1569,6 +1571,8 @@ impl Daemon {
                     self.igp_notice(id, IgpNotice::State(ProtoState::Down));
                 }
             }
+            // `check_protocols` 已经拒绝
+            ProtoKind::Bmp(_) => {}
             ProtoKind::Mrt(k) => {
                 self.after(mrt_timer(id), i64::from(k.period) * 1_000_000);
                 self.set_state(id, ProtoState::Up);

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod attrs;
+pub mod bmp;
 pub mod config;
 pub mod export;
 pub mod msg;

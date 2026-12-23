@@ -525,6 +525,41 @@ p mrt 19 table master4; filename "/tmp/x"; period 5 s;	2:44 syntax error, unexpe
 p mrt 20 disabled; debug all; mrtdump all; table master4; filename "/tmp/x"; period 5;	ok
 p mrt template	ok
 p mrt template short	1:37 Table not specified
+p bmp 0 	3:1 Station IP address not specified
+p bmp 1 station address ip 192.0.2.9 port 1790;	ok
+p bmp 2 station address ip 192.0.2.9;	3:1 Station port number not specified
+p bmp 3 station address port 1790;	3:1 Station IP address not specified
+p bmp 4 station address;	3:1 Station IP address not specified
+p bmp 5 station address ip 192.0.2.9; station address port 1790;	ok
+p bmp 6 station address port 1790 ip 2001:db8::9;	ok
+p bmp 7 station address ip 192.0.2.9 ip 192.0.2.8 port 1 port 2;	ok
+p bmp 8 station address ip :: port 1790;	2:20 Invalid BMP monitoring station IP address
+p bmp 9 station address ip 0.0.0.0 port 1790;	ok
+p bmp 10 station address ip 192.0.2.9 port 0;	2:35 Invalid BMP monitoring station port number
+p bmp 11 station address ip 192.0.2.9 port 65536;	2:35 Invalid BMP monitoring station port number
+p bmp 12 station address 192.0.2.9 port 1790;	2:17 syntax error, unexpected IP4, expecting PORT or ';' or IP
+p bmp 13 station address ip 192.0.2.9 port 1790; local address 192.0.2.1;	ok
+p bmp 14 station address ip 192.0.2.9 port 1790; local address ::;	ok
+p bmp 15 station address ip 192.0.2.9 port 1790; local 192.0.2.1;	2:47 syntax error, unexpected IP4, expecting ADDRESS
+p bmp 16 station address ip 192.0.2.9 port 1790; system description "";	2:62 String is empty
+p bmp 17 station address ip 192.0.2.9 port 1790; system name "";	2:55 String is empty
+p bmp 18 station address ip 192.0.2.9 port 1790; system description "x"; system name "y";	ok
+p bmp 19 station address ip 192.0.2.9 port 1790; system name x;	2:53 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT
+p bmp 20 station address ip 192.0.2.9 port 1790; system name "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";	ok
+p bmp 21 station address ip 192.0.2.9 port 1790; system name "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";	2:311 Invalid string length
+p bmp 22 station address ip 192.0.2.9 port 1790; monitoring rib in pre_policy;	ok
+p bmp 23 station address ip 192.0.2.9 port 1790; monitoring rib in post_policy yes;	ok
+p bmp 24 station address ip 192.0.2.9 port 1790; monitoring rib in pre_policy no;	ok
+p bmp 25 station address ip 192.0.2.9 port 1790; monitoring rib in pre;	2:59 syntax error, unexpected CF_SYM_UNDEFINED, expecting PRE_POLICY or POST_POLICY
+p bmp 26 station address ip 192.0.2.9 port 1790; monitoring rib out post_policy;	2:56 syntax error, unexpected OUT, expecting IN
+p bmp 27 station address ip 192.0.2.9 port 1790; tx buffer limit 1;	ok
+p bmp 28 station address ip 192.0.2.9 port 1790; tx buffer limit 0;	2:58 BMP TX buffer limit must be at least 1 megabyte
+p bmp 29 station address ip 192.0.2.9 port 1790; tx buffer limit;	2:56 syntax error, unexpected ';', expecting NUM or CF_SYM_KNOWN or '('
+p bmp 30 station address ip 192.0.2.9 port 1790; ipv4;	2:41 syntax error, unexpected IPV4
+p bmp 31 station address ip 192.0.2.9 port 1790; disabled; debug all; mrtdump all; description "d"; vrf "lo";	ok
+p bmp 32 station address ip 192.0.2.9 port 1790; port 5;	2:41 syntax error, unexpected PORT
+p bmp template	2:21 Inheriting configuration for BMP is not supported
+p bmp default name	ok
 p pipe	ok
 p pipe no peer	1:32 Secondary routing table not specified
 p pipe no table	2:31 Primary routing table not specified

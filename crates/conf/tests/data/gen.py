@@ -203,6 +203,15 @@ ps("mrt", ["", "table master4;", "table master4; filename \"/tmp/x\";", "table m
     "table master4; filename /tmp/x; period 5;", "table master4; filename \"/tmp/x\"; period 5 s;", "disabled; debug all; mrtdump all; table master4; filename \"/tmp/x\"; period 5;"])
 p("mrt template", "template mrt m { filename \"/tmp/x\"; period 5; table master4; }\nprotocol mrt a from m { period 7; }")
 p("mrt template short", "template mrt m { filename \"/tmp/x\"; }\nprotocol mrt a from m { period 7; table master4; }")
+ps("bmp", ["", "station address ip 192.0.2.9 port 1790;", "station address ip 192.0.2.9;", "station address port 1790;", "station address;", "station address ip 192.0.2.9; station address port 1790;",
+    "station address port 1790 ip 2001:db8::9;", "station address ip 192.0.2.9 ip 192.0.2.8 port 1 port 2;", "station address ip :: port 1790;", "station address ip 0.0.0.0 port 1790;",
+    "station address ip 192.0.2.9 port 0;", "station address ip 192.0.2.9 port 65536;", "station address 192.0.2.9 port 1790;", "station address ip 192.0.2.9 port 1790; local address 192.0.2.1;", "station address ip 192.0.2.9 port 1790; local address ::;",
+    "station address ip 192.0.2.9 port 1790; local 192.0.2.1;", "station address ip 192.0.2.9 port 1790; system description \"\";", "station address ip 192.0.2.9 port 1790; system name \"\";", "station address ip 192.0.2.9 port 1790; system description \"x\"; system name \"y\";", "station address ip 192.0.2.9 port 1790; system name x;",
+    "station address ip 192.0.2.9 port 1790; system name \"" + "n" * 255 + "\";", "station address ip 192.0.2.9 port 1790; system name \"" + "n" * 256 + "\";",
+    "station address ip 192.0.2.9 port 1790; monitoring rib in pre_policy;", "station address ip 192.0.2.9 port 1790; monitoring rib in post_policy yes;", "station address ip 192.0.2.9 port 1790; monitoring rib in pre_policy no;", "station address ip 192.0.2.9 port 1790; monitoring rib in pre;", "station address ip 192.0.2.9 port 1790; monitoring rib out post_policy;",
+    "station address ip 192.0.2.9 port 1790; tx buffer limit 1;", "station address ip 192.0.2.9 port 1790; tx buffer limit 0;", "station address ip 192.0.2.9 port 1790; tx buffer limit;", "station address ip 192.0.2.9 port 1790; ipv4;", "station address ip 192.0.2.9 port 1790; disabled; debug all; mrtdump all; description \"d\"; vrf \"lo\";", "station address ip 192.0.2.9 port 1790; port 5;"])
+p("bmp template", "template bmp m { station address port 5; system name \"a\"; }\nprotocol bmp a from m { station address ip 192.0.2.9; }")
+p("bmp default name", "protocol bmp { station address ip 192.0.2.9 port 1790; }")
 p("pipe", "ipv4 table t;\nprotocol pipe { table master4; peer table t; import all; export where net.len > 5; }")
 p("pipe no peer", "protocol pipe { table master4; }")
 p("pipe no table", "ipv4 table t;\nprotocol pipe { peer table t; }")

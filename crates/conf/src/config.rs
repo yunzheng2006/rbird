@@ -10,7 +10,7 @@ use crate::lang::value::Value;
 use crate::parser::Symbol;
 use rbird_core::{ChannelId, FilterId, Net, NetType, ProtoId, RouterId, TableId};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -200,6 +200,7 @@ pub enum ProtoKind {
     Ospf(OspfConfig),
     Rpki(RpkiConfig),
     Mrt(MrtConfig),
+    Bmp(BmpConfig),
 }
 
 impl ProtoKind {
@@ -215,6 +216,7 @@ impl ProtoKind {
             ProtoKind::Ospf(_) => "OSPF",
             ProtoKind::Rpki(_) => "RPKI",
             ProtoKind::Mrt(_) => "MRT",
+            ProtoKind::Bmp(_) => "BMP",
         }
     }
 }
@@ -271,6 +273,21 @@ pub struct MrtConfig {
     /// 秒。
     pub period: u32,
     pub always_add_path: bool,
+}
+
+/// `protocol bmp`:把 BGP 会话的起落和收到的路由报给监控站(RFC 7854)。
+#[derive(Clone, PartialEq, Debug)]
+pub struct BmpConfig {
+    pub station: SocketAddr,
+    pub local: Option<IpAddr>,
+    pub sys_descr: String,
+    pub sys_name: String,
+    /// 报过滤前的(只有开了 `import table` 的通道才有)。
+    pub pre_policy: bool,
+    /// 报过滤后的。
+    pub post_policy: bool,
+    /// 最多攒多少字节没发出去,再多就断开重来。
+    pub tx_limit: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]

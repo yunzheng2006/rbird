@@ -8,7 +8,7 @@ use crate::config::*;
 use crate::lang::net::{FNet, NetKind};
 use crate::lang::value::Value;
 use rbird_core::{ChannelId, FilterId, ProtoId, RouterId, TableId};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -45,6 +45,13 @@ pub(super) struct MrtRaw {
 }
 
 #[derive(Clone)]
+pub(super) struct BmpRaw {
+    station: Option<IpAddr>,
+    port: u16,
+    c: BmpConfig,
+}
+
+#[derive(Clone)]
 pub(crate) enum Kind {
     Device(DeviceConfig),
     Direct(DirectConfig),
@@ -56,6 +63,7 @@ pub(crate) enum Kind {
     Ospf(OspfConfig),
     Rpki(Box<RpkiRaw>),
     Mrt(MrtRaw),
+    Bmp(BmpRaw),
 }
 
 #[derive(Clone)]
@@ -155,6 +163,10 @@ impl Raw {
                 period: c.period,
                 always_add_path: c.always_add_path,
             }),
+            Kind::Bmp(c) => ProtoKind::Bmp(BmpConfig {
+                station: SocketAddr::new(c.station.ok_or_else(|| internal("station"))?, c.port),
+                ..c.c
+            }),
         };
         Ok(ProtoConfig {
             id: self.id,
@@ -183,7 +195,7 @@ fn traits(k: &Kind) -> (&'static [NetKind], u16) {
         Ip4, Ip6, Vpn4, Vpn6, Roa4, Roa6, Flow4, Flow6, Ip6Sadr, Mpls, Aspa,
     ];
     match k {
-        Kind::Device(_) | Kind::Bfd(_) | Kind::Mrt(_) => (&[], 0),
+        Kind::Device(_) | Kind::Bfd(_) | Kind::Mrt(_) | Kind::Bmp(_) => (&[], 0),
         Kind::Direct(_) => (&[Ip4, Ip6, Ip6Sadr], 240),
         Kind::Static(_) => (ANY, 200),
         Kind::Kernel(_) => (&[Ip4, Ip6, Ip6Sadr, Mpls], 10),
@@ -206,6 +218,7 @@ fn type_name(k: &Kind) -> &'static str {
         Kind::Ospf(_) => "OSPF",
         Kind::Rpki(_) => "RPKI",
         Kind::Mrt(_) => "MRT",
+        Kind::Bmp(_) => "BMP",
     }
 }
 
@@ -268,7 +281,8 @@ impl Parser<'_> {
             }
             "rpki" => (Kind::Rpki(Box::new(rpki_defaults())), "rpki"),
             "mrt" => (Kind::Mrt(MrtRaw::default()), "mrt"),
-            "rip" | "babel" | "radv" | "perf" | "bmp" | "l3vpn" | "aggregator" => {
+            "bmp" => (Kind::Bmp(bmp_defaults()), "bmp"),
+            "rip" | "babel" | "radv" | "perf" | "l3vpn" | "aggregator" => {
                 return self.err(format!("Protocol {w} is not supported"));
             }
             _ => {
@@ -373,7 +387,7 @@ impl Parser<'_> {
         if std::mem::discriminant(&p.kind) != std::mem::discriminant(&src.kind) {
             return self.err("Can't copy configuration from a different protocol type");
         }
-        if let Kind::Ospf(_) = p.kind {
+        if matches!(p.kind, Kind::Ospf(_) | Kind::Bmp(_)) {
             return self.err(format!(
                 "Inheriting configuration for {} is not supported",
                 type_name(&p.kind)
@@ -437,6 +451,7 @@ impl Parser<'_> {
             Kind::Bfd(_) => self.bfd_item(p),
             Kind::Rpki(_) => self.rpki_item(p),
             Kind::Mrt(_) => self.mrt_item(p),
+            Kind::Bmp(_) => self.bmp_item(p),
         }
     }
 
@@ -737,6 +752,68 @@ impl Parser<'_> {
         } else {
             self.kws(&["always", "add", "path"])?;
             c.always_add_path = self.bool()?;
+        }
+        Ok(())
+    }
+
+    // ---- bmp ----
+
+    fn bmp_item(&mut self, p: &mut Raw) -> PResult<()> {
+        let Kind::Bmp(c) = &mut p.kind else {
+            return self.syntax();
+        };
+        if self.kw("local")? {
+            self.expect_kw("address")?;
+            c.c.local = Some(self.ipa()?).filter(|a| *a != IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        } else if self.kw("station")? {
+            self.expect_kw("address")?;
+            loop {
+                if self.kw("ip")? {
+                    let a = self.ipa()?;
+                    if a == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+                        return self.err("Invalid BMP monitoring station IP address");
+                    }
+                    c.station = Some(a);
+                } else if self.kw("port")? {
+                    let m = "Invalid BMP monitoring station port number";
+                    c.port = self.expr_in(1, 65535, m)? as u16;
+                } else {
+                    break;
+                }
+            }
+        } else if self.kw("system")? {
+            let name = self.kw("name")?;
+            if !name {
+                self.expect_kw("description")?;
+            }
+            let t = self.text()?.to_string();
+            self.peek()?;
+            if t.is_empty() {
+                return self.err("String is empty");
+            } else if t.len() > 255 {
+                return self.err("Invalid string length");
+            }
+            *(if name {
+                &mut c.c.sys_name
+            } else {
+                &mut c.c.sys_descr
+            }) = t;
+        } else if self.kw("monitoring")? {
+            self.kws(&["rib", "in"])?;
+            if self.kw("pre_policy")? {
+                c.c.pre_policy = self.bool()?;
+            } else {
+                self.expect_kw("post_policy")?;
+                c.c.post_policy = self.bool()?;
+            }
+        } else {
+            self.kws(&["tx", "buffer", "limit"])?;
+            let v = self.expr()?;
+            self.peek()?;
+            if v < 1 {
+                return self.err("BMP TX buffer limit must be at least 1 megabyte");
+            }
+            c.c.tx_limit = u64::from(v) << 20;
         }
         Ok(())
     }
@@ -1437,6 +1514,13 @@ impl Parser<'_> {
                     return self.err("Period not specified");
                 }
             }
+            Kind::Bmp(c) if !p.is_template => {
+                if c.station.is_none() {
+                    return self.err("Station IP address not specified");
+                } else if c.port == 0 {
+                    return self.err("Station port number not specified");
+                }
+            }
             Kind::Direct(_)
                 if [NetKind::Ip6, NetKind::Ip6Sadr]
                     .iter()
@@ -1583,6 +1667,23 @@ impl Parser<'_> {
             return self.err("Channel not specified");
         }
         Ok(())
+    }
+}
+
+fn bmp_defaults() -> BmpRaw {
+    BmpRaw {
+        station: None,
+        port: 0,
+        c: BmpConfig {
+            // 站的地址在最后才拼起来
+            station: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            local: None,
+            sys_descr: "Not defined".into(),
+            sys_name: "Not defined".into(),
+            pre_policy: false,
+            post_policy: false,
+            tx_limit: 1 << 30,
+        },
     }
 }
 

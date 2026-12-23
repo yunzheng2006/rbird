@@ -172,6 +172,14 @@ fn kind_restart(old: &Config, o: &ProtoConfig, new: &Config, n: &ProtoConfig) ->
         }
         // 都能原地换:下一次写文件时用新的
         (ProtoKind::Mrt(_), ProtoKind::Mrt(_)) => false,
+        // 只有攒多少能原地改
+        (ProtoKind::Bmp(a), ProtoKind::Bmp(b)) => {
+            let key = |c: &BmpConfig| BmpConfig {
+                tx_limit: 0,
+                ..c.clone()
+            };
+            key(a) != key(b)
+        }
         _ => true,
     }
 }
