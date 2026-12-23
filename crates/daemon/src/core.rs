@@ -85,6 +85,7 @@ pub struct Daemon {
     pub krt: Mailbox<KrtMsg>,
     pub bgp: Pool,
     pub listeners: Listeners,
+    pub locks: crate::locks::Locks,
     pub clients: Clients,
 
     pub cfg: Arc<Config>,
@@ -93,6 +94,8 @@ pub struct Daemon {
     undo_available: bool,
     pub configuring: bool,
     pub shutting_down: bool,
+    /// 关机途中全部协议都停稳了。
+    all_quiet: bool,
     gr_down: bool,
     pub finished: bool,
     pub router_id: RouterId,
@@ -268,6 +271,7 @@ impl Daemon {
             krt: p.krt,
             bgp: p.bgp,
             listeners: Listeners::default(),
+            locks: Default::default(),
             clients: p.clients,
             cfg: Arc::new(p.cfg),
             old: None,
@@ -275,6 +279,7 @@ impl Daemon {
             undo_available: false,
             configuring: false,
             shutting_down: false,
+            all_quiet: false,
             gr_down: false,
             finished: false,
             router_id: RouterId(0),
@@ -935,6 +940,7 @@ impl Daemon {
                     state: ChannelState::Down,
                     importer: None,
                     gr_lock: false,
+                    open: false,
                     reloadable: true,
                     degraded: false,
                     rate_only: false,
@@ -992,6 +998,18 @@ impl Daemon {
         let Some(at) = self.protos.iter().position(|p| p.id == id) else {
             return;
         };
+        // 关机时要等全部协议都清完才一起删:官方在关闭途中仍列出它们(flush)
+        if self.shutting_down && !self.all_quiet {
+            let quiet = |p: &Proto| p.state == ProtoState::Down && p.quiet();
+            if quiet(&self.protos[at]) {
+                if !self.protos.iter().all(quiet) {
+                    return;
+                }
+                self.all_quiet = true;
+                self.todo = self.ids(|_| true).into();
+                return;
+            }
+        }
         // 停稳了:收尾
         if self.protos[at].active
             && self.protos[at].state == ProtoState::Down
@@ -1534,7 +1552,12 @@ impl Daemon {
                 let mut owner = None;
                 for p in &mut self.protos {
                     if let Some(x) = p.chan(c) {
-                        x.state = ChannelState::Down;
+                        // 重连后对端不再支持的地址族:通道清了,协议还在,显示 start
+                        x.state = match x.state {
+                            ChannelState::Start => ChannelState::Start,
+                            _ => ChannelState::Down,
+                        };
+                        x.open = false;
                         x.degraded = false;
                         owner = Some(p.id);
                     }
@@ -1615,16 +1638,33 @@ impl Daemon {
 
     fn bgp_notice(&mut self, id: ProtoId, n: BgpNotice) {
         match n {
+            BgpNotice::Lock(k) => {
+                if self.locks.acquire(id, k) {
+                    self.bgp.send(id, BgpMsg::Acquired(id));
+                }
+            }
             BgpNotice::State(s) => {
+                if s == ProtoState::Start {
+                    // 对端平滑重启:路由留着,通道退回 start(`proto_pause_channels`)
+                    for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+                        if c.state == ChannelState::Up {
+                            c.state = ChannelState::Start;
+                        }
+                    }
+                }
                 if s == ProtoState::Down {
+                    for next in self.locks.release(id) {
+                        self.bgp.send(next, BgpMsg::Acquired(next));
+                    }
                     if let Some(p) = self.proto(id) {
                         p.waiting = false;
                         // 出过错又没被停用的会话会自己再起来
                         for c in &mut p.chans {
                             c.gr_lock = false;
-                            if c.state == ChannelState::Up {
-                                c.state = ChannelState::Flushing;
-                            }
+                            c.state = match c.open {
+                                true => ChannelState::Flushing,
+                                false => ChannelState::Down,
+                            };
                         }
                     }
                 }
@@ -1635,6 +1675,7 @@ impl Daemon {
                 if let Some(p) = self.proto(id) {
                     for (c, o) in p.chans.iter_mut().zip(up).filter(|x| x.1.active) {
                         c.state = ChannelState::Up;
+                        c.open = true;
                         c.reloadable = o.reloadable;
                         // 会话重新建立,对端会从头发一遍
                         c.degraded = o.limited;
@@ -1916,6 +1957,7 @@ mod tests {
             state,
             importer: None,
             gr_lock: false,
+            open: false,
             reloadable,
             degraded: false,
             rate_only: false,

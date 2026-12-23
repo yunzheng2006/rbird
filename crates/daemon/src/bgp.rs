@@ -32,6 +32,8 @@ pub enum BgpMsg {
         channels: Vec<ChannelConfig>,
         gr_recovery: bool,
     },
+    /// 轮到这个会话了。
+    Acquired(ProtoId),
     Stop(ProtoId, Shutdown),
     Remove(ProtoId),
     Reconfigure {
@@ -831,11 +833,15 @@ impl Worker {
                 if let Some(x) = self.sess.get_mut(&proto) {
                     x.templates = channels;
                 }
-                self.with(proto, |s, now| {
-                    s.start(now, ifs, gr_recovery);
-                    // 同一对端的会话互斥由主线程保证
-                    s.acquired(now);
-                });
+                self.with(proto, |s, now| s.start(now, ifs, gr_recovery));
+                // 同一对端的会话互斥由主线程管,轮到了回 `Acquired`
+                if let Some(x) = self.sess.get(&proto) {
+                    let key = x.s.lock_key();
+                    self.notify(proto, BgpNotice::Lock(key));
+                }
+            }
+            BgpMsg::Acquired(p) => {
+                self.with(p, |s, now| s.acquired(now));
             }
             BgpMsg::Stop(p, why) => self.with(p, |s, now| s.shutdown(now, why)),
             BgpMsg::Remove(p) => {

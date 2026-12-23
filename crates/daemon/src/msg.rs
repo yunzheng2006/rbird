@@ -44,6 +44,8 @@ pub struct Opened {
 
 pub enum BgpNotice {
     State(ProtoState),
+    /// 会话起来了,要等同一对端的别的会话让位。
+    Lock(crate::locks::Key),
     /// 会话建立,每个通道的情况。
     Channels(Vec<Opened>),
     /// 过载时丢过或拒收过的路由补齐了。

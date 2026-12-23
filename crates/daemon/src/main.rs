@@ -14,6 +14,7 @@ mod impact;
 mod krt;
 mod limits;
 mod listen;
+mod locks;
 mod logging;
 mod msg;
 mod overload;
