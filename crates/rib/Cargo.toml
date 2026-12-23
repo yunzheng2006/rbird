@@ -14,6 +14,7 @@ smallvec.workspace = true
 
 [dev-dependencies]
 rbird-bgp-types = { path = "../bgp-types" }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
