@@ -11,7 +11,7 @@
     -v                       打印全部记录
   KEEP=1 失败时保留现场目录
 
-用例放 compat/cases/,文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
+用例放 compat/cases/(某个模块专用的可以放 crates/<模块>/tests/interop/),文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
 只用 rbird 跑,不符合就抛异常;--impl bird、--twice、--mutate 时跳过。顶部可以写:
   COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
   MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动
@@ -112,7 +112,7 @@ def compare(a, b, names):
 def find(args):
     every = sorted(
         p
-        for k in ("smoke/*.py", "cases/**/*.case.py", "cases/**/*.only.py")
+        for k in ("smoke/*.py", "cases/**/*.case.py", "cases/**/*.only.py", "../crates/*/tests/interop/*.case.py")
         for p in glob.glob(f"{HERE}/{k}", recursive=True)
     )
     if not args:
