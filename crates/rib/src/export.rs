@@ -22,6 +22,8 @@ pub(crate) struct RouteOut {
     pub sender: ChannelId,
     pub lastmod: BTime,
     pub nh: Option<NhGroup>,
+    /// 上次发完之后改过,或来自完整下发。只供计数和跟踪:没改过的不再数一遍。
+    pub fresh: bool,
 }
 
 /// 一个前缀此刻的样子。`Optimal` 最多一条;其余模式是全部有效(或可合并)的,最优在前。
@@ -40,6 +42,8 @@ pub(crate) struct Batch {
     pub feed_end: Option<u32>,
     /// 放这个编号的标记时已经在排队的,到这一批为止都发完了。
     pub mark: Option<u64>,
+    /// 这期间有几条路由被撤销(`Any` 模式,含从没宣告过的),计数用。
+    pub gone: u32,
 }
 
 struct QueueInner<B> {
@@ -201,6 +205,7 @@ impl OutTable {
                     sender: r.sender,
                     lastmod: BTime::now(),
                     nh: None,
+                    fresh: true,
                 };
                 match i.map(|i| &mut e.1[i]) {
                     Some(o) if unchanged(&(o.src, o.attrs.clone()), &r) => fresh = feed,
@@ -557,6 +562,10 @@ impl Exporter {
             if let Some(m) = b.mark {
                 self.passed[shard] = m;
             }
+            if b.gone > 0 {
+                let c = &self.ch.exp().exp_withdraws_received;
+                c.store(c.load(Relaxed).wrapping_add(b.gone), Relaxed);
+            }
             {
                 let mut g = lock(&sent);
                 for n in b.items {
@@ -595,7 +604,7 @@ impl Exporter {
                     }
                     Some(r) => {
                         inc(&st.exp_updates_received);
-                        let mut p = self.filter(route(r));
+                        let mut p = self.filter(route(r), true);
                         if let Some(x) = &mut p {
                             if let ExportMode::Merged(limit) = self.cfg.mode {
                                 self.rules()
@@ -628,7 +637,7 @@ impl Exporter {
                     if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r)) {
                         return; // 仍是原来那条
                     }
-                    if let Some(p) = self.filter(route(r)) {
+                    if let Some(p) = self.filter(route(r), true) {
                         new = Some((same_hops(r, &p), (r.src, r.attrs.clone()), p));
                         break;
                     }
@@ -660,8 +669,10 @@ impl Exporter {
                             continue;
                         }
                     }
-                    inc(&st.exp_updates_received);
-                    let new = self.filter(route(r));
+                    if r.fresh {
+                        inc(&st.exp_updates_received);
+                    }
+                    let new = self.filter(route(r), r.fresh);
                     let nh = new.as_ref().and_then(|p| same_hops(r, p));
                     let had = old.is_some();
                     let (at, src) = ((key, n.feed), Some(r.src));
@@ -672,7 +683,6 @@ impl Exporter {
                     }
                 }
                 for o in olds {
-                    inc(&st.exp_withdraws_received);
                     let at = (key, n.feed);
                     self.notify(&mut g.table, at, n.net, Some(o.0), None, true, None, out);
                 }
@@ -691,22 +701,26 @@ impl Exporter {
         }
     }
 
-    /// `export_filter()`
-    fn filter(&self, r: Route) -> Option<Route> {
+    /// `export_filter()`。`count` 为假:这条没变过,上次数过也记过了。
+    fn filter(&self, r: Route, count: bool) -> Option<Route> {
         let st = self.ch.exp();
         let (net, src, dest) = (r.net, r.src, r.attrs.dest.as_str());
         let text = match self.rules().run(r) {
             OutVerdict::Pass(r) => return Some(r),
             OutVerdict::Rejected(trace) => {
-                inc(&st.exp_updates_rejected);
+                if count {
+                    inc(&st.exp_updates_rejected);
+                }
                 trace.then_some("rejected by protocol")
             }
             OutVerdict::Filtered => {
-                inc(&st.exp_updates_filtered);
+                if count {
+                    inc(&st.exp_updates_filtered);
+                }
                 Some("filtered out")
             }
         };
-        if let (Some(t), true) = (text, self.cfg.trace_filters) {
+        if let (Some(t), true) = (text, count && self.cfg.trace_filters) {
             self.trace(t, &net, src, dest);
         }
         None

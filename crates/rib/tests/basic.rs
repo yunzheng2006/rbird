@@ -1290,6 +1290,56 @@ fn ties_follow_declaration_order_while_starting() {
     }
 }
 
+/// add-path 通道的导出计数按事件算,与 BIRD 2.17.5 相同:同前缀里没变的那几条不再数一遍,
+/// 从没宣告过的被撤销也算收到一次撤销。
+#[test]
+fn add_path_counters_follow_events() {
+    let (rib, _) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut im: Vec<_> = (1..=3)
+        .map(|k| chan(&rib, k, T0, |_| {}).importer())
+        .collect();
+    // 来源 1 放行,2、3 被过滤
+    let mut e = chan(&rib, 9, T0, |c| {
+        c.mode = ExportMode::Any;
+        c.out_filter = filter("one", |_, r| r.attrs.preference == 1);
+    })
+    .exporter(no_waker());
+    for k in 1..=3 {
+        send(
+            &mut im[k - 1],
+            "10.0.0.0/24",
+            Some(attrs(k as u16, "198.51.100.1")),
+        );
+    }
+    e.start();
+    collect(&rib, &mut e);
+    let get = || {
+        let s = rib.channel_stats(ChannelId(9)).unwrap();
+        [
+            s.exp_updates_received,
+            s.exp_updates_filtered,
+            s.exp_updates_accepted,
+            s.exp_withdraws_received,
+            s.exp_withdraws_accepted,
+        ]
+    };
+    assert_eq!(get(), [3, 2, 1, 0, 0]);
+    let mut step = |k: usize, up: bool, want: [u32; 5]| {
+        send(
+            &mut im[k - 1],
+            "10.0.0.0/24",
+            up.then(|| attrs(k as u16, "198.51.100.1")),
+        );
+        collect(&rib, &mut e);
+        assert_eq!(get(), want, "来源 {k} {up}");
+    };
+    step(2, false, [3, 2, 1, 1, 0]);
+    step(2, true, [4, 3, 1, 1, 0]);
+    step(1, false, [4, 3, 1, 2, 1]);
+    step(1, true, [5, 3, 2, 2, 1]);
+}
+
 /// 两条 pipe 连着同样两张表,路由先在:与 BIRD 2.17.5 一样报一次环、两边各报一次冲突。
 #[test]
 fn parallel_pipes_report_like_bird() {

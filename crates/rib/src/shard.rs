@@ -226,6 +226,10 @@ struct Sub {
     /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
     popped: [u64; 2],
     marks: VecDeque<Mark>,
+    /// 上次把积着的都发完的时刻:之后才改过的路由是对方没见过的。
+    clean: BTime,
+    /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
+    gone: u32,
     /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
     first: VecDeque<u32>,
     /// (下发编号, 走到哪)
@@ -1784,6 +1788,11 @@ impl Shard {
             if hit {
                 self.mark(id, t, net);
             }
+            if new == NONE && old != NONE {
+                if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+                    s.gone += (s.mode == ExportMode::Any) as u32;
+                }
+            }
         }
         if one_moved {
             for i in 0..self.tab(t).pipes.len() {
@@ -2094,6 +2103,8 @@ impl Shard {
             changed: VecDeque::new(),
             popped: [0; 2],
             marks: VecDeque::new(),
+            clean: BTime(-1),
+            gone: 0,
             first: VecDeque::new(),
             feed: Some((feed, 0)),
             stalled: false,
@@ -2192,6 +2203,7 @@ impl Shard {
             items: Vec::new(),
             feed_end: None,
             mark: None,
+            gone: std::mem::take(&mut s.gone),
         };
         let mut turn = 0u32;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
@@ -2271,7 +2283,10 @@ impl Shard {
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
         s.q.set_waiting(self.id, s.first.len() + s.changed.len() + feed);
-        if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() {
+        if s.first.is_empty() && s.changed.is_empty() && s.feed.is_none() {
+            s.clean = self.now;
+        }
+        if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
             s.q.push(self.id, b);
         }
@@ -2290,7 +2305,9 @@ impl Shard {
                 _ => true,
             };
             if take {
-                routes.push(self.route_out(r));
+                let mut o = self.route_out(r);
+                o.fresh = feed || o.lastmod > s.clean;
+                routes.push(o);
             }
             if s.mode == ExportMode::Optimal {
                 break; // 最优的无效,就没有有效的
@@ -2315,6 +2332,7 @@ impl Shard {
             sender: s.sender,
             lastmod: BTime((e.time_hi as i64) << 32 | e.time_lo as i64),
             nh,
+            fresh: true,
         }
     }
 
