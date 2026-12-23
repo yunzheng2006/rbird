@@ -963,6 +963,47 @@ fn replay_never_overwrites_newer() {
     assert!(!chan(&rib, 2, T0, |_| {}).importer().start_reload());
 }
 
+/// 平滑重启回来 add-path 可能变了:通道留着,导出停着时可以换方式,正在导出时不行。
+#[test]
+fn export_mode_changes_only_while_stopped() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    let mut b = chan(&rib, 3, T0, |_| {}).importer();
+    for (i, gw) in [(&mut a, "198.51.100.1"), (&mut b, "198.51.100.2")] {
+        for k in 0..20 {
+            send(i, &format!("10.0.{k}.0/24"), Some(attrs(100, gw)));
+        }
+    }
+    rib.settle();
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    let set = |m| {
+        let mut c = (*rib.channel_config(ChannelId(2)).unwrap()).clone();
+        c.mode = m;
+        rib.reconfigure_channel(c)
+    };
+    let routes = |e: &mut Exporter| {
+        let mut p = Peer::default();
+        p.apply(collect(&rib, e));
+        p.have.len()
+    };
+    e.start();
+    assert_eq!(routes(&mut e), 20);
+    assert_eq!(set(ExportMode::Any), Err(RibError::Mismatch));
+    e.stop();
+    assert!(set(ExportMode::Any).unwrap().export);
+    e.start();
+    assert_eq!(routes(&mut e), 40);
+    assert_eq!(set(ExportMode::Optimal), Err(RibError::Mismatch));
+    e.stop();
+    // 表没有排序,给不了"第一条被接受的"
+    assert_eq!(set(ExportMode::Accepted), Err(RibError::Mismatch));
+    set(ExportMode::Optimal).unwrap();
+    e.start();
+    assert_eq!(routes(&mut e), 20);
+    assert_eq!(rib.channel_stats(ChannelId(2)).unwrap().exp_routes, 20);
+}
+
 /// 开着 `import table` 时改接收上限:按过滤前的条数检查,不是主表的。
 #[test]
 fn receive_limit_counts_import_table_on_reconfigure() {

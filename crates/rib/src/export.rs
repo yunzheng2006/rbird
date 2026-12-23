@@ -131,6 +131,9 @@ pub(crate) struct Exported {
     bits: Vec<PagedBits>,
     many: HashMap<(u16, u32), Sent>,
     table: OutTable,
+    /// 正在导出的那个 [`Exporter`] 的代号;停着时为空。与通道参数一起在这把锁里改,
+    /// 这样"停着才许换导出方式"和"开始时取最新参数"之间没有空隙。
+    running: Option<u32>,
 }
 
 type OutNet = (Net, SmallVec<[RouteOut; 1]>);
@@ -214,6 +217,9 @@ impl Exported {
     /// `Optimal` / `Merged` 模式下这个前缀宣告着没有。
     pub fn single(&self, shard: u16, id: u32) -> bool {
         self.bits.get(shard as usize).is_some_and(|b| b.test(id))
+    }
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
     }
     pub fn table_len(&self) -> u64 {
         self.table.nets.len() as u64
@@ -388,6 +394,13 @@ impl Exporter {
         self.feed += 1;
         self.feed_left = self.rib.shards.len();
         self.running = true;
+        {
+            // 停着的时候参数可能换过,连导出方式都可能变了
+            let mut g = lock(&self.sent);
+            g.running = Some(self.gen);
+            self.version = self.ch.version.load(Acquire);
+            self.cfg = self.ch.cfg();
+        }
         self.ch.export.reset();
         self.begin = Some(ExportEvent::FeedBegin {
             feed: self.feed,
@@ -438,6 +451,9 @@ impl Exporter {
         }
         while self.q.pop().is_some() {}
         let mut g = lock(&self.sent);
+        if g.running == Some(old) {
+            g.running = None;
+        }
         g.many.clear();
         g.table.nets.clear();
         for b in &mut g.bits {

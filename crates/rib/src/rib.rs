@@ -480,19 +480,25 @@ impl Rib {
         Ok(())
     }
 
-    /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换表、换导出模式、开关
-    /// `import table` / `export table` 要关了重开。
+    /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换导出模式要先停掉导出
+    /// (合并下一跳的个数除外);换表、开关 `import table` / `export table` 要关了重开。
     /// `channel_reconfigure()`
     pub fn reconfigure_channel(&self, cfg: ChannelConfig) -> Result<Changed, RibError> {
         let c = self.inner.channel(cfg.id).ok_or(RibError::NoChannel)?;
+        let t = self.table(cfg.table).ok_or(RibError::NoTable)?;
+        if cfg.mode == ExportMode::Accepted && !t.sorted {
+            return Err(RibError::Mismatch);
+        }
+        // 拿着这把锁到换完为止,导出不会中途开始
+        let sent = lock(&c.sent);
         let old = c.cfg();
-        // 合并下一跳的个数可以当场改,其余模式不行
+        // 合并下一跳的个数可以当场改,其余模式要停着才行
         let mode = |m| match m {
             ExportMode::Merged(_) => ExportMode::Merged(0),
             m => m,
         };
         if old.table != cfg.table
-            || mode(old.mode) != mode(cfg.mode)
+            || (sent.is_running() && mode(old.mode) != mode(cfg.mode))
             || (old.import_table, old.export_table) != (cfg.import_table, cfg.export_table)
         {
             return Err(RibError::Mismatch);
@@ -504,6 +510,7 @@ impl Rib {
         };
         let (id, l, raw) = (cfg.id, cfg.limits, cfg.import_table);
         c.set_cfg(cfg);
+        drop(sent);
         self.inner.control(|| Msg::Refresh(id));
         // `channel_verify_limits()`:新上限比现有条数还小,马上报
         let s = c.stats();
