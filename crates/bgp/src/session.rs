@@ -6,7 +6,7 @@
 use crate::api::*;
 use crate::attrs::*;
 use crate::config::*;
-use crate::export::{never, preexport, update_attrs, ExportChan, ExportCtx};
+use crate::export::{self, never, preexport, ExportChan, ExportCtx};
 use crate::msg::{self, Caps, GRF_FORWARDING, GRF_RESTART};
 use crate::neigh::{self, Ifaces};
 use crate::tx::{Queue, Write};
@@ -223,6 +223,8 @@ struct Chan {
     /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
     /// 结果还取决于会话和配置,这些一变就要清掉。
     memo: Option<(Arc<RouteAttrs>, ExtAttrs)>,
+    /// 属于哪个参数组:同组的会话共用改好的属性。和 `memo` 同时作废。
+    group: Option<export::Group>,
 }
 
 impl Chan {
@@ -254,6 +256,7 @@ impl Chan {
             recover: None,
             recover_by: BTime(0),
             memo: None,
+            group: None,
         }
     }
     fn wants(&self) -> bool {
@@ -262,6 +265,7 @@ impl Chan {
     fn reset_tx(&mut self) {
         self.q.clear();
         self.memo = None;
+        self.group = None;
         self.want_refresh = false;
         self.want_begin = false;
         self.want_update = false;
@@ -1557,6 +1561,7 @@ impl Session {
         }
         self.chans[i].has_next_hop = a.is_some();
         self.chans[i].memo = None;
+        self.chans[i].group = None;
         let Some(mut addr) = a else {
             self.log(LogClass::Warn, "Missing next hop address");
             self.chans[i].next_hop = Nh {
@@ -2267,6 +2272,7 @@ impl Session {
             return;
         }
         let k = &self.chans[ch];
+        let mut group = k.group;
         let cc = &self.cf.channels[ch];
         let id = c.path.filter(|_| k.add_path_tx).map_or(0, |s| s.global);
         let mut why = None;
@@ -2279,8 +2285,8 @@ impl Session {
                 ext_next_hop: k.ext_next_hop,
                 next_hop: k.next_hop,
             };
-            let peer = r.attrs.bgp.as_deref();
-            match update_attrs(x, &self.cf, cc, &xc, &r.attrs, peer, &mut self.build) {
+            let g = *group.get_or_insert_with(|| export::group(x, &self.cf, cc, &xc));
+            match export::shared(g, x, &self.cf, cc, &xc, &r.attrs, &mut self.build) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     why = Some(e);
@@ -2296,6 +2302,7 @@ impl Session {
             );
         }
         let k = &mut self.chans[ch];
+        k.group = group;
         if let (Some(r), Some(a)) = (&c.new, &attrs) {
             if !k.memo.as_ref().is_some_and(|m| m.1.ptr_eq(a)) {
                 k.memo = Some((r.attrs.clone(), a.clone()));
@@ -2747,7 +2754,9 @@ impl Session {
         }
         self.cf = new;
         self.seen.clear();
-        self.chans.iter_mut().for_each(|c| c.memo = None);
+        for c in &mut self.chans {
+            (c.memo, c.group) = (None, None);
+        }
         if self.start_state > Start::Prepare {
             self.update_bfd();
         }

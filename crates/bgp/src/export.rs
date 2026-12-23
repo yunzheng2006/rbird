@@ -9,7 +9,10 @@ use rbird_bgp_types::attr::{self, *};
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// 出方向要用到的会话状态。会话建立时算好,之后只读。
 #[derive(Clone, Debug)]
@@ -303,6 +306,145 @@ pub fn update_attrs(
     Ok(w.out.finish())
 }
 
+/// 参数组:[`update_attrs`] 用到的会话参数全都相同的一组会话。编号不重复使用。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Group(u32);
+
+/// 影响 [`update_attrs`] 结果的全部参数,只差对端地址(它只用来检查下一跳,由 [`shared`] 另做)。
+/// 漏了哪个,调试版里命中时的比对会报错。
+#[derive(Clone, PartialEq, Debug)]
+struct Params {
+    x: (bool, u32, u32, Option<IfIndex>, bool),
+    cf: (u32, bool, bool, u32, bool),
+    more: (bool, bool, u32, Option<Role>),
+    cc: (NhMode, Option<NhMode>, Option<bool>, bool),
+    ch: (Af, bool, Nh),
+}
+
+/// 一个线程记多少份改好的属性。一轮最多取几百条,同组的会话轮流取,都要还在。
+const SHARED: usize = 1024;
+
+struct Done {
+    group: Group,
+    input: Arc<RouteAttrs>,
+    out: ExtAttrs,
+    next_hop: Option<Nh>,
+}
+
+#[derive(Default)]
+struct Shared {
+    groups: Vec<(Params, Group)>,
+    done: Vec<Option<Done>>,
+}
+
+thread_local! {
+    static SHARED_ATTRS: RefCell<Shared> = RefCell::default();
+}
+
+/// 找出(或新建)参数组。会话参数一变就要重新找。
+pub fn group(x: &ExportCtx, cf: &BgpConfig, cc: &BgpChannelConfig, ch: &ExportChan) -> Group {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // 逐个列出,以后加字段时编译器会要求在这里表态
+    let ExportCtx {
+        proto: _,
+        is_interior,
+        public_as,
+        rr_cluster_id,
+        remote_ip: _,
+        iface,
+        as4,
+        peer_llgr_aware: _,
+    } = *x;
+    let ExportChan {
+        af,
+        ext_next_hop,
+        next_hop,
+    } = *ch;
+    let p = Params {
+        x: (is_interior, public_as, rr_cluster_id, iface, as4),
+        cf: (
+            cf.local_as,
+            // 只看是不是内部,不看对端 AS 本身:放进来的话每个 eBGP 对端各成一组,就共用不了
+            cf.is_internal(),
+            cf.confederation_member,
+            cf.confederation,
+            cf.rs_client,
+        ),
+        more: (
+            cf.allow_med,
+            cf.allow_local_pref,
+            cf.default_local_pref,
+            cf.local_role,
+        ),
+        cc: (
+            cc.next_hop_self,
+            cc.next_hop_keep,
+            cc.aigp,
+            cc.aigp_originate,
+        ),
+        ch: (af, ext_next_hop, next_hop),
+    };
+    SHARED_ATTRS.with_borrow_mut(|s| {
+        if let Some((_, g)) = s.groups.iter().find(|g| g.0 == p) {
+            return *g;
+        }
+        if s.groups.len() >= 256 {
+            // 反复改配置攒下来的;还在用的会话手里有编号,不受影响
+            s.groups.clear();
+        }
+        let g = Group(NEXT.fetch_add(1, Relaxed));
+        s.groups.push((p, g));
+        g
+    })
+}
+
+/// 和 [`update_attrs`] 一样,只是同组的会话对同一份属性只算一次。
+pub fn shared(
+    g: Group,
+    x: &ExportCtx,
+    cf: &BgpConfig,
+    cc: &BgpChannelConfig,
+    ch: &ExportChan,
+    r: &Arc<RouteAttrs>,
+    build: &mut ExtBuilder,
+) -> Result<ExtAttrs, String> {
+    let h = (Arc::as_ptr(r) as usize as u64 >> 4 ^ (g.0 as u64) << 44)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let at = (h >> 32) as usize % SHARED;
+    let hit = SHARED_ATTRS.with_borrow(|s| {
+        let d = s.done.get(at)?.as_ref()?;
+        // 手里留着那份输入,地址就不会被别的属性占用
+        let same = d.group == g && Arc::ptr_eq(&d.input, r);
+        (same && d.next_hop.is_none_or(|n| !is_peer(x, n))).then(|| d.out.clone())
+    });
+    if let Some(a) = hit {
+        debug_assert_eq!(
+            Ok(&a),
+            update_attrs(x, cf, cc, ch, r, r.bgp.as_deref(), build).as_ref()
+        );
+        return Ok(a);
+    }
+    let out = update_attrs(x, cf, cc, ch, r, r.bgp.as_deref(), build)?;
+    let d = Done {
+        group: g,
+        input: r.clone(),
+        next_hop: out.next_hop(),
+        out: out.clone(),
+    };
+    SHARED_ATTRS.with_borrow_mut(|s| {
+        if s.done.is_empty() {
+            s.done.resize_with(SHARED, || None);
+        }
+        s.done[at] = Some(d);
+    });
+    Ok(out)
+}
+
+/// 下一跳就是对端自己。
+fn is_peer(x: &ExportCtx, nh: Nh) -> bool {
+    nh.addr == x.remote_ip || nh.ll.map(IpAddr::V6) == Some(x.remote_ip)
+}
+
 /// 逐个属性的检查、排序和取舍(`bgp_export_attrs`)。
 struct Normalize<'c> {
     cf: &'c BgpConfig,
@@ -426,7 +568,7 @@ fn next_hop(
     if nh.addr.is_unspecified() && nh.ll.is_none() {
         return bad("zero address".into());
     }
-    if nh.addr == x.remote_ip || nh.ll.map(IpAddr::V6) == Some(x.remote_ip) {
+    if is_peer(x, nh) {
         return bad(format!("neighbor address {}", x.remote_ip));
     }
     if !af_ok(nh.addr) {
@@ -586,6 +728,131 @@ mod tests {
         let mut rs = base(64496, 64497);
         rs.rs_client = true;
         assert_eq!(export(&mut rs, &p), "(64505) 64510");
+    }
+
+    /// 许多参数不同的会话轮流导出同一批属性:共用的结果必须和各自单独算的一样。
+    #[test]
+    fn shared_equals_own() {
+        let mut r = crate::util::Rng::new(5);
+        let ips: [IpAddr; 3] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|a| a.parse().unwrap());
+        let nh = |i: usize| Nh {
+            addr: ips[i],
+            ll: None,
+        };
+        let mode = |r: &mut crate::util::Rng| {
+            [NhMode::No, NhMode::All, NhMode::Ibgp, NhMode::Ebgp][r.below(4) as usize]
+        };
+        let mut ss = vec![];
+        while ss.len() < 120 {
+            let mut cf = base(64496, 64496 + r.below(2) as u32);
+            cf.rs_client = r.below(4) == 0;
+            cf.allow_med = r.below(2) == 0;
+            cf.allow_local_pref = r.below(2) == 0;
+            cf.default_local_pref = 100 + r.below(2) as u32;
+            if r.below(4) == 0 {
+                (cf.confederation, cf.confederation_member) = (64510, r.below(2) == 0);
+            }
+            if cf.finalize(&T).is_err() {
+                continue;
+            }
+            cf.channels[0].next_hop_self = mode(&mut r);
+            cf.channels[0].next_hop_keep = (r.below(2) == 0).then(|| mode(&mut r));
+            cf.channels[0].aigp = [None, Some(true), Some(false)][r.below(3) as usize];
+            let x = ExportCtx {
+                proto: ProtoId(ss.len() as u32),
+                is_interior: cf.is_interior(),
+                public_as: 64496 + r.below(2) as u32,
+                rr_cluster_id: r.below(3) as u32,
+                remote_ip: ips[r.below(3) as usize],
+                iface: [None, Some(IfIndex(1))][r.below(2) as usize],
+                as4: r.below(3) > 0,
+                peer_llgr_aware: true,
+            };
+            let ch = ExportChan {
+                af: Af::IPV4,
+                ext_next_hop: false,
+                next_hop: nh(r.below(3) as usize),
+            };
+            let g = group(&x, &cf, &cf.channels[0], &ch);
+            ss.push((g, x, cf, ch));
+        }
+        let mut b = ExtBuilder::new();
+        let (mut good, mut bad) = (0, 0);
+        for i in 0..300u32 {
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+            let path = [2, 1, 0, 3, 0, i as u8];
+            a.put(
+                AttrCode::BGP_AS_PATH,
+                AttrFlags(0x40),
+                AttrRef::AsPath(&path),
+            );
+            a.ext.put_bgp(NEXT_HOP, (nh(r.below(3) as usize)).into());
+            if r.below(2) == 0 {
+                a.ext.put_bgp(MED, AttrRef::U32(i));
+            }
+            if r.below(2) == 0 {
+                a.ext.put_bgp(LOCAL_PREF, AttrRef::U32(i));
+            }
+            let a = Arc::new(a);
+            for (g, x, cf, ch) in &ss {
+                let cc = &cf.channels[0];
+                let own = update_attrs(x, cf, cc, ch, &a, None, &mut b);
+                for _ in 0..2 {
+                    assert_eq!(shared(*g, x, cf, cc, ch, &a, &mut b), own);
+                }
+                match own {
+                    Ok(_) => good += 1,
+                    Err(_) => bad += 1,
+                }
+            }
+        }
+        assert!(good > 1000 && bad > 1000, "{good} {bad}");
+    }
+
+    /// 只有对端地址、对端 AS 不同的外部会话要归到同一组,第二个会话拿到的就是第一个算好的那份。
+    #[test]
+    fn external_peers_share_a_group() {
+        let nh = Nh {
+            addr: "192.0.2.1".parse().unwrap(),
+            ll: None,
+        };
+        let one = |n: u8| {
+            let mut cf = base(64496, 65000 + n as u32);
+            cf.finalize(&T).unwrap();
+            let x = ExportCtx {
+                proto: ProtoId(n as u32),
+                is_interior: false,
+                public_as: 64496,
+                rr_cluster_id: 0,
+                remote_ip: IpAddr::from([198, 51, 100, n]),
+                iface: None,
+                as4: true,
+                peer_llgr_aware: n == 1,
+            };
+            let ch = ExportChan {
+                af: Af::IPV4,
+                ext_next_hop: false,
+                next_hop: nh,
+            };
+            (group(&x, &cf, &cf.channels[0], &ch), x, cf, ch)
+        };
+        let (a, b, inner) = (one(1), one(2), one(200));
+        assert_eq!(a.0, b.0);
+        let mut cf = base(64496, 64496);
+        cf.finalize(&T).unwrap();
+        assert_ne!(a.0, group(&inner.1, &cf, &cf.channels[0], &inner.3));
+        let mut r = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+        let path = [2, 1, 0, 3, 0, 1];
+        r.put(
+            AttrCode::BGP_AS_PATH,
+            AttrFlags(0x40),
+            AttrRef::AsPath(&path),
+        );
+        let (r, mut w) = (Arc::new(r), ExtBuilder::new());
+        let mut get = |s: &(Group, ExportCtx, BgpConfig, ExportChan)| {
+            shared(s.0, &s.1, &s.2, &s.2.channels[0], &s.3, &r, &mut w).unwrap()
+        };
+        assert!(get(&a).ptr_eq(&get(&b)));
     }
 
     /// `never` 答真时 `preexport` 一定答假;会话种类随机,路由的来历和属性也随机。
