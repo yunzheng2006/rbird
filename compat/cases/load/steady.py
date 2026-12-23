@@ -42,11 +42,13 @@ def once(o, limit):
         # /sys/class/net 看到的是整台机器的网卡,/proc/net 才是这个命名空间的
         rx = lambda: int(re.search(r"f0: *(\d+)", a.sh(["cat", "/proc/net/dev"]))[1])
         rx0 = rx()
+        trail = []
         states = [f"{f.dir}/inj{i}" for i in range(o.peers)]
         for i, s in enumerate(states):
             with open(s + ".cmd", "w") as fh:
                 fh.write("quiet")
             f.ask(op="spawn", argv=["env", f"INJECT_GROUP={o.group}", "python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
+        begun = time.monotonic()
         peak, stop, levels = [0, 0], threading.Event(), {}
 
         def watch():
@@ -56,56 +58,68 @@ def once(o, limit):
                     peak[1] = max(peak[1], int(g.get("memory.current")))
                     x = d("show status load").text.split("\n")[0].split()[2]
                     levels[x] = levels.get(x, 0) + 0.2
+                    trail.append((round(time.monotonic() - begun), round(int(g.get("memory.current")) / 1e6, 1), x))
                 except Exception:  # noqa: BLE001
                     pass
                 stop.wait(0.2)
 
         threading.Thread(target=watch, daemon=True).start()
-        count = lambda i: int(d(f"show route protocol s{i} count").text.split(" ")[0])
-        t0 = time.monotonic()
         full, alive = None, True
-        while time.monotonic() - t0 < 400:
-            alive = d.pid() == pid
-            if not alive:
-                break
-            if all(count(i) == o.routes for i in range(o.peers)):
-                full = time.monotonic() - t0
-                break
-            time.sleep(0.5)
-        info["收齐秒数"] = full and round(full, 1)
-        if alive and full:
-            time.sleep(12)
-            info["稳定占用 MB"] = [round(d.rss_kb() / 1e3, 1), round(int(g.get("memory.current")) / 1e6, 1)]
-            info["每收 1 字节多占"] = round((d.rss_kb() * 1024 - base) / max(1, rx() - rx0), 1)
-            info["限速放开与收回"] = next((x.split(":", 1)[1].strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "")
-            info["稳定时"] = d("show status load").text.split("\n")[0]
-            # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
-            with open(states[0] + ".cmd", "w") as fh:
-                fh.write("churn")
-            time.sleep(20)
-            with open(states[0] + ".cmd", "w") as fh:
-                fh.write("quiet")
-            t1 = time.monotonic()
-            quiet = lambda: json.load(open(states[0]))
-            while time.monotonic() - t1 < 120:
-                s = quiet()
-                if s["phase"] == "quiet" and not s.get("unsent"):
+        try:
+            count = lambda i: int(d(f"show route protocol s{i} count").text.split(" ")[0])
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 400:
+                alive = d.pid() == pid
+                if not alive:
                     break
-                time.sleep(0.2)
-            info["改动 20 秒,停后追平秒数"] = round(time.monotonic() - t1, 1)
-            info["改动轮数"] = quiet()["rounds"]
-            time.sleep(3)
-            flips = lambda: int(re.search(r"changed (\d+) times", d("show status load").text)[1])
-            n0 = flips()
-            time.sleep(30)
-            info["改动之后 30 秒里切换次数"] = flips() - n0
-            info["全程切换次数"] = flips()
-            alive = d.pid() == pid
+                if all(count(i) == o.routes for i in range(o.peers)):
+                    full = time.monotonic() - t0
+                    break
+                time.sleep(0.5)
+            info["收齐秒数"] = full and round(full, 1)
+            if alive and full:
+                time.sleep(12)
+                info["稳定占用 MB"] = [round(d.rss_kb() / 1e3, 1), round(int(g.get("memory.current")) / 1e6, 1)]
+                info["每收 1 字节多占"] = round((d.rss_kb() * 1024 - base) / max(1, rx() - rx0), 1)
+                info["限速放开与收回"] = next((x.split(":", 1)[1].strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "")
+                info["稳定时"] = d("show status load").text.split("\n")[0]
+                # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
+                with open(states[0] + ".cmd", "w") as fh:
+                    fh.write("churn")
+                time.sleep(20)
+                with open(states[0] + ".cmd", "w") as fh:
+                    fh.write("quiet")
+                t1 = time.monotonic()
+                quiet = lambda: json.load(open(states[0]))
+                while time.monotonic() - t1 < 120:
+                    s = quiet()
+                    if s["phase"] == "quiet" and not s.get("unsent"):
+                        break
+                    time.sleep(0.2)
+                info["改动 20 秒,停后追平秒数"] = round(time.monotonic() - t1, 1)
+                info["改动轮数"] = quiet()["rounds"]
+                time.sleep(3)
+                flips = lambda: int(re.search(r"changed (\d+) times", d("show status load").text)[1])
+                n0 = flips()
+                time.sleep(30)
+                info["改动之后 30 秒里切换次数"] = flips() - n0
+                info["全程切换次数"] = flips()
+                alive = d.pid() == pid
+        except (OSError, lab.Fail, TypeError):
+            # 多半是进程没了,控制口连不上;停在哪一步看已经记下的
+            if d.pid() == pid:
+                raise
+            alive = False
+            info["没了的时候"] = f"开始后 {time.monotonic() - t0:.0f} 秒"
         stop.set()
         ev = g.events()
         info["峰值 MB(进程, 组)"] = [round(x / 1e6, 1) for x in peak]
         info["各级停留秒数"] = {k: round(v) for k, v in levels.items()}
         st = [json.load(open(s)) for s in states]
+        if not alive:
+            info["最后几次采样(秒, 组 MB, 级别)"] = trail[-15:]
+            info["cgroup"] = ev
+            info["末尾日志"] = [x[:160] for x in d.log().splitlines()[-6:]]
         ok = {
             "没被杀": alive and not ev["oom_kill"],
             "收齐": bool(full),
@@ -131,14 +145,14 @@ def main():
     if not all(ok0.values()):
         print("不限时就不过:", ok0, free)
         sys.exit(2)
+    print("不限", json.dumps({k: v for k, v in free.items() if k != "摘要"}, ensure_ascii=False), flush=True)
     got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * 100 / o.at)
     ok["稳定时落在危急"] = "critical" in got.get("稳定时", "")
     ok["限速不来回跳"] = got.get("全程切换次数", 99) <= 12 and got.get("改动之后 30 秒里切换次数", 99) <= 2
     ok["实测倍数不超过留的 16 倍"] = free["每收 1 字节多占"] <= 16
     ok["100 秒内收齐"] = bool(got["收齐秒数"]) and got["收齐秒数"] <= 100
     ok["逐条与不限时相同"] = free["摘要"] == got.get("摘要")
-    for n, i in (("不限", free), ("贴着危急", got)):
-        print(n, json.dumps({k: v for k, v in i.items() if k != "摘要"}, ensure_ascii=False))
+    print("贴着危急", json.dumps({k: v for k, v in got.items() if k != "摘要"}, ensure_ascii=False))
     for k, v in ok.items():
         print("达标" if v else "不达标", k)
     if o.json:
