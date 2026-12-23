@@ -157,7 +157,9 @@ dependencies = [
 name = "rbird-conf"
 version = "0.1.0"
 dependencies = [
+ "rbird-bgp-types",
  "rbird-core",
+ "smallvec",
 ]
 
 [[package]]

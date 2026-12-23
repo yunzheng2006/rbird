@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+rbird-bgp-types.workspace = true
+smallvec.workspace = true

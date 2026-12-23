@@ -1,1 +1,50 @@
-//! 配置文件的词法、语法与语义检查。
+//! BIRD 2.17.5 配置的解析与语义检查,以及过滤器语言本身(语法树、字节码、执行)。
+//!
+//! 入口是 [`parse`] / [`parse_with`],结果是 [`Config`]。可执行的过滤器由 `rbird-filter` 给出。
+
+// 解析器进来之前有一批函数还没人调用
+#![allow(dead_code)]
+
+pub mod cli;
+pub mod config;
+pub mod diff;
+pub mod iface;
+pub mod lang;
+pub(crate) mod parser;
+#[doc(hidden)]
+pub mod testing;
+
+pub use config::*;
+pub use parser::Symbol;
+use std::path::Path;
+
+/// 配置错误。显示格式与 BIRD 相同:`文件:行:列 说明`。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ConfigError {
+    pub file: String,
+    /// 0 表示与具体位置无关(例如主配置文件打不开)。
+    pub line: u32,
+    pub col: u32,
+    pub msg: String,
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.line == 0 {
+            return f.write_str(&self.msg);
+        }
+        write!(f, "{}:{}:{} {}", self.file, self.line, self.col, self.msg)
+    }
+}
+impl std::error::Error for ConfigError {}
+
+/// 解析第一份配置。
+pub fn parse(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
+    parse_with(path, None)
+}
+
+/// 重配置时用:`prev` 里同名的协议、通道、路由表沿用原来的编号,
+/// 内容没变的大集合也直接共用,新旧两份同时在内存里时不会翻倍。
+pub fn parse_with(path: impl AsRef<Path>, prev: Option<&Config>) -> Result<Config, ConfigError> {
+    parser::parse_file(path.as_ref(), prev, false)
+}
