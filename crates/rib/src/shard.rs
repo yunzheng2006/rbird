@@ -428,6 +428,11 @@ struct Raw {
     count: u32,
 }
 
+/// 待发队列的容量超过这么多才值得缩(每个 4 字节)。
+const ROOMY: usize = 16 * 1024;
+/// 看它用了多少,一次看这么久(微秒)。
+const TIDY: i64 = 10_000_000;
+
 struct Sub {
     q: Arc<SubQueue>,
     gen: u32,
@@ -437,6 +442,8 @@ struct Sub {
     /// 已放进 `first` 的。
     pending_first: PagedBits,
     changed: VecDeque<u32>,
+    /// 上次查看以来,`first`、`changed` 合起来最长有过多少,见 [`Shard::rest`]。
+    peak: usize,
     /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
     popped: [u64; 2],
     marks: VecDeque<Mark>,
@@ -458,6 +465,9 @@ struct Sub {
     gate: Option<Gate>,
 }
 impl Sub {
+    fn roomy(&self) -> bool {
+        self.first.capacity().max(self.changed.capacity()) > ROOMY
+    }
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
     /// `first`:前缀没了或下一跳变了,要优先发。返回真:新记的,前缀要多占一个引用。
     fn mark(
@@ -716,6 +726,8 @@ pub(crate) struct Shard {
     /// 正在处理的更新:原来就记在缺着的明细里。
     again: bool,
     accounted: BTime,
+    /// 什么时候该看看待发队列能不能缩([`rest`](Self::rest));没有撑大的就是空。
+    tidy_at: Option<i64>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     next_bulk: Option<Instant>,
@@ -784,6 +796,7 @@ impl Shard {
             unaccounted: 0,
             again: false,
             accounted: BTime(0),
+            tidy_at: None,
             last_out: NONE,
             next_bulk: None,
             mem,
@@ -2776,6 +2789,7 @@ impl Shard {
             pending: PagedBits::default(),
             pending_first: PagedBits::default(),
             changed: VecDeque::new(),
+            peak: 0,
             popped: [0; 2],
             marks: VecDeque::new(),
             news: HashMap::default(),
@@ -2907,6 +2921,8 @@ impl Shard {
 
     /// 组一批发出去。返回还有没有(现在就能发的)。
     fn fill(&mut self, s: &mut Sub, bulk: bool) -> bool {
+        // 只在这里取出,所以取之前就是最长的时候
+        s.peak = s.peak.max(s.first.len() + s.changed.len());
         let max = self.rib.tuning.export_batch;
         let mut b = Batch {
             gen: s.gen,
@@ -3636,6 +3652,35 @@ impl Shard {
             n += s.news.capacity() * (std::mem::size_of::<(u32, News)>() + 1);
         }
         self.mem.store(n);
+        if self.tidy_at.is_none() && self.subs.iter().flatten().any(|s| s.roomy()) {
+            self.tidy_at = Some(self.now.0 + TIDY);
+            self.subs.iter_mut().flatten().for_each(|s| s.peak = 0);
+        }
+    }
+
+    /// 把灌表时撑大、之后用不着的待发队列缩回去。分片线程闲下来时调,返回隔多久再来看;
+    /// `None`:没有撑大的。
+    ///
+    /// 整整 [`TIDY`] 内最多只用到八分之一才缩,而且留一倍余量:要再撑大,得先真的用到那么多,
+    /// 所以持续有变化时不会缩了又涨。
+    pub fn rest(&mut self, now: BTime) -> Option<Duration> {
+        let at = self.tidy_at?;
+        if now.0 < at {
+            return Some(Duration::from_micros((at - now.0) as u64));
+        }
+        let mut left = false;
+        for s in self.subs.iter_mut().flatten() {
+            let used = s.peak.max(s.first.len() + s.changed.len());
+            for q in [&mut s.first, &mut s.changed] {
+                if q.capacity() > ROOMY && q.capacity() > 8 * used {
+                    q.shrink_to(2 * used);
+                }
+            }
+            s.peak = 0;
+            left |= s.roomy();
+        }
+        self.tidy_at = left.then_some(now.0 + TIDY);
+        left.then_some(Duration::from_micros(TIDY as u64))
     }
 }
 
@@ -3644,6 +3689,47 @@ mod tests {
     use super::*;
     use crate::rib::RibConfig;
     use smallvec::smallvec;
+
+    /// 撑大的待发队列闲够了才缩;窗口里用得多的不缩,缩过之后用量不变也不再动。
+    #[test]
+    fn roomy_queues_shrink_only_after_a_quiet_window() {
+        let mut s = bgp_shard(1);
+        let q = Arc::new(SubQueue::new(0, 1, 8));
+        s.sub_start(q, T, ExportMode::Optimal, 1, 0);
+        idle(&mut s);
+        let id = s.subs.iter().position(|x| x.is_some()).unwrap();
+        macro_rules! sub {
+            () => {
+                s.subs[id].as_mut().unwrap()
+            };
+        }
+        let now = |s: &Shard, secs: i64| BTime(s.now.0 + secs * 1_000_000);
+        assert_eq!(s.rest(now(&s, 100)), None);
+        sub!().changed.reserve(1 << 20);
+        s.account();
+        // 没到时候
+        assert!(s.rest(now(&s, 9)).is_some_and(|d| d.as_secs() == 1));
+        assert!(sub!().changed.capacity() >= 1 << 20);
+        // 窗口里用到过四分之一:不缩,接着看
+        sub!().peak = 1 << 18;
+        assert!(s.rest(now(&s, 10)).is_some());
+        assert!(sub!().changed.capacity() >= 1 << 20);
+        // 整个窗口最多用了 3 万:缩,但留一倍
+        sub!().peak = 30_000;
+        s.rest(now(&s, 20));
+        let c = sub!().changed.capacity();
+        assert!((60_000..=130_000).contains(&c), "{c}");
+        // 用量照旧,就不再动
+        for k in 3..9 {
+            sub!().peak = 30_000;
+            s.rest(now(&s, k * 10));
+            assert_eq!(sub!().changed.capacity(), c);
+        }
+        // 彻底闲了:缩到底,也不用再醒
+        assert_eq!(s.rest(now(&s, 100)), None);
+        assert!(sub!().changed.capacity() <= ROOMY);
+        assert_eq!(s.rest(now(&s, 200)), None);
+    }
 
     /// 不重不漏;而且不管删到哪一步,剩下的里面最靠前的一块都离开头不远。
     #[test]
