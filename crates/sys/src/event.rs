@@ -426,8 +426,9 @@ impl<M> Reactor<M> {
         };
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let n = self.wait(&mut evs, wait);
-        // 从这里到下次睡下之前都不用别人叫
-        self.shared.signalled.store(true, Ordering::SeqCst);
+        // 从这里到下次睡下之前都不用别人叫。也用读改写:普通的写会截断投递方那边的次序,
+        // 下次放开时就不保证看得到它放进队列的东西
+        self.shared.signalled.swap(true, Ordering::SeqCst);
         let n = match n {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
