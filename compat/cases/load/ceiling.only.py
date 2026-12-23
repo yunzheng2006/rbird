@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
@@ -63,6 +64,30 @@ while 1:
     if not told and sent == want and not out:
         print("sent", flush=True); told = True
 '''
+
+
+def scene(a, d, g, when):
+    """失败时留下现场。每样各自取,取不到的不影响别的。"""
+    def show(what, f):
+        try:
+            print(f"  [{when}] {what}:", str(f()).strip().replace("\n", "\n    "), flush=True)
+        except Exception as e:
+            print(f"  [{when}] {what}:取不到 {e!r}", flush=True)
+
+    p = d.spawned
+    rd = lambda f: open(f).read().strip()
+    show("测试程序停在", lambda: "".join(traceback.format_exc()[-900:]))
+    show("日志末尾", lambda: "\n".join(d.log().split("\n")[-25:]))
+    for x in sorted(os.listdir(f"/proc/{p}/task"), key=int) if os.path.exists(f"/proc/{p}/task") else ():
+        t = f"/proc/{p}/task/{x}"
+        st = lambda: " ".join(y.replace("\t", "") for y in rd(f"{t}/status").split("\n") if re.match("State|voluntary|nonvol", y))
+        show("线程", lambda: f"{rd(t + '/comm'):12} {st()} 停在 {rd(t + '/wchan')} 用了 {rd(t + '/schedstat')} | {' < '.join(y.split()[-1] for y in rd(t + '/stack').splitlines()[:8])}")
+    # 睡在 epoll 里、计数是 0、却还有发给它的东西没处理,就是漏叫
+    show("eventfd", lambda: "\n".join(f"fd {x} " + " ".join(rd(f"/proc/{p}/fdinfo/{x}").replace("\t", "").split("\n")[-3:]) for x in sorted(os.listdir(f"/proc/{p}/fdinfo"), key=int) if "eventfd-count" in rd(f"/proc/{p}/fdinfo/{x}")))
+    show("套接字", lambda: "\n".join(x for x in a.sh(["ss", "-xanp"], check=False).split("\n") if "bird.ctl" in x) + "\n" + a.sh(["ss", "-tanp"], check=False))
+    show("memory.events", lambda: g.get("memory.events"))
+    show("memory.pressure", lambda: g.get("memory.pressure") + "\n用量 " + g.get("memory.current") + "上限 " + g.get("memory.max"))
+    show("整机", lambda: rd("/proc/loadavg") + "\n" + "\n".join(rd("/proc/meminfo").split("\n")[:3]))
 
 
 def run(t):
@@ -127,6 +152,34 @@ def run(t):
         f.wait(10)
         d.stop()
     except BaseException:
+        scene(a, d, g, "出错当时")
+        # 不杀,再等一会儿:自己回来是慢,一直不回是卡死
+        t0, back = time.monotonic(), None
+        while oom.alive(d.spawned) and time.monotonic() - t0 < 60:
+            try:
+                x = time.monotonic()
+                c = d.ctl()
+                hello = time.monotonic() - x
+                c.s.settimeout(5)
+                try:
+                    c("show status")
+                    ok = "答了"
+                except TimeoutError:
+                    ok = "不答"
+                c = d.ctl()
+                c.s.settimeout(5)
+                try:
+                    c("show route count")
+                    back = time.monotonic() - t0
+                except TimeoutError:
+                    pass
+                print(f"  第 {time.monotonic() - t0:.0f} 秒:欢迎行 {hello:.2f} 秒收到,show status {ok},show route count {'答了' if back is not None else '不答'}", flush=True)
+                if back is not None:
+                    break
+            except (OSError, lab.Fail):
+                time.sleep(1)
+        print("  控制口" + (f"过了 {back:.1f} 秒又答了" if back is not None else "再等 60 秒仍不答,或进程没了"))
+        scene(a, d, g, "等过之后")
         # 组里还有进程时删不掉,别盖住真正的错
         for x in g.get("cgroup.procs").split():
             os.kill(int(x), 9)
