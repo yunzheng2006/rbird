@@ -4,13 +4,13 @@
 //! 撤销单独一桶,总是先发。
 //!
 //! 上限(来自对端的东西不能让它无限增长):
-//! - 等着**发布**的前缀不超过 `cap`;
+//! - 等着**发布**的前缀到了 `cap`,或存活桶的属性总字节到了 `attr_cap`,[`Queue::room`] 就说满了;
 //! - 桶一空就释放,所以桶数不会超过前缀数;
-//! - 存活桶的属性总字节不超过 `attr_cap`。
+//! - 撤销的个数不会超过对端已经收到的前缀数。
 //!
-//! 超过任何一条,这次发布就丢掉(该前缀若已在队列里也一并取出,不能发旧属性),
-//! 记下 `overflow`,等队列排空后由会话要求重新下发一遍。撤销从不丢,
-//! 它的个数不会超过对端已经收到的前缀数。
+//! 满了只是不再去取,已经取来的一条不丢:丢下就得整张表重发,而收得慢的对端重发时照样会满,
+//! 于是没完没了。取一次给多少由取的一方定,最多超出的就是那么多:守护进程一次取到 256 条为止,
+//! 路由表 128 个前缀一批,所以至多超 255 + 128 × 路径数条,属性至多各 64 KB。
 
 use crate::af::Af;
 use crate::attrs::Nh;
@@ -61,7 +61,6 @@ pub struct Queue {
     unreach: usize,
     pub cap: usize,
     pub attr_cap: usize,
-    pub overflow: bool,
 }
 
 /// 生成报文时的会话参数。
@@ -149,7 +148,6 @@ impl Queue {
             reach: 0,
             unreach: 0,
             cap,
-            overflow: false,
         }
     }
     pub fn clear(&mut self) {
@@ -163,6 +161,13 @@ impl Queue {
     }
     pub fn is_empty(&self) -> bool {
         self.reach + self.unreach == 0
+    }
+    /// 还能去取几条发布。为 0 就等发掉一些再说。
+    pub fn room(&self) -> usize {
+        match self.attr_bytes < self.attr_cap {
+            true => self.cap.saturating_sub(self.reach),
+            false => 0,
+        }
     }
 
     fn unlink(&mut self, i: u32) {
@@ -224,24 +229,21 @@ impl Queue {
         }
     }
 
-    /// 属性相同的桶;没有就新建。属性总量超限时返回 `None`。
-    fn bucket(&mut self, attrs: ExtAttrs) -> Option<u32> {
+    /// 属性相同的桶;没有就新建。
+    fn bucket(&mut self, attrs: ExtAttrs) -> u32 {
         // 桶释放后属性是空的,不会误认;空属性自己不走这条路
         let r = self.recent;
         if r != WITHDRAW && attrs.heap_bytes() != 0 && self.bk[r as usize].attrs.ptr_eq(&attrs) {
-            return Some(r);
+            return r;
         }
         let h = hash(&attrs);
         let bk = &self.bk;
         let same = |i: &u32| bk[*i as usize].hash == h && bk[*i as usize].attrs == attrs;
         if let Some(&i) = self.bk_index.find(h, same) {
             self.recent = i;
-            return Some(i);
+            return i;
         }
         let bytes = attrs.heap_bytes();
-        if self.attr_bytes + bytes > self.attr_cap {
-            return None;
-        }
         self.attr_bytes += bytes;
         let b = empty_bucket(attrs, h);
         let i = match self.bk_free.pop() {
@@ -258,7 +260,7 @@ impl Queue {
         self.bk_index.insert_unique(h, i, |i| bk[*i as usize].hash);
         self.enqueue(i);
         self.recent = i;
-        Some(i)
+        i
     }
     fn free_bucket(&mut self, i: u32) {
         self.dequeue(i);
@@ -271,23 +273,15 @@ impl Queue {
         self.bk_free.push(i);
     }
 
-    /// 排一条变化。`attrs` 为 `None` 是撤销。返回假表示因为队列满而丢下了。
-    pub fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) -> bool {
+    /// 排一条变化。`attrs` 为 `None` 是撤销。满了也照收,见文件开头。
+    pub fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) {
         let h = px_hash(&net, id);
         let px = &self.px;
         let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == net;
         let found = self.px_index.find(h, same).copied();
         let b = match attrs {
-            None => Some(WITHDRAW),
-            Some(_) if found.is_none() && self.reach >= self.cap => None,
+            None => WITHDRAW,
             Some(a) => self.bucket(a),
-        };
-        let Some(b) = b else {
-            self.overflow = true;
-            if let Some(i) = found {
-                self.remove(i);
-            }
-            return false;
         };
         let i = match found {
             Some(i) => {
@@ -296,7 +290,7 @@ impl Queue {
                 self.unlink(i);
                 self.link(i, b);
                 self.release(old);
-                return true;
+                return;
             }
             None => {
                 let p = Px {
@@ -322,16 +316,9 @@ impl Queue {
         let px = &self.px;
         self.px_index.insert_unique(h, i, |i| px[*i as usize].hash);
         self.link(i, b);
-        true
     }
 
-    /// 把一个前缀从队列里去掉。
-    fn remove(&mut self, i: u32) {
-        let b = self.px[i as usize].bucket;
-        self.forget(i);
-        self.release(b);
-    }
-    /// 同上,但不释放空桶。
+    /// 把一个前缀从队列里去掉。不释放空桶。
     fn forget(&mut self, i: u32) -> (Net, u32) {
         let Px { hash, net, id, .. } = self.px[i as usize];
         self.unlink(i);
@@ -454,9 +441,9 @@ impl Queue {
     /// 排空后把大块内存还回去。
     fn shrink(&mut self) {
         if self.is_empty() && self.px.capacity() > 1024 {
-            let (attr_cap, overflow) = (self.attr_cap, self.overflow);
+            let attr_cap = self.attr_cap;
             *self = Queue::new(self.cap);
-            (self.attr_cap, self.overflow) = (attr_cap, overflow);
+            self.attr_cap = attr_cap;
         }
     }
 }
@@ -522,20 +509,22 @@ mod tests {
         assert!(q.is_empty() && q.px.capacity() == 0);
     }
 
+    /// 到了上限就说满,但已经取来的一条不丢;发掉一些又有地方。
     #[test]
-    fn cap_drops_reach_only() {
+    fn full_queue_keeps_what_it_is_given() {
         let mut q = Queue::new(10);
         for i in 1..=20 {
             q.push(net(i), 0, Some(attrs(1)));
         }
-        assert!(q.overflow);
-        assert_eq!(q.pending().0, 10);
-        assert!(q.push(net(5), 0, Some(attrs(2))), "已在队列里的照常更新");
+        assert_eq!((q.pending().0, q.room()), (20, 0));
         for i in 11..=20 {
-            assert!(q.push(net(i), 0, None));
+            q.push(net(i), 0, None);
         }
+        assert_eq!((q.pending(), q.room()), ((10, 10), 0));
+        q.push(net(1), 0, None);
+        assert_eq!(q.room(), 1);
         let (r, u) = drain(&mut q, &W);
-        assert_eq!((r.len(), u.len()), (10, 10));
+        assert_eq!((r.len(), u.len(), q.room()), (9, 11, 10));
     }
 
     /// 前缀数固定、属性不断变:桶和内存都不能涨。
@@ -544,7 +533,7 @@ mod tests {
         let mut q = Queue::new(1000);
         let mut steady = 0;
         for i in 0..600_000u32 {
-            assert!(q.push(net(1 + i % 100), 0, Some(attrs(i))));
+            q.push(net(1 + i % 100), 0, Some(attrs(i)));
             if i == 1000 {
                 steady = q.heap_bytes();
             }
@@ -564,24 +553,21 @@ mod tests {
     }
 
     #[test]
-    fn attribute_bytes_are_capped() {
+    fn attribute_bytes_count_towards_full() {
         let mut q = Queue::new(1 << 20);
         q.attr_cap = 10 * attrs(0).heap_bytes();
         for i in 0..50 {
+            assert_eq!(q.room() > 0, i < 10);
             q.push(net(1 + i), 0, Some(attrs(i)));
         }
-        assert_eq!(q.pending().0, 10);
-        assert!(q.overflow);
-        // 已在队列里的换成放不下的属性:不能留着旧属性发出去
-        assert!(!q.push(net(1), 0, Some(attrs(100))));
-        assert_eq!(q.pending().0, 9);
-        assert!(
-            q.push(net(1), 0, Some(attrs(5))),
-            "腾出地方、属性已有的照收"
-        );
-        assert!(q.push(net(2), 0, None));
+        assert_eq!(q.pending().0, 50);
+        // 换成别的前缀已有的属性,原来那份就放掉了
+        for i in 5..50 {
+            q.push(net(1 + i), 0, Some(attrs(0)));
+        }
+        assert!(q.room() > 0);
         let (r, u) = drain(&mut q, &W);
-        assert_eq!((r.len(), u.len()), (9, 1));
+        assert_eq!((r.len(), u.len()), (50, 0));
         assert_eq!(q.attr_bytes, 0);
     }
 

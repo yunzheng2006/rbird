@@ -2323,11 +2323,11 @@ impl Session {
         }
     }
 
-    /// 还能排多少条发布。为 0 时应当暂停完整下发,等 `transmit` 腾出地方;
-    /// 硬塞也不会出错:超出的先丢下,排空后会用 `RequestFeed` 要求补发一遍。
+    /// 还能去取多少条发布。为 0 时应当暂停,等 `transmit` 腾出地方。
+    ///
+    /// 按批给的多出一截没有关系,给了的都收下,见 [`tx`](crate::tx)。
     pub fn room(&self, ch: usize) -> usize {
-        let q = &self.chans[ch].q;
-        q.cap.saturating_sub(q.pending().0)
+        self.chans[ch].q.room()
     }
 
     /// 完整下发开始(`bgp_feed_begin`)。
@@ -2338,7 +2338,6 @@ impl Session {
         let gr = self.cf.gr_mode != GrMode::Off;
         let enhanced = self.enhanced_refresh;
         let k = &mut self.chans[ch];
-        k.q.overflow = false;
         k.feeding = true;
         // 平滑重启后通道没关过,路由表会说这是重发;但对这次会话来说是第一轮,必须以 End-of-RIB 结尾
         if initial | !std::mem::replace(&mut k.fed, true) {
@@ -2549,13 +2548,6 @@ impl Session {
         // 发完了,看要不要补 End-of-RIB 或 EoRR
         let k = &mut self.chans[i];
         k.want_update = false;
-        if k.q.overflow {
-            // 有丢下的,补发完才算结束
-            if !k.feeding {
-                self.ask_feed(i);
-            }
-            return None;
-        }
         match k.feed {
             Feed::Loaded => {
                 k.feed = Feed::None;
@@ -2888,7 +2880,6 @@ impl Session {
                     igp_table_ip6: cc.igp_table_ip6,
                     intake: k.intake,
                     tx_pending: k.q.pending(),
-                    tx_overflow: k.q.overflow,
                 })
                 .collect(),
             stats: self.stats,
