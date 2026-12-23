@@ -25,12 +25,12 @@ impl RibHooks for Log {
     fn roa_changed(&self, t: TableId) {
         self.roa.lock().unwrap().push(t);
     }
-    fn trace(&self, c: ChannelId, e: bool, t: &str, n: &Net, _: RouteSrc) {
-        let d = if e { '<' } else { '>' };
-        self.traces
-            .lock()
-            .unwrap()
-            .push(format!("{} {d} {t} {n}", c.0));
+    fn trace(&self, t: &Trace<'_>) {
+        let d = if t.export { '<' } else { '>' };
+        self.traces.lock().unwrap().push(format!(
+            "{} {d} {} {} {}",
+            t.channel.0, t.text, t.net, t.dest
+        ));
     }
 }
 

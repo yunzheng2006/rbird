@@ -17,6 +17,7 @@ mod shard;
 mod slab;
 mod sync;
 mod tabs;
+mod trial;
 
 pub use api::*;
 pub use env::RibEnv;
@@ -28,3 +29,4 @@ pub use query::{
     ExportView, Overloaded, Pick, Query, QueryIter, Shown, ShownNet, Totals, BIRD_ORDER_MAX,
 };
 pub use rib::{Changed, Channel, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};
+pub use trial::{Trial, TrialKind, TrialResult};

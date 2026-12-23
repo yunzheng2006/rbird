@@ -329,6 +329,8 @@ fn rand_attrs(g: &mut Rng, class: ProtoClass, peer: Option<&PeerRef>) -> RouteAt
 /// 入方向过滤器:按属性拒绝一部分,改一部分。
 fn import_rule(a: &mut RouteAttrs) -> bool {
     if a.preference == 102 && a.igp_metric == 1 {
+        // 先改再拒绝:留下来的是改过的
+        a.preference = 103;
         return false;
     }
     if a.preference == 101 {
@@ -432,6 +434,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
             0 => {
                 // 刷新:开始之后只重发一部分,结束时其余的删掉
                 im[k].op(ChannelOp::RefreshBegin);
+                im[k].flush_wait();
                 for l in m.t[t].values_mut() {
                     l.iter_mut()
                         .filter(|r| r.sender == ch)
@@ -445,6 +448,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 } else {
                     ChannelOp::RefreshEnd
                 });
+                im[k].flush_wait(); // 收件箱满时 `op` 会留在句柄里
                 rib.settle();
                 for n in &nets {
                     let gone: Vec<RouteSrc> = m.t[t]
@@ -540,6 +544,10 @@ fn check(
             };
             let want: Vec<_> = order(false).chain(order(true)).collect();
             let got: Vec<_> = h.iter().map(|r| (r.src, r.sender, &*r.attrs)).collect();
+            let short = |v: &[(RouteSrc, ChannelId, &RouteAttrs)]| -> Vec<(u32, u16)> {
+                v.iter().map(|x| (x.0.global, x.2.preference)).collect()
+            };
+            assert_eq!(short(&got), short(&want), "{at} 表 {t} {n}");
             assert_eq!(got, want, "{at} 表 {t} {n}");
         }
         assert!(have.is_empty(), "{at} 多出 {have:?}");
@@ -601,7 +609,11 @@ fn many(sorted: bool, pipe: bool, det: bool) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(24);
-    for seed in 1..=n {
+    let from: u64 = std::env::var("MODEL_FROM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    for seed in from..=n {
         run(seed, 1 + (seed % 5) as usize, sorted, pipe, det, 600);
     }
 }

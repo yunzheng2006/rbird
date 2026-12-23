@@ -13,6 +13,7 @@ use crate::query::*;
 use crate::roa::{RoaBuild, RoaTable};
 use crate::shard::{Msg, Shard, Urgent};
 use crate::sync::{lock, Mutex};
+use crate::trial::{Trial, TrialResult};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -66,10 +67,11 @@ impl OpsTable {
 #[derive(Default)]
 pub(crate) struct Sources {
     /// (登记表, 到多少个时清理)
-    map: Mutex<(HashMap<(ProtoId, u32), SrcInfo>, usize)>,
+    map: Mutex<(SrcMap, usize)>,
     next: AtomicU32,
     gen: AtomicU32,
 }
+type SrcMap = HashMap<(ProtoId, u32), SrcInfo>;
 struct SrcInfo {
     src: RouteSrc,
     refs: u32,
@@ -162,6 +164,42 @@ fn put<T>(v: &mut Vec<Option<T>>, i: usize, x: Option<T>) -> Option<T> {
 }
 
 impl Inner {
+    /// 只搭好公用部分,不起线程。
+    pub fn build(cfg: RibConfig) -> Arc<Self> {
+        let n = match cfg.shards {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
+        .clamp(1, MAX_SHARDS);
+        let mut ops = OpsTable([const { None }; 18]);
+        ops.0[ProtoClass::Static as usize] = Some(Arc::new(StaticOps));
+        ops.0[ProtoClass::Ospf as usize] = Some(Arc::new(OspfOps));
+        Arc::new(Inner {
+            shards: (0..n)
+                .map(|_| Arc::new(Mailbox::new(cfg.tuning.inbox_limit)))
+                .collect(),
+            aux: Arc::new(Mailbox::new(1)),
+            seeds: Seeds::random(),
+            tuning: cfg.tuning,
+            pressure: cfg.pressure,
+            hooks: cfg.hooks,
+            sources: Sources::default(),
+            hosts: Hosts::default(),
+            roa_new: Mutex::new(Vec::new()),
+            hasher: ahash::RandomState::new(),
+            ops: RwLock::new(Arc::new(ops)),
+            ifaces: IfaceCell::default(),
+            roa: RwLock::default(),
+            chans: RwLock::default(),
+            tables: RwLock::default(),
+            protos: RwLock::default(),
+            defaults: RwLock::default(),
+            pipes: RwLock::default(),
+            gen: AtomicU32::new(0),
+            subs: Mutex::new((Vec::new(), 0)),
+        })
+    }
+
     pub fn shard_of(&self, n: &Net) -> usize {
         Seeds::shard(self.seeds.net(n), self.shards.len())
     }
@@ -282,42 +320,14 @@ impl Channel {
 pub struct Rib {
     inner: Arc<Inner>,
     threads: Vec<JoinHandle<()>>,
+    /// 还在跑的试算,退出时等它们回调完。
+    trials: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Rib {
     pub fn new(cfg: RibConfig) -> Self {
-        let n = match cfg.shards {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
-        }
-        .clamp(1, MAX_SHARDS);
-        let mut ops = OpsTable([const { None }; 18]);
-        ops.0[ProtoClass::Static as usize] = Some(Arc::new(StaticOps));
-        ops.0[ProtoClass::Ospf as usize] = Some(Arc::new(OspfOps));
-        let inner = Arc::new(Inner {
-            shards: (0..n)
-                .map(|_| Arc::new(Mailbox::new(cfg.tuning.inbox_limit)))
-                .collect(),
-            aux: Arc::new(Mailbox::new(1)),
-            seeds: Seeds::random(),
-            tuning: cfg.tuning,
-            pressure: cfg.pressure,
-            hooks: cfg.hooks,
-            sources: Sources::default(),
-            hosts: Hosts::default(),
-            roa_new: Mutex::new(Vec::new()),
-            hasher: ahash::RandomState::new(),
-            ops: RwLock::new(Arc::new(ops)),
-            ifaces: IfaceCell::default(),
-            roa: RwLock::default(),
-            chans: RwLock::default(),
-            tables: RwLock::default(),
-            protos: RwLock::default(),
-            defaults: RwLock::default(),
-            pipes: RwLock::default(),
-            gen: AtomicU32::new(0),
-            subs: Mutex::new((Vec::new(), 0)),
-        });
+        let inner = Inner::build(cfg);
+        let n = inner.shards.len();
         let mut threads = Vec::new();
         for i in 0..n {
             let s = Shard::new(i, inner.clone());
@@ -325,7 +335,11 @@ impl Rib {
         }
         let a = Aux::new(inner.clone());
         threads.push(spawn("rib-aux".into(), move || a.run()));
-        Self { inner, threads }
+        Self {
+            inner,
+            threads,
+            trials: std::sync::Mutex::default(),
+        }
     }
 
     pub fn shards(&self) -> usize {
@@ -635,6 +649,50 @@ impl Rib {
         RibEnv::new(self.inner.clone())
     }
 
+    /// 试算:把 `new` 用到各通道上,宣告会怎么变。只读;立即返回,算完在别的线程里调一次
+    /// `done`(压力大时可能就在本线程)。过滤器在单独的线程里跑,分片只负责分批给出路由。
+    ///
+    /// "现在宣告着哪些"以记录为准;它们的属性没有存,按通道当前的过滤器重算——如果过滤器换过
+    /// 而还没重新下发,`changed` 会不准。
+    pub fn trial_export(
+        &self,
+        jobs: Vec<Trial>,
+        deadline: BTime,
+        done: Box<dyn FnOnce(Vec<TrialResult>) + Send>,
+    ) {
+        let none = |jobs: &[Trial]| -> Vec<TrialResult> {
+            jobs.iter().map(|t| TrialResult::empty(t.channel)).collect()
+        };
+        if self.inner.pressure.level() >= PressureLevel::High {
+            return done(none(&jobs));
+        }
+        // 建不出线程时闭包会被丢掉,所以把 `done` 放在外面也够得着的地方
+        let slot = Arc::new(std::sync::Mutex::new(Some((jobs, done))));
+        let take = |s: &std::sync::Mutex<Option<_>>| {
+            s.lock().unwrap_or_else(PoisonError::into_inner).take()
+        };
+        let (rib, mine) = (self.inner.clone(), slot.clone());
+        let t = std::thread::Builder::new()
+            .name("rib-trial".into())
+            .spawn(move || {
+                if let Some((jobs, done)) = take(&mine) {
+                    done(crate::trial::run(&rib, &jobs, deadline));
+                }
+            });
+        match t {
+            Ok(h) => {
+                let mut g = self.trials.lock().unwrap_or_else(PoisonError::into_inner);
+                g.retain(|h| !h.is_finished());
+                g.push(h);
+            }
+            Err(_) => {
+                if let Some((jobs, done)) = take(&slot) {
+                    done(none(&jobs));
+                }
+            }
+        }
+    }
+
     // ---- 过载保护 ----
 
     pub fn set_intake(&self, id: ChannelId, v: Intake) {
@@ -692,7 +750,11 @@ impl Drop for Rib {
             s.close();
         }
         self.inner.aux.close();
-        for t in self.threads.drain(..) {
+        let g = self
+            .trials
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for t in self.threads.drain(..).chain(g.drain(..)) {
             let _ = t.join();
         }
     }

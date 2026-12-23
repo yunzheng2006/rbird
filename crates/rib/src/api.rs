@@ -214,8 +214,22 @@ pub trait RibHooks: Send + Sync {
     fn flushed(&self, channel: ChannelId);
     /// ROA 表有变化并且已经安静下来(`rpki reload`)。
     fn roa_changed(&self, table: TableId);
-    /// `debug routes / filters` 的逐条跟踪,`text` 如 `added [best]`、`filtered out`。
-    fn trace(&self, _channel: ChannelId, _export: bool, _text: &str, _net: &Net, _src: RouteSrc) {}
+    /// `debug routes / filters` 的逐条跟踪。
+    fn trace(&self, _t: &Trace<'_>) {}
+}
+
+/// 一行路由跟踪。官方的写法是 `%s.%s %c %s %N %luL %uG %s`:协议、通道、`>` 导入或 `<` 导出、
+/// `text`、前缀、`src.private`、`src.global`、`dest`。
+#[derive(Clone, Copy, Debug)]
+pub struct Trace<'a> {
+    pub channel: ChannelId,
+    pub export: bool,
+    /// 如 `added [best]`、`filtered out`。
+    pub text: &'a str,
+    pub net: &'a Net,
+    pub src: RouteSrc,
+    /// 目的类型(`unicast`、`unreachable` ……)。
+    pub dest: &'static str,
 }
 
 macro_rules! stats {

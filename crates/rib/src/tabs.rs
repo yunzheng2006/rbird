@@ -28,6 +28,9 @@ impl Slot for AttrEnt {
     fn set_link(&mut self, v: u32) {
         self.hash = v
     }
+    fn dead(&self) -> bool {
+        self.arc.is_none()
+    }
 }
 
 /// 一份属性大约占多少内存:本体、`Arc` 头、扩展属性块、分配器开销、表项。
@@ -143,6 +146,9 @@ impl Slot for SrcEnt {
     }
     fn set_link(&mut self, v: u32) {
         self.refs = v
+    }
+    fn dead(&self) -> bool {
+        self.class == ProtoClass::None
     }
 }
 

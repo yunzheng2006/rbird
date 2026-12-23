@@ -74,6 +74,7 @@ impl Lab {
     fn disable(&mut self, who: &str) {
         let k = NAMES.iter().position(|n| *n == who).unwrap();
         self.im[k].op(ChannelOp::Flush);
+        self.im[k].flush_wait();
         self.rib.settle();
     }
 
