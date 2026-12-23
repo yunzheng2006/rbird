@@ -87,7 +87,7 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
 
 - 接受但不起作用的选项会给一条警告(标准错误,带位置和选项名;`-p` 的退出码不变):表的 `gc threshold` / `gc period`、
   `debug latency`、`watchdog warning`、`netlink rx buffer`、`setkey`(Linux 版 BIRD 也不用它)。
-- 不支持、写了就报错的选项:`disable rx`、`mrtdump "文件"`、`watchdog timeout`(写 0 可以)。
+- 不支持、写了就报错的选项:`disable rx`、`watchdog timeout`(写 0 可以)。
 
 已知的小差别:
 
@@ -96,7 +96,7 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
   (它看的是指针;路由进表再出来后也变成真)。
 - `show symbols` 的次序:符号很多、BIRD 的哈希表扩容过之后,同一个桶里的先后不保证相同。
 
-不支持,遇到会报错并给出行号:rip、babel、radv、mrt、perf、bmp、l3vpn、aggregator 协议,
+不支持,遇到会报错并给出行号:rip、babel、radv、perf、bmp、l3vpn、aggregator 协议,
 flowspec / SADR / ASPA 的表和通道(这些类型的字面量和运算在过滤器里可用),RPKI 的 SSH 传输。
 
 ## 测试

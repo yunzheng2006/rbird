@@ -60,6 +60,12 @@ loop {
 套接字,由系统侧计数;MD5 加在那个套接字上。TTL 要求在 `accept` / `Connect` 返回的 `SockOpts` 里。
 `Accept::Spawn`:动态邻居,新建子会话(`dynamic_ip` 填对端),`start`、`acquired` 后对子会话再调一次 `accept`。
 
+### 旁听
+
+`set_tap(掩码)` 打开后,会话每收到一条报文、每变一次状态,就排一个 `Output::Tap`:原样的整条报文,加上当时两头的地址、AS、
+是不是四字节 AS、前缀带不带路径号。与别的输出保序,在解析报文之前给出,所以坏报文也有。没打开时只多一次整数比较。
+MRT 用它写文件。BMP 要的也是这些,还差发出去的 OPEN 和断开的原因,到时加在 `Tapped` 里。
+
 ### 显示(`show.rs`)
 
 写行闭包收 `(应答编号, 文字)`。
@@ -111,7 +117,7 @@ loop {
 
 ## 和 BIRD 不一样的地方
 
-- 不支持:TCP-AO、flowspec、`disable rx`、BMP / MRT。TCP-AO 和不支持的地址族在 `finalize` 里报错。
+- 不支持:TCP-AO、flowspec、`disable rx`、BMP。TCP-AO 和不支持的地址族在 `finalize` 里报错。
 - IPv4 / IPv6 组播地址族按单播同样的方式处理。带标签单播、VPN 只留了编号和名字。
 - 以对端数据为键的表用带进程随机密钥的哈希(`bgp_types::util::hash`),构造不出碰撞。
 - 被拒收的属性、坏路由的日志有限速;BIRD 没有。
