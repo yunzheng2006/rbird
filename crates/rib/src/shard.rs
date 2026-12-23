@@ -2608,6 +2608,7 @@ impl Shard {
         }
         self.last_out = NONE;
         let mut turn = 0u32;
+        let mut urgent = false;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
             Some(_) if bulk => max - (max / 4).max(1),
@@ -2628,6 +2629,7 @@ impl Shard {
                 if !s.skip(self.id, n, |_| blocked, false) {
                     let it =
                         self.snapshot(s, n, false, blocked.unwrap_or(Pass::Unknown), &mut b.attrs);
+                    urgent |= !other || it.routes.is_empty() || it.net.plen() == 0;
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -2703,7 +2705,9 @@ impl Shard {
         }
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
-            s.q.push(self.id, b);
+            urgent |= b.feed_end.is_some() || b.mark.is_some();
+            let n = b.items.len();
+            s.q.push(self.id, b, n, urgent);
         }
         !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
     }

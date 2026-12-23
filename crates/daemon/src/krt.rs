@@ -114,6 +114,52 @@ impl Proto {
     }
 }
 
+/// 变化接连不断时攒小批:第一条马上写,紧跟着的歇一会儿再一起写,免得每条都醒一次。
+/// 歇着时哪些仍然马上叫,见 [`Exporter::rest`]。
+struct Gather {
+    /// 歇多久(微秒);0 是不歇。
+    time: i64,
+    last: Option<BTime>,
+    /// 歇着的协议,以及到什么时候。
+    resting: Vec<ProtoId>,
+    until: Option<BTime>,
+}
+
+impl Gather {
+    fn new(time: i64) -> Self {
+        Self {
+            time,
+            last: None,
+            resting: Vec::new(),
+            until: None,
+        }
+    }
+    /// 取空了一次。返回可以歇到什么时候;`None` 是照常等叫醒。
+    fn took(&mut self, now: BTime, changes: bool, p: ProtoId) -> Option<BTime> {
+        if !changes || self.time == 0 {
+            return None;
+        }
+        // 离上一次取到东西已经很久:多半是孤零零的一条,不必为它定时
+        let near = self.last.is_some_and(|l| now.0 - l.0 <= 2 * self.time);
+        self.last = Some(now);
+        if !near {
+            return None;
+        }
+        if !self.resting.contains(&p) {
+            self.resting.push(p);
+        }
+        // 几个协议合用一个钟点,不往后推
+        let at = self.until.filter(|t| *t > now);
+        let at = at.unwrap_or(BTime(now.0 + self.time));
+        self.until = Some(at);
+        Some(at)
+    }
+    fn due(&mut self) -> Vec<ProtoId> {
+        self.until = None;
+        std::mem::take(&mut self.resting)
+    }
+}
+
 struct Learning {
     known: Learn,
     importer: Importer,
@@ -151,6 +197,7 @@ struct Worker {
     pace: Pace,
     /// 额度用完了,等着接着导出的。
     waiting: Vec<ProtoId>,
+    gather: Gather,
     /// 连续几次写内核出问题,决定隔多久重新对账。
     failures: u32,
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
@@ -163,14 +210,17 @@ struct Worker {
 
 /// 节流计时器;其余编号是协议号。
 const T_PACE: TimerId = TimerId(u64::MAX);
+/// 攒小批,到时回来取。
+const T_GATHER: TimerId = TimerId(u64::MAX - 1);
 const CACHE_MAX: usize = 4096;
 
 /// 起两个线程,返回写入线程的邮箱。
-/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒)。
+/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时,`gather` 是最多攒多久(微秒)。
 pub fn spawn(
     main: Mailbox<Msg>,
     share: u32,
     batch: i64,
+    gather: i64,
     policy: rbird_sys::thread::SchedPolicy,
     backlog: Arc<Backlog>,
 ) -> io::Result<Mailbox<KrtMsg>> {
@@ -205,6 +255,7 @@ pub fn spawn(
         slots: HashMap::new(),
         pace: Pace::new(share, 20_000),
         waiting: Vec::new(),
+        gather: Gather::new(gather),
         failures: 0,
         cache: HashMap::new(),
         learned: Vec::new(),
@@ -367,6 +418,11 @@ impl Worker {
                     Event::Timer(T_PACE) => {
                         // 逐个来:谁写失败都不影响别的,失败的由重新对账补
                         for p in std::mem::take(&mut self.waiting) {
+                            self.export(p);
+                        }
+                    }
+                    Event::Timer(T_GATHER) => {
+                        for p in self.gather.due() {
                             self.export(p);
                         }
                     }
@@ -598,6 +654,7 @@ impl Worker {
                         oldest: None,
                     };
                     if !p.gr_wait {
+                        p.exporter.gather();
                         p.exporter.start();
                     }
                     self.protos.insert(s.proto, p);
@@ -835,6 +892,7 @@ impl Worker {
         let mut ev = Vec::new();
         let more = p.exporter.poll(512, &mut ev);
         let mut ready = false;
+        let changes = ev.iter().any(|e| matches!(e, ExportEvent::Route(_)));
         for e in ev {
             match e {
                 ExportEvent::Route(c) => {
@@ -859,6 +917,17 @@ impl Worker {
                 ExportEvent::FeedEnd { .. } => ready = true,
             }
         }
+        // 攒着时没有歇成,是又来了新的
+        let more = more || {
+            let at = self.gather.took(BTime::now(), changes, id);
+            at.is_some_and(|at| match p.exporter.rest() {
+                true => {
+                    self.r.timers.set(T_GATHER, at);
+                    false
+                }
+                false => true,
+            })
+        };
         if more {
             // 让计时、停止等控制消息有机会先处理
             self.r.mailbox().set_flag(p.slot);
@@ -882,6 +951,28 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steady_changes_are_gathered() {
+        let (a, b) = (ProtoId(1), ProtoId(2));
+        let ms = |t: i64| BTime(1 + t * 1000);
+        let mut g = Gather::new(25_000);
+        // 孤零零的不歇
+        assert_eq!(g.took(ms(0), true, a), None);
+        assert_eq!(g.took(ms(500), true, a), None);
+        // 紧跟着的才歇;两个协议合用一个钟点
+        assert_eq!(g.took(ms(520), true, a), Some(ms(545)));
+        assert_eq!(g.took(ms(530), true, b), Some(ms(545)));
+        assert_eq!(g.due(), [a, b]);
+        assert_eq!(g.took(ms(545), true, a), Some(ms(570)));
+        // 到点发现没有新的:回到照常等叫醒
+        assert_eq!(g.due(), [a]);
+        assert_eq!(g.took(ms(570), false, a), None);
+        assert!(g.due().is_empty());
+        let mut off = Gather::new(0);
+        off.took(ms(0), true, a);
+        assert_eq!(off.took(ms(1), true, a), None);
+    }
 
     #[test]
     fn kernel_attributes_come_from_route_attributes() {
