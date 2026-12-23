@@ -10,5 +10,11 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+# 只用配置的类型
+rbird-conf.workspace = true
 # 口令、接口表、日志级别等小工具与 BFD 共用
 rbird-bfd.workspace = true
+
+# 互通测试用的小守护进程(examples/igpd.rs)
+[dev-dependencies]
+rbird-sys.workspace = true

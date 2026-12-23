@@ -741,7 +741,11 @@ mod tests {
         ];
         let mut r = Rng(5);
         let mut valid = [0; 11];
-        for _ in 0..400_000 {
+        for _ in 0..if cfg!(debug_assertions) {
+            40_000
+        } else {
+            400_000
+        } {
             let n = r.below(16) as usize * 4;
             let mut b: Vec<u8> = (0..n).map(|_| r.next_u32() as u8).collect();
             // 让小数值多一些,更容易通过检查

@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod from_conf;
 pub mod ifs;
 mod packet;
 mod session;

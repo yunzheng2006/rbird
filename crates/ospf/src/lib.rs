@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod config;
+pub mod from_conf;
 mod iface;
 mod lsa;
 mod lsdb;

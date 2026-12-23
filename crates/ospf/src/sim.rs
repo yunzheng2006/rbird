@@ -13,6 +13,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 const S: i64 = 1_000_000;
+/// 调试版慢很多,随机测试的量减到十分之一上下。
+const SLOW: u64 = if cfg!(debug_assertions) { 6 } else { 1 };
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -485,7 +487,7 @@ fn check_routes(s: &Sim, m: &Model, what: &str) {
 #[test]
 fn random_topologies_converge() {
     for v2 in [true, false] {
-        for seed in 0..12 {
+        for seed in 0..12 / SLOW {
             let (mut s, mut m) = random_net(v2, 7, seed);
             s.run(60);
             check_routes(&s, &m, &format!("v2={v2} seed={seed} 初次"));
@@ -1158,7 +1160,7 @@ fn random_packets() {
             let src = Sim::link_ip(v2, 0, 1)[0].ip;
             let all = s.n[0].p.ifaces[&iface].all_routers.unwrap();
             let mut r = Rng(9);
-            for k in 0..60_000 {
+            for k in 0..60_000 / SLOW {
                 let mut d = seeds[r.below(seeds.len() as u32) as usize].clone();
                 for _ in 0..r.below(6) {
                     let i = r.below(d.len() as u32) as usize;
