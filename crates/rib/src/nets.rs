@@ -28,6 +28,40 @@ impl Len {
         self.0 as u8
     }
 }
+/// ROA 的前缀长度和最大长度各一个字节,借放的计数只剩两个字节:订阅没有六万多个,够用。
+#[derive(Clone, Copy, Default)]
+struct Span(u32);
+impl Span {
+    fn new(l: u8, max: u8) -> Self {
+        Self((max as u32) << 8 | l as u32)
+    }
+    fn len(self) -> u8 {
+        self.0 as u8
+    }
+    fn max(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+}
+impl PartialEq for Span {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 as u16 == o.0 as u16
+    }
+}
+impl Eq for Span {}
+macro_rules! tagged_span {
+    () => {
+        fn tag(&self) -> u32 {
+            match self.l.0 >> 16 {
+                0xffff => DEAD,
+                n => n,
+            }
+        }
+        fn set_tag(&mut self, v: u32) {
+            debug_assert!(v == DEAD || v < 0xffff);
+            self.l.0 = v << 16 | self.l.0 & 0xffff
+        }
+    };
+}
 impl PartialEq for Len {
     #[inline(always)]
     fn eq(&self, o: &Self) -> bool {
@@ -62,15 +96,13 @@ pub(crate) struct K6 {
 pub(crate) struct KRoa4 {
     a: u32,
     asn: u32,
-    l: Len,
-    max: u8,
+    l: Span,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct KRoa6 {
     a: [u32; 4],
     asn: u32,
-    l: Len,
-    max: u8,
+    l: Span,
 }
 /// RD 拆成两个字,免得为 8 字节对齐多占。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -154,7 +186,7 @@ impl Key for K6 {
     }
 }
 impl Key for KRoa4 {
-    tagged!(l);
+    tagged_span!();
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Roa4 {
@@ -164,28 +196,27 @@ impl Key for KRoa4 {
             } => Some(Self {
                 a: prefix.bits(),
                 asn: *asn,
-                l: Len::new(prefix.plen()),
-                max: *max_len,
+                l: Span::new(prefix.plen(), *max_len),
             }),
             _ => None,
         }
     }
     fn net(&self) -> Net {
         Net::Roa4 {
-            prefix: p4(self.a, self.l.get()),
-            max_len: self.max,
+            prefix: p4(self.a, self.l.len()),
+            max_len: self.l.max(),
             asn: self.asn,
         }
     }
     fn hash(&self, s: &Seeds) -> u64 {
         s.h2(
-            (self.a as u64) << 16 | (self.l.get() as u64) << 8 | self.max as u64,
+            (self.a as u64) << 16 | (self.l.len() as u64) << 8 | self.l.max() as u64,
             self.asn as u64,
         )
     }
 }
 impl Key for KRoa6 {
-    tagged!(l);
+    tagged_span!();
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Roa6 {
@@ -195,16 +226,15 @@ impl Key for KRoa6 {
             } => Some(Self {
                 a: split6(prefix),
                 asn: *asn,
-                l: Len::new(prefix.plen()),
-                max: *max_len,
+                l: Span::new(prefix.plen(), *max_len),
             }),
             _ => None,
         }
     }
     fn net(&self) -> Net {
         Net::Roa6 {
-            prefix: p6(&self.a, self.l.get()),
-            max_len: self.max,
+            prefix: p6(&self.a, self.l.len()),
+            max_len: self.l.max(),
             asn: self.asn,
         }
     }
@@ -212,7 +242,7 @@ impl Key for KRoa6 {
         h6(
             s,
             &self.a,
-            (self.asn as u64) << 16 | (self.l.get() as u64) << 8 | self.max as u64,
+            (self.asn as u64) << 16 | (self.l.len() as u64) << 8 | self.l.max() as u64,
         )
     }
 }
@@ -480,8 +510,8 @@ mod tests {
         use std::mem::size_of;
         assert_eq!(size_of::<Ent<K4>>(), 12);
         assert_eq!(size_of::<Ent<K6>>(), 24);
-        assert_eq!(size_of::<Ent<KRoa4>>(), 20);
-        assert_eq!(size_of::<Ent<KRoa6>>(), 32);
+        assert_eq!(size_of::<Ent<KRoa4>>(), 16);
+        assert_eq!(size_of::<Ent<KRoa6>>(), 28);
         assert_eq!(size_of::<Ent<KVpn4>>(), 20);
         assert_eq!(size_of::<Ent<KVpn6>>(), 32);
         assert_eq!(size_of::<Ent<KMpls>>(), 12);

@@ -18,27 +18,65 @@ const BUCKETS: usize = 1024;
 /// 地址左对齐成 4 个字,IPv4 只用第一个。
 type Addr = [u32; 4];
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct Roa<A> {
-    len: u8,
-    addr: A,
-    asn: u32,
-    max: u8,
-}
+/// 一条 ROA:(前缀长度, 地址, AS 号, 最大长度)。桶里按这个次序排。
+type Roa<A> = (u8, A, u32, u8);
 
+/// 一百万条常驻,所以分三列存,v4 每条 10 字节、v6 14 字节,每列只比需要的略长。
 #[derive(Clone)]
 struct Bucket<A> {
     /// 出现过哪些前缀长度(只增不减,多查几次无妨)。
     lens: u128,
-    /// 有序。
-    v: Vec<Roa<A>>,
+    addr: Vec<A>,
+    asn: Vec<u32>,
+    /// 高 8 位是前缀长度,低 8 位是最大长度。
+    len: Vec<u16>,
 }
 impl<A> Default for Bucket<A> {
     fn default() -> Self {
         Self {
             lens: 0,
-            v: Vec::new(),
+            addr: Vec::new(),
+            asn: Vec::new(),
+            len: Vec::new(),
         }
+    }
+}
+impl<A: RoaAddr> Bucket<A> {
+    fn get(&self, i: usize) -> Option<Roa<A>> {
+        let l = *self.len.get(i)?;
+        Some(((l >> 8) as u8, self.addr[i], self.asn[i], l as u8))
+    }
+    /// 第一个不小于 `k` 的位置。
+    fn lower(&self, k: &Roa<A>) -> usize {
+        let (mut a, mut b) = (0, self.len.len());
+        while a < b {
+            let m = (a + b) / 2;
+            if self.get(m).is_some_and(|x| x < *k) {
+                a = m + 1;
+            } else {
+                b = m;
+            }
+        }
+        a
+    }
+    fn insert(&mut self, i: usize, (l, a, asn, max): Roa<A>) {
+        let n = self.len.len();
+        if n == self.len.capacity() {
+            // 逐条加进来也不每次搬家,又不像翻倍那样空出一半
+            let more = 8 + n / 16;
+            self.addr.reserve_exact(more);
+            self.asn.reserve_exact(more);
+            self.len.reserve_exact(more);
+        }
+        self.lens |= 1 << l.min(127);
+        self.addr.insert(i, a);
+        self.asn.insert(i, asn);
+        self.len.insert(i, (l as u16) << 8 | max as u16);
+    }
+    fn remove(&mut self, i: usize) {
+        self.addr.remove(i);
+        self.asn.remove(i);
+        self.len.remove(i);
     }
 }
 
@@ -58,6 +96,19 @@ impl RoaAddr for u32 {
             0
         } else {
             self & (u32::MAX << (32 - l as u32))
+        }
+    }
+}
+/// 不长于 /64 的 IPv6,只要前 64 位。
+impl RoaAddr for u64 {
+    const SPLIT: u8 = 32;
+    fn top(self) -> u32 {
+        (self >> 32) as u32
+    }
+    fn mask(self, l: u8) -> Self {
+        match l {
+            0 => 0,
+            l => self & (u64::MAX << (64 - l.min(64) as u32)),
         }
     }
 }
@@ -104,15 +155,11 @@ impl<A: RoaAddr> Set<A> {
         })
     }
     fn set(&mut self, r: Roa<A>, on: bool) {
-        let b = self.slot(r.addr, r.len);
-        match (b.v.binary_search(&r), on) {
-            (Err(i), true) => {
-                b.lens |= 1 << r.len.min(127);
-                b.v.insert(i, r);
-            }
-            (Ok(i), false) => {
-                b.v.remove(i);
-            }
+        let b = self.slot(r.1, r.0);
+        let i = b.lower(&r);
+        match (b.get(i) == Some(r), on) {
+            (false, true) => b.insert(i, r),
+            (true, false) => b.remove(i),
             _ => {}
         }
     }
@@ -126,12 +173,13 @@ impl<A: RoaAddr> Set<A> {
                     continue;
                 }
                 let m = a.mask(l);
-                let i = b.v.partition_point(|r| (r.len, r.addr) < (l, m));
-                for r in b.v[i..].iter().take_while(|r| (r.len, r.addr) == (l, m)) {
+                let mut i = b.lower(&(l, m, 0, 0));
+                while let Some((_, _, x, max)) = b.get(i).filter(|r| (r.0, r.1) == (l, m)) {
                     any = true;
-                    if asn != 0 && r.asn == asn && r.max >= plen {
+                    if asn != 0 && x == asn && max >= plen {
                         return RoaResult::Valid;
                     }
+                    i += 1;
                 }
             }
         }
@@ -151,7 +199,11 @@ pub(crate) enum RoaSnap {
 #[derive(Clone, Default)]
 pub(crate) struct SetV4(Set<u32>);
 #[derive(Clone, Default)]
-pub(crate) struct SetV6(Set<Addr>);
+pub(crate) struct SetV6 {
+    s: Set<u64>,
+    /// 长于 /64 的,很少见。
+    long: Set<Addr>,
+}
 
 fn words(p: &Prefix6) -> Addr {
     let v = p.bits();
@@ -161,6 +213,10 @@ fn words(p: &Prefix6) -> Addr {
         (v >> 32) as u32,
         v as u32,
     ]
+}
+
+fn high(p: &Prefix6) -> u64 {
+    (p.bits() >> 64) as u64
 }
 
 impl RoaSnap {
@@ -179,15 +235,7 @@ impl RoaSnap {
                     max_len,
                     asn,
                 },
-            ) => s.0.set(
-                Roa {
-                    len: prefix.plen(),
-                    addr: prefix.bits(),
-                    asn: *asn,
-                    max: *max_len,
-                },
-                on,
-            ),
+            ) => s.0.set((prefix.plen(), prefix.bits(), *asn, *max_len), on),
             (
                 Self::V6(s),
                 Net::Roa6 {
@@ -195,22 +243,26 @@ impl RoaSnap {
                     max_len,
                     asn,
                 },
-            ) => s.0.set(
-                Roa {
-                    len: prefix.plen(),
-                    addr: words(prefix),
-                    asn: *asn,
-                    max: *max_len,
-                },
-                on,
-            ),
+            ) => match prefix.plen() {
+                l @ 0..=64 => s.s.set((l, high(prefix), *asn, *max_len), on),
+                l => s.long.set((l, words(prefix), *asn, *max_len), on),
+            },
             _ => {}
         }
     }
     pub fn check(&self, n: &Net, asn: u32) -> RoaResult {
         match (self, n) {
             (Self::V4(s), Net::Ip4(p)) => s.0.check(p.bits(), p.plen(), asn),
-            (Self::V6(s), Net::Ip6(p)) => s.0.check(words(p), p.plen(), asn),
+            (Self::V6(s), Net::Ip6(p)) => {
+                let a = s.s.check(high(p), p.plen(), asn);
+                if p.plen() <= 64 || a == RoaResult::Valid {
+                    return a;
+                }
+                match s.long.check(words(p), p.plen(), asn) {
+                    RoaResult::Unknown => a,
+                    b => b,
+                }
+            }
             _ => RoaResult::Unknown,
         }
     }
@@ -399,5 +451,70 @@ mod tests {
         assert_eq!(s.check(&net("2001:db8:1::", 49), 64496), Invalid);
         assert_eq!(s.check(&net("2001:db9::", 32), 64496), Invalid);
         assert_eq!(s.check(&net("192.0.2.0", 24), 64496), Unknown);
+    }
+
+    /// 随机增删,与逐条比对的笨办法一致;长短前缀、几条盖住同一地址、长于 /64 的都有。
+    #[test]
+    fn agrees_with_a_plain_list() {
+        let mut x = 7u64;
+        let mut below = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as u32 % n
+        };
+        for v6 in [false, true] {
+            let mut s = RoaSnap::new(if v6 { NetType::Roa6 } else { NetType::Roa4 });
+            let mut all: Vec<(Net, u8, u8, u32)> = Vec::new();
+            for step in 0..6000 {
+                let l = match (v6, below(6)) {
+                    (false, _) => 6 + below(27) as u8,
+                    (true, 0) => 60 + below(69) as u8,
+                    (true, _) => 20 + below(45) as u8,
+                };
+                // 地址挤在一起,好让它们互相盖住
+                let a = (0x2001_0db8 + below(3)) as u128;
+                let a = a << 96
+                    | (below(4) as u128) << 80
+                    | (below(2) as u128) << 62
+                    | below(4) as u128;
+                let addr: std::net::IpAddr = if v6 {
+                    std::net::Ipv6Addr::from(a).into()
+                } else {
+                    std::net::Ipv4Addr::from(0xc000_0000 | below(3) << 16 | below(8) << 7).into()
+                };
+                let (asn, name) = (below(4), addr.to_string());
+                let top = if v6 { 128 } else { 32 };
+                if step % 3 == 0 {
+                    let n = net(&name, l);
+                    let cover: Vec<_> = all.iter().filter(|r| covers(&r.0, &n)).collect();
+                    let want = match cover.iter().any(|r| asn != 0 && r.3 == asn && r.2 >= l) {
+                        true => RoaResult::Valid,
+                        _ if cover.is_empty() => RoaResult::Unknown,
+                        _ => RoaResult::Invalid,
+                    };
+                    assert_eq!(s.check(&n, asn), want, "{n:?} {asn}");
+                    continue;
+                }
+                let max = (l as u32 + below(5)).min(top) as u8;
+                let (n, r) = (net(&name, l), roa(&name, l, max, asn));
+                let at = all.iter().position(|x| *x == (n, l, max, asn));
+                let on = below(5) > 0 || all.len() < 50;
+                s.set(&r, on);
+                match (at, on) {
+                    (None, true) => all.push((n, l, max, asn)),
+                    (Some(i), false) => drop(all.swap_remove(i)),
+                    _ => {}
+                }
+            }
+            assert!(all.len() > 100, "{}", all.len());
+        }
+    }
+    fn covers(a: &Net, b: &Net) -> bool {
+        match (a, b) {
+            (Net::Ip4(a), Net::Ip4(b)) => a.contains(*b),
+            (Net::Ip6(a), Net::Ip6(b)) => a.contains(*b),
+            _ => false,
+        }
     }
 }
