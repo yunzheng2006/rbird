@@ -1151,10 +1151,16 @@ impl Session {
         }
     }
 
+    /// 重新准备主动连接。状态留着原来的,旁听才知道是从哪个状态变过来的(`bgp_setup_conn`)。
+    fn renew_out(&mut self) {
+        let st = self.conns[OUT].st;
+        self.conns[OUT] = Conn::new();
+        self.conns[OUT].st = st;
+    }
     fn active(&mut self) {
         let d = self.cf.connect_delay_time.max(1);
         self.trace(D_EVENTS, format_args!("Connect delayed by {d} seconds"));
-        self.conns[OUT] = Conn::new();
+        self.renew_out();
         self.enter(OUT, St::Active);
         self.conns[OUT].connect = self.jitter(d);
     }
@@ -1188,7 +1194,7 @@ impl Session {
             format_args!("Connecting to {r} from local address {l}"),
         );
         let s = self.new_sock();
-        self.conns[OUT] = Conn::new();
+        self.renew_out();
         self.conns[OUT].sock = Some(s);
         self.conns[OUT].local = local;
         self.enter(OUT, St::Connect);
@@ -1210,7 +1216,9 @@ impl Session {
 
     fn connect_timeout(&mut self, c: usize) {
         if self.state == ProtoState::Start {
+            let was = self.conns[c].st;
             self.drop_conn(c);
+            self.conns[c].st = was;
             self.connect();
         } else {
             self.enter_idle(c);

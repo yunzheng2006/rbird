@@ -14,6 +14,7 @@ COVERS = [
     "M6-opt-mrtdump", "M6-opt-mrtdump-protocols", "M6-proto-mrtdump", "M6-cli-mrt-dump", "M6-cmd-mrtdump", "M6-cmd-mrt-dump",
     "M6-mrt-table", "M6-mrt-filter", "M6-mrt-where", "M6-mrt-filename", "M6-mrt-period", "M6-mrt-always-add-path"]
 MUTATE = ("always add path yes;", "always add path no;")
+GONE = struct.pack("!I", 64578)
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 
 
@@ -30,6 +31,7 @@ protocol bgp up {{ mrtdump all; local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 
   ipv4 {{ import all; export where source = RTS_STATIC; add paths rx; }}; }}
 protocol bgp up6 {{ local 2001:db8::1 as 64500; neighbor 2001:db8::2 as 64502; {T} ipv6 {{ import all; export all; }}; }}
 protocol bgp dead {{ mrtdump off; passive; local 192.0.2.1 as 64500; neighbor 192.0.2.77 as 64577; ipv4 {{ import all; export none; }}; }}
+protocol bgp gone {{ mrtdump {{ states }}; local 192.0.2.1 as 64500; neighbor 192.0.2.78 as 64578; connect delay time 1; connect retry time 2; ipv4 {{ import all; export none; }}; }}
 protocol mrt all4 {{ debug {{ events, states }}; table master4; filename "{dir}/t-%N-%Y.mrt"; period 6; }}
 protocol mrt pat {{ table "*"; where net.len < 25; filename "{dir}/p-%N.mrt"; period 6; always add path yes; }}
 protocol mrt flt {{ table "si*"; filter odd; filename "{dir}/f-%N.mrt"; period 6; }}
@@ -86,6 +88,8 @@ def live(path):
     by = collections.defaultdict(list)
     for t, s, b in records(path):
         assert t == 16, t
+        if s == 5 and b[:4] == GONE:
+            continue
         as4 = s in (4, 5, 9)
         h = 12 if as4 else 8
         v4 = b[h - 1] == 1
@@ -99,6 +103,11 @@ def live(path):
             line = f"{s} {b[:k].hex()} 报文 " + (body[16:19].hex(" ") if body[18] == 4 else body.hex())
         by[v4].append(line)
     return "\n".join(f"{'v4' if k else 'v6'} {x}" for k in sorted(by) for x in by[k])
+
+
+def gone(path):
+    """一直连不上的对端:延时到点去连,超时后重连。次数看时机,只看有哪几种变化。"""
+    return "\n".join(sorted({b[-4:].hex() for t, s, b in records(path) if s == 5 and b[:4] == GONE}))
 
 
 def run(t):
@@ -163,6 +172,7 @@ def run(t):
     wait_from(d, "up", "198.51.101.0/25")
     time.sleep(1)
     t.rec("会话的记录", live(f"{d.dir}/live.mrt"))
+    t.rec("连不上的对端", gone(f"{d.dir}/live.mrt"))
     # 换掉文件:以后写进新的,旧的不再长
     size = os.path.getsize(f"{d.dir}/live.mrt")
     d.write(dut(d.dir).replace("live.mrt", "new.mrt"))

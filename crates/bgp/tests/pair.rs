@@ -48,6 +48,49 @@ fn ebgp_establish_and_exchange() {
     assert_eq!(p.n[A].s.status().trim_end(), "Established");
 }
 
+/// 旁听记下的旧状态是真实的上一个;连接超时重连状态没变,不记。
+#[test]
+fn tapped_states_while_connecting() {
+    let mut cf = config(A, E);
+    cf.connect_retry_time = 5;
+    let mut s = session_with(A, cf, |p| p.tap = tap::STATES);
+    let mut now = BTime(1_000_000);
+    s.start(now, iface(A, true), false);
+    s.acquired(now);
+    let (mut states, mut dials, mut last) = (vec![], 0, None);
+    loop {
+        while let Some(o) = s.poll() {
+            match o {
+                Output::Tap(t) => match t.what {
+                    Tapped::State { old, new } => states.push((old, new)),
+                    w => panic!("{w:?}"),
+                },
+                Output::Connect(id, _) => (dials, last) = (dials + 1, Some(id)),
+                _ => {}
+            }
+        }
+        // 第一次是延时到点,后两次是连接超时
+        if dials == 3 {
+            break;
+        }
+        now = s.next_timeout().unwrap();
+        s.timeout(now, false);
+    }
+    assert_eq!(states, [(1, 3), (3, 2)]);
+    // 连不上:回到 Idle,再重新等
+    states.clear();
+    s.closed(now, last.unwrap(), 111);
+    while let Some(o) = s.poll() {
+        if let Output::Tap(t) = o {
+            states.push(match t.what {
+                Tapped::State { old, new } => (old, new),
+                w => panic!("{w:?}"),
+            });
+        }
+    }
+    assert_eq!(states[0], (2, 1));
+}
+
 #[test]
 fn keepalives_hold_the_session() {
     let mut p = pair(|c| c.hold_time = 9);
