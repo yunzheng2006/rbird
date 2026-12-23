@@ -186,7 +186,14 @@ struct Session {
     requests: Vec<ReqId>,
     since: BTime,
     csn: Csn,
+    /// 自身停顿之后在重新核对:到这个时刻为止掉线先不告诉请求方,见 [`Bfd::stalled`]。
+    recheck: Option<BTime>,
+    /// 在这之前再停顿也不给第二次。
+    recheck_from: BTime,
 }
+
+/// 停顿后至少等多久。没到 Up 时双方约每秒才发一个包,走到 Up 要一来一回再一来。
+const RECHECK: i64 = 3_000_000;
 
 impl Session {
     fn tx_interval(&self) -> u32 {
@@ -252,6 +259,8 @@ pub struct Bfd {
     out: VecDeque<Output>,
     tbf: Tbf,
     stats: Stats,
+    /// 最早一个 `Session::recheck`;可能偏早,不会偏晚。
+    recheck_at: Option<BTime>,
 }
 
 fn tx_timer(slot: u32) -> u32 {
@@ -298,6 +307,7 @@ impl Bfd {
             out: VecDeque::with_capacity(n * 2 + 64),
             tbf: Tbf::new(1, 5),
             stats: Stats::default(),
+            recheck_at: None,
             cf,
         };
         b.start_neighbors(now);
@@ -325,7 +335,79 @@ impl Bfd {
 
     /// 下次必须调用 [`Bfd::poll`] 的时刻。
     pub fn next_deadline(&self) -> Option<BTime> {
-        self.timers.first().map(|t| t.0)
+        let t = self.timers.first().map(|t| t.0);
+        [t, self.recheck_at].into_iter().flatten().min()
+    }
+
+    /// 本线程醒晚了 `late` 微秒(进程被停过、整机被抢占过、自己忙过头)。要在收包和 [`poll`](Self::poll) 之前调用。
+    ///
+    /// 停顿不短于检测时间的 Up 会话,这期间的“掉线”说明不了链路坏了:对端是因为收不到我们才断的,
+    /// 或者报文根本没机会收。所以给一次宽限(检测时间,至少 [`RECHECK`]),期间照常收发、照常走状态,
+    /// 只是掉线先不告诉请求方;回到 Up 就当没发生,到期还不是 Up 才报。期限定了就不再改。
+    /// 对端主动停用(AdminDown)不等。回到 Up 并连续一个检测时间没再停顿,才有下一次。
+    ///
+    /// 与 BIRD 不同:它没有这一层,停顿后断不断取决于主线程取到的是哪个中间状态。
+    pub fn stalled(&mut self, now: BTime, late: i64) {
+        let mut n = 0;
+        for s in self.sessions.iter_mut().flatten() {
+            let detect = s.detect_time();
+            if s.recheck.is_some() || s.loc_state != State::Up || late < detect {
+                continue;
+            }
+            let again = now < s.recheck_from;
+            s.recheck_from = BTime(now.0 + detect);
+            if again {
+                continue;
+            }
+            let end = BTime(now.0 + detect.max(RECHECK));
+            s.recheck = Some(end);
+            self.recheck_at = Some(self.recheck_at.map_or(end, |t| t.min(end)));
+            n += 1;
+        }
+        if n > 0 {
+            let (name, secs) = (&self.cf.name, late as f64 / 1e6);
+            let m = format!("{name}: This process was stalled for {secs:.1} s, rechecking {n} BFD sessions before reporting any as down");
+            self.out.push_back(Output::Log(Level::Warn, m));
+        }
+    }
+
+    /// 宽限到期:还不是 Up 的,这时才报掉线。
+    fn recheck_expired(&mut self, now: BTime) {
+        self.recheck_at = None;
+        for s in self.sessions.iter_mut().flatten() {
+            let Some(end) = s.recheck else { continue };
+            if end > now {
+                self.recheck_at = Some(self.recheck_at.map_or(end, |t| t.min(end)));
+                continue;
+            }
+            s.recheck = None;
+            if s.loc_state != State::Up {
+                Self::release(&mut self.out, &mut self.requests, s, true);
+            }
+        }
+    }
+
+    /// 把压着的掉线告诉请求方。
+    fn release(
+        out: &mut VecDeque<Output>,
+        requests: &mut HashMap<ReqId, Request>,
+        s: &Session,
+        down: bool,
+    ) {
+        for id in &s.requests {
+            let Some(r) = requests.get_mut(id).filter(|r| r.state == State::Up) else {
+                continue;
+            };
+            r.state = s.loc_state;
+            if id.0 & INTERNAL == 0 {
+                out.push_back(Output::Notify(Event {
+                    id: *id,
+                    state: s.loc_state,
+                    diag: s.loc_diag,
+                    down,
+                }));
+            }
+        }
     }
 
     pub fn pop_output(&mut self) -> Option<Output> {
@@ -357,6 +439,9 @@ impl Bfd {
             s.last_tx = Some(now);
             self.timers.set(id, BTime(next));
             self.send(slot, false, now);
+        }
+        if self.recheck_at.is_some_and(|t| t <= now) {
+            self.recheck_expired(now);
         }
     }
 
@@ -484,6 +569,10 @@ impl Bfd {
         s.rem_min_tx = c.min_tx;
         s.rem_min_rx = c.min_rx;
         s.rem_mult = c.mult;
+        if s.rem_state == State::AdminDown && s.recheck.take().is_some() && s.loc_state != State::Up
+        {
+            Self::release(&mut self.out, &mut self.requests, s, false);
+        }
         if self.cf.debug.packets {
             let m = format!(
                 "{}: CTL received from {} [{}{}]",
@@ -655,8 +744,15 @@ impl Bfd {
         s.loc_state = st;
         s.loc_diag = diag;
         s.since = now;
+        if st == State::Up && s.recheck.take().is_some() {
+            s.recheck_from = BTime(now.0 + s.detect_time());
+        }
+        let hold = s.recheck.is_some();
         for id in &s.requests {
             if let Some(r) = self.requests.get_mut(id) {
+                if hold && r.state == State::Up {
+                    continue;
+                }
                 Self::notify(&mut self.out, *id, r, st, rem, diag);
             }
         }
@@ -910,6 +1006,8 @@ impl Bfd {
                 ..Csn::default()
             },
             cf,
+            recheck: None,
+            recheck_from: now,
         };
         Self::update_tx_interval(&mut s, slot, &mut self.timers, now);
         self.by_id.insert(id, slot);

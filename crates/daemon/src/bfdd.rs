@@ -592,6 +592,14 @@ impl Worker {
                 self.log(BLevel::Error, format!("BFD: {e}"));
                 return;
             }
+            // 要在收积压、判超时之前
+            let stall = self.r.stall();
+            if stall > 0 {
+                let now = BTime::now();
+                for x in &mut self.insts {
+                    x.b.stalled(now, stall);
+                }
+            }
             let mut ready = false;
             for e in ev.drain(..) {
                 match e {

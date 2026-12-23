@@ -59,6 +59,11 @@ struct Pair {
     cut: bool,
     events: Vec<(usize, BTime, Event)>,
     sent: [Vec<BTime>; 2],
+    /// 0 号停住了:不跑,收到的报文积压着。
+    frozen: bool,
+    backlog: Vec<Vec<u8>>,
+    /// 停顿一结束,对端就没了。
+    gone: bool,
 }
 
 const A: [&str; 2] = ["192.0.2.1", "192.0.2.2"];
@@ -72,6 +77,9 @@ impl Pair {
             cut: false,
             events: vec![],
             sent: [vec![], vec![]],
+            frozen: false,
+            backlog: vec![],
+            gone: false,
         };
         for i in 0..2 {
             p.request(i, 1, RequestOptions::default());
@@ -93,14 +101,17 @@ impl Pair {
     fn drain(&mut self) {
         loop {
             let mut idle = true;
-            for i in 0..2 {
+            for i in self.frozen as usize..2 {
                 while let Some(o) = self.n[i].pop_output() {
                     idle = false;
                     match o {
                         Output::Send { pkt, dst, .. } => {
                             assert_eq!(dst, ip(A[1 - i]));
                             self.sent[i].push(self.now);
-                            if !self.cut {
+                            if self.cut {
+                            } else if self.frozen {
+                                self.backlog.push(pkt.bytes().to_vec());
+                            } else {
                                 self.n[1 - i].rx(
                                     self.now,
                                     Rx {
@@ -127,16 +138,47 @@ impl Pair {
         let end = self.now.0 + us;
         loop {
             self.drain();
-            let next = self.n.iter().filter_map(|b| b.next_deadline()).min();
+            let run = self.frozen as usize..2;
+            let next = self.n[run.clone()]
+                .iter()
+                .filter_map(|b| b.next_deadline())
+                .min();
             match next {
                 Some(t) if t.0 <= end => self.now = self.now.max(t),
                 _ => break,
             }
-            for b in &mut self.n {
+            for b in &mut self.n[run] {
                 b.poll(self.now);
             }
         }
         self.now = BTime(end);
+    }
+    /// 0 号停住 `us` 再恢复。`host`:整机停住,期间的报文都丢了,醒来没有积压。
+    fn stall(&mut self, us: i64, host: bool) {
+        let due = self.n[0].next_deadline().unwrap();
+        let cut = self.cut;
+        self.cut |= host;
+        self.frozen = true;
+        self.run(us);
+        self.frozen = false;
+        self.cut = cut || self.gone;
+        self.n[0].stalled(self.now, self.now.0 - due.0);
+        for d in std::mem::take(&mut self.backlog) {
+            let r = Rx {
+                multihop: false,
+                iface: IfIndex(1),
+                src: ip(A[1]),
+                ttl: Some(255),
+                data: &d,
+            };
+            self.n[0].rx(self.now, r);
+        }
+        self.n[0].poll(self.now);
+        self.drain();
+    }
+    fn downs(&self) -> Vec<BTime> {
+        let l = self.events.iter().filter(|e| e.0 == 0 && e.2.down);
+        l.map(|e| e.1).collect()
     }
     fn info(&self, i: usize) -> SessionInfo {
         self.n[i]
@@ -536,4 +578,144 @@ fn show_layout() {
         "192.0.2.2                 eth0       Up         12:00:00.000    0.050    0.150"
     );
     assert_eq!(s.detail("eth0", "x").last().map(String::as_str), Some(""));
+}
+
+/// 跑到 0 号稳定在 Up。
+fn settled() -> Pair {
+    let mut p = Pair::new(opts());
+    p.run(10_000 * MS);
+    assert_eq!(p.info(0).state, State::Up);
+    p.events.clear();
+    p
+}
+
+#[test]
+fn a_stall_of_our_own_is_not_a_lost_peer() {
+    for host in [false, true] {
+        for secs in [1, 60, 130] {
+            let mut p = settled();
+            p.stall(secs * 1000 * MS, host);
+            // 没有积压时,这时一定不是 Up(有积压的,模拟里往返不花时间,已经重新握完手)
+            assert!(!host || p.info(0).state != State::Up, "{secs}");
+            p.run(10_000 * MS);
+            assert_eq!(p.info(0).state, State::Up);
+            let mine: Vec<_> = p.events.iter().filter(|e| e.0 == 0).collect();
+            assert!(mine.is_empty(), "{host} {secs}: {mine:?}");
+            // 之后真断照常按检测时间报
+            let last = *p.sent[1].last().unwrap();
+            p.cut = true;
+            p.run(1_000 * MS);
+            assert_eq!(p.downs(), [BTime(last.0 + 150 * MS)]);
+        }
+    }
+}
+
+#[test]
+fn a_peer_gone_during_the_stall_is_reported_when_the_grace_ends() {
+    for host in [false, true] {
+        let mut p = settled();
+        p.gone = true;
+        p.stall(60_000 * MS, host);
+        assert_ne!(p.info(0).state, State::Up);
+        let t = p.now;
+        p.run(60_000 * MS);
+        assert_eq!(p.downs(), [BTime(t.0 + RECHECK)], "{host}");
+    }
+    // 对端活着但一直只发 Down(比如它那边收不到我们):期限不因新的报文往后推
+    let mut p = settled();
+    p.stall(60_000 * MS, true);
+    let t = p.now;
+    p.n[1].poll(BTime(p.now.0 + 2_000 * MS));
+    let mut d = loop {
+        match p.n[1].pop_output().unwrap() {
+            Output::Send { pkt, .. } => break pkt.bytes().to_vec(),
+            _ => continue,
+        }
+    };
+    d[1] = d[1] & 0x3f | (State::Down as u8) << 6;
+    p.cut = true;
+    for _ in 0..50 {
+        let r = Rx {
+            multihop: false,
+            iface: IfIndex(1),
+            src: ip(A[1]),
+            ttl: Some(255),
+            data: &d,
+        };
+        p.n[0].rx(p.now, r);
+        p.run(100 * MS);
+    }
+    assert_eq!(p.downs(), [BTime(t.0 + RECHECK)]);
+}
+
+#[test]
+fn only_one_grace_until_it_has_been_quiet_again() {
+    let mut p = settled();
+    p.stall(1_000 * MS, true);
+    // 还没回到 Up 又停:不延长
+    let t = p.now;
+    p.cut = true;
+    for _ in 0..5 {
+        p.stall(1_000 * MS, true);
+    }
+    assert_eq!(p.downs(), [BTime(t.0 + RECHECK)]);
+    // 恢复后安静过一个检测时间,又有一次
+    p.cut = false;
+    p.run(10_000 * MS);
+    p.events.clear();
+    p.stall(1_000 * MS, true);
+    p.run(10_000 * MS);
+    assert!(p.downs().is_empty());
+    // 刚回到 Up 马上再停,没有第二次
+    p.stall(1_000 * MS, true);
+    while p.info(0).state != State::Up {
+        p.run(MS);
+    }
+    p.stall(1_000 * MS, true);
+    assert_eq!(p.downs(), [p.now]);
+}
+
+#[test]
+fn stalls_shorter_than_the_detection_time_change_nothing() {
+    let mut p = settled();
+    p.cut = true;
+    let last = p.sent[1].last().unwrap().0;
+    while p.now.0 < last + 1_000 * MS {
+        p.stall(60 * MS, true);
+    }
+    let d = p.downs();
+    assert!(
+        d.len() == 1 && d[0].0 - last < (150 + 60) * MS,
+        "{d:?} {last}"
+    );
+}
+
+#[test]
+fn an_admin_down_does_not_wait() {
+    let mut p = settled();
+    p.stall(1_000 * MS, true);
+    assert!(p.events.iter().all(|e| e.0 != 0));
+    // 对端回一个 AdminDown:状态位清零
+    p.n[1].poll(BTime(p.now.0 + 1_000 * MS));
+    let mut d = loop {
+        match p.n[1].pop_output().unwrap() {
+            Output::Send { pkt, .. } => break pkt.bytes().to_vec(),
+            _ => continue,
+        }
+    };
+    d[1] &= 0x3f;
+    let r = Rx {
+        multihop: false,
+        iface: IfIndex(1),
+        src: ip(A[1]),
+        ttl: Some(255),
+        data: &d,
+    };
+    p.n[0].rx(p.now, r);
+    p.cut = true;
+    p.drain();
+    // 立即告诉请求方,但与平时一样不算失联
+    let e: Vec<_> = p.events.iter().filter(|e| e.0 == 0).collect();
+    assert!(e.len() == 1 && e[0].1 == p.now && !e[0].2.down, "{e:?}");
+    assert_ne!(e[0].2.state, State::Up);
 }
