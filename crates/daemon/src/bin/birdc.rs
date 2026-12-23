@@ -5,6 +5,11 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::exit;
 
+use rbird_sys::process::strerror;
+
+/// 套接字路径连同结尾的 0 最多这么长(`sun_path`)。
+const SUN_PATH: usize = 108;
+
 /// 可以缩写的命令词。缩写在哪一层有歧义,就报错并列出候选。
 const COMMANDS: &[&str] = &[
     "configure",
@@ -116,8 +121,9 @@ fn expand(line: &str) -> Result<String, String> {
     })
 }
 
+/// 与官方相同:原话写到标准错误,前面不带程序名。
 fn die(m: impl std::fmt::Display) -> ! {
-    eprintln!("birdc: {m}");
+    eprintln!("{m}");
     exit(1)
 }
 
@@ -140,7 +146,7 @@ impl Server {
                 Ok(0) => die("Connection closed by server"),
                 Ok(n) => self.buf.extend(b.get(..n).unwrap_or(&[])),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => die(format_args!("Server read error: {e}")),
+                Err(e) => die(format_args!("Server read error: {}", strerror(&e))),
             }
         }
     }
@@ -183,7 +189,7 @@ impl Server {
 
     fn ask(&mut self, cmd: &str) -> (u16, Vec<String>) {
         if let Err(e) = self.s.write_all(format!("{cmd}\n").as_bytes()) {
-            die(format_args!("Server write error: {e}"));
+            die(format_args!("Server write error: {}", strerror(&e)));
         }
         self.reply()
     }
@@ -259,47 +265,83 @@ fn two_steps(rest: &str) -> Option<Request> {
     rest.is_empty().then_some(q)
 }
 
-fn main() {
-    let mut path = "/run/bird/bird.ctl".to_string();
-    let (mut verbose, mut restricted, mut given) = (false, false, false);
-    let mut args = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .peekable();
-    let usage = || -> ! {
-        eprintln!("Usage: birdc [-s <control-socket>] [-v] [-r] [-l]");
-        exit(1)
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    path: String,
+    verbose: bool,
+    restricted: bool,
+    /// 命令行上给的命令;一个普通词都没有就是 `None`。
+    cmd: Option<String>,
+}
+
+/// 与官方所用的 `getopt` 相同:选项可以夹在命令中间,`--` 之后不再认;
+/// `strict`(环境变量 `POSIXLY_CORRECT`)时遇到第一个普通词就停。
+fn parse(args: impl Iterator<Item = String>, strict: bool) -> Result<Args, String> {
+    let mut r = Args {
+        path: "/run/bird/bird.ctl".into(),
+        verbose: false,
+        restricted: false,
+        cmd: None,
     };
-    while let Some(a) = args.next_if(|a| a.starts_with('-') && a.len() > 1) {
+    let (mut words, mut given, mut end) = (Vec::new(), false, false);
+    let mut args = args;
+    while let Some(a) = args.next() {
+        if end || a.len() < 2 || !a.starts_with('-') {
+            words.push(a);
+            end |= strict;
+            continue;
+        }
         if a == "--" {
-            break;
+            end = true;
+            continue;
         }
         let mut c = a.chars().skip(1);
         while let Some(o) = c.next() {
             match o {
-                'v' => verbose = true,
-                'r' => restricted = true,
+                'v' => r.verbose = true,
+                'r' => r.restricted = true,
                 'l' => {
                     if !given {
-                        path = "bird.ctl".into();
+                        r.path = "bird.ctl".into();
                     }
                 }
                 's' => {
                     let v: String = c.by_ref().collect();
-                    path = if v.is_empty() {
-                        args.next().unwrap_or_else(|| usage())
-                    } else {
-                        v
+                    r.path = match v.is_empty() {
+                        true => args.next().ok_or("option requires an argument -- 's'")?,
+                        false => v,
                     };
                     given = true;
                 }
-                _ => usage(),
+                _ => return Err(format!("invalid option -- '{o}'")),
             }
         }
     }
-    let cmd = args.collect::<Vec<_>>().join(" ");
+    if !words.is_empty() {
+        r.cmd = Some(words.join(" "));
+    }
+    Ok(r)
+}
+
+fn main() {
+    let mut args = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
+    let me = args.next().unwrap_or_default();
+    let strict = std::env::var_os("POSIXLY_CORRECT").is_some();
+    let Args {
+        path,
+        verbose,
+        restricted,
+        cmd,
+    } = parse(args, strict).unwrap_or_else(|why| {
+        // 前一行是 getopt 自己写的
+        eprintln!("{me}: {why}\nUsage: {me} [-s <control-socket>] [-v] [-r] [-l]");
+        exit(1)
+    });
+    if path.len() >= SUN_PATH {
+        die("server_connect: path too long");
+    }
     let s = UnixStream::connect(&path).unwrap_or_else(|e| {
-        let e = rbird_sys::process::strerror(&e);
+        let e = strerror(&e);
         die(format_args!(
             "Unable to connect to server control socket ({path}): {e}"
         ))
@@ -315,7 +357,7 @@ fn main() {
     if restricted {
         srv.ask("restrict");
     }
-    if !cmd.is_empty() {
+    if let Some(cmd) = cmd {
         let c = expand(&cmd).unwrap_or_else(|e| {
             println!("{e}");
             exit(1)
@@ -353,6 +395,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_mix_with_words_like_getopt() {
+        let go = |l: &str, strict| parse(l.split(' ').map(Into::into), strict);
+        let cmd = |l: &str, strict| go(l, strict).unwrap().cmd.unwrap();
+        let a = go("show -v status -s /x -r", false).unwrap();
+        assert_eq!(
+            (a.path.as_str(), a.verbose, a.restricted),
+            ("/x", true, true)
+        );
+        assert_eq!(a.cmd.as_deref(), Some("show status"));
+        assert_eq!(cmd("show -v status", true), "show -v status");
+        assert_eq!(cmd("show -- -v status --", false), "show -v status --");
+        // 选项的参数不管长什么样都照收
+        assert_eq!(go("-s -- show", false).unwrap().path, "--");
+        assert_eq!(cmd("a - b", false), "a - b");
+        for (l, e) in [
+            ("show --all", "invalid option -- '-'"),
+            ("x = -1", "invalid option -- '1'"),
+            ("show -s", "option requires an argument -- 's'"),
+        ] {
+            assert_eq!(go(l, false).unwrap_err(), e, "{l}");
+        }
+    }
 
     #[test]
     fn abbreviations() {

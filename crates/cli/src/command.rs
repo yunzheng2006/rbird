@@ -1105,7 +1105,11 @@ impl<'a> P<'a> {
             }
         }
         if self.eat("check")? {
-            return Ok(Command::ConfigureCheck(self.opt_text()?));
+            let file = self.opt_text()?;
+            if file.is_none() && !matches!(self.scan()?.0, Tok::End) {
+                return self.unexpected(&["END", "TEXT"]);
+            }
+            return Ok(Command::ConfigureCheck(file));
         }
         if self.eat("confirm")? {
             return Ok(Command::ConfigureConfirm(self.opt_id()));
@@ -1468,6 +1472,8 @@ mod tests {
             ("echo { debug } 10", "Invalid log buffer size"),
             ("configure bogus", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("timeformat bogus", "syntax error, unexpected CF_SYM_UNDEFINED, expecting TEXT or ISO"),
+            ("configure check -r", "syntax error, unexpected '-', expecting END or TEXT"),
+            ("configure check \"x\" y", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
             ("graceful", "syntax error, unexpected END, expecting RESTART"),
             ("dump", "syntax error, unexpected END"),
             ("down now", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
