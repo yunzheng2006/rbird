@@ -63,6 +63,23 @@ def settle(r, t=300):
     shape.quiet(r.pid)
 
 
+def feed(r, say, only=None):
+    """灌表并确认真的写进了连接;没写成的等一等再来,仍不成就停。"""
+    for k, f in r.feeds.items():
+        if not f.total or (only and k != only):
+            continue
+        for n in range(4):
+            with f.cv:
+                f.lines[:] = [x for x in f.lines if x[:1] != ["sent"]]
+            f.cmd("announce")
+            if f.want("sent", 300)[1] == "true":
+                break
+            say(resend=k, times=n + 1)
+            time.sleep(3)
+        else:
+            raise SystemExit(f"{k}:表送不出去")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("conf")
@@ -90,7 +107,7 @@ def main():
     try:
         t0 = time.monotonic()
         hours = lambda: round((time.monotonic() - t0) / 3600, 3)
-        r.announce()
+        feed(r, say)
         settle(r)
         base_fd = None
         cycle = 0
@@ -117,7 +134,7 @@ def main():
                     for k in [k for k in gone if any(l[:1] == ["connected"] for l in list(r.feeds[k].lines))]:
                         gone.discard(k)
                         if r.feeds[k].total:
-                            r.feeds[k].cmd("announce")
+                            feed(r, say, k)
                     if r.dut.poll() is not None:
                         raise SystemExit(f"进程没了:退出码 {r.dut.returncode}\n{open(r.log).read()[-3000:]}")
                     if time.monotonic() - shown >= 30:
@@ -144,7 +161,7 @@ def main():
                 f.want("dropped")
             time.sleep(5)
             settle(r)
-            r.announce()
+            feed(r, say)
             settle(r)
             to = f"{out}/{'first' if first is None else 'now'}"
             r.dump(to)

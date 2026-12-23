@@ -445,7 +445,8 @@ fn peer(a: &[String]) {
     open.extend(caps);
 
     let listener = TcpListener::bind(local).unwrap_or_else(|e| panic!("{local}: {e}"));
-    let conn: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+    // 第几条连接、连接本身:断开前后可能两条并存,先连的不许盖掉后连的
+    let conn: Conn = Arc::default();
     let held: Held = Arc::default();
     let keep = o.contains_key("keep");
     let seen: Arc<[AtomicU64; 3]> = Arc::default();
@@ -454,7 +455,7 @@ fn peer(a: &[String]) {
         let conn = conn.clone();
         move |b: &[u8]| {
             let mut g = conn.lock().unwrap();
-            g.as_mut().is_some_and(|c| c.write_all(b).is_ok())
+            g.as_mut().is_some_and(|c| c.1.write_all(b).is_ok())
         }
     };
     {
@@ -494,7 +495,7 @@ fn peer(a: &[String]) {
     {
         let (conn, seen, held) = (conn.clone(), seen.clone(), held.clone());
         std::thread::spawn(move || {
-            for s in listener.incoming() {
+            for (id, s) in listener.incoming().enumerate() {
                 let Ok(mut s) = s else { continue };
                 let _ = s.set_nodelay(true);
                 let mut m = Vec::new();
@@ -505,7 +506,7 @@ fn peer(a: &[String]) {
                 }
                 let (c, conn, seen) = (s.try_clone().unwrap(), conn.clone(), seen.clone());
                 let held = keep.then(|| held.clone());
-                std::thread::spawn(move || reader(s, c, conn, seen, held));
+                std::thread::spawn(move || reader(s, (id, c), conn, seen, held));
             }
         });
     }
@@ -551,7 +552,7 @@ fn peer(a: &[String]) {
             ["drop"] => {
                 // 读的线程也拿着一份,只放手关不掉
                 if let Some(c) = conn.lock().unwrap().take() {
-                    let _ = c.shutdown(std::net::Shutdown::Both);
+                    let _ = c.1.shutdown(std::net::Shutdown::Both);
                 }
                 println!("dropped");
             }
@@ -603,7 +604,9 @@ fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen: Arc<[AtomicU64; 3]>, held: Option<Held>) {
+type Conn = Arc<Mutex<Option<(usize, TcpStream)>>>;
+
+fn reader(s: TcpStream, (id, c): (usize, TcpStream), conn: Conn, seen: Arc<[AtomicU64; 3]>, held: Option<Held>) {
     // 重连后从头算
     if let Some(h) = &held {
         h.lock().unwrap().clear();
@@ -619,7 +622,11 @@ fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen:
         match h[18] {
             4 if !up => {
                 up = true;
-                *conn.lock().unwrap() = c.try_clone().ok();
+                let mut g = conn.lock().unwrap();
+                if g.as_ref().is_none_or(|x| x.0 < id) {
+                    *g = c.try_clone().ok().map(|c| (id, c));
+                }
+                drop(g);
                 println!("connected");
             }
             2 => {
@@ -653,6 +660,12 @@ fn reader(s: TcpStream, c: TcpStream, conn: Arc<Mutex<Option<TcpStream>>>, seen:
             _ => {}
         }
     }
+    // 自己断了就不留着:否则往死连接上写,对端没收到却算送出
+    let mut g = conn.lock().unwrap();
+    if g.as_ref().is_some_and(|x| x.0 == id) {
+        *g = None;
+    }
+    drop(g);
     println!("closed");
 }
 
