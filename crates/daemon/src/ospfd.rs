@@ -55,6 +55,7 @@ impl OspfShow {
 pub enum OspfMsg {
     /// 起来后报 `State(Up)`、`Channel(Up)`。
     Start {
+        rib: Arc<Rib>,
         proto: ProtoId,
         cfg: Box<OspfConfig>,
         channel: Box<ChannelConfig>,
@@ -122,6 +123,7 @@ impl ExportPolicy for NotOwn {
 }
 
 struct Inst {
+    rib: Arc<Rib>,
     proto: ProtoId,
     name: String,
     /// 本次启动的编号,不复用:旧实例的计算结果、套接字事件认不到新实例头上。
@@ -149,7 +151,6 @@ struct Closing {
 
 struct Worker {
     r: Reactor<OspfMsg>,
-    rib: Arc<Rib>,
     hub: Arc<BfdHub>,
     back: Relay,
     spf: Sender<(u32, Box<SpfJob>)>,
@@ -175,7 +176,6 @@ fn id(serial: u32, i: IfaceId) -> Token {
 /// 起 OSPF 线程和计算线程。`lock` 为真时把栈锁在内存里。
 pub fn spawn(
     main: Mailbox<Msg>,
-    rib: Arc<Rib>,
     hub: Arc<BfdHub>,
     policy: SchedPolicy,
     lock: bool,
@@ -203,7 +203,6 @@ pub fn spawn(
     })?;
     let w = Worker {
         r,
-        rib,
         hub,
         back,
         spf,
@@ -468,11 +467,12 @@ impl Worker {
         let now = BTime::now();
         match m {
             OspfMsg::Start {
+                rib,
                 proto,
                 cfg,
                 channel,
                 preference,
-            } => self.start(proto, *cfg, *channel, preference),
+            } => self.start(rib, proto, *cfg, *channel, preference),
             OspfMsg::Stop(p) => self.stop(p),
             OspfMsg::Reconfigure {
                 proto,
@@ -538,7 +538,14 @@ impl Worker {
         }
     }
 
-    fn start(&mut self, proto: ProtoId, cfg: OspfConfig, mut ch: ChannelConfig, preference: u16) {
+    fn start(
+        &mut self,
+        rib: Arc<Rib>,
+        proto: ProtoId,
+        cfg: OspfConfig,
+        mut ch: ChannelConfig,
+        preference: u16,
+    ) {
         let now = BTime::now();
         let down = |w: &mut Self, m: String| {
             w.log(BLevel::Error, m);
@@ -555,7 +562,7 @@ impl Worker {
         };
         ch.mode = ExportMode::Optimal;
         ch.policy = Arc::new(NotOwn(proto));
-        let ch = match self.rib.open_channel(ch) {
+        let ch = match rib.open_channel(ch) {
             Ok(c) => c,
             Err(e) => return down(self, format!("{}: Cannot open channel: {e}", cfg.name)),
         };
@@ -582,6 +589,7 @@ impl Worker {
             p.handle(now, Input::Iface(IfaceEvent::Update(i.clone())));
         }
         self.insts.push(Inst {
+            rib,
             proto,
             name,
             serial: self.serial,
@@ -645,7 +653,7 @@ impl Worker {
         }
         ch.mode = ExportMode::Optimal;
         ch.policy = Arc::new(NotOwn(x.proto));
-        if let Err(e) = self.rib.reconfigure_channel(ch) {
+        if let Err(e) = x.rib.reconfigure_channel(ch) {
             // 换表一类主线程比较配置时就已经判为重启,走不到这里
             let m = format!("{}: Cannot reconfigure channel: {e}", x.name);
             self.back.give(Back::Log(BLevel::Bug, m));
@@ -747,7 +755,7 @@ mod tests {
             realtime: false,
             ..Default::default()
         };
-        let mb = spawn(main, rib.clone(), Arc::default(), policy, false).unwrap();
+        let mb = spawn(main, Arc::default(), policy, false).unwrap();
         let send = |m| assert!(mb.send_wait(Lane::Control, m).is_ok());
         let cfg = |tick| {
             let mut c = OspfConfig::new("ospf1", rbird_ospf::config::Version::V2);
@@ -779,6 +787,7 @@ mod tests {
         );
         for _ in 0..3 {
             send(OspfMsg::Start {
+                rib: rib.clone(),
                 proto: p,
                 cfg: cfg(1),
                 channel: chan(),

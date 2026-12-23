@@ -171,6 +171,13 @@ pub fn lock_all() -> io::Result<()> {
     cvt(unsafe { libc::mlockall(how) }).map(drop)
 }
 
+/// 锁住现在已有的映射:程序代码、已经起来的线程的栈和堆,用到哪页锁哪页。以后新映射的不算,
+/// 所以在关键线程起来之后、大量占内存的部分起来之前调。
+pub fn lock_current() -> io::Result<()> {
+    // SAFETY: 不涉及内存访问。
+    cvt(unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) }).map(drop)
+}
+
 const CAP_IPC_LOCK: u32 = 14;
 
 fn has_cap(status: &str, cap: u32) -> bool {

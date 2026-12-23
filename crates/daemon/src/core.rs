@@ -1293,6 +1293,7 @@ impl Daemon {
                 self.waiting(id);
                 match self.ospf_args(id, &conf) {
                     Some((cfg, channel, preference)) => self.send_ospf(OspfMsg::Start {
+                        rib: self.rib.clone(),
                         proto: id,
                         cfg,
                         channel,

@@ -279,6 +279,27 @@ fn assemble(
         .sample(rbird_core::BTime::now(), 0)
         .limit;
     let threads = limits::auto_threads(cores, memory);
+    let policy = limits.sched;
+    // 这两个先起:锁内存时全表那些线程还没有,不会把它们的内存也锁住
+    let hub: Arc<bfdd::BfdHub> = Arc::default();
+    bfdd::spawn(mb.clone(), policy, &hub, lock)?;
+    let ospf = ospfd::spawn(mb.clone(), hub.clone(), policy, lock)?;
+    if lock {
+        // 各问一句:答得上来就说明线程已经跑起来、自己的堆也有了,这时锁才锁得到。
+        // 只锁栈不够:换页时关键线程会为代码和堆读盘,hello 能迟几十毫秒
+        let _ = hub.show(
+            rbird_core::ProtoId(0),
+            "",
+            &Default::default(),
+            &Arc::default(),
+            |_| String::new(),
+        );
+        let _ = ospfd::show(&ospf, rbird_core::ProtoId(0), "", ospfd::OspfShow::Summary);
+        if let Err(e) = rbird_sys::thread::lock_current() {
+            let e = rbird_sys::process::strerror(&e);
+            log!(Warn, "Cannot lock memory of critical threads: {e}");
+        }
+    }
     let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
     rc.shards = pick(limits.shards, threads);
     let pressure: Arc<Pressure> = rc.pressure.clone();
@@ -289,13 +310,9 @@ fn assemble(
     m.rescan()?;
     m.table.flush();
     let ifaces = m.table.snapshot();
-    let policy = limits.sched;
     let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
     let krt = krt::spawn(mb.clone(), limits.kernel_share, limits.kernel_batch, policy)?;
     let n = pick(limits.bgp_threads, threads);
-    let hub = Arc::default();
-    bfdd::spawn(mb.clone(), policy, &hub, lock)?;
-    let ospf = ospfd::spawn(mb.clone(), rib.clone(), hub.clone(), policy, lock)?;
     let rpki = rpkid::spawn(mb.clone(), rib.clone(), policy)?;
     let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, &hub, policy)?;
     let mut gauges = vec![mb.gauge(), krt.gauge()];
