@@ -340,21 +340,7 @@ mod tests {
         let u = update(&o);
         assert_eq!(
             u[..13],
-            [
-                0,
-                0,
-                0,
-                36,
-                0x90,
-                attr::MP_REACH,
-                0,
-                28,
-                0,
-                2,
-                1,
-                16,
-                0x20
-            ]
+            [0, 0, 0, 36, 0x90, attr::MP_REACH, 0, 28, 0, 2, 1, 16, 0x20]
         );
         assert_eq!(
             u[27..],
