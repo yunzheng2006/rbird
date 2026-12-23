@@ -1,0 +1,54 @@
+arith 7 9 3 4294967295 0 255
+bool TRUE FALSE FALSE TRUE FALSE
+cmp TRUETRUEFALSETRUEFALSETRUETRUETRUETRUE
+mixed FALSE
+quad TRUE
+lit 192.0.2.1 2001:db8::1 192.0.2.1 ::192.0.2.1 192.0.2.0/24 2001:db8::/32
+pair (1,2) (64500,65535) 1 2 (1, 2, 3) 2 3
+ec (rt, 1, 2) (ro, 64500, 2) (rt, 192.0.2.1, 5) (unknown 0x200, 65536, 5) (generic, 0x12340001, 0x2) (rt, 4200000000, 5)
+rd 64500:1 192.0.2.1:5 4200000000:1
+bytes 01:02 01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef 0a:0b 
+enum (enum 30)11 (enum 36)1 (enum 32)1 (enum 33)2 (enum 31)0 (enum 34)1
+roa 192.0.2.0/24-25 AS64500 25 64500
+vpn 64500:1 192.0.2.0/24 64500:1 192.0.2.0 (enum 36)3
+sadr 2001:db8::/32 from 2001:db8:1::/48 2001:db8:1::/48 2001:db8::/32
+netm 24 192.0.2.0 (enum 36)1 192.0.2.64 2001:db8:8000:: TRUE FALSE
+flow flow4 { dst 192.0.2.0/24; proto 17; dport 5..9,80; tcp flags 0x3/0x3; length 6..89; fragment !is_fragment; }
+flow6 flow6 { dst 1:db8::/32 offset 8; next header 6; port 1..2,60001..60005; }
+iset [1, 3, 5..7] [1..2, 3..4] [(1,0)..(1,65535), (2,5), (3,5)] [(rt, 1, 0)..(rt, 1, 4294967295)] [(1, 2, 0)..(1, 2, 4294967295)] [(enum 30)1, (enum 30)11]
+overlap FALSEFALSETRUETRUETRUEFALSE
+pset [0.0.0.0/0, 128.0.0.0/1{128.0.0.0}, 192.0.0.0/2{64.0.0.0}, 192.0.0.0/3{32.0.0.0}, 192.0.0.0/4{240.0.0.0}, 200.0.0.0/5{8.0.0.0}, 200.0.0.0/6{4.0.0.0}, 202.0.0.0/7{2.0.0.0}, 192.0.0.0/16{0.0.31.0}, 192.0.2.0/24{0.0.1.0}, 198.51.100.0/24{0.0.1.255}, 203.0.113.0/24{255.255.255.0}]
+pset6 [::/0, ::/1{8000::}, ::/2{4000::}, 2000::/3{2000::}, 2001:db8::/32{ffff:ffff:ffff::}, 2001:db8:1::/48{ffff:ffff:ffff::}]
+pm TRUEFALSETRUETRUEFALSETRUEFALSE
+pm6 TRUEFALSEFALSEFALSETRUETRUE
+ipm TRUEFALSETRUEFALSETRUE
+empty FALSEFALSETRUETRUE
+vars TRUETRUE
+vars2 FALSEFALSE [] []
+eqset TRUEFALSETRUEFALSE
+str TRUETRUEFALSETRUETRUE
+p0 '(path )' 0 (path ) FALSE 0 0 0
+p (path 64501 64502 64501 64500) 4 64501 64500 64500 (path 64501 64502 64501 64500)
+pm TRUETRUETRUETRUEFALSETRUETRUETRUEFALSEFALSETRUETRUEFALSE
+ps TRUEFALSETRUEFALSEFALSE
+del (path 64502 64500) | (path 64502) | (path 64501 64501) | (path 64501 64502 64501 64500)
+eq FALSETRUETRUE
+mask [= 1 2..3 * ? + [5, 7] =]
+64501,64502,64501,64500,
+l0 '(clist )' 0 (clist ) (0,0) (0,0)
+l (clist (1,2) (3,4) (65535,65281) (2,9)) 4 (1,2) (65535,65281) TRUEFALSETRUEFALSETRUE
+m (clist (1,2) (65535,65281) (2,9))
+m (clist (65535,65281))
+fil (clist (1,2) (2,9))
+e (eclist (rt, 64500, 1) (ro, 1, 2)) 2 TRUE (rt, 64500, 1) (eclist (rt, 64500, 1)) | (eclist (rt, 64500, 1))
+g (lclist (64500, 1, 2) (64500, 1, 1)) 2 (64500, 1, 1) (64500, 1, 2) TRUE (lclist (64500, 1, 1))
+(1,2);three
+(65535,65281);(2,9);
+union (clist (1,2) (3,4) (65535,65281) (2,9) (7,7)) | (clist (1,2) (65535,65281) (2,9)) | (clist (3,4))
+case onefewfewsomemanysomesomemany
+fact 3628800 2192834560 shadow 12
+void (void) TRUE TRUE FALSE
+six
+ndef 6 TRUE
+abc
+eval order 123

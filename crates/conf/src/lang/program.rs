@@ -163,6 +163,68 @@ impl Program {
         }
     }
 
+    /// 一条路由最多要算多少工作量(见 `exec::MAX_STEPS`),每个列表都按占满 `n` 字节的
+    /// 报文估。只会偏高:所有分支都当作会走到,类型不明的操作数都当作最长的列表。
+    /// 有循环、递归时给不出,返回 `None`。用来核对执行上限不会误伤正在用的配置。
+    #[doc(hidden)]
+    pub fn worst_steps(&self, id: FilterId, n: u64) -> Option<u64> {
+        let (f, _) = self.filter(id)?;
+        self.worst_unit(f.unit, n, &mut vec![None; self.units.len()])
+    }
+    /// `memo`:`None` 没算过,`Some(None)` 正在算(再遇到就是递归)或给不出。
+    fn worst_unit(&self, at: u32, n: u64, memo: &mut Vec<Option<Option<u64>>>) -> Option<u64> {
+        if let Some(v) = memo[at as usize] {
+            return v;
+        }
+        memo[at as usize] = Some(None);
+        let u = &self.units[at as usize];
+        let mut sum = 0u64;
+        let mut prev = None;
+        for op in &u.code {
+            // 刚压栈的操作数确定是标量
+            let scalar = match prev.replace(op) {
+                Some(Op::SaGet(_) | Op::Un(_) | Op::Lc) => true,
+                Some(Op::EaGet(e)) => matches!(e.ty, FType::Int | FType::Ip),
+                Some(Op::Const(i)) => matches!(
+                    u.consts[*i as usize],
+                    Value::Int(_) | Value::Ip(_) | Value::Pair(_) | Value::Enum(..)
+                ),
+                _ => false,
+            };
+            sum += 1 + match op {
+                Op::ForInit(_) => return None,
+                Op::Call(g) => self.worst_unit(*g, n, memo)?,
+                Op::EqC(i) | Op::NeqC(i) | Op::MatchC(i) | Op::InC(i) => {
+                    // 一个元素:ASN、团体 4 字节,扩展团体 8 字节,大团体 12 字节
+                    match &u.consts[*i as usize] {
+                        Value::PathMask(m) => n / 4 * m.len() as u64,
+                        Value::PrefixSet(_) => 0,
+                        Value::Lclist(_) => n / 12,
+                        Value::Eclist(_) => n / 8,
+                        Value::Set(_) | Value::Path(_) | Value::Clist(_) => n / 4,
+                        // 标量 ~ 列表
+                        Value::Lc(_) if matches!(op, Op::InC(_)) => n / 12,
+                        Value::Ec(_) if matches!(op, Op::InC(_)) => n / 8,
+                        _ if matches!(op, Op::InC(_)) => n / 4,
+                        _ => 0,
+                    }
+                }
+                Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pair) => 0,
+                Op::Print => n / 4 * super::exec::FORMAT_COST as u64,
+                Op::Un(UnOp::Not | UnOp::NetType) => 0,
+                Op::Un(_) if scalar => 0,
+                // 两边类型必须相同,右边是标量左边就是
+                Op::Bin(BinOp::Lt | BinOp::Lte | BinOp::Eq | BinOp::Neq) if scalar => 0,
+                Op::Bin(BinOp::PathPrepend) => n / 4 / super::exec::COPY_DISCOUNT as u64,
+                Op::Un(UnOp::Format) => n / 4 * super::exec::FORMAT_COST as u64,
+                Op::Bin(_) | Op::Un(_) | Op::RoaImplicit(_) | Op::Aspa(_) => n / 4,
+                _ => 0,
+            };
+        }
+        memo[at as usize] = Some(Some(sum));
+        Some(sum)
+    }
+
     /// 过滤器(含它调用的函数)用到的 ROA 表,供 `rpki reload` 订阅。
     pub fn roa_tables(&self, id: FilterId) -> Vec<TableId> {
         let mut out = Vec::new();

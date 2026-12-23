@@ -1,0 +1,6 @@
+# 与官方有意不同的用例:名字<TAB>原因。两边都拒绝,只是说法不同。
+lex 73 flow4 { dst 2001:db8::/32; }	我们直接说类型不对
+term 42 [(1,2..3,4)]	语法分析在下一个记号才发现
+term 45 [(*,1,*)]	语法分析在下一个记号才发现
+f method stmt2	我们说的是只读,BIRD 给出内部指令名
+fn accept in define	我们说明是出现了 accept/reject

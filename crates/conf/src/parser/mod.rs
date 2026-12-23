@@ -22,6 +22,7 @@ use crate::lang::inst::{self, Ea, Inst};
 use crate::lang::net::NetKind;
 use crate::lang::program::{Program, Unit};
 use crate::lang::value::{FType, Value};
+use crate::sources::{Files, Sources};
 use crate::{Config, ConfigError};
 use lex::{Lexer, Tok};
 use rbird_core::{FilterId, ProtoId, TableId};
@@ -32,8 +33,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 符号的含义。
-#[derive(Clone, Debug)]
+/// 符号的含义。`Debug` 不输出常量的内容(可能是口令)。
+#[derive(Clone)]
 pub enum Symbol {
     Proto(ProtoId),
     /// 模板没有编号,值是模板表里的序号。
@@ -48,6 +49,15 @@ pub enum Symbol {
     Var(FType, u8),
     MplsDomain(u32),
     MplsRange(u32, u32),
+}
+
+impl std::fmt::Debug for Symbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Symbol::Const(v) => write!(f, "constant({})", v.ty().name()),
+            s => f.write_str(s.class_name()),
+        }
+    }
 }
 
 /// 源码位置。
@@ -193,6 +203,7 @@ fn empty_config(file: &str) -> Config {
         messages: Vec::new(),
         symbols: Arc::default(),
         symbol_order: Vec::new(),
+        sources: Sources::default(),
         ids: Ids::default(),
         tests: Default::default(),
     }
@@ -220,14 +231,23 @@ fn plain_err(msg: String) -> ConfigError {
 }
 
 pub fn parse_file(path: &Path, prev: Option<&Config>, lenient: bool) -> PResult<Config> {
+    parse_main(Files::disk(path), prev, lenient)
+}
+
+pub fn parse_sources(s: &Sources, prev: Option<&Config>) -> PResult<Config> {
+    parse_main(Files::archive(s), prev, false)
+}
+
+fn parse_main(mut files: Files, prev: Option<&Config>, lenient: bool) -> PResult<Config> {
+    let path = files.got.main.clone();
     let name = path.to_string_lossy().into_owned();
-    let text = std::fs::read(path).map_err(|e| {
+    let text = files.read(&path).map_err(|e| {
         plain_err(format!(
             "Unable to open configuration file {name}: {}",
             os_error(&e)
         ))
     })?;
-    parse_text(&name, text, prev, lenient)
+    run(&name, text, files, prev, lenient)
 }
 
 pub fn parse_text(
@@ -236,18 +256,38 @@ pub fn parse_text(
     prev: Option<&Config>,
     lenient: bool,
 ) -> PResult<Config> {
-    big_stack(|| Parser::new(name, text, prev, lenient).config())
+    let path = Path::new(name);
+    let text: Arc<[u8]> = text.into();
+    let mut files = Files::disk(path);
+    files.put(path, text.clone());
+    run(name, text, files, prev, lenient)
+}
+
+fn run(
+    name: &str,
+    text: Arc<[u8]>,
+    files: Files,
+    prev: Option<&Config>,
+    lenient: bool,
+) -> PResult<Config> {
+    big_stack(|| Parser::new(name, text, files, prev, lenient).config())
         .unwrap_or_else(|e| Err(plain_err(e.to_string())))
 }
 
 impl<'c> Parser<'c> {
-    fn new(name: &str, text: Vec<u8>, prev: Option<&'c Config>, lenient: bool) -> Self {
+    fn new(
+        name: &str,
+        text: Arc<[u8]>,
+        files: Files,
+        prev: Option<&'c Config>,
+        lenient: bool,
+    ) -> Self {
         let used = prev.map_or_else(Default::default, |p| {
             [&p.ids.protos, &p.ids.channels, &p.ids.tables]
                 .map(|m| m.values().copied().collect::<HashSet<u32>>())
         });
         Parser {
-            lex: Lexer::new(name, text),
+            lex: Lexer::new(name, text, files),
             tok: None,
             scopes: vec![Scope::default()],
             prog: Program::default(),
@@ -613,7 +653,9 @@ fn is_exclusive(w: &str) -> bool {
 
 /// 在现有配置的符号表上解析一段文字。
 fn cli_parser<'c>(cfg: &'c Config, text: &str) -> Parser<'c> {
-    let mut p = Parser::new("CLI", text.as_bytes().to_vec(), None, false);
+    // 空的存档:控制口送来的片段不许读文件
+    let files = Files::archive(&Sources::default());
+    let mut p = Parser::new("CLI", text.as_bytes().into(), files, None, false);
     p.scopes[0].names = (*cfg.symbols).clone();
     p.scopes.push(Scope::default());
     p.prog = (*cfg.program).clone();

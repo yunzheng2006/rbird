@@ -8,11 +8,13 @@ pub mod diff;
 pub mod iface;
 pub mod lang;
 pub(crate) mod parser;
+pub mod sources;
 #[doc(hidden)]
 pub mod testing;
 
 pub use config::*;
 pub use parser::{custom_attr_name, Symbol};
+pub use sources::Sources;
 use std::path::Path;
 
 /// 配置错误。显示格式与 BIRD 相同:`文件:行:列 说明`。
@@ -53,4 +55,10 @@ pub fn parse_text(
     prev: Option<&Config>,
 ) -> Result<Config, ConfigError> {
     parser::parse_text(name, text.into(), prev, false)
+}
+
+/// 从存档重新解析,完全不碰磁盘。存档里没有的文件按打不开报错;
+/// 报错里的文件名和行号与直接解析时相同。
+pub fn parse_sources(s: &Sources, prev: Option<&Config>) -> Result<Config, ConfigError> {
+    parser::parse_sources(s, prev)
 }

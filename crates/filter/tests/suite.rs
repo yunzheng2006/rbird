@@ -1,6 +1,7 @@
 //! 跑写在配置里的过滤器测试(`bt_test_suite` / `bt_test_same`),格式与 BIRD 的 `filter/test.conf` 相同。
 //!
-//! 仓库里的用例是 `compat/filter/lang.conf`;要跑 BIRD 自带的那份,把路径放进 `RBIRD_TEST_CONF`。
+//! 要跑 BIRD 自带的那份,把路径放进 `RBIRD_TEST_CONF`(它含真实地址,不进仓库)。
+//! 仓库里的 `compat/filter/lang.conf` 只有 `print`,输出与官方的逐行对比。
 
 use rbird_conf::lang::env::{LogClass, Sink};
 use rbird_conf::lang::exec::Eval;
@@ -142,4 +143,24 @@ fn bird_own_suite() {
     if let Ok(p) = std::env::var("RBIRD_TEST_CONF") {
         check(&p);
     }
+}
+
+/// 解析期求值的 `print` 输出与官方 `bird -p` 相同。
+#[test]
+fn lang_same_as_official() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../compat/filter/");
+    let cfg = match rbird_conf::parse(format!("{dir}lang.conf")) {
+        Ok(c) => c,
+        Err(e) => panic!("{e}"),
+    };
+    let want = std::fs::read_to_string(format!("{dir}lang.golden")).unwrap();
+    let got = cfg.messages.join("\n");
+    let bad: Vec<_> = got
+        .lines()
+        .zip(want.lines())
+        .filter(|(g, w)| g != w)
+        .map(|(g, w)| format!("bird: {w}\n我们: {g}"))
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(got.lines().count(), want.lines().count());
 }

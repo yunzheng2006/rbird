@@ -86,6 +86,7 @@ impl Parser<'_> {
             return self.err("No protocol is specified in the config file");
         }
         self.finish_program();
+        self.cfg.sources = std::mem::take(&mut self.lex.files.got);
         self.cfg.warnings = self.warnings.take();
         self.cfg.messages =
             std::mem::take(&mut *self.msgs.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -117,7 +118,7 @@ impl Parser<'_> {
             ("rt_tables", "ipt_", u32::MAX),
         ] {
             let path = format!("/etc/iproute2/{file}");
-            let Ok(text) = std::fs::read(&path) else {
+            let Some(text) = self.lex.files.read_optional(path.as_ref()) else {
                 continue;
             };
             for (i, l) in String::from_utf8_lossy(&text).lines().enumerate() {

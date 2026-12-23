@@ -4,7 +4,7 @@
 //! 接受之后才拼成新的属性。
 
 use super::env::{LogClass, Sink};
-use super::inst::{Ea, EaKind, Inst, Sa};
+use super::inst::{BinOp, Ea, EaKind, Inst, Sa, UnOp};
 use super::net::{from_v6, opt_ip, to_v6, FNet};
 use super::ops::{self, MAX_LIST};
 use super::program::{build_mask, Op, Program, Unit};
@@ -24,13 +24,19 @@ use std::sync::Arc;
 pub const MAX_CALLS: usize = 4096;
 /// 值栈上限(BIRD 是 4096,同样不检查)。
 pub const MAX_STACK: usize = 8192;
-/// 一次执行的工作量上限:每次函数调用、每次循环迭代算 1,一次处理整条列表的操作
-/// (`~`、`add`、`delete`、`filter`、`prepend`、`print` 等)按走过的元素数算。
+/// 一次执行的工作量上限:每条指令算 1,一次处理整条列表的操作
+/// (`~`、`add`、`delete`、`filter`、`print` 等)再按走过的元素数加。
+/// `case` 和前缀集合是二分或查树,与集合大小几乎无关,只算一条指令。
 ///
-/// BIRD 没有这个限制,只会一直算下去。取值依据:扩展报文(64 KB)里最多一万六千个 ASN 或团体,
-/// 过滤器里就算有几千次对它的检查,也在这个数以内;普通报文只有它的十六分之一。
-/// `case` 和前缀集合是二分或查树,与集合大小无关,不计入。
-pub const MAX_STEPS: usize = 100_000_000;
+/// BIRD 没有这个限制,只会一直算下去,期间整个进程不响应。取值依据见 `docs/modules/conf.md`:
+/// 失控的过滤器半秒左右停下;没有循环的正常配置,静态上界([`Program::worst_steps`])离它还远。
+pub const MAX_STEPS: usize = 20_000_000;
+
+/// 把一个元素写成文字,相当于看几十个元素的功夫。
+pub(super) const FORMAT_COST: usize = 16;
+
+/// 前置只是整块复制,比逐个看元素便宜。
+pub(super) const COPY_DISCOUNT: usize = 16;
 
 /// MPLS 隐式空标签。
 const MPLS_NULL: u32 = 3;
@@ -226,6 +232,8 @@ impl<'a> State<'a> {
 
         while let Some(op) = unit.code.get(*pc) {
             *pc += 1;
+            // 只在循环、调用和列表操作处检查上限:没有这些的代码本来就走得完
+            self.steps += 1;
             let u: &'a Unit = unit;
             match *op {
                 Op::Const(i) => s.push(u.consts[i as usize].borrow()),
@@ -247,12 +255,14 @@ impl<'a> State<'a> {
                 Op::Bin(op) => {
                     let b = pop!(s);
                     let a = pop!(s);
-                    self.charge(work(&a, &b))?;
+                    let copy = op == BinOp::PathPrepend;
+                    self.charge(work(&a, &b) / if copy { COPY_DISCOUNT } else { 1 })?;
                     s.push(ops::bin(op, &a, &b)?);
                 }
                 Op::Un(op) => {
                     let a = pop!(s);
-                    self.charge(weight(&a))?;
+                    let cost = if op == UnOp::Format { FORMAT_COST } else { 1 };
+                    self.charge(weight(&a) * cost)?;
                     s.push(ops::un(op, &a)?);
                 }
                 Op::EqC(i) => {
@@ -349,7 +359,7 @@ impl<'a> State<'a> {
                     self.ea_store(e, None);
                 }
                 Op::Call(f) => {
-                    self.charge(1)?;
+                    self.charge(0)?;
                     let next = &self.host.prog.units[f as usize];
                     if calls.len() >= MAX_CALLS || s.len() + next.slots as usize > MAX_STACK {
                         return Err("Too deep recursion".into());
@@ -386,7 +396,7 @@ impl<'a> State<'a> {
                     s[at + 1] = Value::Rd(0);
                 }
                 Op::ForNext(v) => {
-                    self.charge(1)?;
+                    self.charge(0)?;
                     let at = base + v as usize;
                     // 游标放在第二个槽里:列表是下标,路径见 `path_step`
                     let Value::Rd(cur) = s[at + 1] else {
@@ -408,7 +418,7 @@ impl<'a> State<'a> {
                 }
                 Op::Print => {
                     let v = pop!(s);
-                    self.charge(weight(&v))?;
+                    self.charge(weight(&v) * FORMAT_COST)?;
                     if self.host.verbose && self.out.len() < MAX_LIST {
                         self.out.push_str(&v.format());
                     }
@@ -427,7 +437,13 @@ impl<'a> State<'a> {
                         ty: FType::Path,
                     };
                     let asn = match self.ea_lookup(&e) {
-                        Some(Value::Path(p)) => aspath::last(&p).unwrap_or(0),
+                        Some(v @ Value::Path(_)) => {
+                            self.charge(weight(&v))?;
+                            match &v {
+                                Value::Path(p) => aspath::last(p).unwrap_or(0),
+                                _ => 0,
+                            }
+                        }
                         _ => return Err("Missing AS_PATH attribute".into()),
                     };
                     let v = self.roa(t, &r.net, asn)?;
