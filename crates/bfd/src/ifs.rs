@@ -1,5 +1,6 @@
 //! 接口表与接口匹配,BFD 与 OSPF 共用。对照 bird 的 `nest/iface.c`、`nest/neighbor.c`、`lib/ip.c`。
 
+use rbird_core::net::{host_scope4, host_scope6};
 use rbird_core::{IfIndex, Iface, IfaceAddr, IfaceEvent, Net, Prefix4, Prefix6};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -7,38 +8,14 @@ use std::sync::Arc;
 
 pub const SCOPE_HOST: i32 = 0;
 pub const SCOPE_LINK: i32 = 1;
-pub const SCOPE_SITE: i32 = 2;
-pub const SCOPE_UNIVERSE: i32 = 4;
-pub const SCOPE_UNDEFINED: i32 = 5;
 
 /// 地址的范围;不能当主机地址用的(0/8、组播、广播)返回 `None`。
 pub fn scope(a: IpAddr) -> Option<i32> {
     match a {
-        IpAddr::V4(a) => {
-            let o = a.octets();
-            match o[0] {
-                0 | 224..=239 => None,
-                127 => Some(SCOPE_HOST),
-                255 if o == [255; 4] => None,
-                240..=255 => Some(SCOPE_SITE),
-                _ if a.is_private() => Some(SCOPE_SITE),
-                _ => Some(SCOPE_UNIVERSE),
-            }
-        }
-        IpAddr::V6(a) => {
-            let s = a.segments();
-            match s[0] {
-                0x2000..=0x3fff => Some(SCOPE_UNIVERSE),
-                x if x & 0xffc0 == 0xfe80 => Some(SCOPE_LINK),
-                x if x & 0xffc0 == 0xfec0 || x & 0xfe00 == 0xfc00 => Some(SCOPE_SITE),
-                x if x & 0xff00 == 0xff00 => None,
-                _ if a.is_loopback() => Some(SCOPE_HOST),
-                _ if a.is_unspecified() => None,
-                0 if s[1] == 0 && s[2] == 0 && s[3] == 0 => None,
-                _ => Some(SCOPE_UNDEFINED),
-            }
-        }
+        IpAddr::V4(a) => host_scope4(a),
+        IpAddr::V6(a) => host_scope6(a),
     }
+    .map(|s| s as i32)
 }
 
 pub fn is_link_local(a: IpAddr) -> bool {
@@ -488,7 +465,7 @@ mod tests {
         )));
         assert!(matches!(c[..], [IfChange::Up(_), IfChange::AddrUp(..)]));
         let n = |t: &IfTable, s: &str| t.neigh(s.parse().unwrap(), None, false).map(|x| x.1);
-        assert_eq!(n(&t, "192.0.2.7"), Some(SCOPE_UNIVERSE));
+        assert_eq!(n(&t, "192.0.2.7"), Some(4));
         assert_eq!(n(&t, "192.0.2.1"), Some(SCOPE_HOST));
         assert_eq!(n(&t, "192.0.2.255"), None);
         assert_eq!(n(&t, "198.51.100.1"), None);

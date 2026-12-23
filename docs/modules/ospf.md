@@ -23,4 +23,4 @@ OSPFv2 与 OSPFv3。行为对照 bird 2.17.5 的 `proto/ospf/`。
 - `Input::Export`:只送过了出方向过滤器、且不是本实例产生的路由;`accepts_export()` 为假(主区是 stub)时不要送。完整下发前后送 `FeedBegin`、`FeedEnd`(所有分片都完成之后)。
 - `reconfigure()` 返回 `false` 表示要重启实例。
 - `shutdown()` 会给邻居发空的 hello,让对方立刻知道;发完再关套接字。
-- `api::rte_better`、`igp_metric`、`route_info`、`EA_*` 给路由表和控制口用。
+- `OspfRouteOps` 注册给路由表选路;`route_info()` 给控制口排 `show route`。

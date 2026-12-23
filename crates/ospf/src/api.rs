@@ -3,7 +3,8 @@
 use crate::spf::SpfJob;
 use rbird_bfd::util::Level;
 use rbird_core::{
-    AttrCode, AttrValue, Dest, IfIndex, IfaceEvent, Net, NextHops, RouteAttrs, RouterId, RtsSource,
+    AttrCode, AttrFlags, AttrRef, Dest, ExtBuilder, IfIndex, IfaceEvent, Net, NextHops, RouteAttrs,
+    RouteOps, RouteView, RouterId, RtsSource, IGP_METRIC_UNKNOWN,
 };
 use std::net::IpAddr;
 
@@ -48,28 +49,18 @@ pub struct ExportRoute {
     pub gw: Option<(IpAddr, IfIndex)>,
 }
 
-/// `EA_CODE(PROTOCOL_OSPF, n)`
-pub const EA_METRIC1: AttrCode = AttrCode(0x0a00);
-pub const EA_METRIC2: AttrCode = AttrCode(0x0a01);
-pub const EA_TAG: AttrCode = AttrCode(0x0a02);
-pub const EA_ROUTER_ID: AttrCode = AttrCode(0x0a03);
-
 pub const LSINFINITY: u32 = 0xff_ffff;
 
 impl ExportRoute {
     pub fn from_attrs(a: &RouteAttrs) -> Self {
-        let int = |c| match a.get(c) {
-            Some(AttrValue::U32(v)) => Some(*v),
-            _ => None,
-        };
         let gw = match &a.dest {
             Dest::Unicast(n) => n.first().and_then(|n| Some((n.gw?, n.iface))),
             _ => None,
         };
         ExportRoute {
-            metric1: int(EA_METRIC1),
-            metric2: int(EA_METRIC2),
-            tag: int(EA_TAG).unwrap_or(0),
+            metric1: a.get_u32(AttrCode::OSPF_METRIC1),
+            metric2: a.get_u32(AttrCode::OSPF_METRIC2),
+            tag: a.get_u32(AttrCode::OSPF_TAG).unwrap_or(0),
             gw,
         }
     }
@@ -89,23 +80,25 @@ pub struct OspfRoute {
 }
 
 impl OspfRoute {
-    pub fn to_attrs(&self) -> RouteAttrs {
-        let mut ext = vec![(EA_METRIC1, AttrValue::U32(self.metric1))];
+    /// `preference`:通道的默认优先级(bird 缺省 150)。
+    pub fn to_attrs(&self, preference: u16) -> RouteAttrs {
+        let mut b = ExtBuilder::new();
+        let mut put = |c, v| b.push(c, AttrFlags::NONE, v);
+        put(AttrCode::OSPF_METRIC1, AttrRef::U32(self.metric1));
         if self.source == RtsSource::OspfExt2 {
-            ext.push((EA_METRIC2, AttrValue::U32(self.metric2)));
+            put(AttrCode::OSPF_METRIC2, AttrRef::U32(self.metric2));
         }
         if matches!(self.source, RtsSource::OspfExt1 | RtsSource::OspfExt2) {
-            ext.push((EA_TAG, AttrValue::U32(self.tag)));
+            put(AttrCode::OSPF_TAG, AttrRef::U32(self.tag));
         }
-        ext.push((EA_ROUTER_ID, AttrValue::RouterId(self.router_id)));
-        RouteAttrs {
-            source: self.source,
-            dest: Dest::Unicast(self.nexthops.clone()),
-            from: None,
-            igp_metric: 0,
-            recursive_via: None,
-            ext,
-        }
+        put(AttrCode::OSPF_ROUTER_ID, AttrRef::RouterId(self.router_id));
+        let mut a = RouteAttrs::new(
+            self.source,
+            Dest::Unicast(self.nexthops.clone()),
+            preference,
+        );
+        a.ext = b.finish();
+        a
     }
 }
 
@@ -169,44 +162,45 @@ pub struct Rx<'a> {
     pub data: &'a [u8],
 }
 
-/// 两条都来自 OSPF 的路由(优先级相同)哪条更好:`new` 更好时返回真。对照 `ospf_rte_better()`。
-pub fn rte_better(new: &RouteAttrs, old: &RouteAttrs) -> bool {
-    let int = |a: &RouteAttrs, c| match a.get(c) {
-        Some(AttrValue::U32(v)) => *v,
-        _ => LSINFINITY,
-    };
-    let m1 = int(new, EA_METRIC1);
-    if m1 == LSINFINITY || new.source > old.source {
-        return false;
-    }
-    if new.source < old.source {
-        return true;
-    }
-    if new.source == RtsSource::OspfExt2 {
-        let (n, o) = (int(new, EA_METRIC2), int(old, EA_METRIC2));
-        if n != o {
-            return n < o;
-        }
-    }
-    m1 < int(old, EA_METRIC1)
-}
+/// OSPF 的选路规则,对照 `ospf_rte_better()`、`ospf_rte_igp_metric()`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OspfRouteOps;
 
-/// 递归下一跳落在 OSPF 路由上时的 IGP 开销;E2 为未知(`u32::MAX`)。对照 `ospf_rte_igp_metric()`。
-pub fn igp_metric(a: &RouteAttrs) -> u32 {
-    match a.get(EA_METRIC1) {
-        _ if a.source == RtsSource::OspfExt2 => u32::MAX,
-        Some(AttrValue::U32(v)) => *v,
-        _ => LSINFINITY,
+impl RouteOps for OspfRouteOps {
+    fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
+        let int = |r: &RouteView<'_>, c| r.attrs.get_u32(c).unwrap_or(LSINFINITY);
+        let m1 = int(new, AttrCode::OSPF_METRIC1);
+        let (ns, os) = (new.attrs.source, old.attrs.source);
+        if m1 == LSINFINITY {
+            return false;
+        }
+        if ns != os {
+            return ns < os;
+        }
+        if ns == RtsSource::OspfExt2 {
+            let c = AttrCode::OSPF_METRIC2;
+            if int(new, c) != int(old, c) {
+                return int(new, c) < int(old, c);
+            }
+        }
+        m1 < int(old, AttrCode::OSPF_METRIC1)
+    }
+
+    /// E2 的开销不可比,算未知。
+    fn igp_metric(&self, r: &RouteView<'_>) -> u32 {
+        if r.attrs.source == RtsSource::OspfExt2 {
+            return IGP_METRIC_UNKNOWN;
+        }
+        r.attrs
+            .get_u32(AttrCode::OSPF_METRIC1)
+            .unwrap_or(LSINFINITY)
     }
 }
 
 /// `show route` 里紧跟协议名之后的那段,如 ` E2 (150/20/10000) [1a] [192.0.2.1]`。
 /// 对照 `ospf_get_route_info()`;前面有一个空格。
-pub fn route_info(a: &RouteAttrs, preference: u16) -> String {
-    let int = |c| match a.get(c) {
-        Some(AttrValue::U32(v)) => Some(*v),
-        _ => None,
-    };
+pub fn route_info(a: &RouteAttrs) -> String {
+    let int = |c| a.get_u32(c);
     let t = match a.source {
         RtsSource::Ospf => "I",
         RtsSource::OspfIa => "IA",
@@ -215,19 +209,20 @@ pub fn route_info(a: &RouteAttrs, preference: u16) -> String {
         _ => "<bug>",
     };
     let mut s = format!(
-        " {t} ({preference}/{}",
-        int(EA_METRIC1).unwrap_or(LSINFINITY)
+        " {t} ({}/{}",
+        a.preference,
+        int(AttrCode::OSPF_METRIC1).unwrap_or(LSINFINITY)
     );
     if a.source == RtsSource::OspfExt2 {
-        s += &format!("/{}", int(EA_METRIC2).unwrap_or(LSINFINITY));
+        s += &format!("/{}", int(AttrCode::OSPF_METRIC2).unwrap_or(LSINFINITY));
     }
     s.push(')');
     if matches!(a.source, RtsSource::OspfExt1 | RtsSource::OspfExt2) {
-        if let Some(t) = int(EA_TAG).filter(|t| *t > 0) {
+        if let Some(t) = int(AttrCode::OSPF_TAG).filter(|t| *t > 0) {
             s += &format!(" [{t:x}]");
         }
     }
-    if let Some(AttrValue::RouterId(r)) = a.get(EA_ROUTER_ID) {
+    if let Some(AttrRef::RouterId(r)) = a.get(AttrCode::OSPF_ROUTER_ID) {
         s += &format!(" [{r}]");
     }
     s

@@ -3,6 +3,8 @@
 //! 不碰套接字、不开线程、不读时钟:调用方给出报文、事件和当前时刻,取走要做的事。
 //! 用法、线程与调度要求见 `docs/modules/ospf.md`。
 
+#![allow(dead_code)] // 实现补上后去掉
+
 pub mod api;
 pub mod config;
 mod proto;

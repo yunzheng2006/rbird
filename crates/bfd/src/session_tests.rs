@@ -170,10 +170,10 @@ fn comes_up_and_detects_loss_in_time() {
     let last = [0, 1].map(|i| p.sent[1 - i].last().unwrap().0);
     p.cut = true;
     p.run(500 * MS);
-    for i in 0..2 {
+    for (i, last) in last.into_iter().enumerate() {
         let (_, t, e) = *p.events.iter().find(|e| e.0 == i).unwrap();
         assert!(e.down && e.state == State::Down && e.diag == Diag::TIMEOUT);
-        assert_eq!(t.0 - last[i], 150 * MS);
+        assert_eq!(t.0 - last, 150 * MS);
     }
     p.cut = false;
     p.run(5_000 * MS);

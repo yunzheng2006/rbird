@@ -255,7 +255,7 @@ mod tests {
     fn time_format() {
         assert_eq!(fmt_time(5_000_000, 7), "  5.000");
         assert_eq!(fmt_time(1_234_567, 0), "1.234");
-        assert_eq!(fmt_time(1000_000_000, 6), "1000.000");
+        assert_eq!(fmt_time(1_000_000_000, 6), "1000.000");
     }
 
     #[test]
