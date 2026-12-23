@@ -160,9 +160,10 @@ impl ProtoConfig {
     pub fn type_name(&self) -> &'static str {
         self.kind.type_name()
     }
-    /// 主通道(`proto_cf_main_channel`):第一个不是 MPLS 的通道。
+    /// 主通道(`proto_cf_main_channel`):第一个不是 MPLS 的通道;只有 `mpls` 通道的协议就是它。
     pub fn main_channel(&self) -> Option<&ChannelConfig> {
-        self.channels.iter().find(|c| c.mpls.is_none())
+        let mpls = self.net_type == Some(NetType::Mpls);
+        self.channels.iter().find(|c| c.mpls.is_some() == mpls)
     }
     pub fn channel(&self, name: &str) -> Option<&ChannelConfig> {
         self.channels.iter().find(|c| c.name == name)

@@ -200,11 +200,35 @@ pub fn channel_diff(
 ) -> ChannelDiff {
     let mut d = ChannelDiff::default();
     // 能不能合并下一跳(RA_MERGED)变了要重启,上限变了只重新下发
-    if o.table != n.table || (o.merge_limit == 0) != (n.merge_limit == 0) || o.mpls != n.mpls {
+    if o.table != n.table || (o.merge_limit == 0) != (n.merge_limit == 0) {
         d.restart = true;
         return d;
     }
     d.reload_in = !filter_same(new, n.in_filter, old, o.in_filter) || o.preference != n.preference;
+    // 换了标签域要重启;换标签段或策略只需要路由重新来一遍(`mpls_channel_reconfigure`)。
+    // 段的内容变了由守护进程看:这里只看得出名字
+    let domain =
+        |c: &Config, m: &MplsChannelConfig| Some(c.mpls_domains.get(m.domain)?.name.clone());
+    let range = |c: &Config, m: &MplsChannelConfig| {
+        Some(
+            c.mpls_domains
+                .get(m.domain)?
+                .ranges
+                .get(m.range)?
+                .name
+                .clone(),
+        )
+    };
+    match (&o.mpls, &n.mpls) {
+        (Some(a), Some(b)) if domain(old, a) == domain(new, b) => {
+            d.reload_in |= range(old, a) != range(new, b) || a.policy != b.policy;
+        }
+        (None, None) => {}
+        _ => {
+            d.restart = true;
+            return d;
+        }
+    }
     d.reload_out =
         !filter_same(new, n.out_filter, old, o.out_filter) || o.merge_limit != n.merge_limit;
     d.other = (
@@ -214,6 +238,8 @@ pub fn channel_diff(
         (n.rx_limit, n.in_limit, n.out_limit),
         (n.in_keep_filtered, n.rpki_reload, n.debug),
     );
+    // 名字没变、下标变了(前面多了一个域或一段):不用重载,但必须换上新的下标
+    d.other |= o.mpls != n.mpls;
     match (&o.bgp, &n.bgp) {
         (Some(a), Some(b)) => bgp_channel_diff(a, b, &mut d),
         (None, None) => {}

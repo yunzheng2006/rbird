@@ -492,11 +492,11 @@ impl FecMap {
         &self.domain
     }
 
-    /// 域或通道的配置变了。之后要让协议把路由重新送一遍,放不进新段的才会换标签。
-    pub fn reconfigure(&mut self, range: RangeId) {
+    /// 域或通道的配置变了。返回真时要让协议把路由重新送一遍,放不进新段的才会换标签。
+    pub fn reconfigure(&mut self, range: RangeId) -> bool {
         let fixed = self.fixed.and_then(|_| self.domain.range_id(0));
         if range == self.dynamic && fixed == self.fixed {
-            return;
+            return false;
         }
         self.domain.hold(range);
         fixed.into_iter().for_each(|r| self.domain.hold(r));
@@ -518,6 +518,7 @@ impl FecMap {
         self.domain.release(self.dynamic);
         self.fixed.into_iter().for_each(|r| self.domain.release(r));
         (self.dynamic, self.fixed) = (range, fixed);
+        true
     }
 
     /// 一条路由过滤之后、送进表之前:按它的 `mpls_policy` 定标签。`Ok(None)` 是不带标签;

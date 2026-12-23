@@ -22,6 +22,7 @@ mod limits;
 mod listen;
 mod locks;
 mod logging;
+mod mpls;
 mod msg;
 mod ospfd;
 mod overload;

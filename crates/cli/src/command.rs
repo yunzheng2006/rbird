@@ -17,8 +17,23 @@ pub enum SymClass {
     Other,
 }
 
+/// 名字指的标签域或标签段,用下标说。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MplsSym {
+    Domain(usize),
+    /// 哪个域的哪一段。
+    Range(usize, usize),
+}
+
 /// 解析时要查的当前配置。
 pub trait SymTab {
+    /// 有几个标签域。
+    fn mpls_domains(&self) -> usize {
+        0
+    }
+    fn mpls(&self, _name: &str) -> Option<MplsSym> {
+        None
+    }
     fn class(&self, name: &str) -> Option<SymClass>;
     /// 值是地址(按主机前缀)或前缀的常量。第二项表示是不是单个地址。
     fn net_const(&self, name: &str) -> Option<(Net, bool)>;
@@ -156,6 +171,8 @@ pub enum Command {
         name: Option<String>,
     },
     ShowStatic(Option<String>),
+    /// 只看哪个域、域里的哪一段(下标);`None` 是全部。
+    ShowMplsRanges(Option<(usize, Option<usize>)>),
     ShowOspf(Option<String>),
     ShowOspfNeighbors(Option<String>, Option<String>),
     ShowOspfInterface(Option<String>, Option<String>),
@@ -223,6 +240,7 @@ impl Command {
             ShowRoute(_) => "show route",
             ShowSymbols { .. } => "show symbols",
             ShowStatic(_) => "show static",
+            ShowMplsRanges(_) => "show mpls ranges",
             ShowOspf(_) => "show ospf",
             ShowOspfNeighbors(..) => "show ospf neighbors",
             ShowOspfInterface(..) => "show ospf interface",
@@ -790,7 +808,12 @@ impl<'a> P<'a> {
                 }
                 Command::ShowBfd(self.show_bfd()?)
             }
-            "mpls" => return self.unsupported("show mpls", &["ranges"]),
+            "mpls" => {
+                if !self.eat("ranges")? {
+                    return self.unexpected(&["RANGES"]);
+                }
+                Command::ShowMplsRanges(self.mpls_ranges()?)
+            }
             "rip" => return self.unsupported("show rip", &["interfaces", "neighbors"]),
             "babel" => {
                 let w = ["interfaces", "neighbors", "entries", "routes"];
@@ -801,6 +824,45 @@ impl<'a> P<'a> {
                 return self.unexpected(&[]);
             }
         })
+    }
+
+    /// `show_mpls_ranges_args`
+    fn mpls_ranges(&mut self) -> R<Option<(usize, Option<usize>)>> {
+        const ONE: &str = "Only one MPLS label range expected";
+        if self.st.mpls_domains() == 0 {
+            return Err("No MPLS domain defined".into());
+        }
+        let (mut domain, mut range) = (None, None);
+        loop {
+            if let Some((n, _)) = self.opt_known()? {
+                match self.st.mpls(n) {
+                    Some(MplsSym::Domain(_)) if domain.is_some() => {
+                        return Err("Only one MPLS domain expected".into())
+                    }
+                    Some(MplsSym::Domain(d)) => domain = Some(d),
+                    Some(MplsSym::Range(..)) if range.is_some() => return Err(ONE.into()),
+                    // 没先写域名也算"不是同一个域",官方就是这样比的
+                    Some(MplsSym::Range(d, _)) if domain != Some(d) => {
+                        return Err("MPLS label range from different MPLS domain".into())
+                    }
+                    Some(MplsSym::Range(_, r)) => range = Some(r),
+                    None => return Err("MPLS domain or label range expected".into()),
+                }
+                continue;
+            }
+            let (t, end) = self.scan()?;
+            let r = match t {
+                Tok::End => return Ok(domain.map(|d| (d, range))),
+                Tok::Word("static") => 0,
+                Tok::Word("dynamic") => 1,
+                _ => return self.unexpected(&["END", "CF_SYM_KNOWN", "STATIC", "DYNAMIC"]),
+            };
+            if range.is_some() {
+                return Err(ONE.into());
+            }
+            self.pos = end;
+            (domain, range) = (domain.or(Some(0)), Some(r));
+        }
     }
 
     fn show_route(&mut self) -> R<ShowRoute> {
@@ -1285,6 +1347,7 @@ const KEYWORDS: &[&str] = &[
     "disable",
     "down",
     "dump",
+    "dynamic",
     "echo",
     "enable",
     "eval",
@@ -1325,6 +1388,7 @@ const KEYWORDS: &[&str] = &[
     "primary",
     "protocol",
     "protocols",
+    "ranges",
     "reload",
     "restart",
     "restrict",
@@ -1364,12 +1428,24 @@ mod tests {
 
     struct S;
     impl SymTab for S {
+        fn mpls_domains(&self) -> usize {
+            2
+        }
+        fn mpls(&self, n: &str) -> Option<MplsSym> {
+            Some(match n {
+                "dom1" => MplsSym::Domain(0),
+                "dom2" => MplsSym::Domain(1),
+                "rng2" => MplsSym::Range(1, 2),
+                _ => return None,
+            })
+        }
         fn class(&self, n: &str) -> Option<SymClass> {
             Some(match n {
                 "s1" | "b1" | "device1" | "dump" | "a-b" => SymClass::Proto,
                 "t1" | "master4" => SymClass::Table,
                 "f1" => SymClass::Filter,
                 "X" | "NET" | "ADDR" => SymClass::Constant,
+                "dom1" | "dom2" | "rng2" => SymClass::Other,
                 _ => return None,
             })
         }
@@ -1413,6 +1489,29 @@ mod tests {
             panic!()
         };
         assert_eq!(m, "a [31m b ");
+    }
+
+    #[test]
+    fn mpls_ranges() {
+        let show = |s: &str| ok(&format!("show mpls ranges {s}"));
+        for (s, want) in [
+            ("", None),
+            ("dom2", Some((1, None))),
+            ("static", Some((0, Some(0)))),
+            ("dom2 dynamic", Some((1, Some(1)))),
+            ("dom2 rng2", Some((1, Some(2)))),
+        ] {
+            assert_eq!(show(s), Command::ShowMplsRanges(want), "{s}");
+        }
+        for (s, want) in [
+            ("dom1 dom2", "Only one MPLS domain expected"),
+            ("static dynamic", "Only one MPLS label range expected"),
+            ("dom1 rng2", "MPLS label range from different MPLS domain"),
+            ("rng2", "MPLS label range from different MPLS domain"),
+            ("t1", "MPLS domain or label range expected"),
+        ] {
+            assert_eq!(err(&format!("show mpls ranges {s}")), want);
+        }
     }
 
     fn route(s: &str) -> ShowRoute {

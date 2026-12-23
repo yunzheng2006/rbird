@@ -147,3 +147,62 @@ fn ids_follow_names() {
     let s0 = new.protos.iter().find(|p| &*p.name == "s0").unwrap();
     assert!(old.protos.iter().all(|p| p.id != s0.id));
 }
+
+/// 标签域和标签段按名字认:前面多出一个只会让下标变,要换上新配置,但不重启、不重载。
+#[test]
+fn mpls_channels_follow_names() {
+    let conf = |domains: &str, chan: &str| {
+        format!(
+            "{domains} mpls table mt; protocol static s {{ ipv4; mpls {{ domain d1; table mt; {chan} }}; }}"
+        )
+    };
+    let r = "label range r1 { start 5000; length 9; };";
+    let base = conf(&format!("mpls domain d1 {{ {r} }};"), "label range r1;");
+    let old = parse(&base, None);
+    for (domains, chan, want) in [
+        (
+            format!("mpls domain d1 {{ {r} }};"),
+            "label range r1;",
+            None,
+        ),
+        (
+            format!("mpls domain d0; mpls domain d1 {{ {r} }};"),
+            "label range r1;",
+            Some((false, false)),
+        ),
+        (
+            format!("mpls domain d1 {{ label range r0 {{ start 6000; length 9; }}; {r} }};"),
+            "label range r1;",
+            Some((false, false)),
+        ),
+        (
+            format!("mpls domain d1 {{ {r} }};"),
+            "",
+            Some((false, true)),
+        ),
+        (
+            format!("mpls domain d1 {{ {r} }};"),
+            "label range r1; label policy aggregate;",
+            Some((false, true)),
+        ),
+    ] {
+        let new = parse(&conf(&domains, chan), Some(&old));
+        let got = match proto_diff(&old, &old.protos[0], &new, &new.protos[0]) {
+            ProtoDiff::Same => None,
+            ProtoDiff::Restart => Some((true, false)),
+            ProtoDiff::Reconfigure { channels } => {
+                Some((false, channels.iter().any(|c| c.reload_in)))
+            }
+        };
+        assert_eq!(got, want, "{domains} {chan}");
+    }
+    // 换到别的域
+    let two = "mpls domain d1; mpls domain d2;";
+    let a = parse(&conf(two, ""), None);
+    let b = parse(
+        &conf(two, "").replace("domain d1; table", "domain d2; table"),
+        Some(&a),
+    );
+    let d = proto_diff(&a, &a.protos[0], &b, &b.protos[0]);
+    assert!(matches!(d, ProtoDiff::Restart));
+}

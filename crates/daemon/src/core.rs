@@ -13,6 +13,7 @@ use crate::learn::Learn;
 use crate::limits::Limits;
 use crate::listen::Listeners;
 use crate::locks::lock_key;
+use crate::mpls::ProtoLabels;
 use crate::msg::{BgpNotice, Msg};
 use crate::ospfd::OspfMsg;
 use crate::overload::{Act, Control, Report};
@@ -79,8 +80,10 @@ pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
-/// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
+/// 主线程的标志位。静态路由要的 BFD 会话有变化。
 const F_STATIC_BFD: u32 = 0;
+/// 有 MPLS 标签还回来,或标签路由送不进去的时候过去了。
+const F_LABELS: u32 = 1;
 pub const T_SETTLE: TimerId = TimerId(7);
 pub const T_WAIT: TimerId = TimerId(8);
 pub const T_QUERY: TimerId = TimerId(4);
@@ -104,6 +107,7 @@ pub struct Daemon {
     /// 静态路由下一跳要的 BFD 会话。
     static_bfd: HashMap<(ProtoId, IpAddr, IfIndex), BfdSub>,
     pub clients: Clients,
+    pub domains: crate::mpls::Domains,
 
     pub cfg: Arc<Config>,
     pub old: Option<(Arc<Config>, Reconf)>,
@@ -245,7 +249,9 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
             }
             _ => {}
         }
-        if p.channels.iter().any(|c| c.mpls.is_some()) {
+        // 其余协议的 mpls 通道还没接上
+        let done = matches!(p.kind, ProtoKind::Static(_) | ProtoKind::Kernel(_));
+        if !done && p.channels.iter().any(|c| c.mpls.is_some()) {
             return bad("MPLS channels are not supported yet");
         }
     }
@@ -335,6 +341,7 @@ impl Daemon {
             listeners: Listeners::default(),
             locks: Default::default(),
             clients: p.clients,
+            domains: Default::default(),
             cfg: Arc::new(p.cfg),
             old: None,
             future: None,
@@ -377,6 +384,7 @@ impl Daemon {
         self.apply_globals(&cfg);
         self.rib.set_starting(true);
         self.commit_tables(&cfg);
+        self.domains.commit(&cfg);
         for i in 0..cfg.protos.len() {
             self.add_proto(Conf::new(&cfg, i));
         }
@@ -606,6 +614,7 @@ impl Daemon {
         };
         self.router_id = rid;
         self.commit_tables(&c);
+        self.domains.commit(&c);
         self.commit_protos(&c, how);
         self.drain();
         warn_ties(&c, false);
@@ -779,6 +788,7 @@ impl Daemon {
                 match (d, k) {
                     (Driver::Static(s), ProtoKind::Static(n)) => {
                         s.preference = new.main_channel().map_or(200, |c| c.preference);
+                        s.label_policy = label_policy(new);
                         let same = |a: &_, b: &_| route_same(&old.all, a, &new.all, b);
                         let up = bfd_up(&self.static_bfd, id);
                         out = s.reconfigure(n.clone(), same, &ifaces, &up);
@@ -797,6 +807,13 @@ impl Daemon {
                     }
                     _ => {}
                 }
+            }
+        }
+        for (c, r) in new.channels.iter().zip(&mut reload) {
+            let labels = self.proto(id).and_then(|p| p.labels.clone());
+            let range = c.mpls.as_ref().and_then(|m| self.domains.find(m));
+            if let (Some(l), Some((_, range))) = (labels, range) {
+                r.0 |= l.reconfigure(range, c.preference);
             }
         }
         let is_pipe = matches!(new.kind, ProtoKind::Pipe(_));
@@ -1130,7 +1147,7 @@ impl Daemon {
                 let (a, b) = direct_prefs(&c);
                 Driver::Direct(Direct::new(d.clone(), a, b))
             }
-            ProtoKind::Static(s) => Driver::Static(Static::new(s.clone(), main)),
+            ProtoKind::Static(s) => Driver::Static(Static::new(s.clone(), main, label_policy(&c))),
             ProtoKind::Kernel(_) => Driver::Kernel(None),
             ProtoKind::Pipe(_) => Driver::Pipe,
             ProtoKind::Bgp(_) => Driver::Bgp,
@@ -1150,6 +1167,7 @@ impl Daemon {
             message: None,
             debug: c.debug,
             since: BTime::now(),
+            labels: None,
             chans: chan_ids(&c)
                 .map(|id| Chan {
                     id,
@@ -1550,9 +1568,19 @@ impl Daemon {
 
     /// 给 static / direct 开通道。
     fn open_local(&mut self, id: ProtoId, conf: &Conf) {
+        let labels = self.proto_labels(conf);
+        if let Some(p) = self.proto(id) {
+            p.labels = labels.clone();
+        }
         for c in &conf.channels {
             match self.rib.open_channel(rib_channel(conf, c, self.router_id)) {
                 Ok(h) => {
+                    if let (Some(l), true) = (&labels, c.mpls.is_some()) {
+                        let mb = self.r.mailbox();
+                        let mut i = h.importer();
+                        i.set_waker(Arc::new(move || mb.set_flag(F_LABELS)));
+                        l.attach(Some(i));
+                    }
                     if let Some(x) = self.proto(id).and_then(|p| p.chan(c.id)) {
                         x.importer = Some(h.importer());
                         x.state = ChannelState::Up;
@@ -1561,6 +1589,21 @@ impl Daemon {
                 Err(e) => log!(Err, "{}.{}: Cannot open channel: {e}", conf.name, c.name),
             }
         }
+    }
+
+    /// 有 `mpls` 通道的协议才有:它手里的标签。
+    fn proto_labels(&self, conf: &Conf) -> Option<Arc<ProtoLabels>> {
+        let c = conf.channels.iter().find(|c| c.mpls.is_some())?;
+        let range = self.domains.find(c.mpls.as_ref()?)?;
+        let mb = self.r.mailbox();
+        Some(Arc::new(ProtoLabels::new(
+            conf.name.clone(),
+            RtsSource::Static,
+            c.preference,
+            range,
+            None,
+            move || mb.set_flag(F_LABELS),
+        )))
     }
 
     fn start_kernel(
@@ -1704,6 +1747,10 @@ impl Daemon {
                 }
             }
             Driver::Static(_) | Driver::Direct(_) => {
+                // 标签路由由 `mpls` 通道统一清空;标签等路由表里的路由都没了再还
+                if let Some(l) = p.labels.take() {
+                    l.attach(None);
+                }
                 for c in &mut p.chans {
                     if let Some(mut i) = c.importer.take() {
                         c.state = ChannelState::Flushing;
@@ -1895,6 +1942,7 @@ impl Daemon {
                 let what = match &e {
                     Event::Msg(m) => m.name(),
                     Event::Timer(_) => "timer",
+                    Event::Flag(F_LABELS) => "MPLS labels",
                     Event::Flag(_) => "BFD state",
                     Event::Io { .. } => "socket",
                 };
@@ -1909,8 +1957,13 @@ impl Daemon {
                         readable,
                         writable,
                     } => self.client_io(token, readable, writable),
+                    Event::Flag(F_LABELS) => {
+                        for l in self.protos.iter().filter_map(|p| p.labels.as_ref()) {
+                            l.pump();
+                        }
+                    }
+                    // 静态路由的 BFD 会话变了
                     Event::Flag(_) => {
-                        // 只有一个标志:静态路由的 BFD 会话变了
                         let changed: HashSet<ProtoId> = self
                             .static_bfd
                             .iter()
@@ -2485,6 +2538,12 @@ fn bfd_options(b: &rbird_conf::BgpConfig) -> rbird_bfd::RequestOptions {
         .as_ref()
         .map(rbird_bfd::from_conf::request_options)
         .unwrap_or_default()
+}
+
+/// 静态路由没写标签时用的策略(`static_announce_rte` 里的 `mc->label_policy`)。
+fn label_policy(c: &Conf) -> Option<u32> {
+    let m = c.channels.iter().find_map(|c| c.mpls.as_ref())?;
+    Some(m.policy as u32)
 }
 
 fn plain(change: Change) -> Announce {

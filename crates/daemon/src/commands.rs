@@ -11,7 +11,7 @@ use crate::proto::*;
 use crate::route::{pick, view, Line, Queued, Room, RouteShow, Slot, Stream, TableJob, STALLED};
 use crate::settled::{self, Progress};
 use rbird_cli::command::{
-    Command, ExportMode as Ex, Reload, ShowRoute, SymClass, SymTab, TableArg, Which,
+    Command, ExportMode as Ex, MplsSym, Reload, ShowRoute, SymClass, SymTab, TableArg, Which,
 };
 use rbird_cli::fmt::{pattern_match, secs, size};
 use rbird_cli::session::Input;
@@ -81,6 +81,16 @@ fn class(s: &Symbol) -> SymClass {
 
 struct Syms<'a>(&'a Config);
 impl SymTab for Syms<'_> {
+    fn mpls_domains(&self) -> usize {
+        self.0.mpls_domains.len()
+    }
+    fn mpls(&self, name: &str) -> Option<MplsSym> {
+        match self.0.symbols.get(name)? {
+            Symbol::MplsDomain(d) => Some(MplsSym::Domain(*d as usize)),
+            Symbol::MplsRange(d, r) => Some(MplsSym::Range(*d as usize, *r as usize)),
+            _ => None,
+        }
+    }
     fn class(&self, name: &str) -> Option<SymClass> {
         self.0.symbols.get(name).map(class)
     }
@@ -322,6 +332,12 @@ impl Daemon {
                 o.end(0, "");
             }
             Command::ShowStatic(p) => self.show_static(p, o),
+            Command::ShowMplsRanges(only) => {
+                for l in self.domains.show(only) {
+                    o.more(1026, l);
+                }
+                o.end(0, "");
+            }
             Command::ShowOspf(p) => self.show_ospf(p, OspfShow::Summary, o),
             Command::ShowOspfNeighbors(p, i) => self.show_ospf(p, OspfShow::Neighbors(i), o),
             Command::ShowOspfInterface(p, i) => self.show_ospf(p, OspfShow::Interface(i), o),

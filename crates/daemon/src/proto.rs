@@ -88,6 +88,8 @@ pub struct Proto {
     pub debug: u32,
     pub since: BTime,
     pub chans: Vec<Chan>,
+    /// 有 `mpls` 通道、又起来了才有。
+    pub labels: Option<Arc<crate::mpls::ProtoLabels>>,
     pub driver: Driver,
     pub down: Option<Down>,
     /// 等停下来换配置;`Some(None)` 是停下来就删除。

@@ -946,10 +946,11 @@ fn can_replace(net: &Net, new: &KAttrs, old: &KAttrs) -> bool {
     }
 }
 
-/// IPv6 不带 metric 时内核填 1024。
+/// IPv6 不带 metric 时内核填 1024;标签路由没有 metric,配置里写了也不起作用。
 fn kernel_metric(net: &Net, m: u32) -> u32 {
     match net {
         Net::Ip6(_) if m == 0 => 1024,
+        Net::Mpls(_) => 0,
         _ => m,
     }
 }
@@ -1251,6 +1252,47 @@ mod tests {
         let left = r.dump();
         assert!(left.len() == 1 && left[0].protocol == 4);
         assert!(r.s.attrs.index.is_empty());
+    }
+
+    /// 标签路由在内核里没有 metric:协议配了 metric 也不能每次扫描都当成不一致。
+    #[test]
+    fn label_routes_ignore_the_metric() {
+        let mut r = Rig::new();
+        let f = Family::Mpls;
+        r.s.add(
+            KrtId(2),
+            KrtConfig {
+                family: f,
+                table: 254,
+            },
+        )
+        .unwrap();
+        r.s.feed_end(KrtId(2));
+        let label = |l, a: &KAttrs, protocol| KRoute {
+            new: true,
+            net: Net::Mpls(l),
+            table: 254,
+            protocol,
+            attrs: a.clone(),
+        };
+        let q = r.s.begin_scan(KrtId(2)).unwrap();
+        assert_eq!(q.cfg.family, f);
+        // 上次留下的一条,别的程序的一条
+        r.s.scanned(&q, label(100, &via(1, 0), RTPROT_BIRD));
+        r.s.scanned(&q, label(700, &via(1, 0), 4));
+        r.s.end_scan(&q, true);
+        r.finish();
+        assert_eq!(r.take_ops(), [(Op::Delete, Net::Mpls(100))]);
+        r.s.set(KrtId(2), Net::Mpls(101), Some(via(1, 32)));
+        r.s.flush();
+        assert_eq!(r.take_ops().len(), 1);
+        for _ in 0..2 {
+            let q = r.s.begin_scan(KrtId(2)).unwrap();
+            r.s.scanned(&q, label(101, &via(1, 0), RTPROT_BIRD));
+            r.s.end_scan(&q, true);
+            r.finish();
+        }
+        assert!(r.take_ops().is_empty());
     }
 
     #[test]
