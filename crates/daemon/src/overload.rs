@@ -34,7 +34,9 @@ pub fn monitor(
     p: Arc<Pressure>,
     gauges: Vec<Arc<QueueGauge>>,
     main: Mailbox<Msg>,
+    backlog: Arc<crate::settled::Backlog>,
 ) -> std::io::Result<()> {
+    let lag = l.kernel_lag;
     let (memory, share, th) = (l.memory, l.ram_share, l.thresholds);
     let warn = |w: &str| log!(Warn, "{w}");
     spawn("pressure", Class::Normal, l.sched, warn, move || {
@@ -42,6 +44,7 @@ pub fn monitor(
         let (mut mem, mut cpu) = (Hysteresis::default(), Hysteresis::default());
         let mut unsent = false;
         let mut trim = Trim::default();
+        let mut next = lag;
         while !main.is_closed() {
             std::thread::sleep(PERIOD);
             if trim.due(p.accounts().iter().map(|a| a.1).sum()) {
@@ -54,6 +57,7 @@ pub fn monitor(
                 }
             }
             let now = BTime::now();
+            next = kernel_lag(&backlog, now, lag, next);
             let queues = gauges.iter().map(|g| g.take_delay(now)).max();
             let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
             let x = s.sample(now, delay);
@@ -75,6 +79,29 @@ pub fn monitor(
         }
     })
     .map(drop)
+}
+
+/// 内核写入落后太久就告警。它不算过载(多半是别的进程占着内核锁),但也不能没人知道。
+/// 返回下一次告警的界线。
+fn kernel_lag(b: &crate::settled::Backlog, now: BTime, lag: i64, next: i64) -> i64 {
+    match b.age(now) {
+        Some(us) if us >= next => {
+            log!(
+                Warn,
+                "Kernel routes are behind: {} routes waiting, oldest for {} s",
+                b.pending().max(1),
+                us / 1_000_000
+            );
+            us.saturating_mul(2)
+        }
+        None if next > lag => {
+            log!(Info, "Kernel routes have caught up");
+            lag
+        }
+        // 换了一批欠账:从头计
+        Some(us) if us < lag => lag,
+        _ => next,
+    }
 }
 
 /// 什么时候该把空闲内存还给系统:路由表比最高时少了一截,而且已经不再往下掉。

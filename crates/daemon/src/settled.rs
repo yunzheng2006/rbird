@@ -18,7 +18,7 @@ use crate::rpkid::RpkiMsg;
 use rbird_core::{BTime, ProtoId};
 use rbird_rib::Rib;
 use rbird_sys::{Lane, Mailbox};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +35,45 @@ pub struct Progress {
     pub pending: usize,
     /// 内核拒绝的。
     pub failed: usize,
+    /// 最久的一条等了多久(微秒);没有欠的为 0。
+    pub oldest: i64,
+}
+
+/// 内核写入落后多少。内核线程每轮更新一次;它可能卡在内核里等锁,所以另记这一轮从什么时候开始。
+#[derive(Default)]
+pub struct Backlog {
+    /// 还没写的里最早的一条是什么时候排进来的;0 是没有。
+    since: AtomicI64,
+    /// 正在处理的这一轮什么时候开始;0 是空闲。
+    turn: AtomicI64,
+    pending: AtomicUsize,
+}
+
+/// 一轮这么久以内不算卡住(微秒)。
+const TURN: i64 = 100_000;
+
+impl Backlog {
+    pub fn begin(&self, now: BTime) {
+        self.turn.store(now.0, Relaxed);
+    }
+    pub fn end(&self, since: Option<BTime>, pending: usize) {
+        self.since.store(since.map_or(0, |t| t.0), Relaxed);
+        self.pending.store(pending, Relaxed);
+        self.turn.store(0, Relaxed);
+    }
+    pub fn pending(&self) -> usize {
+        self.pending.load(Relaxed)
+    }
+    /// 最久的一条等了多久(微秒)。
+    pub fn age(&self, now: BTime) -> Option<i64> {
+        let (since, turn) = (self.since.load(Relaxed), self.turn.load(Relaxed));
+        let stuck = turn != 0 && now.0 - turn > TURN;
+        match (since, stuck) {
+            (0, false) => None,
+            (0, true) => Some(now.0 - turn),
+            (s, _) => Some((now.0 - s).max(0)),
+        }
+    }
 }
 
 /// 客户端手里的等待;客户端断开时丢掉它,线程随即退出。
