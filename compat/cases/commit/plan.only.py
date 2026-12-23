@@ -136,6 +136,13 @@ protocol bgp up2 {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; hold 
     lg = p.log()[n0:]
     got = len(set(re.findall(r"p1\.ipv4 > added.*? (\S+/\d+) ", lg))), len(set(re.findall(r"p1\.ipv4 > removed.*? (\S+/\d+) ", lg)))
     need((int(m[1]), int(m[2])) == got, f"试算 +{m[1]} -{m[2]},实际 +{got[0]} -{got[1]}")
+    # 入过滤器改动不试算,要写明;会话没建立时也要写明,都不能写成没有变化
+    _, txt = c.plan(new.replace("ipv4 { import none; export filter out; }", "ipv4 { import where net.len < 24; export filter out; }"))
+    need("up1" in txt and "not counted" in txt, f"没有说明入过滤器的影响未计入:{txt}")
+    p("disable p1")
+    c.wait("会话断", lambda: "Established" not in c.d("show protocols up1").text)
+    _, txt = c.plan(new.replace("198.51.0.0/21+", "198.51.0.0/22+"))
+    need(re.search(r"up1\.ipv4: session down", txt), f"没有说明会话未建立:{txt}")
     t.rec("影响清单", "通过")
 
 

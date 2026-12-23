@@ -1,4 +1,7 @@
-"""倒计时中强杀进程:用上一个确认过的版本启动。只跑 rbird。"""
+"""倒计时中强杀进程:用上一个确认过的版本启动,哪怕磁盘上又成了第三份内容;没有未确认的提交时一律读磁盘。只跑 rbird。
+
+待定(DESIGN 没写,主线定了再补):已经自动退回之后再重启,磁盘上仍是被退掉的那份时用哪一份。
+"""
 import os
 import sys
 
@@ -9,26 +12,23 @@ COVERS = ["CMT-037"]
 
 
 def run(t):
-    for name, wipe, unit in (("前台", False, False), ("转后台", False, True), ("前台,配置全删", True, False)):
+    for name, disk, unit in (("前台", None, False), ("转后台", None, True), ("磁盘上又成了第三份", "third", False), ("配置全删", "wipe", False)):
         n = t.lab.node("n" + str(len(t.lab.nodes)))
         c = C(t, n, BASE, unit=unit)
         c.commit(V2, confirm=True)
         c.commit(V3, timeout=60)
         c.running(v3=True)
         c.crash()
-        if wipe:
+        if disk == "wipe":
             c.wipe()
+        elif disk == "third":
+            c.d.write(BASE.replace("198.51.100.0/24", "198.18.77.0/24"))
         c.d.start()
         c.running(v2=True)
         need("undo in" not in c.ask("configure status"), "重启后不该还在倒计时")
         need(any("current" in x and "unconfirmed" not in x for _, x in c.history()), "当前版本应是确认过的")
         need("unconfirmed" in c.d.log(), "日志没有说明丢弃了未确认的提交")
-        if not wipe:
-            need("differs from" in c.ask("show status"), "磁盘上还是未确认的那份,应当说明不一致")
-        # 再重启一次(已经没有未确认的提交):仍不得用回那份没确认过的
-        c.crash()
-        c.d.start()
-        need(not c.has("198.18.3.0/24"), "再次重启后用上了没确认过的版本")
+        need("differs from" in c.d.log(), "日志没有说明与磁盘不一致")
         t.rec(name, "通过")
     # 确认之后强杀:用新版本
     c = C(t, t.lab.node("z"), BASE)
@@ -36,4 +36,9 @@ def run(t):
     c.crash()
     c.d.start()
     c.running(v2=True)
+    # 没有未确认的提交时读磁盘,与 bird 相同
+    c.crash()
+    c.d.write(V3)
+    c.d.start()
+    c.running(v3=True)
     t.rec("确认之后", "通过")

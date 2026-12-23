@@ -41,6 +41,21 @@ def files_gone(t):
     t.rec("文件全删后回退", "通过")
 
 
+def quiet(t):
+    """只用 bird 原有命令:运行版本与磁盘不一致时应答一字不多,只写日志。"""
+    c = C(t, t.lab.node("q"), BASE)
+    d = c.d
+    zero = lambda s: re.sub(r"\d", "0", s)
+    clean = [zero(d(x).raw) for x in ("show status", "configure status")]
+    d.write(V2)
+    c.ask("configure timeout 60")
+    c.ask("configure undo")
+    c.running()
+    need([zero(d(x).raw) for x in ("show status", "configure status")] == clean, "只用原有命令,应答却变了")
+    need("differs from" in d.log(), "日志没有说明与磁盘不一致")
+    t.rec("只用原有命令", "应答不变")
+
+
 def versions(t):
     c = C(t, t.lab.node("b"), BASE)
     d = c.d
@@ -184,6 +199,7 @@ def unwritable(t):
 
 def run(t):
     files_gone(t)
+    quiet(t)
     versions(t)
     secrets(t)
     sessions(t)

@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有,未经验证) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 210 | 129 | 0 | 0 | 0 |
+| 1 | 211 | 129 | 0 | 0 | 0 |
 | 2 | 94 | 4 | 0 | 0 | 0 |
 | 3 | 1 | 0 | 0 | 0 | 0 |
 | 4 | 71 | 0 | 34 | 0 | 0 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 422 | 0 | 0 | 0 | 0 |
-| **1–4 合计(替换前必须全绿)** | 376 | 133 (35%) | 34 | 0 | 0 |
-| 全部 | 800 | 133 (17%) | 34 | 0 | 0 |
+| **1–4 合计(替换前必须全绿)** | 377 | 133 (35%) | 34 | 0 | 0 |
+| 全部 | 801 | 133 (17%) | 34 | 0 | 0 |
 
-用例 13 个已在官方 bird 上跑通且两遍一致,1 个还没有:cases/commit/compat。
+用例 13 个已在官方 bird 上跑通且两遍一致,2 个还没有:cases/bgp/refresh、cases/commit/compat。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -351,6 +351,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 未测 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 未测 |
 | CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | — | 未测 |
+| CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | — | 未测 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
 ### 8.4 响应时限(忙的时候也要做到)
@@ -374,9 +375,9 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RCF-005 | 1 | 改不了的必须重启:BGP 换邻居地址 / AS / 源地址 / 密码 / TTL / rr client / strict bind;kernel 换表号、metric、**scan time** 或 learn | B/proto/bgp/bgp.c:2726;B/sysdep/unix/krt.c:1141 | 用例 | bgp, sys | — | 未测 |
 | RCF-006 | 1 | 配置错误时 `configure` 报错且**在跑的配置完全不变** | 上层系统 | 用例 | daemon | reconf/undo | 未测 |
 | RCF-007 | 1 | 改 router id:哪些协议重启与 bird 相同 | B/conf/conf.c:255-275、config.Y | 用例 | daemon | — | 未测 |
-| RCF-010 | 1 | 导入过滤器变了:自动重新过滤(BGP 靠路由刷新或内部保留),日志 `Channel X.ipv4 changed import`、`Reloading channel X.ipv4` | 上层系统;B/nest/proto.c:897-910 | 用例:对端支持 / 不支持刷新 | bgp, rib | — | 未测 |
-| RCF-011 | 1 | 导出过滤器变了:重新导出,只发有变化的;`changed export` | B/nest/proto.c:900 | 用例 | bgp, rib | — | 未测 |
-| RCF-012 | 1 | `configure soft`:过滤器变化不触发重载,新路由用新过滤器 | B/nest/proto.c:1268-1310 | 用例 | daemon | — | 未测 |
+| RCF-010 | 1 | 导入过滤器变了:自动重新过滤(BGP 靠路由刷新或内部保留),日志 `Reloading channel X.ipv4` | 上层系统;B/nest/proto.c:897-910 | 用例:对端支持 / 不支持刷新 | bgp, rib | — | 未测 |
+| RCF-011 | 1 | 导出过滤器变了:重新导出,只发有变化的,日志同上 | B/nest/proto.c:900 | 用例 | bgp, rib | — | 未测 |
+| RCF-012 | 1 | `configure soft`:过滤器变化不触发重载,新路由用新过滤器;日志 `Channel X.ipv4 changed import` / `changed export`(**只有 soft 时才记这两句**) | B/nest/proto.c:1268-1310 | 用例 | daemon | — | 未测 |
 | RCF-013 | 1 | **重配置会重新打开被命令 `disable` 的协议**(配置里没写 disabled 的) | 上层系统;B/nest/proto.c:1276 | 用例 | daemon | cli/write | 未测 |
 | RCF-014 | 1 | `configure timeout` 到时自动回到旧配置;超时前再 `configure`、`confirm`、`undo` 的效果 | B/conf/conf.c:350-520 | 用例:四种次序 | daemon | reconf/undo | 未测 |
 | RCF-015 | 1 | 重配置进行中再来一次:排队,只保留最后一次;`undo` 取消排队的 | B/conf/conf.c:376-400、462-480 | 用例 | daemon | — | 未测 |
@@ -436,7 +437,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | LOG-001 | 1 | 行格式:文件 / stderr `时间 <级别> 正文`,级别 `<INFO> <WARN> <ERR> <RMT> <TRACE> <AUTH> <FATAL> <BUG> <DBG>` | B/sysdep/unix/log.c | 用例 | daemon | daemon/unit | 未测 |
 | LOG-002 | 1 | syslog:标识 `bird`,级别映射;正文不带时间 | 上层系统;B/log.c | 用例(假 /dev/log) | daemon | daemon/unit | 未测 |
 | LOG-003 | 1 | 生命周期字样:`Started`、`Reconfiguring`、`Reconfigured`、`Shutting down`、`Shutdown completed`、`Config timeout expired, starting undo`、`Reconfiguration requested by SIGHUP`、排队相关 4 条 | B/conf/conf.c:293-547;实跑 | 用例 | daemon | reconf/undo | 未测 |
-| LOG-004 | 1 | 协议字样:`Adding/Removing/Restarting/Enabling/Disabling/Reloading protocol X`、`Channel X.Y changed import/export`、`Reloading channel X.Y` | B/nest/proto.c:897-1420、2185-2252 | 用例 | daemon | cli/write | 未测 |
+| LOG-004 | 1 | 协议字样:`Adding/Removing/Restarting/Enabling/Disabling/Reloading protocol X`、`Channel X.Y changed import/export`(只在 soft 时)、`Reloading channel X.Y` | B/nest/proto.c:897-1420、2185-2252 | 用例 | daemon | cli/write | 未测 |
 | LOG-005 | 1 | BGP 错误字样:`X: Received: 说明`、`X: Error: 说明`、`X: Route limit exceeded, shutting down`、`BGP: Unexpected connect from unknown address …` | B/proto/bgp/packets.c:3420、bgp.c:1699、2197 | 用例 | bgp | — | 未测 |
 | LOG-006 | 1 | `debug … { states }` 时:`X: State changed to up`、`X: BGP session established`、`X: BGP session closed`、`X: Initializing` 等 | 上层系统;B/nest/proto.c:70-92 | 用例 | daemon, bgp | — | 未测 |
 | LOG-007 | 1 | 同类日志限速(`log_rl`:超限后先记一行 `...`,之后不再记) | B/sysdep/unix/log.c:312 | 用例 | daemon | — | 未测 |
@@ -498,7 +499,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 |---|---|---|---|---|---|---|---|
 | CMT-001 | 4 | 检查不通过就停:在跑的配置、版本记录都不变 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
 | CMT-002 | 4 | 列出影响:增、删、改的协议,会重启的会话,变了的过滤器。没有变化时如实说没有 | DESIGN 6.1 | 用例:每类一处改动 | daemon, conf | commit/plan.only(专有) | 未测 |
-| CMT-003 | 4 | 列出每个会话对外宣告的增减条数。用新过滤器试算,**不改路由表、不发报文** | DESIGN 6.1 | 用例:与真正应用后的增减相等;试算期间对端收不到报文 | daemon, rib, bgp | commit/plan.only(专有) | 未测 |
+| CMT-003 | 4 | 列出每个会话对外宣告的增减条数。用新过滤器试算,**不改路由表、不发报文**。入过滤器改动的影响写"未计入",没建立的会话写"会话未建立",都不写成没有变化 | DESIGN 6.1 | 用例:与真正应用后的增减相等;试算期间对端收不到报文 | daemon, rib, bgp | commit/plan.only(专有) | 未测 |
 | CMT-004 | 4 | 限时内算不完时写"未算完",不得写成没有变化 | DESIGN 6.1 | 用例:大表 + 很短的时限 | daemon, rib | commit/plan.only(专有) | 未测 |
 | CMT-005 | 4 | 第一次确认只认 `yes`;其他输入、回车、断开连接都不应用 | DESIGN 6.1 | 用例:伪终端 | cli, daemon | commit/tty.only(专有) | 未测 |
 | CMT-006 | 4 | 应用后开始倒计时,默认 300 秒,可指定 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
@@ -539,9 +540,9 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-032 | 4 | 存档目录 0700、文件 0600;密码不进日志,`history` 与影响清单不显示内容 | DESIGN 6.4 | 用例:搜日志与应答里的密码 | daemon | commit/rollback.only(专有) | 未测 |
 | CMT-033 | 4 | 回退不要求第一次确认;回退本身也留版本,可以再退回来 | DESIGN 6.4 | 用例 | daemon | commit/rollback.only(专有) | 未测 |
 | CMT-034 | 4 | 回退走正常的重配置:只重启真正变了的协议 | DESIGN 6.4 | 用例:其余会话的建立时间不变 | daemon | commit/rollback.only(专有) | 未测 |
-| CMT-035 | 4 | 运行的配置与磁盘不一致时,`configure status`、`show status`、日志都说明,一致后不再提示;两边一致时应答与 bird 完全相同 | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
+| CMT-035 | 4 | 运行的配置与磁盘不一致时,日志总要说明;用过新命令之后,`configure status`、`show status` 也说明,一致后不再提示。**只用 bird 原有命令时应答一字不变** | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
 | CMT-036 | 4 | 程序不改写用户的配置文件 | DESIGN 6.4 | 用例:前后比对文件 | daemon | commit/rollback.only(专有) | 未测 |
-| CMT-037 | 4 | 倒计时中进程崩溃、被强杀或重启:用**上一个确认过的版本**启动,并写日志 | DESIGN 6.4 | 用例:`kill -9` 后再起 | daemon | commit/crash.only(专有) | 未测 |
+| CMT-037 | 4 | 倒计时中进程崩溃、被强杀或重启:用**上一个确认过的版本**启动,哪怕磁盘上又成了第三份内容,并写日志。没有未确认的提交时一律读磁盘 | DESIGN 6.4 | 用例:`kill -9` 后再起 | daemon | commit/crash.only(专有) | 未测 |
 | CMT-038 | 4 | 应用后短时间内崩溃:按没确认处理,下次启动用上一个确认过的版本;与反复崩溃保护共用记录 | DESIGN 6.4 | 用例 | daemon | — | 未测 |
 
 ### 14.5 硬性规则(DESIGN 6.5)
