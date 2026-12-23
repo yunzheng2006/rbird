@@ -197,6 +197,9 @@ pub struct ReloadNeed {
 pub enum Transmit {
     /// 写了数据;发完再来调一次。
     Data,
+    /// 写了数据,而且后面没有了。当场全部写进套接字的话不用再来,等下一个 `WantWrite`;
+    /// 没写完的,写完后仍要再来调一次。
+    Last,
     /// 暂时没有要发的,等下一个 `WantWrite`。
     Idle,
 }

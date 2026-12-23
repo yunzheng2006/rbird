@@ -106,7 +106,7 @@ fn main() {
         let (sa, sb) = (p.n[A].sock.unwrap(), p.n[B].sock.unwrap());
         let mut wire = vec![];
         let t = Instant::now();
-        while p.n[A].s.transmit(p.now, sa, &mut wire, 1 << 16) == Transmit::Data {}
+        while p.n[A].s.transmit(p.now, sa, &mut wire, 1 << 16) != Transmit::Idle {}
         rate("  生成报文", t, ROUTES, wire.len());
 
         let t = Instant::now();

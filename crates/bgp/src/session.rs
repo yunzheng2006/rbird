@@ -2401,7 +2401,10 @@ impl Session {
             return Transmit::Idle;
         };
         let start = o.len();
-        while o.len() - start < max.max(1) && self.one_message(c, o) {}
+        let mut more = true;
+        while more && o.len() - start < max.max(1) {
+            more = self.one_message(c, o);
+        }
         if self.conn_of(s) != Some(c) {
             // 刚刚把连接关了
             self.finish();
@@ -2410,10 +2413,19 @@ impl Session {
         if matches!(self.conns[c].st, St::OpenConfirm | St::Established) {
             self.conns[c].send_hold = self.jitter(self.conns[c].send_hold_time);
         }
+        let k = &mut self.conns[c];
+        if more || k.want_close {
+            // 没取完,或者等这条发出去还要关连接
+            return if o.len() > start {
+                Transmit::Data
+            } else {
+                Transmit::Idle
+            };
+        }
+        k.kicked = false;
         if o.len() > start {
-            Transmit::Data
+            Transmit::Last
         } else {
-            self.conns[c].kicked = false;
             Transmit::Idle
         }
     }

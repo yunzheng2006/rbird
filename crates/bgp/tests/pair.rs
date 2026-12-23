@@ -389,6 +389,27 @@ fn repeated_attributes_follow_the_config() {
     assert_eq!(nh(&p, "198.51.100.0/26"), ip("192.0.2.9"));
 }
 
+/// 发空时说明后面没有了,之后有新的还会再要求写;没发空的不能这么说。
+#[test]
+fn transmit_says_when_it_is_drained() {
+    let mut p = pair(|_| {});
+    let (now, s) = (p.now, p.n[A].sock.unwrap());
+    let mut o = vec![];
+    for round in 0..3u32 {
+        for i in 0..50u32 {
+            // 属性条条不同,各成一条报文
+            let mut r = static_route();
+            r.ext
+                .put_bgp(attr::COMMUNITY, AttrRef::Clist(&[round * 100 + i]));
+            p.announce(A, 0, &format!("198.51.{i}.0/24"), Some(r), 0);
+        }
+        o.clear();
+        assert_eq!(p.n[A].s.transmit(now, s, &mut o, 500), Transmit::Data);
+        assert_eq!(p.n[A].s.transmit(now, s, &mut o, 1 << 16), Transmit::Last);
+        assert_eq!(p.n[A].s.transmit(now, s, &mut vec![], 500), Transmit::Idle);
+    }
+}
+
 /// 隔了别的更新再收到同样的属性,给出的是同一份(后面各处按指针认);接口一变就重新解析。
 #[test]
 fn seen_attributes_come_back_shared() {

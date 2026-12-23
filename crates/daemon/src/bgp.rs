@@ -422,7 +422,13 @@ impl Worker {
                     self.tokens.remove(&c.token);
                 }
             }
-            Output::WantWrite(id) => self.transmit(p, id),
+            Output::WantWrite(id) => {
+                // 已经在等套接字能写了,到时会接着取;现在去写只会白试一次
+                let c = self.sess.get(&p).and_then(|x| x.conns.get(&id));
+                if !c.is_some_and(|c| c.interest.write && c.pos < c.out.len()) {
+                    self.transmit(p, id);
+                }
+            }
             Output::Established(_, info) => {
                 if let Some(x) = self.sess.get_mut(&p) {
                     // 限速是跟着连接的,新连接要重新设
@@ -632,13 +638,16 @@ impl Worker {
     }
 
     fn transmit(&mut self, p: ProtoId, id: SockId) {
+        let now = self.now;
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let Some(c) = x.conns.get_mut(&id).filter(|c| !c.connecting) else {
+            return;
+        };
+        // 会话说过后面没有了
+        let mut last = false;
         loop {
-            let Some(x) = self.sess.get_mut(&p) else {
-                return;
-            };
-            let Some(c) = x.conns.get_mut(&id).filter(|c| !c.connecting) else {
-                return;
-            };
             if c.pos < c.out.len() {
                 match c.stream.write(c.out.get(c.pos..).unwrap_or(&[])) {
                     Ok(n) => {
@@ -646,24 +655,34 @@ impl Worker {
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // 剩下的等能写了再来,那时会再问一次会话
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         // EPIPE 只是对端已关闭
                         let n = e.raw_os_error().filter(|n| *n != 32).unwrap_or(0);
-                        x.s.closed(self.now, id, n);
+                        x.s.closed(now, id, n);
                         return;
                     }
                 }
             }
             c.out.clear();
             c.pos = 0;
-            if x.s.transmit(self.now, id, &mut c.out, TX_CHUNK) == Transmit::Idle
-                && c.out.is_empty()
-            {
+            if last {
                 break;
             }
+            match x.s.transmit(now, id, &mut c.out, TX_CHUNK) {
+                Transmit::Idle if c.out.is_empty() => break,
+                t => last = t == Transmit::Last,
+            }
         }
-        self.rearm(p);
+        let write = c.pos < c.out.len();
+        let pending = x.chans.iter().flatten().any(|c| c.pending);
+        if write != c.interest.write {
+            self.rearm(p);
+        }
+        if !pending {
+            return;
+        }
         // 队列腾出了位置,接着取等着的导出
         let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
         for i in 0..n {
