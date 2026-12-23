@@ -561,6 +561,8 @@ pub(crate) struct Shard {
     rib: Arc<Inner>,
     seeds: Seeds,
     now: BTime,
+    /// 见过要整组看的属性([`RouteOps::needs_recalculate`])。见过就一直算有。
+    grouped: bool,
     tables: Vec<Option<Table>>,
     /// 按编号取。编号由使用者定,可能很稀疏(pipe 的对端一侧带着高位标志),所以装箱,
     /// 需要逐个看的时候走 `live`。
@@ -639,6 +641,7 @@ impl Shard {
             id,
             seeds: seeds.clone(),
             now: BTime::now(),
+            grouped: false,
             tables: Vec::new(),
             chans: Vec::new(),
             live: Vec::new(),
@@ -1393,6 +1396,10 @@ impl Shard {
         old_best: u32,
         prev: bool,
     ) -> bool {
+        // 从没见过要整组看的属性,就不必逐条去问
+        if !self.grouped {
+            return false;
+        }
         let key = if new != NONE { new } else { old };
         if key == NONE {
             return false;
@@ -1831,8 +1838,10 @@ impl Shard {
     /// 新放进属性表的,算好选路最先看的几项。
     fn set_rank(&mut self, attr: u32, class: ProtoClass) {
         let a = self.attrs.arc(attr);
-        let rank = self.ops.get(class).map_or(0, |f| f.rank(a));
+        let f = self.ops.get(class);
+        let rank = f.map_or(0, |f| f.rank(a));
         debug_assert!(rank >> 48 == 0);
+        self.grouped |= f.is_some_and(|f| f.needs_recalculate(a));
         let rank = (a.preference as u64) << 48 | rank;
         self.attrs.ents.get_mut(attr).rank = rank;
     }
