@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""整机基准:拿一台在用路由器的配置副本,照它的样子搭出全部邻居,灌公开的全表,再按真实更新流稳定地跑。
+
+  python3 compat/bench/shape.py <配置目录> <mrt_feed> <数据目录> <被测程序> [--rates 0,500,2000,5000] [--secs 600]
+     [--set 'shards=1,…'] [--perf 文件]     只在专用实验机里跑
+
+配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
+  {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
+`file` 是数据目录里的对端编号(见 mrt_feed.rs 的 prep),没列的会话只收不发;`share` 是这个对端占更新速率的几成。
+
+环境全从配置里推:OSPF 的每个接口各接一个跑官方 bird 的邻居,iBGP 对端的环回地址由它宣告;上行网关和 eBGP 对端
+在另一个命名空间;其余提到的接口用 dummy。副本里只改三处:去掉密码、RPKI 改连本机、不写 syslog。
+
+先输出灌表用时与各处条数,再每档输出一行:
+- cpu%:占单核的百分比,含内核态;sys% 是其中的内核态;busy 是最忙的一个线程
+- ginst、kinst:用户态指令数(十亿),每条前缀变化折合多少千条
+- wake/s:每秒线程主动让出又被唤醒的次数
+- krt_ms:从对端发出一条变化到它进了内核表的毫秒数 [中位数, 99%, 最大]
+- hello_ms、bfd_ms:相邻两个报文的间隔最多超出应有间隔多少(在邻居那头抓包量)
+- drops:OSPF 邻居或 BFD、BGP 会话掉的次数;steal%:被宿主抢走的 CPU,高了延迟就不可信
+"""
+import argparse
+import ctypes
+import glob
+import ipaddress
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "../harness")]
+import guard  # noqa: E402
+
+guard.isolate()
+import full  # noqa: E402
+
+IP = ipaddress.ip_address
+
+
+def spawn(c, **kw):
+    """随本脚本一起结束的子进程。"""
+    libc = ctypes.CDLL(None)
+    return subprocess.Popen(c, preexec_fn=lambda: libc.prctl(1, signal.SIGKILL), **kw)
+
+
+class Ns:
+    def __init__(self):
+        self.p = spawn(["unshare", "-n", "sleep", "1000000"])
+        while os.readlink(f"/proc/{self.p.pid}/ns/net") == os.readlink("/proc/self/ns/net"):
+            time.sleep(0.01)
+        self.pre = ["nsenter", "-t", str(self.p.pid), "-n"]
+        self.sh("sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv6.route.max_size=10000000; ip link set lo up")
+
+    def sh(self, c):
+        r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"{c}\n{r.stderr}")
+        return r.stdout
+
+    def addr(self, a, dev="lo", n=None):
+        v6 = ":" in str(a)
+        self.sh(f"ip addr replace {a}/{n or (128 if v6 else 32)} dev {dev}" + (" nodad" if v6 else ""))
+
+    def socket(self, *a):
+        """在这个命名空间里开的套接字。"""
+        me = os.open("/proc/thread-self/ns/net", os.O_RDONLY)
+        it = os.open(f"/proc/{self.p.pid}/ns/net", os.O_RDONLY)
+        os.setns(it)
+        try:
+            return socket.socket(*a)
+        finally:
+            os.setns(me)
+            os.close(me)
+            os.close(it)
+
+
+def veth(a, x, b, y):
+    a.sh(f"ip link add {x} mtu 1420 type veth peer name {y} mtu 1420 netns {b.p.pid}; ip link set {x} up")
+    b.sh(f"ip link set {y} up")
+
+
+def blocks(s, head):
+    """[(匹配, 花括号里的内容)]"""
+    out = []
+    for m in re.finditer(head + r"\s*\{", s, re.M):
+        d, i = 1, m.end()
+        while d and i < len(s):
+            d += {"{": 1, "}": -1}.get(s[i], 0)
+            i += 1
+        out.append((m, s[m.end() : i - 1]))
+    return out
+
+
+class Conf:
+    """配置副本里与搭环境有关的部分。"""
+
+    def __init__(self, src, dst):
+        shutil.copytree(src, dst)
+        text = ""
+        for p in sorted(glob.glob(dst + "/**/*.conf", recursive=True)):
+            with open(p) as f:
+                s = f.read()
+            s = re.sub(r'^\s*password "[^"]*";', "", s, flags=re.M)
+            s = re.sub(r'remote "[^"]*" port \d+;', "remote 127.0.0.1 port 3323;", s)
+            s = re.sub(r"^log syslog all;", "", s, flags=re.M)
+            with open(p, "w") as f:
+                f.write(s)
+            text += re.sub(r"#.*", "", s) + "\n"
+        self.text = text
+        self.asn = int(re.search(r"define MY_ASN\s*=\s*(\d+)", text)[1])
+        # 隧道:{接口: {4: 网段, 6: 网段}}
+        self.link = {}
+        for net, dev in re.findall(r'route (\S+/(?:30|31|127)) via "(\w+)"', text):
+            n = ipaddress.ip_network(net)
+            self.link.setdefault(dev, {})[n.version] = n
+        self.ospf, self.stub = {}, []
+        for m, b in blocks(text, r"^protocol ospf (v\d)\s+\w+"):
+            for i, o in blocks(b, r'interface "(\w+)"'):
+                self.ospf.setdefault(i[1], {})[m[1]] = o.strip()
+            self.stub += re.findall(r"stubnet (\S+)/\d+", b)
+        self.bfd = {}
+        for _, b in blocks(text, r"^protocol bfd\s+\w+"):
+            self.bfd.update({i[1]: o for i, o in blocks(b, r'interface "(\w+)"')})
+        self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)\s*;", text)}
+        self.src = [IP(a) for a in dict.fromkeys(re.findall(r"krt_prefsrc = ([0-9a-f.:]+);", text))]
+        self.bgp = {}
+        for m, b in blocks(text, r"^protocol bgp (\w+)"):
+            n = re.search(r"neighbor\s+(\S+?)(?: port (\d+))? as (\d+)", b)
+            s = re.search(r"source address (\S+);", b) or re.search(r"local (\S+) as", b)
+            af = "".join(v for v in "46" if re.search(rf"\bipv{v}\s*\{{", b))
+            self.bgp[m[1]] = dict(ip=IP(n[1]), port=int(n[2] or 179), asn=int(n[3]), src=IP(s[1]), af=af)
+        self.names = set(re.findall(r'via "(\w+)"', text))
+        for _, b in blocks(text, r"^protocol direct\s+\w+"):
+            self.names |= {x for x in re.findall(r'"([\w*]+)"', b) if "*" not in x}
+        # 不在隧道网段里的下一跳就是上行网关
+        nets = [n for l in self.link.values() for n in l.values()]
+        gw = [g for g in dict.fromkeys(self.via.values()) if not any(g in n for n in nets)]
+        self.gw = {v: next((g for g in gw if g.version == v), None) for v in (4, 6)}
+
+
+class Net:
+    """按配置搭起来的全部命名空间。被测在 self.d 里。"""
+
+    def __init__(self, c, tmp):
+        self.c, self.d, self.up = c, Ns(), Ns()
+        self.home = {}  # 地址 -> 命名空间
+        self.near = {}  # OSPF 接口 -> (邻居命名空间, 它的控制口)
+        d = self.d
+        veth(d, "vmbr0", self.up, "e0")
+        for s in c.bgp.values():
+            v = s["ip"].version
+            if s["asn"] != c.asn:
+                d.addr(s["src"], "vmbr0", 24 if v == 4 else 64)
+                self.up.addr(s["ip"])
+                self.home[s["ip"]] = self.up
+            elif s["ip"].is_loopback:
+                self.home[s["ip"]] = d
+            else:
+                d.addr(s["src"])
+        for v, g in c.gw.items():
+            if g:
+                self.up.addr(g, "e0", 24 if v == 4 else 64)
+                d.sh(f"ip -{v} route add default via {g}")
+        for a in [*c.stub, *c.src]:
+            if not any(a == str(s["src"]) for s in c.bgp.values()):
+                d.addr(a)
+        # iBGP 对端的环回地址归谁宣告:配置里有静态解析路由的照它,其余轮流
+        lo = {i: [] for i in c.ospf}
+        for k, a in enumerate(x["ip"] for x in c.bgp.values() if x["ip"] not in self.home):
+            g = c.via.get(a)
+            i = next((i for i, l in c.link.items() if i in lo and g and l.get(g.version) and g in l[g.version]), None)
+            lo[i or sorted(lo)[k % len(lo)]].append(a)
+        hop = set(c.via.values())
+        for k, i in enumerate(sorted(c.ospf)):
+            n = Ns()
+            veth(d, i, n, "e0")
+            for v, net in c.link.get(i, {}).items():
+                x, y = list(net)[1:3] if net.num_addresses == 4 else net
+                if x in hop:
+                    x, y = y, x
+                d.addr(x, i, net.prefixlen)
+                n.addr(y, "e0", net.prefixlen)
+            for a in lo[i]:
+                n.addr(a)
+                self.home[a] = n
+            self.near[i] = n, self.bird(i, n, k, lo[i], tmp)
+        for i in c.names - set(c.ospf) - {"lo", "vmbr0"}:
+            d.sh(f"ip link add {i} type dummy; ip link set {i} up")
+        for a in {str(s["src"]) for s in c.bgp.values() if s["asn"] == c.asn and not s["src"].is_loopback}:
+            d.sh(f"ip -{IP(a).version} rule add from {a} lookup 1000 pref 90")
+
+    def bird(self, i, n, k, lo, tmp):
+        """OSPF / BFD 邻居。"""
+        s = f"router id 10.255.0.{k + 1};\nlog stderr all;\nprotocol device {{ }}\nprotocol kernel {{ ipv4 {{ export all; }}; }}\nprotocol kernel {{ ipv6 {{ export all; }}; }}\n"
+        s += f'protocol bfd b {{ interface "e0" {{ {self.c.bfd.get(i, "")} }}; }}\n'
+        for v, o in self.c.ospf[i].items():
+            f = 4 if v == "v2" else 6
+            stub = "".join(f"stubnet {a}/{a.max_prefixlen} {{ cost 1; }}; " for a in lo if a.version == f)
+            s += f'protocol ospf {v} o{f} {{ ipv{f} {{ import all; export none; }}; area 0 {{ {stub} interface "e0" {{ {o} }}; }}; }}\n'
+        with open(f"{tmp}/{i}.conf", "w") as f:
+            f.write(s)
+        ctl = f"{tmp}/{i}.ctl"
+        spawn([*n.pre, "bird", "-f", "-c", f"{tmp}/{i}.conf", "-s", ctl, "-P", f"{tmp}/{i}.pid"], stdout=open(f"{tmp}/{i}.log", "w"), stderr=subprocess.STDOUT)
+        return ctl
+
+
+class Feed(full.Feed):
+    def __init__(self, ns, *a):
+        self.p = spawn([*ns.pre, *map(str, a)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.lines, self.cv = [], threading.Condition()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.total = int(self.want("ready", 120)[1])
+
+
+def ctl(sock, c):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(120)
+    s.connect(sock)
+    f = s.makefile("r")
+    f.readline()
+    s.sendall(c.encode() + b"\n")
+    out = ""
+    for l in f:
+        if re.match(r"\d{4} ", l):
+            return out + l[5:]
+        out += l[5:] if re.match(r"\d{4}-", l) else l[1:]
+    return out
+
+
+class Sniff(threading.Thread):
+    """在每个邻居那头抓被测发来的 hello 与 BFD,记相邻两个的间隔超出多少。"""
+
+    def __init__(self, net):
+        super().__init__(daemon=True)
+        self.s, self.last, self.late, self.n = {}, {}, {"hello": [], "bfd": []}, 0
+        for i, (n, _) in net.near.items():
+            s = n.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+            s.setsockopt(socket.SOL_SOCKET, 35, 1)  # SO_TIMESTAMPNS
+            s.bind(("e0", 0))
+            g = lambda o, k, d: float((re.search(rf"\b{k} (\d+)", o) or [0, d])[1])
+            o = net.c.ospf[i]
+            # BFD 间隔随机减去 10%–25%
+            self.s[s] = i, g(next(iter(o.values())), "hello", 10), g(net.c.bfd.get(i, ""), "min tx interval", 100) * 0.9 / 1000
+
+    def run(self):
+        while True:
+            for s in select.select(list(self.s), [], [])[0]:
+                p, c, _, a = s.recvmsg(256, 256)
+                if a[2] == 4:  # 邻居自己发的
+                    continue
+                v = p[0] >> 4
+                proto, q = (p[9], p[(p[0] & 15) * 4 :]) if v == 4 else (p[6], p[40:])
+                k = "hello" if proto == 89 and q[1] == 1 else "bfd" if proto == 17 and q[2:4] == b"\x0e\xc8" else None
+                if k:
+                    t = struct.unpack("qq", c[0][2][:16])
+                    t = t[0] + t[1] / 1e9
+                    i, hello, bfd = self.s[s]
+                    key = i, v, k
+                    if key in self.last:
+                        self.late[k].append((t - self.last[key] - (hello if k == "hello" else bfd)) * 1000)
+                    self.last[key] = t
+                    self.n += 1
+
+    def take(self):
+        r = {k: round(max(v, default=0), 1) for k, v in self.late.items()}
+        self.late = {"hello": [], "bfd": []}
+        return r
+
+
+def spare(data):
+    """挑一个 /24 当探针:各份全表和更新里都没有,也没有 ROA 覆盖。"""
+    tabs = []
+    for p in glob.glob(data + "/*.4") + glob.glob(data + "/*.4u"):
+        with open(p, "rb") as f:
+            tabs.append(f.read())
+    with open(data + "/vrp", "rb") as f:
+        b = f.read()
+    roa, i = set(), 0
+    while i < len(b):
+        if b[i] == 4:
+            roa.add((b[i + 7], int.from_bytes(b[i + 8 : i + 7 + b[i + 6]].ljust(4, b"\0"), "big")))
+        i += 7 + b[i + 6]
+    for x in range(11 << 24, 60 << 24, 1 << 16):
+        k = bytes([24]) + (x >> 8 | 7).to_bytes(3, "big")
+        n = x | 7 << 8
+        if not any(k in t for t in tabs) and not any((l, n >> 32 - l << 32 - l) in roa for l in range(8, 25)):
+            return str(IP(n))
+    sys.exit("找不到能当探针的网段")
+
+
+class Krt(threading.Thread):
+    """盯着被测命名空间里的内核路由通知,记探针出现、消失的时刻。"""
+
+    def __init__(self, ns, probe):
+        super().__init__(daemon=True)
+        self.s = ns.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+        self.s.setsockopt(socket.SOL_SOCKET, 33, 256 << 20)  # SO_RCVBUFFORCE
+        self.s.bind((0, 0x40))  # RTMGRP_IPV4_ROUTE
+        self.at, self.want = {24: [], 25: []}, socket.inet_aton(probe)
+
+    def run(self):
+        while True:
+            try:
+                b = self.s.recv(1 << 16)
+            except OSError:  # 积压太多丢了通知
+                continue
+            if self.want in b:
+                self.at.setdefault(struct.unpack_from("=H", b, 4)[0], []).append(time.time())
+
+
+def ran(pid):
+    """({线程: 在 CPU 上的秒数}, 主动切换次数, 内核态秒数)"""
+    ns, n = {}, 0
+    for t in glob.glob(f"/proc/{pid}/task/*"):
+        try:
+            ns[t] = int(open(t + "/schedstat").read().split()[0]) / 1e9
+            n += int(re.search(r"\nvoluntary_ctxt_switches:\s+(\d+)", open(t + "/status").read())[1])
+        except OSError:
+            pass
+    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    return ns, n, int(f[12]) / os.sysconf("SC_CLK_TCK")
+
+
+def rss(pid):
+    s = open(f"/proc/{pid}/status").read()
+    return {k: round(int(re.search(rf"{k}:\s+(\d+)", s)[1]) / 1024, 1) for k in ("VmRSS", "VmHWM")}
+
+
+def steal():
+    x = [int(v) for v in open("/proc/stat").readline().split()[1:9]]
+    return x[7], sum(x)
+
+
+def kernel(pid):
+    """被测命名空间内核表里的条数:v4 按表号,v6 合计。"""
+    n, cur = {}, None
+    for l in open(f"/proc/{pid}/net/fib_triestat"):
+        if not l[0].isspace() and l.rstrip().endswith(":"):
+            cur = l.split()[-1].rstrip(":")
+        elif "Prefixes:" in l and cur in ("1000", "1001", "1002"):
+            n[cur] = int(l.split()[1])
+    n["v6"] = int(open(f"/proc/{pid}/net/rt6_stats").read().split()[3], 16)
+    return n
+
+
+def quiet(pid, still=6, limit=600):
+    """等到连续 still 秒几乎不占 CPU,返回开始安静的时刻。"""
+    t0 = last = time.monotonic()
+    c = sum(ran(pid)[0].values())
+    while time.monotonic() - last < still:
+        if time.monotonic() - t0 > limit:
+            sys.exit("一直停不下来")
+        time.sleep(0.5)
+        n = sum(ran(pid)[0].values())
+        if n - c > 0.05:
+            last = time.monotonic()
+        c = n
+    return last
+
+
+def until(what, f, t=120):
+    end = time.monotonic() + t
+    while not f():
+        if time.monotonic() > end:
+            sys.exit(f"等不到:{what}")
+        time.sleep(0.2)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("conf")
+    p.add_argument("feed")
+    p.add_argument("data")
+    p.add_argument("dut")
+    p.add_argument("--rates", default="0,500,2000,5000")
+    p.add_argument("--secs", type=float, default=600)
+    p.add_argument("--set", default="")
+    p.add_argument("--perf", default="", help="最后一档采样,写到这个文件")
+    p.add_argument("--keep", default="", help="结束时把被测的日志拷到这里")
+    a = p.parse_args()
+    tmp = tempfile.mkdtemp(prefix="shape-")
+    feeds, dut = {}, None
+    try:
+        with open(a.conf + "/shape.json") as f:
+            shape = json.load(f)
+        c = Conf(a.conf, tmp + "/conf")
+        assert set(shape) <= set(c.bgp), set(shape) - set(c.bgp)
+        net = Net(c, tmp)
+        roa = Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp")
+        for k, s in c.bgp.items():
+            o = shape.get(k, {})
+            at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
+            nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
+            opts = [f"{x}={a.data + '/' if x == 'file' else ''}{y}" for x, y in o.items() if x != "share"]
+            feeds[k] = Feed(net.home[s["ip"]], a.feed, "peer", at, s["asn"], s["af"], *nh, *opts)
+        print(json.dumps({"dut": a.dut, "bgp": len(c.bgp), "ospf": len(c.ospf), "roa": roa.total, "feed": {k: f.total for k, f in feeds.items() if f.total}}), flush=True)
+
+        extra = []
+        if a.set:
+            with open(tmp + "/limits", "w") as f:
+                f.write(a.set.replace(",", "\n"))
+            extra = ["--limits", tmp + "/limits"]
+        log, sock = tmp + "/dut.log", tmp + "/dut.ctl"
+        probe = spare(a.data)
+        krt = Krt(net.d, probe)
+        krt.start()
+        dut = spawn([*net.d.pre, a.dut, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra], stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        pid = dut.pid
+        until("控制口", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
+        if dut.poll() is not None:
+            sys.exit(open(log).read()[-3000:])
+        state = lambda: {k: re.search(rf"^{k} .*", ctl(sock, "show protocols"), re.M)[0].split(None, 6)[-1].strip() for k in c.bgp}
+        full_n = lambda: sum(len(re.findall(r"\bFull/", ctl(q, f"show ospf neighbors {o}"))) for _, q in net.near.values() for o in ("o4", "o6"))
+        want = sum(len(o) for o in c.ospf.values())
+        try:
+            until("OSPF 邻居全部 Full", lambda: full_n() == want, 90)
+            until("BGP 全部建立", lambda: all(v.startswith("Established") for v in state().values()), 150)
+        except SystemExit:
+            print(ctl(sock, "show protocols"), open(log).read()[-3000:])
+            raise
+        quiet(pid)
+        sn = Sniff(net)
+        sn.start()
+        count = full.Count(pid)
+        before, i0, t0 = sum(ran(pid)[0].values()), count.now(), time.monotonic()
+        for f in feeds.values():
+            if f.total:
+                f.cmd("announce")
+        took = quiet(pid) - t0
+        time.sleep(1)
+        got = {k: f.count()[1] for k, f in feeds.items()}
+        print(json.dumps({"load_s": round(took, 1), "cpu_s": round(sum(ran(pid)[0].values()) - before, 1), "ginst": count.since(i0, count.now())[0], **rss(pid), **{k + "_ms": v for k, v in sn.take().items()},
+                          "kernel": kernel(pid), "sent_to": got, "routes": ctl(sock, "show route count").strip().splitlines()}, ensure_ascii=False), flush=True)
+        drops = lambda: len(re.findall(r"changed state from (?:Full|Up) to|Hold timer expired|Error: |Received: ", open(log).read())) + sum(l[0] == "closed" for f in feeds.values() for l in f.lines)
+        src = [(k, o["share"]) for k, o in shape.items() if o.get("share")]
+        first = next(k for k, _ in src if c.bgp[k]["af"] == "4")
+        for rate in map(int, a.rates.split(",")):
+            for k, x in src:
+                feeds[k].cmd(f"rate {round(rate * x)}")
+            time.sleep(3)
+            perf = None
+            if a.perf and rate == int(a.rates.split(",")[-1]):
+                perf = spawn(["perf", "record", "-q", "-F", "499", "-g", "-p", str(pid), "-o", a.perf])
+                time.sleep(1)
+            sn.take()
+            sent = lambda: sum(feeds[k].count()[2] for k, _ in src)
+            d0, st0, k0, i0, (c0, w0, y0), t0 = drops(), steal(), sent(), count.now(), ran(pid), time.monotonic()
+            late, lost = [], 0
+            while time.monotonic() - t0 < a.secs:
+                time.sleep(0.9)
+                if not rate:
+                    continue  # 全静止:探针也不发
+                feeds[first].cmd(f"probe {probe}")
+                _, on, at = feeds[first].want("probe")
+                q = krt.at[24 if on == "1" else 25]
+                end = time.monotonic() + 5
+                while not (q and q[-1] >= float(at)) and time.monotonic() < end:
+                    time.sleep(0.01)
+                if q and q[-1] >= float(at):
+                    late.append(next(x for x in q if x >= float(at)) * 1000 - float(at) * 1000)
+                else:
+                    lost += 1
+            (c1, w1, y1), secs = ran(pid), time.monotonic() - t0
+            i1, k1, st1 = count.now(), sent(), steal()
+            if perf:
+                perf.send_signal(2)
+                perf.wait()
+            use = sorted((v - c0.get(t, 0) for t, v in c1.items()), reverse=True)
+            total, by = count.since(i0, i1)
+            late.sort()
+            pc = lambda v: round(v / secs * 100, 2)
+            print(json.dumps({"rate": rate, "real": round((k1 - k0) / secs), "secs": round(secs), "cpu%": pc(sum(use)), "sys%": pc(y1 - y0), "busy%": pc(use[0]),
+                              "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
+                              "krt_ms": [round(late[int(len(late) * x)], 1) for x in (0.5, 0.99)] + [round(late[-1], 1)] if late else None, "krt_lost": lost,
+                              **{k + "_ms": v for k, v in sn.take().items()}, "drops": drops() - d0, "steal%": round(100 * (st1[0] - st0[0]) / (st1[1] - st0[1]), 2)}), flush=True)
+        for k, _ in src:
+            feeds[k].cmd("rate 0")
+        quiet(pid)
+        bad = {k: v for k, v in state().items() if not v.startswith("Established")}
+        print(json.dumps({"end": kernel(pid), "ospf_full": full_n() == want, "bgp_down": bad}), flush=True)
+        if bad or full_n() != want:
+            print(open(log).read()[-3000:])
+            sys.exit(1)
+    finally:
+        if dut:
+            dut.kill()
+            dut.wait()
+        for f in feeds.values():
+            f.p.kill()
+        if a.keep and os.path.exists(tmp + "/dut.log"):
+            shutil.copy(tmp + "/dut.log", a.keep)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+main()
