@@ -115,10 +115,8 @@ pub fn device(ix: IfIndex, ifs: &[Arc<Iface>]) -> io::Result<Option<String>> {
     }
     match ifs.iter().find(|i| i.index == ix) {
         Some(i) => Ok(Some(i.name.clone())),
-        None => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "configured device or VRF does not exist",
-        )),
+        // ENODEV,与内核绑定不存在的设备时相同
+        None => Err(io::Error::from_raw_os_error(19)),
     }
 }
 

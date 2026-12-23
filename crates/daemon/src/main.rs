@@ -10,6 +10,7 @@ mod core;
 mod crash;
 mod direct;
 mod ifmon;
+mod impact;
 mod krt;
 mod limits;
 mod listen;
@@ -19,7 +20,7 @@ mod overload;
 mod proto;
 mod route;
 mod statics;
-#[cfg_attr(not(test), expect(dead_code))] // 提交与回退接线时用
+mod txn;
 mod versions;
 
 use crate::core::{Daemon, Parts};
@@ -121,16 +122,26 @@ fn main() {
     });
 
     let limits = read_limits(&a);
-    let cfg = rbird_conf::parse(&a.config).unwrap_or_else(|e| die(e));
+    // `-p` 只看指定的文件,不碰存档
+    let (mut txn, boot) = if a.parse_only {
+        let cfg = rbird_conf::parse(&a.config).unwrap_or_else(|e| die(e));
+        (None, txn::Boot { cfg, why: None })
+    } else {
+        let mut t = txn::Txn::new(&limits, &a.socket);
+        let b = t.boot(&a.config).unwrap_or_else(|e| die(e));
+        (Some(t), b)
+    };
+    let cfg = boot.cfg;
     if let Err(e) = core::check_supported(&cfg) {
         die(e);
     }
-    if a.parse_only {
+    let Some(mut txn) = txn.take() else {
         for w in &cfg.warnings {
-            log!(Warn, "{}:{}:{} {}", w.file, w.line, w.col, w.msg);
+            log!(Warn, "{}:{}:{}: {}", w.file, w.line, w.col, w.msg);
         }
         exit(0);
-    }
+    };
+    txn.started(&cfg);
 
     if !a.foreground {
         match process::daemonize() {
@@ -156,10 +167,14 @@ fn main() {
         );
     }
     let conservative = limits.crash_count > 0 && crash.1 >= limits.crash_count as usize;
-    let mut d = assemble(a, limits, cfg, r, mb, clients, conservative)
+    let mut d = assemble(a, limits, cfg, txn, r, mb, clients, conservative)
         .unwrap_or_else(|e| die(format_args!("Cannot start: {e}")));
     if let Err(e) = d.boot() {
         die(e);
+    }
+    if let Some(w) = boot.why {
+        // 日志目标到这时才按配置打开
+        log!(Warn, "{w}");
     }
     log!(Info, "Started");
     d.run();
@@ -198,10 +213,12 @@ fn crash_log(a: &args::Args, l: &limits::Limits) -> (crash::CrashLog, usize) {
     crash::CrashLog::begin(p, now.as_secs(), l.crash_window.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     args: args::Args,
     limits: limits::Limits,
     cfg: rbird_conf::Config,
+    txn: txn::Txn,
     r: Reactor<msg::Msg>,
     mb: rbird_sys::Mailbox<msg::Msg>,
     clients: clients::Clients,
@@ -264,6 +281,7 @@ fn assemble(
         cfg,
         ifaces,
         pressure,
+        txn,
     }))
 }
 

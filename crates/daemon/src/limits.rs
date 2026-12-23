@@ -27,6 +27,14 @@ pub struct Limits {
     pub bgp_threads: usize,
     /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
     pub shed: bool,
+    /// 不经两次确认就应用配置的途径(脚本里的 `configure`、SIGHUP)一律拒绝。
+    pub strict: bool,
+    /// 配置版本存在哪里;不写按控制口的路径取默认位置。
+    pub state_dir: Option<String>,
+    /// 留多少份。
+    pub history: usize,
+    /// 试算宣告增减最多花多久,微秒。
+    pub plan_time: i64,
     /// 这么多秒内异常退出这么多次,下次以保守模式启动。
     pub crash_window: u32,
     pub crash_count: u32,
@@ -43,6 +51,10 @@ impl Default for Limits {
             shards: 0,
             bgp_threads: 0,
             shed: false,
+            strict: false,
+            state_dir: None,
+            history: 20,
+            plan_time: 3_000_000,
             crash_window: 600,
             crash_count: 3,
         }
@@ -88,6 +100,17 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "reserve-cores" => l.sched.reserve_cores = num(v, 0, 64)? as usize,
         "shards" => l.shards = num(v, 0, 16)? as usize,
         "bgp-threads" => l.bgp_threads = num(v, 0, 64)? as usize,
+        "config-mode" => {
+            l.strict = match v {
+                "compat" => false,
+                "strict" => true,
+                _ => return Err(format!("expected compat or strict, got `{v}`")),
+            }
+        }
+        "state-dir" if v.starts_with('/') => l.state_dir = Some(v.into()),
+        "state-dir" => return Err("expected an absolute path".into()),
+        "config-history" => l.history = num(v, 2, 1000)? as usize,
+        "plan-time" => l.plan_time = num(v, 1, 600_000)? as i64 * 1000,
         "shed-received-routes" => l.shed = boolean(v)?,
         "crash-window" => l.crash_window = (time(v)? / 1_000_000) as u32,
         "crash-count" => l.crash_count = num(v, 0, 1000)? as u32,

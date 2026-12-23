@@ -2,7 +2,7 @@
 
 use crate::bgp::BgpMsg;
 use crate::clients::CLIENT_BASE;
-use crate::core::{filter, Daemon, Reconf, T_CLI, T_UNDO};
+use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_UNDO};
 use crate::listen::TOKEN_BASE;
 use crate::proto::*;
 use crate::route::{pick, view, Line, RouteShow, Step, TableJob};
@@ -226,25 +226,100 @@ impl Daemon {
                 file,
                 timeout,
             } => {
+                if self.txn.strict {
+                    return o.end(
+                        8011,
+                        "Refused in strict mode, use `configure plan` and `configure commit`",
+                    );
+                }
                 self.forget_old();
                 let Some(new) = self.load(file.as_deref(), o) else {
                     return;
                 };
                 let how = if soft { Reconf::Soft } else { Reconf::Hard };
-                let r = self.commit(new, how, timeout);
-                if let Some(t) = timeout.filter(|_| r != crate::core::Outcome::Shutdown) {
-                    self.clients.wants_undo(id);
-                    o.more(22, format!("Undo scheduled in {t} s"));
-                }
-                let (c, m) = r.message();
-                o.end(c, m);
+                self.apply_reply(id, new, how, timeout, "configure", None, o);
             }
+            Command::ConfigurePlan { soft, file } => {
+                self.txn.use_new_commands();
+                let Some(new) = self.load(file.as_deref(), o) else {
+                    return;
+                };
+                let plan = self.txn.add_plan(new.clone(), soft);
+                o.more(28, format!("Plan {plan}"));
+                let w = self.plan_impact(id, plan, &new, soft);
+                self.planning.push(w);
+                let t = self.txn.plan_time + 2_000_000;
+                self.after(T_PLAN, t);
+                if let Some(c) = self.clients.list.get_mut(&id) {
+                    c.s.busy = true;
+                }
+            }
+            Command::ConfigureCommit { plan, timeout } => {
+                self.txn.use_new_commands();
+                let t = timeout.unwrap_or(crate::txn::DEFAULT_CONFIRM);
+                if t == 0 {
+                    return o.end(8011, "Timeout must be at least 1 second");
+                }
+                if let Some(m) = self.unconfirmed() {
+                    return o.end(8011, format!("{m}, confirm it or roll back first"));
+                }
+                let p = match self.txn.take_plan(&plan) {
+                    Ok(p) => p,
+                    Err(e) => return o.end(8011, e),
+                };
+                let how = if p.soft { Reconf::Soft } else { Reconf::Hard };
+                let origin = format!("commit of plan {plan}");
+                self.apply_reply(id, p.cfg, how, Some(t), &origin, Some(p.id), o);
+            }
+            Command::ConfigureRollback(want) => {
+                self.txn.use_new_commands();
+                self.rollback(want.as_deref(), o);
+            }
+            Command::ConfigureHistory => match self.txn.history() {
+                Err(e) => o.end(
+                    8011,
+                    format!("Configuration versions are not available: {e}"),
+                ),
+                Ok(v) => {
+                    for (m, ok, cur) in v {
+                        let t = std::time::Duration::from_secs(m.time).as_micros() as i64;
+                        let f = &self.tf(id, &self.cfg.timeformat.base).fmt1;
+                        o.more(
+                            29,
+                            format!(
+                                "{:<5} {} {:016x} {:<11}{} {}",
+                                m.id,
+                                rbird_sys::log::format_time(f, t),
+                                m.digest,
+                                if ok { "confirmed" } else { "unconfirmed" },
+                                if cur { " current" } else { "" },
+                                m.origin
+                            ),
+                        );
+                    }
+                    o.end(0, "");
+                }
+            },
             Command::ConfigureCheck(f) => {
                 if self.load(f.as_deref(), o).is_some() {
                     o.end(20, "Configuration OK");
                 }
             }
-            Command::ConfigureConfirm => {
+            Command::ConfigureConfirm(plan) => {
+                if let Some(want) = plan {
+                    let now = self.txn.waiting().map(|w| w.to_string());
+                    if now.as_ref() != Some(&want) {
+                        return o.end(
+                            8011,
+                            match now {
+                                Some(n) => {
+                                    format!("Plan {n} is waiting for confirmation, not {want}")
+                                }
+                                None => format!("Plan {want} is not waiting for confirmation"),
+                            },
+                        );
+                    }
+                }
                 let (c, m) = self.confirm().message();
                 o.end(c, m);
             }
@@ -265,6 +340,9 @@ impl Daemon {
                 if let Some(t) = self.r.timers.deadline(T_UNDO) {
                     let left = secs((t.0 - BTime::now().0).max(0));
                     o.more(22, format!("Configuration unconfirmed, undo in {left} s"));
+                }
+                if let Some(n) = self.txn.note(&self.cfg) {
+                    o.more(26, n);
                 }
                 o.end(0, "");
             }
@@ -322,6 +400,94 @@ impl Daemon {
         }
     }
 
+    /// 有提交在等确认时的说明。
+    fn unconfirmed(&self) -> Option<String> {
+        let t = self.r.timers.deadline(T_UNDO)?;
+        let left = secs((t.0 - BTime::now().0).max(0));
+        let who = match self.txn.waiting() {
+            Some(p) => format!("Plan {p}"),
+            None => "Another configuration".into(),
+        };
+        Some(format!(
+            "{who} is waiting for confirmation, undo in {left} s"
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_reply(
+        &mut self,
+        id: u64,
+        new: Arc<Config>,
+        how: Reconf,
+        timeout: Option<u32>,
+        origin: &str,
+        plan: Option<u64>,
+        o: &mut Out,
+    ) {
+        let r = match self.apply(new, how, timeout, origin, plan) {
+            Ok(r) => r,
+            Err(e) => return o.end(8011, e),
+        };
+        if let Some(t) = timeout.filter(|_| r != Outcome::Shutdown) {
+            self.clients.wants_undo(id);
+            o.more(22, format!("Undo scheduled in {t} s"));
+        }
+        let (c, m) = r.message();
+        o.end(c, m);
+    }
+
+    /// 一键回退。不要求确认:出事时越快越好;存不进新记录也照样退。
+    fn rollback(&mut self, want: Option<&str>, o: &mut Out) {
+        let cfg = self.cfg.clone();
+        let found = self.txn.target(want, &cfg).and_then(|(v, s)| {
+            let c = rbird_conf::parse_sources(&s, Some(&cfg)).map_err(|e| e.to_string())?;
+            crate::core::check_supported(&c)?;
+            Ok((v, Arc::new(c)))
+        });
+        let (v, new) = match found {
+            Ok(x) => x,
+            Err(e) if want.is_none() && self.r.timers.deadline(T_UNDO).is_some() => {
+                // 存档用不了,但倒计时中的旧配置还在内存里
+                log!(Err, "Configuration versions: {e}, using the one in memory");
+                let (c, m) = self.undo().message();
+                return o.end(c, m);
+            }
+            Err(e) => {
+                log!(Err, "Rollback failed: {e}");
+                return o.end(8011, e);
+            }
+        };
+        o.more(30, format!("Rolling back to version {v}"));
+        log!(Warn, "Rolling back to configuration version {v}");
+        self.txn
+            .rolled_back(&new.sources, &format!("rollback to {v}"));
+        if let Some(d) = crate::txn::differs(&new) {
+            log!(Warn, "{d}");
+            o.more(26, d);
+        }
+        let r = self.commit(new, Reconf::Hard, None);
+        let (c, m) = r.message();
+        o.end(c, m);
+    }
+
+    /// 试算有结果了(或等不到),给出 `configure plan` 的应答。
+    pub fn plan_done(&mut self, plan: u64, r: Option<Vec<rbird_rib::TrialResult>>) {
+        let Some(at) = self.planning.iter().position(|w| w.plan == plan) else {
+            return;
+        };
+        let w = self.planning.remove(at);
+        let client = w.client;
+        let mut o = Out::default();
+        for l in w.finish(r) {
+            o.more(28, l);
+        }
+        o.end(0, "");
+        self.write(client, o);
+        if let Some(c) = self.clients.list.get_mut(&client) {
+            c.s.busy = false;
+        }
+    }
+
     /// 读配置并给出应答;失败时最后一行是 8002。
     fn load(&mut self, file: Option<&str>, o: &mut Out) -> Option<Arc<Config>> {
         let name = file.unwrap_or(&self.args.config).to_string();
@@ -368,6 +534,9 @@ impl Daemon {
             o.more(24, "Graceful restart recovery in progress");
             o.more(24, format!("  Waiting for {n} channels to recover"));
             o.more(24, format!("  Wait timer is {}/{wait}", secs(left)));
+        }
+        if let Some(n) = self.txn.note(&self.cfg) {
+            o.more(1011, n);
         }
         let m = if self.shutting_down {
             "Shutdown in progress"

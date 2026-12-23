@@ -309,7 +309,9 @@ impl Worker {
                 match st {
                     ProtoState::Up => self.start_export(p),
                     ProtoState::Stop | ProtoState::Down => self.stop_channels(p),
-                    ProtoState::Start => {}
+                    // 对端平滑重启:路由留着,导出要停,否则重连后不会当作第一次下发,
+                    // 也就不发 End-of-RIB,对端清不掉旧路由
+                    ProtoState::Start => self.pause_export(p),
                 }
                 self.notify(p, BgpNotice::State(st));
             }
@@ -355,6 +357,7 @@ impl Worker {
                 }
             }
             Output::RequestFeed(i) => {
+                // 恢复期内还没开始导出:这次请求由开始导出时的首次喂送回应
                 if let Some(c) = self.chan(p, i) {
                     c.exporter.refeed();
                     self.export(p, i);
@@ -592,10 +595,16 @@ impl Worker {
                 return limited;
             };
             // 平滑重启:通道还留着,接着用
+            let kept = x.chans.get(i).is_some_and(Option::is_some);
             if !inf.active {
+                // 重连后对端不再支持这个地址族
+                if kept {
+                    self.close_chan(p, i);
+                }
                 continue;
             }
-            if x.chans.get(i).is_some_and(Option::is_some) {
+            if kept {
+                self.renew(p, i, inf);
                 if self.gate(p, i) {
                     limited.push(i);
                 }
@@ -682,7 +691,10 @@ impl Worker {
             Act::Reopen(_) => {
                 // 先放开再请对端重发
                 self.rib.set_intake(id, Intake::Open);
-                x.s.recover(now, i);
+                if !x.s.recover(now, i) {
+                    // 没有缺口,不会再有 `Recovered`
+                    self.notify(p, BgpNotice::Recovered(i));
+                }
             }
         }
         self.settle(p);
@@ -698,20 +710,57 @@ impl Worker {
         }
     }
 
-    fn stop_channels(&mut self, p: ProtoId) {
+    fn pause_export(&mut self, p: ProtoId) {
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
-        for mut c in std::mem::take(&mut x.chans).into_iter().flatten() {
+        for c in x.chans.iter_mut().flatten() {
             c.exporter.stop();
-            // 要在主线程关通道之前释放,否则会误停之后新开的同一通道
-            drop(c.exporter);
-            c.importer.op(ChannelOp::Flush);
-            // 清空必须送到;会话已经停了,等一下没关系
-            c.importer.flush_wait();
-            if let Some(s) = self.slots.get_mut(c.slot as usize) {
-                *s = None;
+            c.pending = false;
+        }
+    }
+
+    /// 平滑重启留下的通道接着用,但导出方式和协议规则是上一次会话协商的,换成这一次的。
+    fn renew(&mut self, p: ProtoId, i: usize, inf: &rbird_bgp::ChannelInfo) {
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let rules = x.s.export_rules(i);
+        let Some(Some(c)) = x.chans.get_mut(i) else {
+            return;
+        };
+        c.gr_wait = inf.gr_wait;
+        let id = c.importer.channel();
+        if let (Some(old), Some(rules)) = (self.rib.channel_config(id), rules) {
+            let mut n = (*old).clone();
+            n.mode = inf.export_mode;
+            n.policy = Arc::new(Rules(rules));
+            if let Err(e) = self.rib.reconfigure_channel(n) {
+                log!(Bug, "Cannot reconfigure BGP channel: {e}");
             }
+        }
+    }
+
+    fn stop_channels(&mut self, p: ProtoId) {
+        let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
+        for i in 0..n {
+            self.close_chan(p, i);
+        }
+    }
+
+    fn close_chan(&mut self, p: ProtoId, i: usize) {
+        let at = self.sess.get_mut(&p).and_then(|x| x.chans.get_mut(i));
+        let Some(mut c) = at.and_then(Option::take) else {
+            return;
+        };
+        c.exporter.stop();
+        // 要在主线程关通道之前释放
+        drop(c.exporter);
+        c.importer.op(ChannelOp::Flush);
+        // 清空必须送到;会话已经停了,等一下没关系
+        c.importer.flush_wait();
+        if let Some(s) = self.slots.get_mut(c.slot as usize) {
+            *s = None;
         }
     }
 
@@ -892,6 +941,9 @@ impl Worker {
             BgpMsg::GrDone => {
                 let all: Vec<_> = self.sess.keys().copied().collect();
                 for p in all {
+                    if let Some(x) = self.sess.get_mut(&p) {
+                        x.s.gr_recovery_done();
+                    }
                     let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
                     for i in 0..n {
                         if let Some(c) = self.chan(p, i).filter(|c| c.gr_wait) {

@@ -160,7 +160,19 @@ pub enum Command {
         timeout: Option<u32>,
     },
     ConfigureCheck(Option<String>),
-    ConfigureConfirm,
+    /// 不应用,只列影响。
+    ConfigurePlan {
+        soft: bool,
+        file: Option<String>,
+    },
+    ConfigureCommit {
+        plan: String,
+        timeout: Option<u32>,
+    },
+    ConfigureRollback(Option<String>),
+    ConfigureHistory,
+    /// 可以带计划编号。
+    ConfigureConfirm(Option<String>),
     ConfigureUndo,
     ConfigureStatus,
     Down,
@@ -191,7 +203,11 @@ impl Command {
             self,
             Configure { .. }
                 | ConfigureCheck(_)
-                | ConfigureConfirm
+                | ConfigurePlan { .. }
+                | ConfigureCommit { .. }
+                | ConfigureRollback(_)
+                | ConfigureHistory
+                | ConfigureConfirm(_)
                 | ConfigureUndo
                 | Down
                 | GracefulRestart
@@ -933,11 +949,19 @@ impl<'a> P<'a> {
         }
     }
 
+    /// 计划或版本的编号:一个不带空白的词。对不对由守护进程判断。
+    fn opt_id(&mut self) -> Option<String> {
+        let rest = self.text.get(self.pos..)?;
+        let w = rest.split_whitespace().next()?;
+        self.pos += rest.len() - rest.trim_start().len() + w.len();
+        Some(w.to_string())
+    }
+
     fn configure(&mut self) -> R<Command> {
         for (w, c) in [
-            ("confirm", Command::ConfigureConfirm),
             ("undo", Command::ConfigureUndo),
             ("status", Command::ConfigureStatus),
+            ("history", Command::ConfigureHistory),
         ] {
             if self.eat(w)? {
                 return Ok(c);
@@ -945,6 +969,27 @@ impl<'a> P<'a> {
         }
         if self.eat("check")? {
             return Ok(Command::ConfigureCheck(self.opt_text()?));
+        }
+        if self.eat("confirm")? {
+            return Ok(Command::ConfigureConfirm(self.opt_id()));
+        }
+        if self.eat("rollback")? {
+            return Ok(Command::ConfigureRollback(self.opt_id()));
+        }
+        if self.eat("plan")? {
+            return Ok(Command::ConfigurePlan {
+                soft: self.eat("soft")?,
+                file: self.opt_text()?,
+            });
+        }
+        if self.eat("commit")? {
+            let plan = self.opt_id().ok_or("Plan number expected")?;
+            let timeout = if self.eat("timeout")? {
+                Some(self.number()?)
+            } else {
+                None
+            };
+            return Ok(Command::ConfigureCommit { plan, timeout });
         }
         let soft = self.eat("soft")?;
         let file = self.opt_text()?;
