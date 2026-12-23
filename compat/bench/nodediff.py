@@ -6,10 +6,11 @@
 
 配置目录与 shape.json 的写法见 shape.py;`UPLINK=` 指定上联接口名。结果目录里有真实配置的内容,不得进仓库。
 
-  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill|gr] [--back] [--no-gr 会话] [--want 会话:JSON]
+  nodediff.py swap <配置目录> <mrt_feed> <数据目录> <现用程序> <换上的程序> <结果目录> [--max N] [--how down|kill|gr] [--back] [--no-gr 会话] [--want 会话:JSON] [--cpus 0] [--avail MB --swap MB]
      全表下换程序:先跑现用的,灌完停稳,停掉它、起另一个;每 0.2 秒记内核路由条数、可用内存,列出各步用时、
      空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
      另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
+     --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap),看新程序的峰值与收齐时间。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -175,6 +176,28 @@ def swap(a):
     tmp = tempfile.mkdtemp(prefix="nd-")
     feeds, dut, stop, seen = {}, None, threading.Event(), {}
     had = {}
+    cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
+    if a.cpus or a.avail:
+        with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
+            f.write("+memory")
+        os.mkdir(cg)
+        box = ["sh", "-c", f'echo $$ > {cg}/cgroup.procs; exec "$@"', "sh", *(["taskset", "-c", a.cpus] if a.cpus else [])]
+
+    def mem(k):
+        with open(f"{cg}/{k}") as f:
+            return f.read().split()
+
+    def stat(k):
+        x = mem("memory.stat")
+        return int(x[x.index(k) + 1])
+
+    def cap():
+        """像小内存机器:旧程序稳定之后,上限 = 它与内核已经占着的 + 还可用的。之后两个程序都在这里面跑。"""
+        now = int(mem("memory.current")[0]) - stat("file")
+        for k, v in (("memory.swap.max", a.swap << 20), ("memory.max", now + (a.avail << 20))):
+            with open(f"{cg}/{k}", "w") as f:
+                f.write(str(v))
+        say(f"此刻占用 {now >> 20} MB(其中内核 {stat('kernel') >> 20}),上限定为 {(now >> 20) + a.avail} MB,可换出 {a.swap} MB")
     try:
         with open(a.conf + "/shape.json") as f:
             want = json.load(f)
@@ -237,7 +260,7 @@ def swap(a):
             with open(tmp + "/limits", "w") as f:
                 f.write(f"state-dir = {tmp}/state\n")
             extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(exe) else []
-            d = shape.spawn([*net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
+            d = shape.spawn([*box, *net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
             ask = lambda q: shape.ctl(sock, q)
 
             def ready():
@@ -272,6 +295,8 @@ def swap(a):
             note(f"{tag} 进程已退出")
 
         dut = up(a.dut, "1-旧")
+        if a.avail:
+            cap()
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
             base, at = size[-1][1], time.monotonic() - t0
             mon = open(f"{a.out}/{tag}.mon", "wb")
@@ -299,6 +324,8 @@ def swap(a):
                 g = lambda x: f"{z[x] - z['closed']:.1f}" if x in z else "没有"
                 say(f"  {k}:断开后 {g('connected')} 秒连上;换之前收着 {had[k]} 条,{g('back') if had[k] else '-'} 秒收齐;End-of-RIB v4 {g('eor4')} v6 {g('eor6')} 秒")
             say(f"{tag}:从断开到最后一个对端收齐 {worst:.1f} 秒" if worst < 1e8 else f"{tag}:有对端没收齐")
+            if a.avail:
+                say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {stat('pswpout') if 'pswpout' in mem('memory.stat') else '?'} 页、换入 {stat('pswpin') if 'pswpin' in mem('memory.stat') else '?'} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
             gone = set()
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             n_del = 0
@@ -327,6 +354,9 @@ def swap(a):
             dut.wait()
         for f in feeds.values():
             f.p.kill()
+        if box:
+            time.sleep(0.5)
+            os.rmdir(cg)
         __import__("shutil").rmtree(tmp, ignore_errors=True)
 
 
@@ -694,6 +724,9 @@ q.add_argument("--how", choices=["down", "kill", "gr"], default="down")
 q.add_argument("--back", action="store_true")
 q.add_argument("--no-gr", action="append", default=[])
 q.add_argument("--want", action="append", default=[])
+q.add_argument("--cpus")
+q.add_argument("--avail", type=int, default=0)
+q.add_argument("--swap", type=int, default=0)
 q = s.add_parser("diff")
 q.add_argument("one")
 q.add_argument("two")
