@@ -1193,6 +1193,26 @@ impl Session {
         ok.then_some(self.remote_ip.is_none())
     }
 
+    fn trace_incoming(&mut self, i: &Incoming, acc: bool) {
+        let a = with_iface(
+            i.remote,
+            neigh::by_index(&self.ifaces, i.iface).map(|i| i.name.as_str()),
+        );
+        self.trace(
+            D_EVENTS,
+            format_args!(
+                "Incoming connection from {a} (port {}) {}",
+                i.remote_port,
+                if acc { "accepted" } else { "rejected" }
+            ),
+        );
+    }
+    /// 连接是给这个会话的,但不能收(来自没有替它验过密钥的监听口):只写日志。
+    pub fn turn_away(&mut self, now: BTime, i: &Incoming) {
+        self.now = now;
+        self.trace_incoming(i, false);
+    }
+
     /// 接受一条进来的连接(`bgp_incoming_connection`)。
     pub fn accept(&mut self, now: BTime, i: &Incoming) -> Accept {
         self.now = now;
@@ -1219,18 +1239,7 @@ impl Session {
                 self.drop_conn(IN);
             }
         }
-        let a = with_iface(
-            i.remote,
-            neigh::by_index(&self.ifaces, i.iface).map(|i| i.name.as_str()),
-        );
-        self.trace(
-            D_EVENTS,
-            format_args!(
-                "Incoming connection from {a} (port {}) {}",
-                i.remote_port,
-                if acc { "accepted" } else { "rejected" }
-            ),
-        );
+        self.trace_incoming(i, acc);
         let r = if !acc {
             Accept::No
         } else if self.remote_ip.is_none() {

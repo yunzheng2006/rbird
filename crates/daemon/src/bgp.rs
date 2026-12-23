@@ -1214,6 +1214,7 @@ impl Worker {
         };
         // 在跑却没登记监听口:连接没有验过密钥,而刚生成的会话会先收下备用,所以不能交给它
         if round == 1 && running(&self.sess[&p].s) {
+            self.with(p, |s, now| s.turn_away(now, &a.what));
             return;
         }
         self.accept(p, a);
