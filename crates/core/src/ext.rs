@@ -6,6 +6,7 @@
 
 use crate::attrs::AttrCode;
 use crate::ids::RouterId;
+use std::cell::Cell;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -186,6 +187,8 @@ const K_OPAQUE: u8 = 11;
 
 /// 单个属性的字节数上限(头里只有 24 位)。BGP 报文最长 65535 字节,远够不到。
 pub const MAX_ATTR_LEN: usize = 0xff_ffff;
+/// 拼装缓冲最多留这么多个字(64 KB)。
+const KEEP_WORDS: usize = 16 << 10;
 
 /// 按编号升序、不重复的扩展属性表。空表不占堆内存。
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
@@ -348,8 +351,22 @@ impl ExtAttrs {
             pos: 0,
         }
     }
-    fn from_words(w: Vec<u32>) -> Self {
+    fn from_words(w: &[u32]) -> Self {
         Self((!w.is_empty()).then(|| w.into()))
+    }
+    /// 在本线程反复用的缓冲里拼好,再一次分配成块。直接拼在新数组里的话,转成 `Arc` 还要再分配一次。
+    fn build(cap: usize, f: impl FnOnce(&mut Vec<u32>)) -> Self {
+        thread_local!(static BUF: Cell<Vec<u32>> = const { Cell::new(Vec::new()) });
+        let mut b = BUF.take();
+        b.clear();
+        b.reserve(cap);
+        f(&mut b);
+        let r = Self::from_words(&b);
+        // 偶尔遇到极大的属性,别一直占着
+        if b.capacity() <= KEEP_WORDS {
+            BUF.set(b);
+        }
+        r
     }
     fn find(&self, code: AttrCode) -> Option<Raw<'_>> {
         self.raw()
@@ -397,11 +414,12 @@ impl ExtAttrs {
                 break;
             }
         }
-        let mut out = Vec::with_capacity(w.len() + 16);
-        out.extend_from_slice(&w[..from]);
-        write(&mut out, prev);
-        out.extend_from_slice(&w[to..]);
-        *self = Self::from_words(out);
+        let new = Self::build(w.len() + 16, |out| {
+            out.extend_from_slice(&w[..from]);
+            write(out, prev);
+            out.extend_from_slice(&w[to..]);
+        });
+        *self = new;
     }
 
     /// **过滤器**给属性赋值。`flags` 是该属性的线路标志,`ORIGINATED` / `FRESH` 不用管。
@@ -459,12 +477,13 @@ impl ExtAttrs {
         {
             return;
         }
-        let mut out = Vec::with_capacity(self.words().len());
-        for r in self.raw().filter(|r| r.kind != K_UNSET) {
-            out.push((r.code as u32) << 16 | r.flags.without(AttrFlags::FRESH).0 as u32);
-            out.extend_from_slice(&self.words()[r.start + 1..r.end]);
-        }
-        *self = Self::from_words(out);
+        let new = Self::build(self.words().len(), |out| {
+            for r in self.raw().filter(|r| r.kind != K_UNSET) {
+                out.push((r.code as u32) << 16 | r.flags.without(AttrFlags::FRESH).0 as u32);
+                out.extend_from_slice(&self.words()[r.start + 1..r.end]);
+            }
+        });
+        *self = new;
     }
 }
 
@@ -499,13 +518,14 @@ impl ExtBuilder {
             .sort_unstable_by_key(|&(c, s, _)| (c, std::cmp::Reverse(s)));
         self.idx.dedup_by_key(|e| e.0);
         let n = self.idx.iter().map(|&(_, s, e)| (e - s) as usize).sum();
-        let mut out = Vec::with_capacity(n);
-        for &(_, s, e) in &self.idx {
-            out.extend_from_slice(&self.buf[s as usize..e as usize]);
-        }
+        let r = ExtAttrs::build(n, |out| {
+            for &(_, s, e) in &self.idx {
+                out.extend_from_slice(&self.buf[s as usize..e as usize]);
+            }
+        });
         self.buf.clear();
         self.idx.clear();
-        ExtAttrs::from_words(out)
+        r
     }
 }
 
