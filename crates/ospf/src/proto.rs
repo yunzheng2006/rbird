@@ -873,12 +873,6 @@ impl Ospf {
         }
     }
 
-    /// 能不能引入路由;主区是 stub 时不能。
-    pub fn accepts_export(&self) -> bool {
-        self.main_area()
-            .is_some_and(|a| a.cf.kind != AreaKind::Stub)
-    }
-
     /// `ort_to_lsaid()`
     pub(crate) fn lsa_id(&mut self, n: &Net) -> u32 {
         let Net::Ip4(p) = n else {
@@ -925,7 +919,7 @@ impl Ospf {
             return;
         }
         let oa = self.nssa_only();
-        let Some(r) = route.filter(|_| self.accepts_export() && self.cf.asbr) else {
+        let Some(r) = route.filter(|_| self.cf.accepts_export() && self.cf.asbr) else {
             if !self.exported.remove(&net) {
                 return;
             }
