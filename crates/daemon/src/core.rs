@@ -327,6 +327,7 @@ impl Daemon {
         self.configuring = true;
         let cfg = self.cfg.clone();
         self.apply_globals(&cfg);
+        self.rib.set_starting(true);
         self.commit_tables(&cfg);
         for i in 0..cfg.protos.len() {
             self.add_proto(Conf::new(&cfg, i));
@@ -349,6 +350,7 @@ impl Daemon {
             self.rethink(p);
         }
         self.drain();
+        self.end_starting();
         self.configuring = false;
         if self.gr.init {
             log!(Info, "Graceful restart started");
@@ -362,6 +364,26 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    /// 本地协议的第一批路由都交出去了:等它们和引出的后果都定下来,平局恢复先到先得。
+    /// 在别的线程里等,主线程照常工作。
+    fn end_starting(&self) {
+        let rib = self.rib.clone();
+        let wait = move || {
+            if !rib.fence().wait(std::time::Duration::from_secs(10)) {
+                log!(
+                    Warn,
+                    "Initial routes are still being processed, equal static routes are now chosen by arrival"
+                );
+            }
+            rib.set_starting(false);
+        };
+        let t = std::thread::Builder::new().name("starting".into());
+        if let Err(e) = t.spawn(wait) {
+            log!(Err, "Cannot start a thread: {e}");
+            self.rib.set_starting(false);
+        }
     }
 
     pub fn after(&mut self, t: TimerId, us: i64) {
