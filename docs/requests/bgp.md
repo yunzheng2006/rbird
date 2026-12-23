@@ -77,3 +77,15 @@ pub enum ChannelOp {
 
 - add-path 发送和 `secondary` 需要 `ExportEvent::Any { net, new: Option<Route>, old: Option<Route> }`(BIRD 的 RA_ANY / RA_ACCEPTED);通道的模式由会话输出 `Output::ExportMode` 给出。
 - 重新下发要有 `FeedBegin { feed: u32, initial: bool }` 和 `FeedEnd { feed, shard, shards }`。没有编号时,两次刷新重叠会提前发 End-of-RIB。
+
+## 6. 平滑重启后换导出方式(未解决,rib 与 daemon)
+
+对端平滑重启回来时 add-path 可能与上次不同,通道却是留着接着用的,所以导出方式要能换。
+现在换不了,用例 `compat/run.py crates/bgp/tests/interop/gr_change.py` 过不去:
+
+- `Rib::reconfigure_channel` 遇到 `mode` 不同就返回 `Mismatch`。daemon 的 `renew` 只记一条 `<BUG>` 日志,
+  新的协议规则(`policy`)也跟着没换上。需要在导出停着的时候允许换;正在导出时仍应拒绝。
+- 只放行还不够:`Exporter::start` 用的是缓存的 `cfg`,只有 `poll` 才更新。停着再开始时要先取最新的。
+
+另有一处显示差异:对端不再支持的地址族,BIRD 的通道停在 `START`(平滑重启时退到这里,之后不再起来),
+我们显示 `DOWN`;路由都已清掉。
