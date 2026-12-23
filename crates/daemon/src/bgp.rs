@@ -604,10 +604,7 @@ impl Worker {
     fn read(&mut self, p: ProtoId, id: SockId) {
         let mut buf = std::mem::take(&mut self.buf);
         let mut total = 0;
-        loop {
-            let Some(x) = self.sess.get_mut(&p) else {
-                break;
-            };
+        while let Some(x) = self.sess.get_mut(&p) {
             let (turn, rate) = reading(&self.pressure, x.internal);
             if total >= turn {
                 break;
