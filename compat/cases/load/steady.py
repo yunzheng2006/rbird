@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """稳定运行时恰好贴着"危急"线的机器,重启后从头收几路全表:多久收齐、峰值多少、有没有被杀;收齐之后平时的变化有没有被拖慢。
 
-  python3 -B compat/cases/load/steady.py [--peers 5] [--routes 500000] [--at 96] [--json 文件]
+  python3 -B compat/cases/load/steady.py [--peers 5] [--routes 500000] [--at 96] [--group 6] [--json 文件]
 先不限跑一遍,记下收齐后稳定的占用;再把上限定成 占用 ÷ --at%,从启动第一条指令起就关在里面,从头收。只测 rbird。
 """
 import argparse
@@ -37,11 +37,14 @@ def once(o, limit):
         d.inside(g)
         d.start()
         pid = d.pid()
+        base = d.rss_kb() * 1024
+        rx = lambda: int(a.sh(["cat", "/sys/class/net/f0/statistics/rx_bytes"]))
+        rx0 = rx()
         states = [f"{f.dir}/inj{i}" for i in range(o.peers)]
         for i, s in enumerate(states):
             with open(s + ".cmd", "w") as fh:
                 fh.write("quiet")
-            f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
+            f.ask(op="spawn", argv=["env", f"INJECT_GROUP={o.group}", "python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
         peak, stop, levels = [0, 0], threading.Event(), {}
 
         def watch():
@@ -71,6 +74,7 @@ def once(o, limit):
         if alive and full:
             time.sleep(12)
             info["稳定占用 MB"] = [round(d.rss_kb() / 1e3, 1), round(int(g.get("memory.current")) / 1e6, 1)]
+            info["每收 1 字节多占"] = round((d.rss_kb() * 1024 - base) / max(1, rx() - rx0), 1)
             info["稳定时"] = d("show status load").text.split("\n")[0]
             # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
             with open(states[0] + ".cmd", "w") as fh:
@@ -112,6 +116,7 @@ def main():
     ap.add_argument("--peers", type=int, default=5)
     ap.add_argument("--routes", type=int, default=500000)
     ap.add_argument("--at", type=int, default=96)
+    ap.add_argument("--group", type=int, default=6, help="每条 UPDATE 几个前缀;900 是塞满")
     ap.add_argument("--json")
     o = ap.parse_args()
     free, ok0 = once(o, None)

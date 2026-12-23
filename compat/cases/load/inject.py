@@ -51,7 +51,8 @@ def prefixes():
 
 
 NLRI = list(prefixes())
-GROUP = 6
+# 每条 UPDATE 几个前缀;大的共用属性,线上省,存下来不省
+GROUP = int(os.environ.get("INJECT_GROUP", 6))
 
 
 def announce(i, rnd=0):

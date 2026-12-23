@@ -422,6 +422,9 @@ const STEADY: u64 = 1 << 20;
 const FELL: u64 = 4 << 20;
 /// 一秒几次采样。
 const HZ: u64 = 5;
+/// 收 1 字节报文最多占多少内存:一条 UPDATE 塞满前缀、共用一份属性时,线上每个 /24 只有 4 字节,
+/// 存下来要几十字节。普通全表约 1 倍,按最坏的算。
+const SWELL: u64 = 16;
 
 impl Ease {
     /// 每次采样调一次。`strained`:正在回收内存或换页。返回放宽后的合计速率,0 是不放宽。
@@ -452,7 +455,7 @@ impl Ease {
         if u64::from(self.ticks) % HZ == 0 {
             self.all = self.all.saturating_mul(2);
         }
-        self.all = self.all.min(room / 4 * HZ);
+        self.all = self.all.min(room / 4 * HZ / SWELL);
         self.all.min(u32::MAX.into()) as u32
     }
 }
@@ -708,7 +711,7 @@ mod tests {
     #[test]
     fn eases_only_while_memory_is_steady() {
         let mut e = Ease::default();
-        let mut room = 200 * MB;
+        let mut room = 2000 * MB;
         for _ in 0..100 {
             room -= MB / 2;
             assert_eq!(e.step(room, false), 0, "还在涨");
@@ -722,7 +725,7 @@ mod tests {
         assert!((10..=20).contains(&first), "等了 {first} 次");
         assert!(seen[first] <= STRICT && seen.windows(2).all(|w| w[1] / 2 <= w[0].max(STRICT)));
         let last = u64::from(*seen.last().unwrap());
-        assert!(last > 100 * MB && last <= room / 4 * HZ, "{last}");
+        assert!(last > 100 * MB && last <= room / 4 * HZ / SWELL, "{last}");
         // 小动静不收回,大的收回,之后要重新等
         assert!(e.step(room - 3 * MB, false) > 0);
         assert_eq!(e.step(room - 6 * MB, false), 0);
@@ -732,11 +735,11 @@ mod tests {
         assert_eq!(e.step(room - 6 * MB, true), 0, "开始回收内存了");
     }
 
-    /// 余量很小时放不开:两次采样之间吃不掉四分之一。
+    /// 余量小时放不开:哪怕对端发的都是塞满前缀的,两次采样之间也吃不掉四分之一。
     #[test]
     fn a_small_margin_keeps_it_strict() {
         let mut e = Ease::default();
-        let v = (0..200).map(|_| e.step(3 * MB, false)).max().unwrap();
+        let v = (0..200).map(|_| e.step(40 * MB, false)).max().unwrap();
         assert!(v < STRICT);
         assert_eq!(
             read_rate(Level::Critical, v, 1),
