@@ -151,6 +151,8 @@ struct Worker {
     syncs: Vec<Syncing>,
     /// 从导出器取事件用,反复用。
     events: Vec<ExportEvent>,
+    /// 开始处理当前这件事的时刻:一件事里不必反复问时钟。
+    now: BTime,
 }
 
 /// 每个线程最多多少个通道。
@@ -216,6 +218,7 @@ impl Pool {
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
                 events: Vec::new(),
+                now: BTime::now(),
             };
             let warn = |w: &str| log!(Warn, "{w}");
             let class = rbird_sys::thread::Class::Worker;
@@ -266,6 +269,7 @@ impl Worker {
                 return;
             }
             for e in ev.drain(..) {
+                self.now = BTime::now();
                 match e {
                     Event::Timer(t) if t.0 >= THROTTLE => {
                         let p = ProtoId(t.0 as u32);
@@ -319,7 +323,7 @@ impl Worker {
 
     /// 对会话做一件事,然后把它的要求都办了。
     fn with(&mut self, p: ProtoId, f: impl FnOnce(&mut Session, BTime)) {
-        let now = BTime::now();
+        let now = self.now;
         if let Some(x) = self.sess.get_mut(&p) {
             f(&mut x.s, now);
             self.settle(p);
@@ -487,7 +491,7 @@ impl Worker {
             Err(e) => {
                 log!(Err, "{}: {e}", self.name(p));
                 if let Some(x) = self.sess.get_mut(&p) {
-                    x.s.closed(BTime::now(), id, ENODEV);
+                    x.s.closed(self.now, id, ENODEV);
                 }
                 return;
             }
@@ -509,7 +513,7 @@ impl Worker {
         if let Err(e) = r {
             let errno = e.raw_os_error().unwrap_or(0);
             if let Some(x) = self.sess.get_mut(&p) {
-                x.s.closed(BTime::now(), id, errno);
+                x.s.closed(self.now, id, errno);
             }
         }
     }
@@ -582,9 +586,9 @@ impl Worker {
             let rate = read_rate(level, x.internal);
             if rate != x.rate {
                 x.rate = rate;
-                x.s.set_rx_rate(BTime::now(), rate);
+                x.s.set_rx_rate(self.now, rate);
             }
-            let room = match x.s.read_budget(BTime::now(), id) {
+            let room = match x.s.read_budget(self.now, id) {
                 (0, Some(until)) => {
                     x.throttled = true;
                     let t = TimerId(THROTTLE + u64::from(p.0));
@@ -605,6 +609,10 @@ impl Worker {
                 }
                 Ok(n) => {
                     total += n;
+                    if total > n {
+                        // 一口气读很多时别让时刻落后太久
+                        self.now = BTime::now();
+                    }
                     let data = buf.get(..n).unwrap_or(&[]);
                     self.with(p, |s, now| s.recv(now, id, data));
                     if n < room {
@@ -642,14 +650,14 @@ impl Worker {
                     Err(e) => {
                         // EPIPE 只是对端已关闭
                         let n = e.raw_os_error().filter(|n| *n != 32).unwrap_or(0);
-                        x.s.closed(BTime::now(), id, n);
+                        x.s.closed(self.now, id, n);
                         return;
                     }
                 }
             }
             c.out.clear();
             c.pos = 0;
-            if x.s.transmit(BTime::now(), id, &mut c.out, TX_CHUNK) == Transmit::Idle
+            if x.s.transmit(self.now, id, &mut c.out, TX_CHUNK) == Transmit::Idle
                 && c.out.is_empty()
             {
                 break;
@@ -760,7 +768,7 @@ impl Worker {
         let Some(Some(c)) = x.chans.get(i) else {
             return false;
         };
-        let limit = critical && x.s.shed(BTime::now(), i).is_ok();
+        let limit = critical && x.s.shed(self.now, i).is_ok();
         let v = if limit {
             Intake::KnownOnly
         } else {
@@ -772,7 +780,7 @@ impl Worker {
 
     /// 主线程要求限制或放开一个通道。
     fn limit(&mut self, p: ProtoId, i: usize, a: Act) {
-        let now = BTime::now();
+        let now = self.now;
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
@@ -1031,7 +1039,7 @@ impl Worker {
                     return;
                 };
                 x.secured = cfg.password.is_some();
-                match x.s.reconfigure(BTime::now(), cfg, router_id, &hostname) {
+                match x.s.reconfigure(self.now, cfg, router_id, &hostname) {
                     Reconfigure::Restart => {
                         let _ = reply.send(None);
                     }
@@ -1105,7 +1113,7 @@ impl Worker {
             }
             BgpMsg::Info(p, tx) => {
                 if let Some(x) = self.sess.get_mut(&p) {
-                    let i = x.s.info(BTime::now());
+                    let i = x.s.info(self.now);
                     let _ = tx.send((i, x.s.status()));
                 }
             }
@@ -1170,7 +1178,7 @@ impl Worker {
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
-        match x.s.accept(BTime::now(), &what) {
+        match x.s.accept(self.now, &what) {
             Accept::Yes(id, o) => {
                 let set = o.min_ttl.map_or(Ok(()), |t| stream.set_min_ttl(t));
                 let r = set
