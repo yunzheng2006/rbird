@@ -10,6 +10,7 @@ use crate::rib::Inner;
 use crate::roa::RoaBuild;
 use crate::shard::Urgent;
 use crate::sync::{lock, Condvar, Mutex};
+use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -127,6 +128,8 @@ pub(crate) enum AuxMsg {
     /// 某张 ROA 表有新事件可取。
     Roa,
     Barrier(std::sync::mpsc::Sender<()>),
+    /// 栅栏的最后一步:各 ROA 表已经排着的变化都进了快照、也通知过了,就放掉它。
+    RoaMark(std::sync::mpsc::Sender<()>),
 }
 
 #[derive(Default)]
@@ -144,7 +147,12 @@ pub(crate) struct Hosts {
 }
 
 impl Hosts {
-    pub fn get(&self, key: &Arc<Recursive>, aux: &Mailbox<AuxMsg, ()>) -> Arc<Host> {
+    pub fn get(
+        &self,
+        key: &Arc<Recursive>,
+        aux: &Mailbox<Tagged<AuxMsg>, ()>,
+        waves: Waves,
+    ) -> Arc<Host> {
         let mut g = lock(&self.map);
         if let Some(h) = g.by_key.get(key) {
             return h.clone();
@@ -160,7 +168,10 @@ impl Hosts {
             ready: Condvar::new(),
         });
         g.by_key.insert(key.clone(), h.clone());
-        aux.push_urgent(AuxMsg::Register(h.clone()));
+        aux.push_urgent(Tagged {
+            m: AuxMsg::Register(h.clone()),
+            waves,
+        });
         h
     }
     pub fn len(&self) -> usize {
@@ -172,6 +183,8 @@ struct Watched {
     /// 还差几个分片没答复。
     missing: usize,
     hosts: Vec<Arc<Host>>,
+    /// 在等答复的那些活。
+    waves: Waves,
 }
 
 #[derive(Default)]
@@ -223,7 +236,7 @@ impl Aux {
             if buf
                 .urgent
                 .iter()
-                .any(|m| matches!(m, AuxMsg::Changed { .. }))
+                .any(|m| matches!(m.m, AuxMsg::Changed { .. }))
             {
                 std::thread::sleep(Duration::from_micros(500));
                 self.rib.aux.take(&mut buf, 1, false);
@@ -232,13 +245,15 @@ impl Aux {
         }
     }
 
-    pub fn step(&mut self, msgs: &mut Vec<AuxMsg>) {
-        let mut dirty: HashSet<TableId> = HashSet::new();
+    pub fn step(&mut self, msgs: &mut Vec<Tagged<AuxMsg>>) {
+        // 要重算的表,和引起重算的那些活
+        let mut dirty: HashMap<TableId, Waves> = HashMap::new();
+        let mut marks = Vec::new();
         let mut roa = false;
         let mut barriers = Vec::new();
-        for m in msgs.drain(..) {
+        for Tagged { m, waves } in msgs.drain(..) {
             match m {
-                AuxMsg::Register(h) => self.register(h),
+                AuxMsg::Register(h) => self.register(h, waves),
                 AuxMsg::Covers {
                     table,
                     ip,
@@ -254,8 +269,10 @@ impl Aux {
                     t.covers.extend(covers);
                     if let Some(w) = t.watched.get_mut(&ip) {
                         w.missing = w.missing.saturating_sub(1);
+                        w.waves.merge(&waves);
                         if w.missing == 0 {
-                            dirty.insert(table);
+                            let all = std::mem::take(&mut w.waves);
+                            dirty.entry(table).or_default().merge(&all);
                         }
                     }
                 }
@@ -270,18 +287,23 @@ impl Aux {
                             t.covers.remove(&net);
                         }
                     }
-                    dirty.insert(table);
+                    dirty.entry(table).or_default().merge(&waves);
                 }
-                AuxMsg::Ifaces => dirty.extend(self.tables.keys()),
+                AuxMsg::Ifaces => {
+                    for t in self.tables.keys() {
+                        dirty.entry(*t).or_default().merge(&waves);
+                    }
+                }
                 AuxMsg::Roa => roa = true,
                 AuxMsg::Barrier(s) => barriers.push(s),
+                AuxMsg::RoaMark(s) => marks.push(s),
             }
         }
-        for t in dirty {
-            self.resolve(t);
+        for (t, w) in dirty {
+            self.resolve(t, w);
         }
-        if roa || !self.roa.is_empty() {
-            self.poll_roa();
+        if roa || !self.roa.is_empty() || !marks.is_empty() {
+            self.poll_roa(marks);
         }
         self.sweep();
         for b in barriers {
@@ -289,14 +311,16 @@ impl Aux {
         }
     }
 
-    fn register(&mut self, h: Arc<Host>) {
+    fn register(&mut self, h: Arc<Host>, waves: Waves) {
         let (table, ip) = (h.key.table, h.key.via);
         let t = self.tables.entry(table).or_default();
         if let Some(w) = t.watched.get_mut(&ip) {
             let done = w.missing == 0;
             w.hosts.push(h);
             if done {
-                self.resolve(table);
+                self.resolve(table, waves);
+            } else {
+                w.waves.merge(&waves);
             }
             return;
         }
@@ -305,6 +329,7 @@ impl Aux {
             Watched {
                 missing: self.rib.shards.len(),
                 hosts: vec![h],
+                waves,
             },
         );
         for s in &self.rib.shards {
@@ -313,7 +338,7 @@ impl Aux {
     }
 
     /// 重算一张 IGP 表下所有被跟踪的地址,变了的广播给各分片。
-    fn resolve(&mut self, table: TableId) {
+    fn resolve(&mut self, table: TableId, waves: Waves) {
         let Some(t) = self.tables.get(&table) else {
             return;
         };
@@ -342,7 +367,10 @@ impl Aux {
         let list: Arc<[(u32, Arc<HostState>)]> =
             changed.iter().map(|(h, s)| (h.id, s.clone())).collect();
         for s in &self.rib.shards {
-            s.push_urgent(Urgent::Hosts(list.clone()));
+            s.push_urgent(Tagged {
+                m: Urgent::Hosts(list.clone()),
+                waves: waves.clone(),
+            });
         }
         // 先告诉各分片,再放行等着的导入方
         for (h, _) in changed {
@@ -404,12 +432,13 @@ impl Aux {
         lock(&self.rib.hosts.map).free.extend(dead);
     }
 
-    fn poll_roa(&mut self) {
+    fn poll_roa(&mut self, marks: Vec<std::sync::mpsc::Sender<()>>) {
         {
             let mut g = lock(&self.rib.roa_new);
             self.roa.append(&mut g);
         }
         for r in &mut self.roa {
+            marks.iter().for_each(|m| r.mark(m.clone()));
             r.poll(&*self.rib.hooks);
         }
         self.roa.retain(|r| !r.closed());
@@ -554,7 +583,7 @@ impl Countdown {
     }
 }
 
-pub(crate) fn aux_waker(aux: Arc<Mailbox<AuxMsg, ()>>) -> Waker {
+pub(crate) fn aux_waker(aux: Arc<Mailbox<Tagged<AuxMsg>, ()>>) -> Waker {
     Arc::new(move || {
         aux.push_urgent(AuxMsg::Roa);
     })

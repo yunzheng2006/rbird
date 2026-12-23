@@ -215,6 +215,12 @@ def gateways():
     return {l.split()[2]: int(l.split()[0]) for l in o.splitlines()}
 
 
+def guard():
+    # 只许在有独立内核的实验机里、自己的网络命名空间里跑:下面会改地址和路由
+    if not os.path.exists("/etc/rbird-lab") or os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+        sys.exit("拒绝:没有 /etc/rbird-lab,或者没有独立的网络命名空间(用 unshare -n 启动)")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("feed")
@@ -234,9 +240,7 @@ def main():
     a = p.parse_args()
     # 被 timeout 杀的时候也要收走被测进程,否则它占着端口,下一个就测不成
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    # 只许在有独立内核的实验机里、自己的网络命名空间里跑:下面会改地址和路由
-    if not os.path.exists("/etc/rbird-lab") or os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
-        sys.exit("拒绝:没有 /etc/rbird-lab,或者没有独立的网络命名空间(用 unshare -n 启动)")
+    guard()
     sh("ip link del d0 2>/dev/null; ip link set lo up; ip link add d0 type dummy; ip link set d0 up; ip addr add 198.51.100.254/24 dev d0; ip -6 addr add 2001:db8::ff/64 dev d0 nodad")
     for i in (1, 10, 11, 20, 21):
         sh(f"ip addr replace 192.0.2.{i}/32 dev lo")
@@ -339,4 +343,5 @@ def main():
     print(json.dumps(r, ensure_ascii=False))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -59,7 +59,13 @@ impl<U, M> Mailbox<U, M> {
 
     /// 放进主道。满了退回消息,并记下 `who`,有空位时叫醒它(只叫一次)。
     /// 空队列总是收,所以比上限还大的一批也不会永远进不来。
-    pub fn try_push(&self, cost: usize, m: M, who: Option<(u64, &Waker)>) -> Result<(), M> {
+    pub fn try_push(
+        &self,
+        cost: usize,
+        m: impl Into<M>,
+        who: Option<(u64, &Waker)>,
+    ) -> Result<(), M> {
+        let m = m.into();
         let mut g = lock(&self.inner);
         if g.closed {
             return Ok(());
@@ -79,7 +85,8 @@ impl<U, M> Mailbox<U, M> {
     }
 
     /// 控制消息:与主道保序,但不受上限约束(数量只与配置操作次数有关)。
-    pub fn push_control(&self, m: M) {
+    pub fn push_control(&self, m: impl Into<M>) {
+        let m = m.into();
         let mut g = lock(&self.inner);
         if g.closed {
             return;
@@ -89,7 +96,8 @@ impl<U, M> Mailbox<U, M> {
     }
 
     /// 返回假:已经关闭,消息丢掉了。
-    pub fn push_urgent(&self, u: U) -> bool {
+    pub fn push_urgent(&self, u: impl Into<U>) -> bool {
+        let u = u.into();
         let mut g = lock(&self.inner);
         if g.closed {
             return false;
@@ -200,17 +208,17 @@ mod tests {
                 n.fetch_add(1, SeqCst);
             })
         };
-        assert!(mb.try_push(3, 1, None).is_ok());
-        assert_eq!(mb.try_push(3, 2, Some((9, &w))), Err(2));
-        assert_eq!(mb.try_push(3, 2, Some((9, &w))), Err(2));
-        mb.push_control(3);
-        mb.push_urgent(7);
+        assert!(mb.try_push(3, 1u8, None).is_ok());
+        assert_eq!(mb.try_push(3, 2u8, Some((9, &w))), Err(2));
+        assert_eq!(mb.try_push(3, 2u8, Some((9, &w))), Err(2));
+        mb.push_control(3u8);
+        mb.push_urgent(7u8);
         let mut t = Taken::default();
         assert!(mb.take(&mut t, 100, true));
         assert_eq!((t.urgent, t.main), (vec![7], vec![1, 3]));
         assert_eq!(woken.load(SeqCst), 1);
         // 空的时候再大也收
-        assert!(mb.try_push(99, 5, None).is_ok());
+        assert!(mb.try_push(99, 5u8, None).is_ok());
         mb.close();
         let mut t = Taken::default();
         assert!(mb.take(&mut t, 100, true));
@@ -230,10 +238,10 @@ mod loom_tests {
             let mb = loom::sync::Arc::new(Mailbox::<u8, u8>::new(1));
             let p = mb.clone();
             let t = loom::thread::spawn(move || {
-                p.push_urgent(10);
+                p.push_urgent(10u8);
                 // 单个生产者、上限 1:第二条可能被拒,控制消息不会
-                let first = p.try_push(1, 1, None).is_ok();
-                p.push_control(2);
+                let first = p.try_push(1, 1u8, None).is_ok();
+                p.push_control(2u8);
                 assert!(first);
             });
             let (mut u, mut m) = (vec![], vec![]);
@@ -265,8 +273,8 @@ mod loom_tests {
                     *g.0.lock().unwrap() = true;
                     g.1.notify_one();
                 });
-                assert!(p.try_push(1, 1, None).is_ok());
-                let mut m = 2;
+                assert!(p.try_push(1, 1u8, None).is_ok());
+                let mut m = 2u8;
                 while let Err(back) = p.try_push(1, m, Some((1, &w))) {
                     m = back;
                     let mut ok = f.0.lock().unwrap();

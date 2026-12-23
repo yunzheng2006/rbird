@@ -16,6 +16,7 @@ use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
+use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -96,6 +97,8 @@ pub(crate) enum Msg {
     Scan(Scan),
     /// 手头的活全部做完时回一声(测试、测速用)。
     Barrier(std::sync::mpsc::Sender<()>),
+    /// 给订阅放标记(订阅, 编号),见 `Exporter::mark`。
+    Mark(u32, u64),
     AddTable(TableId, Arc<TableConfig>),
     DelTable(TableId),
     AddChannel(Arc<ChannelShared>),
@@ -220,12 +223,22 @@ struct Sub {
     /// 已放进 `first` 的。
     pending_first: PagedBits,
     changed: VecDeque<u32>,
+    /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
+    popped: [u64; 2],
+    marks: VecDeque<Mark>,
     /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
     first: VecDeque<u32>,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
     queued: bool,
+}
+
+/// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
+struct Mark {
+    id: u64,
+    due: [u64; 2],
+    feed: Option<u32>,
 }
 
 /// 要走完一张表的后台工作。同一通道的同类工作只留一份:又来一次就改参数、从当前位置
@@ -237,6 +250,17 @@ struct Job {
     /// 绕圈的范围:(重新)登记时表里的最大编号。之后才有的前缀用不着处理。
     span: u32,
     left: u32,
+    /// 一共走过几个;起因是哪几代,各自走到第几个就算完。
+    seen: u64,
+    owed: SmallVec<[(Waves, u64); 1]>,
+}
+
+impl Job {
+    fn waves(&self) -> Waves {
+        let mut w = Waves::default();
+        self.owed.iter().for_each(|o| w.merge(&o.0));
+        w
+    }
 }
 
 enum JobKind {
@@ -259,6 +283,30 @@ enum JobKind {
     },
 }
 
+/// 批量删除时第 `at` 个该处理的编号:每 1024 个编号一块,块按黄金比例跳着走。
+///
+/// 编号的先后就是对端当初发来的先后,很可能是地址从小到大;照着删,内核删 IPv4 路由时每条都要
+/// 扫过前面已经空出来的一大段(设计文档 5.7)。跳着走,任何时候剩下的都均匀铺开。
+/// 块内仍然连着,不多费缓存。
+fn scatter(at: u32, span: u32) -> u32 {
+    let (blocks, block) = (span >> 10, at >> 10);
+    if block >= blocks {
+        return at; // 末尾不满一块的
+    }
+    let gcd = |mut a: u32, mut b: u32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    // 与块数互质才能不重不漏。1 与谁都互质,一定停得下来
+    let mut step = (blocks as u64 * 618 / 1000).max(1) as u32;
+    while gcd(step, blocks) != 1 {
+        step -= 1;
+    }
+    ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
+}
+
 /// 走一份"下一跳 → 前缀"的列表,只走到开始时的长度。
 struct Walk {
     host: u32,
@@ -271,6 +319,7 @@ struct Walk {
 #[derive(Default)]
 struct Nhu {
     todo: Vec<Walk>,
+    waves: Waves,
     /// 这一轮处理过的前缀:同一前缀可能有几条路由都受影响,一次就算完。
     seen: Vec<PagedBits>,
 }
@@ -304,6 +353,10 @@ pub(crate) struct Shard {
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
     nhu_again: bool,
+    /// 下一轮重算的起因。
+    nhu_waves: Waves,
+    /// 手头这件事的起因;由它引出的活都要带上。
+    cause: Waves,
     /// 正在因下一跳变化重算,引起的导出要优先(经 pipe 传到别的表也算)。
     in_nhu: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
@@ -357,6 +410,8 @@ impl Shard {
             jobs: VecDeque::new(),
             nhu: None,
             nhu_again: false,
+            nhu_waves: Waves::default(),
+            cause: Waves::default(),
             in_nhu: false,
             mats: Vec::new(),
             next_bulk: None,
@@ -392,14 +447,18 @@ impl Shard {
         }
     }
 
-    pub fn step(&mut self, buf: &mut Taken<Urgent, Msg>) -> Next {
+    pub fn step(&mut self, buf: &mut Taken<Tagged<Urgent>, Tagged<Msg>>) -> Next {
         self.now = BTime::now();
         for u in buf.urgent.drain(..) {
-            self.urgent(u);
+            self.cause = u.waves;
+            self.urgent(u.m);
         }
         for m in buf.main.drain(..) {
-            self.message(m);
+            self.cause = m.waves;
+            self.message(m.m);
         }
+        // 不清掉就一直拿着那一代的引用,栅栏等不到头
+        self.cause.clear();
         let quantum = self.rib.tuning.quantum;
         let mut left = 0;
         // 下一跳变化不处理会把流量送进黑洞,先于其他后台工作
@@ -426,6 +485,7 @@ impl Shard {
                 self.jobs.push_back(j);
             }
         }
+        self.cause.clear();
         self.account();
         if left > 0 || self.nhu.is_some() {
             Next::Busy
@@ -559,6 +619,22 @@ impl Shard {
             Msg::Scan(s) => self.scan(s),
             Msg::Flush(ch, done) => self.flush(ch, Some(done)),
             Msg::Barrier(s) => self.barriers.push(s),
+            Msg::Mark(sub, id) => {
+                let top = self.subs.get(sub as usize).and_then(Option::as_ref);
+                let top = top.map(|s| (s.table, s.feed.is_some()));
+                let top = top.and_then(|(t, on)| on.then(|| self.tab(t).nets.top()));
+                if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
+                    s.marks.push_back(Mark {
+                        id,
+                        due: [
+                            s.popped[0] + s.first.len() as u64,
+                            s.popped[1] + s.changed.len() as u64,
+                        ],
+                        feed: top,
+                    });
+                    Self::enqueue(&mut self.ready, s, sub);
+                }
+            }
             Msg::DelPipe([(a, da), (b, db)]) => {
                 for t in self.tables.iter_mut().flatten() {
                     t.pipes.retain(|p| *p != (a, b) && *p != (b, a));
@@ -624,6 +700,7 @@ impl Shard {
                     }
                     h.dirty = true;
                     self.nhu_again = true;
+                    self.nhu_waves.merge(&self.cause);
                 }
                 self.nhu_start();
             }
@@ -647,11 +724,14 @@ impl Shard {
                         }
                     }
                 }
-                self.rib.aux.push_urgent(AuxMsg::Covers {
-                    table,
-                    ip,
-                    shard: self.id,
-                    covers,
+                self.rib.aux.push_urgent(Tagged {
+                    m: AuxMsg::Covers {
+                        table,
+                        ip,
+                        shard: self.id,
+                        covers,
+                    },
+                    waves: self.cause.clone(),
                 });
             }
             Urgent::Unwatch { table, ips } => {
@@ -770,8 +850,14 @@ impl Shard {
                 (JobKind::PipeFeed { to: a }, JobKind::PipeFeed { to: b }) if a == b => {}
                 _ => continue,
             }
+            if j.span != span {
+                // 次序随范围变,走过的不能算数了
+                j.owed.iter_mut().for_each(|o| o.1 = j.seen + span as u64);
+            }
             j.span = span;
             j.left = span;
+            j.owed.retain(|o| !self.cause.includes(&o.0));
+            j.owed.push((self.cause.clone(), j.seen + span as u64));
             return;
         }
         self.jobs.push_back(Job {
@@ -780,6 +866,8 @@ impl Shard {
             at: 0,
             span,
             left: span,
+            seen: 0,
+            owed: smallvec::smallvec![(self.cause.clone(), span as u64)],
         });
     }
 
@@ -1705,10 +1793,13 @@ impl Shard {
         };
         let i = w.partition_point(|x| *x < first);
         if w.get(i).is_some_and(|x| n.covers(&Net::host(*x))) {
-            self.rib.aux.push_urgent(AuxMsg::Changed {
-                table: t,
-                net: n,
-                cover: self.cover(t, net),
+            self.rib.aux.push_urgent(Tagged {
+                m: AuxMsg::Changed {
+                    table: t,
+                    net: n,
+                    cover: self.cover(t, net),
+                },
+                waves: self.cause.clone(),
             });
         }
     }
@@ -1990,6 +2081,8 @@ impl Shard {
             pending: PagedBits::default(),
             pending_first: PagedBits::default(),
             changed: VecDeque::new(),
+            popped: [0; 2],
+            marks: VecDeque::new(),
             first: VecDeque::new(),
             feed: Some((feed, 0)),
             stalled: false,
@@ -2036,6 +2129,7 @@ impl Shard {
         } else if fresh {
             s.changed.push_back(net);
         }
+        s.q.set_waiting(self.id, s.first.len() + s.changed.len());
         Self::enqueue(&mut self.ready, s, id);
         if fresh {
             self.tab_mut(t).nets.add_ref(net);
@@ -2086,19 +2180,23 @@ impl Shard {
             gen: s.gen,
             items: Vec::new(),
             feed_end: None,
+            mark: None,
         };
         let mut turn = 0u32;
-        while b.items.len() < max {
+        // 完整下发也要留位子:变化源源不断时,不留就永远发不完
+        let own = match s.feed {
+            Some(_) if bulk => max - (max / 4).max(1),
+            _ => max,
+        };
+        while b.items.len() < own.max(1) {
             // 要紧的优先,但每四个里留一个给别的,免得一直轮不到
             turn += 1;
-            let (first, second) = if turn.is_multiple_of(4) {
-                (&mut s.changed, &mut s.first)
-            } else {
-                (&mut s.first, &mut s.changed)
-            };
-            let Some(n) = first.pop_front().or_else(|| second.pop_front()) else {
+            let other = turn.is_multiple_of(4) && !s.changed.is_empty() || s.first.is_empty();
+            let line = if other { &mut s.changed } else { &mut s.first };
+            let Some(n) = line.pop_front() else {
                 break;
             };
+            s.popped[other as usize] += 1;
             s.pending_first.clear(n);
             if s.pending.clear(n) {
                 let it = self.snapshot(s, n, false);
@@ -2111,7 +2209,19 @@ impl Shard {
         if s.changed.len() > 1024 && s.changed.len() > 2 * self.tab(s.table).nets.len() {
             let mut seen = PagedBits::default();
             let p = &s.pending;
-            s.changed.retain(|n| p.test(*n) && seen.set(*n));
+            // 标记记的是"取到第几个",抽掉的要扣去
+            let (base, mut at, mut kept) = (s.popped[1], 0u64, 0u64);
+            let mut due = s.marks.iter_mut().peekable();
+            s.changed.retain(|n| {
+                while let Some(m) = due.next_if(|m| m.due[1] <= base + at) {
+                    m.due[1] = base + kept;
+                }
+                at += 1;
+                let keep = p.test(*n) && seen.set(*n);
+                kept += keep as u64;
+                keep
+            });
+            due.for_each(|m| m.due[1] = base + kept);
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
             let step = if self.rib.pressure.level() == PressureLevel::Normal {
@@ -2140,7 +2250,18 @@ impl Shard {
                 s.feed = None;
             }
         }
-        if !b.items.is_empty() || b.feed_end.is_some() {
+        while let Some(m) = s.marks.front() {
+            let fed = m.feed.is_none_or(|top| s.feed.is_none_or(|f| f.1 >= top));
+            if !fed || s.popped[0] < m.due[0] || s.popped[1] < m.due[1] {
+                break;
+            }
+            b.mark = Some(m.id);
+            s.marks.pop_front();
+        }
+        let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
+        s.q.set_waiting(self.id, s.first.len() + s.changed.len() + feed);
+        if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() {
+            s.q.sent(b.items.len());
             s.q.push(self.id, b);
         }
         !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
@@ -2193,7 +2314,10 @@ impl Shard {
             return;
         }
         self.nhu_again = false;
-        let mut n = Nhu::default();
+        let mut n = Nhu {
+            waves: std::mem::take(&mut self.nhu_waves),
+            ..Nhu::default()
+        };
         for (id, h) in self.hosts.iter_mut().enumerate() {
             if h.dirty {
                 h.dirty = false;
@@ -2218,6 +2342,7 @@ impl Shard {
         let Some(mut n) = self.nhu.take() else {
             return;
         };
+        self.cause = n.waves.clone();
         let mut look = quantum;
         while look > 0 {
             let Some(w) = n.todo.last_mut() else {
@@ -2338,15 +2463,20 @@ impl Shard {
 
     fn job(&mut self, mut j: Job, quantum: usize) -> Option<Job> {
         let ch = j.ch;
+        self.cause = j.waves();
         if let Some(t) = self.table_of(ch) {
             let mut look = quantum;
             while j.left > 0 && look > 0 {
                 if j.at >= j.span {
                     j.at = 0;
                 }
-                let n = j.at;
+                let n = match j.kind {
+                    JobKind::ModifyStale | JobKind::PipeFeed { .. } => j.at,
+                    _ => scatter(j.at, j.span),
+                };
                 j.at += 1;
                 j.left -= 1;
+                j.seen += 1;
                 look -= 1;
                 if !self.job_nets(ch, t, &j.kind).is_some_and(|x| x.live(n)) {
                     continue;
@@ -2358,6 +2488,8 @@ impl Shard {
                 }
             }
             if j.left > 0 {
+                let seen = j.seen;
+                j.owed.retain(|o| o.1 > seen);
                 return Some(j);
             }
             if !matches!(j.kind, JobKind::ModifyStale | JobKind::PipeFeed { .. }) {
@@ -2686,6 +2818,25 @@ mod tests {
     use super::*;
     use crate::rib::RibConfig;
 
+    /// 不重不漏;而且不管删到哪一步,剩下的里面最靠前的一块都离开头不远。
+    #[test]
+    fn bulk_delete_order_is_scattered() {
+        for blocks in [0, 1, 2, 3, 7, 64, 100, 997, 1000] {
+            let span = blocks * 1024 + 5;
+            let v: Vec<u32> = (0..span).map(|i| scatter(i, span)).collect();
+            let mut s = v.clone();
+            s.sort_unstable();
+            assert!(s.into_iter().eq(0..span), "{blocks}");
+            let mut gone = vec![false; blocks as usize];
+            for (k, b) in v.iter().step_by(1024).take(blocks as usize).enumerate() {
+                gone[(b >> 10) as usize] = true;
+                let front = gone.iter().position(|g| !g).unwrap_or(0) as u32;
+                let left = blocks - k as u32;
+                assert!(front <= 4 * blocks / left + 2, "{blocks} {k} {front}");
+            }
+        }
+    }
+
     #[test]
     fn rte_is_small() {
         assert_eq!(std::mem::size_of::<Rte>(), 24);
@@ -2786,7 +2937,7 @@ mod tests {
                     ll: None,
                     labels: Default::default(),
                 });
-                let h = s.rib.hosts.get(&key, &s.rib.aux);
+                let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
                 h.set_for_test(1);
                 h
             })
@@ -2864,7 +3015,7 @@ mod tests {
                     ll: None,
                     labels: Default::default(),
                 });
-                let h = s.rib.hosts.get(&key, &s.rib.aux);
+                let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
                 h.set_for_test(1);
                 h
             })
@@ -2936,7 +3087,7 @@ mod tests {
             ll: None,
             labels: Default::default(),
         });
-        let h = s.rib.hosts.get(&key, &s.rib.aux);
+        let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
         h.set_metric(1, metric);
         h
     }

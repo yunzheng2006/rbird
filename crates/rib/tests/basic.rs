@@ -963,6 +963,236 @@ fn replay_never_overwrites_newer() {
     assert!(!chan(&rib, 2, T0, |_| {}).importer().start_reload());
 }
 
+/// 取到标记通过为止;不等分片闲下来。
+fn drain_to_mark(e: &mut Exporter, p: &mut Peer) {
+    let m = e.mark();
+    until("标记通过", || {
+        let mut v = Vec::new();
+        e.poll(4096, &mut v);
+        p.apply(v);
+        e.passed(m)
+    });
+}
+
+/// 四级链:每级一条递归路由,在上一级经 pipe 得到的表里解析。最底下换一次下一跳,栅栏返回、
+/// 标记通过之后,最末一级必须已经是新的;旁边一直有别的更新,也照样要能返回。
+#[test]
+fn fence_covers_whole_recursive_chain() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    const LEVELS: u32 = 4;
+    let (rib, _) = rib(4, Tuning::default());
+    // 表 2k 收第 k 级的路由,经 pipe 到表 2k+1,第 k+1 级在那里解析。pipe 的过滤器改写网关,
+    // 所以到了那边不再是递归路由
+    for k in 0..=LEVELS {
+        for t in [2 * k, 2 * k + 1] {
+            rib.create_table(TableId(t), TableConfig::new("t", NetType::Ip4))
+                .unwrap();
+        }
+        rib.add_proto(ProtoId(50 + k), "pipe", ProtoClass::Pipe);
+        rib.open_pipe(PipeConfig {
+            proto: ProtoId(50 + k),
+            primary: ChannelId(100 + 2 * k),
+            primary_table: TableId(2 * k),
+            peer: ChannelId(101 + 2 * k),
+            peer_table: TableId(2 * k + 1),
+            router_id: RouterId(1),
+            import: FilterSpec::Reject,
+            export: filter("relay", |_, r| {
+                Arc::make_mut(&mut r.attrs).recursive = None;
+                true
+            }),
+            import_limit: None,
+            export_limit: None,
+            trace_routes: false,
+            trace_filters: false,
+        })
+        .unwrap();
+    }
+    let mut im: Vec<_> = (0..=LEVELS)
+        .map(|k| chan(&rib, k, TableId(2 * k), |_| {}).importer())
+        .collect();
+    for k in 1..=LEVELS {
+        let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+        a.recursive = Some(Arc::new(Recursive {
+            table: TableId(2 * k - 1),
+            via: format!("10.{}.0.1", k - 1).parse().unwrap(),
+            ll: None,
+            labels: Default::default(),
+        }));
+        send(&mut im[k as usize], &format!("10.{k}.0.0/24"), Some(a));
+    }
+    let mut e = chan(&rib, 90, TableId(2 * LEVELS), |c| {
+        c.out_filter = FilterSpec::Accept
+    })
+    .exporter(no_waker());
+    e.start();
+    let mut noise = chan(&rib, 91, TableId(2 * LEVELS), |_| {}).importer();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let src = noise.source(0);
+            for k in 0u32.. {
+                if stop.load(Relaxed) {
+                    break;
+                }
+                noise.update(RouteUpdate {
+                    net: Net::Ip4(
+                        Prefix4::masked((0xf000_0000 | (k % 500) << 8).into(), 24).unwrap(),
+                    ),
+                    src,
+                    attrs: Some(Arc::new(attrs((k % 7) as u16, "198.51.100.9"))),
+                });
+                if k % 64 == 0 {
+                    while !noise.flush() && !stop.load(Relaxed) {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+            }
+        });
+        // 断言失败时也要让旁边那个线程停下,否则等不到它结束
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
+        let mut p = Peer::default();
+        let end = net(&format!("10.{LEVELS}.0.0/24"));
+        for i in 0..20u32 {
+            let gw = format!("198.51.100.{}", 1 + i % 200);
+            send(&mut im[0], "10.0.0.0/24", Some(attrs(200, &gw)));
+            assert!(
+                rib.fence().wait(Duration::from_secs(5)),
+                "第 {i} 次等不到头"
+            );
+            drain_to_mark(&mut e, &mut p);
+            let r = p.have.iter().find(|x| x.0 .0 == end).unwrap().1;
+            let got = r.attrs.dest.next_hops()[0].gw.map(|g| g.to_string());
+            assert_eq!(got.as_deref(), Some(gw.as_str()), "第 {i} 次");
+        }
+    });
+}
+
+/// 标记只管放下那一刻已经在排的;停过之后不再等。
+#[test]
+fn marks_bound_the_wait() {
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(2, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..100 {
+        send(
+            &mut i,
+            &format!("10.0.{k}.0/24"),
+            Some(attrs(1, "198.51.100.1")),
+        );
+    }
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    // 没开始:没有要等的
+    let m = e.mark();
+    assert!(e.passed(m));
+    e.start();
+    // 完整下发也算在内
+    let m = e.mark();
+    rib.settle();
+    assert!(!e.passed(m));
+    let mut p = Peer::default();
+    let mut round = 1000u16;
+    until("标记通过", || {
+        // 每取一批就再来一轮变化:撤一半、改一半
+        round += 1;
+        for k in 0..20 {
+            let a = (k % 2 == 0).then(|| attrs(round, "198.51.100.1"));
+            send(&mut i, &format!("10.1.{k}.0/24"), a);
+        }
+        rib.settle();
+        let mut v = Vec::new();
+        e.poll(4, &mut v);
+        p.apply(v);
+        e.passed(m)
+    });
+    let old = |p: &Peer| {
+        p.have
+            .keys()
+            .filter(|k| net("10.0.0.0/16").covers(&k.0))
+            .count()
+    };
+    assert_eq!(old(&p), 100);
+    // 积着的都取完
+    p.apply(collect(&rib, &mut e));
+    assert_eq!(e.pending(), 0);
+    // 停掉之后不用再等
+    for k in 0..50 {
+        send(
+            &mut i,
+            &format!("10.2.{k}.0/24"),
+            Some(attrs(1, "198.51.100.1")),
+        );
+    }
+    rib.settle();
+    assert!(e.pending() > 0);
+    let m = e.mark();
+    assert!(!e.passed(m));
+    e.stop();
+    assert!(e.passed(m));
+}
+
+/// 对端按地址从小到大发来的全表,会话断开时不能也从小到大地撤:那是内核删 IPv4 路由最慢的次序
+/// (设计文档 5.7)。看任意时刻"已经连续撤空的开头"有多长。
+#[test]
+fn flush_does_not_withdraw_in_address_order() {
+    const N: u32 = 40_000;
+    let (rib, _) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = chan(&rib, 1, T0, |_| {});
+    let mut i = c.importer();
+    let a = Arc::new(attrs(100, "198.51.100.1"));
+    let src = i.source(0);
+    for k in 0..N {
+        i.update(RouteUpdate {
+            net: Net::Ip4(Prefix4::masked((0xf000_0000 | k << 8).into(), 24).unwrap()),
+            src,
+            attrs: Some(a.clone()),
+        });
+    }
+    i.flush_wait();
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    assert_eq!(collect(&rib, &mut e).len(), N as usize + 2);
+    i.op(ChannelOp::Flush);
+    i.flush_wait();
+    let mut gone = vec![false; N as usize];
+    let (mut front, mut worst, mut n) = (0, 0, 0);
+    for x in collect(&rib, &mut e) {
+        let ExportEvent::Route(RouteChange {
+            net: Net::Ip4(p),
+            new: None,
+            ..
+        }) = x
+        else {
+            continue;
+        };
+        gone[(p.bits() >> 8 & 0xf_ffff) as usize] = true;
+        n += 1;
+        while front < N as usize && gone[front] {
+            front += 1;
+        }
+        if n == N / 2 {
+            worst = front;
+        }
+    }
+    assert_eq!(n, N);
+    assert!(
+        worst < N as usize / 8,
+        "撤到一半时开头已经连着空了 {worst} 条"
+    );
+}
+
 /// 下一跳变了的排在大批新增前面:晚了流量还在往坏的下一跳送。
 #[test]
 fn next_hop_changes_go_first() {

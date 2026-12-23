@@ -9,10 +9,11 @@ use crate::rib::Inner;
 use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
 use crate::sync::{lock, Mutex};
+use crate::wave::Tagged;
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 pub(crate) struct RouteOut {
@@ -37,6 +38,8 @@ pub(crate) struct Batch {
     pub gen: u32,
     pub items: Vec<NetState>,
     pub feed_end: Option<u32>,
+    /// 放这个编号的标记时已经在排队的,到这一批为止都发完了。
+    pub mark: Option<u64>,
 }
 
 struct QueueInner<B> {
@@ -106,6 +109,8 @@ impl<B> Queue<B> {
 pub(crate) struct SubQueue {
     pub id: u32,
     q: Queue<Batch>,
+    /// 各分片待发集合里有多少条;最后一格是已经发出、还没取走的。只供显示。
+    waiting: Box<[AtomicUsize]>,
 }
 impl std::ops::Deref for SubQueue {
     type Target = Queue<Batch>;
@@ -118,7 +123,20 @@ impl SubQueue {
         Self {
             id,
             q: Queue::new(shards, window),
+            waiting: (0..=shards).map(|_| AtomicUsize::new(0)).collect(),
         }
+    }
+    pub fn set_waiting(&self, shard: usize, n: usize) {
+        self.waiting[shard].store(n, Relaxed);
+    }
+    pub fn sent(&self, n: usize) {
+        self.waiting[self.waiting.len() - 1].fetch_add(n, Relaxed);
+    }
+    pub fn taken(&self, n: usize) {
+        self.waiting[self.waiting.len() - 1].fetch_sub(n, Relaxed);
+    }
+    pub fn waiting(&self) -> usize {
+        self.waiting.iter().map(|x| x.load(Relaxed)).sum()
     }
 }
 
@@ -351,6 +369,10 @@ pub struct Exporter {
     running: bool,
     /// 还没报出去的 `FeedBegin`。
     begin: Option<ExportEvent>,
+    /// 最近放的标记;各分片过了哪个标记;停过,之前的都不算数了。
+    mark: u64,
+    passed: Box<[u64]>,
+    void: u64,
 }
 
 impl Exporter {
@@ -373,6 +395,9 @@ impl Exporter {
             version: ch.version.load(Acquire),
             cfg: ch.cfg(),
             gen: rib.next_gen(),
+            mark: 0,
+            passed: vec![0; rib.shards.len()].into(),
+            void: 0,
             rib,
             ch,
             q,
@@ -407,12 +432,15 @@ impl Exporter {
             initial,
         });
         for s in &self.rib.shards {
-            s.push_control(Msg::SubStart {
-                q: self.q.clone(),
-                table: self.cfg.table,
-                mode: self.cfg.mode,
-                gen: self.gen,
-                feed: self.feed,
+            s.push_control(Tagged {
+                m: Msg::SubStart {
+                    q: self.q.clone(),
+                    table: self.cfg.table,
+                    mode: self.cfg.mode,
+                    gen: self.gen,
+                    feed: self.feed,
+                },
+                waves: self.rib.clock.now(),
             });
         }
     }
@@ -449,7 +477,10 @@ impl Exporter {
         for s in &self.rib.shards {
             s.push_control(Msg::SubStop(self.ch.sub, Some(old)));
         }
-        while self.q.pop().is_some() {}
+        while let Some((_, b, _)) = self.q.pop() {
+            self.q.taken(b.items.len());
+        }
+        self.void = self.mark;
         let mut g = lock(&self.sent);
         if g.running == Some(old) {
             g.running = None;
@@ -460,6 +491,33 @@ impl Exporter {
             *b = PagedBits::default();
         }
         self.ch.exp().exp_routes.store(0, Relaxed);
+    }
+
+    /// 放一个标记。此刻已经在排队的(含完整下发还没发的部分)都从 [`poll`](Self::poll)
+    /// 取走之后,[`passed`](Self::passed) 为真;之后才排进来的不影响,所以更新源源不断也
+    /// 一定会过。同一前缀被后来的变化合并掉的,取走合并后的就算。
+    ///
+    /// 要等"到现在为止提交的更新都导出了",先等 [`Rib::fence`](crate::Rib::fence),再放标记。
+    pub fn mark(&mut self) -> u64 {
+        self.mark += 1;
+        if self.running {
+            for s in &self.rib.shards {
+                s.push_control(Msg::Mark(self.ch.sub, self.mark));
+            }
+        } else {
+            self.void = self.mark;
+        }
+        self.mark
+    }
+
+    /// 标记过了没有。放标记之后停过导出的也算过:那些变化不再需要发了。
+    pub fn passed(&self, mark: u64) -> bool {
+        mark <= self.void || self.passed.iter().all(|p| *p >= mark)
+    }
+
+    /// 大约还有多少条没取走。同一前缀的几次变化合并成一条。
+    pub fn pending(&self) -> usize {
+        self.q.waiting()
     }
 
     /// 正在完整下发。
@@ -492,8 +550,12 @@ impl Exporter {
             if wake {
                 self.rib.shards[shard].push_urgent(Urgent::Ready(self.ch.sub));
             }
+            self.q.taken(b.items.len());
             if b.gen != self.gen {
                 continue;
+            }
+            if let Some(m) = b.mark {
+                self.passed[shard] = m;
             }
             {
                 let mut g = lock(&sent);

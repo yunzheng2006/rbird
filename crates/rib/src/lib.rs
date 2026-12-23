@@ -18,6 +18,7 @@ mod slab;
 mod sync;
 mod tabs;
 mod trial;
+mod wave;
 
 pub use api::*;
 pub use env::RibEnv;
@@ -28,5 +29,5 @@ pub use ops::{OspfOps, StaticOps};
 pub use query::{
     ExportView, Overloaded, Pick, Query, QueryIter, Shown, ShownNet, Store, Totals, BIRD_ORDER_MAX,
 };
-pub use rib::{Changed, Channel, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};
+pub use rib::{Changed, Channel, Fence, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};
 pub use trial::{Trial, TrialKind, TrialResult};

@@ -8,6 +8,7 @@ use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
 use crate::shard::{Item, ItemKind, Msg, RawPart};
+use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::*;
@@ -46,8 +47,10 @@ pub struct Importer {
     /// 不会每个分片各存一份。
     cache: Vec<Option<(u32, Arc<RouteAttrs>)>>,
     batch: Vec<Vec<Item>>,
+    /// 各批第一条提交时是哪一代。
+    waves: Vec<Waves>,
     /// 按分片排着还没送出去的。
-    backlog: Vec<VecDeque<(usize, Msg)>>,
+    backlog: Vec<VecDeque<(usize, Tagged<Msg>)>>,
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
@@ -68,6 +71,7 @@ impl Importer {
             last: None,
             cache: Vec::new(),
             batch: (0..n).map(|_| Vec::new()).collect(),
+            waves: vec![Waves::default(); n],
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
             replay: None,
@@ -146,6 +150,9 @@ impl Importer {
                 .map_or(self.ch.class, |p| p.class)
         };
         let s = self.rib.shard_of(&u.net);
+        if self.batch[s].is_empty() {
+            self.waves[s] = self.rib.clock.now();
+        }
         self.batch[s].push(Item {
             net: u.net,
             src: u.src,
@@ -339,7 +346,7 @@ impl Importer {
                         // 只是缓存:对端不断换下一跳时别跟着涨
                         self.hosts.clear();
                     }
-                    let h = self.rib.hosts.get(k, &self.rib.aux);
+                    let h = self.rib.hosts.get(k, &self.rib.aux, self.rib.clock.now());
                     self.hosts.insert(k.clone(), h.clone());
                     h
                 }
@@ -390,9 +397,12 @@ impl Importer {
             // 按一条更新计:对端可以不停地触发刷新,不能绕过收件箱上限
             self.backlog[s].push_back((
                 1,
-                match op {
-                    ChannelOp::Flush => Msg::Flush(ch, done.clone()),
-                    _ => Msg::Op { ch, op },
+                Tagged {
+                    m: match op {
+                        ChannelOp::Flush => Msg::Flush(ch, done.clone()),
+                        _ => Msg::Op { ch, op },
+                    },
+                    waves: self.rib.clock.now(),
                 },
             ));
         }
@@ -412,10 +422,13 @@ impl Importer {
         let items = std::mem::take(&mut self.batch[s]);
         self.backlog[s].push_back((
             items.len(),
-            Msg::Updates {
-                ch: self.ch.id,
-                items,
-                at: BTime::now(),
+            Tagged {
+                m: Msg::Updates {
+                    ch: self.ch.id,
+                    items,
+                    at: BTime::now(),
+                },
+                waves: std::mem::take(&mut self.waves[s]),
             },
         ));
     }

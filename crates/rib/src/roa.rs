@@ -7,6 +7,7 @@ use crate::export::SubQueue;
 use crate::mailbox::Mailbox;
 use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
+use crate::wave::Tagged;
 use rbird_core::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -238,13 +239,17 @@ pub(crate) struct RoaBuild {
     work: RoaSnap,
     out: Arc<RoaTable>,
     q: Arc<SubQueue>,
-    shards: Vec<Arc<Mailbox<Urgent, Msg>>>,
+    shards: Vec<Arc<Mailbox<Tagged<Urgent>, Tagged<Msg>>>>,
     /// 每个分片里哪些编号现在是有效的 ROA:撤销事件只带前缀,这里只防重复。
     seen: Vec<PagedBits>,
     dirty: bool,
     /// 变化开始、最近一次变化的时刻,算安静期用。
     first: Option<Instant>,
     last: Instant,
+    /// 栅栏放的标记:(编号, 还在等的人)。
+    marks: Vec<(u64, std::sync::mpsc::Sender<()>)>,
+    next_mark: u64,
+    passed: Box<[u64]>,
 }
 
 impl RoaBuild {
@@ -252,7 +257,7 @@ impl RoaBuild {
         id: TableId,
         cfg: Arc<TableConfig>,
         q: Arc<SubQueue>,
-        shards: Vec<Arc<Mailbox<Urgent, Msg>>>,
+        shards: Vec<Arc<Mailbox<Tagged<Urgent>, Tagged<Msg>>>>,
     ) -> (Self, Arc<RoaTable>) {
         let work = RoaSnap::new(cfg.net_type);
         let out = Arc::new(RoaTable {
@@ -267,6 +272,9 @@ impl RoaBuild {
             out: out.clone(),
             q,
             seen: shards.iter().map(|_| PagedBits::default()).collect(),
+            marks: Vec::new(),
+            next_mark: 0,
+            passed: vec![0; shards.len()].into(),
             shards,
             dirty: false,
             first: None,
@@ -285,11 +293,24 @@ impl RoaBuild {
         Some((self.last + dur(self.cfg.min_settle)).min(first + dur(self.cfg.max_settle)))
     }
 
+    /// 此刻排着的变化都进了快照,而且该通知的也通知过了,就放掉 `s`。
+    pub fn mark(&mut self, s: std::sync::mpsc::Sender<()>) {
+        self.next_mark += 1;
+        self.marks.push((self.next_mark, s));
+        for x in &self.shards {
+            x.push_control(Msg::Mark(self.q.id, self.next_mark));
+        }
+    }
+
     pub fn poll(&mut self, hooks: &dyn RibHooks) {
         while let Some((shard, b, wake)) = self.q.pop() {
             if wake {
                 self.shards[shard].push_urgent(Urgent::Ready(self.q.id));
             }
+            if let Some(m) = b.mark {
+                self.passed[shard] = m;
+            }
+            self.q.taken(b.items.len());
             for n in b.items {
                 let on = !n.routes.is_empty();
                 let moved = if on {
@@ -311,10 +332,14 @@ impl RoaBuild {
             self.last = Instant::now();
             self.first.get_or_insert(self.last);
         }
-        if self.deadline().is_some_and(|t| t <= Instant::now()) {
+        let passed = self.passed.iter().copied().min().unwrap_or(0);
+        let waited = self.marks.iter().any(|m| m.0 <= passed);
+        // 有人在等就不再等安静期
+        if self.first.is_some() && waited || self.deadline().is_some_and(|t| t <= Instant::now()) {
             self.first = None;
             hooks.roa_changed(self.id);
         }
+        self.marks.retain(|m| m.0 > passed);
     }
 }
 

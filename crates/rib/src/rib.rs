@@ -14,6 +14,7 @@ use crate::roa::{RoaBuild, RoaTable};
 use crate::shard::{Msg, Shard, Urgent};
 use crate::sync::{lock, Mutex};
 use crate::trial::{Trial, TrialResult};
+use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 分片数上限。
 pub const MAX_SHARDS: usize = 16;
@@ -130,14 +131,15 @@ impl Sources {
 
 /// 各线程共用的部分。
 pub(crate) struct Inner {
-    pub shards: Vec<Arc<Mailbox<Urgent, Msg>>>,
-    pub aux: Arc<Mailbox<AuxMsg, ()>>,
+    pub shards: Vec<Arc<Mailbox<Tagged<Urgent>, Tagged<Msg>>>>,
+    pub aux: Arc<Mailbox<Tagged<AuxMsg>, ()>>,
     pub seeds: Seeds,
     pub tuning: Tuning,
     pub pressure: Arc<Pressure>,
     pub hooks: Arc<dyn RibHooks>,
     pub sources: Sources,
     pub hosts: Hosts,
+    pub clock: Clock,
     pub roa_new: Mutex<Vec<RoaBuild>>,
     hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
@@ -188,6 +190,7 @@ impl Inner {
             hooks: cfg.hooks,
             sources: Sources::default(),
             hosts: Hosts::default(),
+            clock: Clock::default(),
             roa_new: Mutex::new(Vec::new()),
             hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
@@ -251,7 +254,10 @@ impl Inner {
     }
     fn control(&self, f: impl Fn() -> Msg) {
         for s in &self.shards {
-            s.push_control(f());
+            s.push_control(Tagged {
+                m: f(),
+                waves: self.clock.now(),
+            });
         }
     }
     fn new_sub(&self) -> u32 {
@@ -316,6 +322,29 @@ impl Channel {
     /// 一个通道同时只能有一个。
     pub fn exporter(&self, waker: Waker) -> Exporter {
         Exporter::new(self.rib.clone(), self.sh.clone(), waker)
+    }
+}
+
+/// 见 [`Rib::fence`]。
+pub struct Fence {
+    pending: Pending,
+    aux: Arc<Mailbox<Tagged<AuxMsg>, ()>>,
+}
+
+impl Fence {
+    /// 最多等 `max`。返回假表示没等到。会阻塞,不要在路由表的钩子里调。
+    pub fn wait(&self, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        if !self.pending.wait(end) {
+            return false;
+        }
+        let (tx, rx) = channel::<()>();
+        self.aux.push_urgent(AuxMsg::RoaMark(tx));
+        // 没人发消息,等的是对面放手
+        matches!(
+            rx.recv_timeout(end.saturating_duration_since(Instant::now())),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        )
     }
 }
 
@@ -639,7 +668,10 @@ impl Rib {
         if t.apply(ev) {
             *g = Arc::new(t);
             drop(g);
-            self.inner.aux.push_urgent(AuxMsg::Ifaces);
+            self.inner.aux.push_urgent(Tagged {
+                m: AuxMsg::Ifaces,
+                waves: self.inner.clock.now(),
+            });
         }
     }
 
@@ -756,7 +788,22 @@ impl Rib {
         self.inner.hosts.len()
     }
 
-    /// 等到所有已提交的都处理完(测试、测速用)。导出方没取走的不算。
+    /// 设栅栏。[`Fence::wait`] 返回真时,调用之前提交的更新(已经从 `Importer::update` 返回的)
+    /// 连同全部后果——多级 pipe、递归下一跳逐层重算、清理、ROA 快照——都已进入各导出队列
+    /// (含分片里的待发集合);因 ROA 变化该发的 [`RibHooks::roa_changed`] 也已经发过。
+    ///
+    /// 之后才提交的更新不会拖住它。不包括路由表之外的事:收到 `roa_changed` 之后由使用者
+    /// 发起的重载、`import table` 没走完的重放;导入句柄因分片忙而积压、又没人再调 `flush` 的,
+    /// 会一直等到超时。
+    pub fn fence(&self) -> Fence {
+        Fence {
+            pending: self.inner.clock.turn(),
+            aux: self.inner.aux.clone(),
+        }
+    }
+
+    /// 等到所有已提交的都处理完、分片都闲下来(测试、测速用)。导出方没取走的不算。
+    /// 持续有更新时可能一直等下去;要有保证的见 [`fence`](Self::fence)。
     pub fn settle(&self) {
         // 分片和解析线程会互相触发,来回几遍才稳
         for _ in 0..3 {
