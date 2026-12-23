@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import exits, head  # noqa: E402
 
 COVERS = ["M6-static-route-mpls", "M6-mpls-channel-domain", "M6-cmd-show-mpls-ranges"]
-MUTATE = ("route 101 via 192.0.2.9 mpls 201/301", "route 101 via 192.0.2.9 mpls 201/302")
+MUTATE = ("route mpls 101 via 192.0.2.9 mpls 201/301", "route mpls 101 via 192.0.2.9 mpls 201/302")
 
 CONF = head() + """
 mpls domain dom1 { label range r1 { start 5000; length 100; }; };
@@ -19,12 +19,12 @@ protocol static anchor { ipv4 { table igp4; }; route 203.0.113.0/24 via 192.0.2.
 protocol static m1 {
   igp table igp4;
   mpls { domain dom1; table mtab; label policy static; };
-  route 100 via 192.0.2.9;
-  route 101 via 192.0.2.9 mpls 201/301;
-  route 102 via 192.0.2.9 mpls 202 via 192.0.2.10 mpls 203 weight 3;
-  route 103 via "eth0";
-  route 104 via 2001:db8::9 mpls 204;
-  route 105 recursive 203.0.113.9 mpls 205;
+  route mpls 100 via 192.0.2.9;
+  route mpls 101 via 192.0.2.9 mpls 201/301;
+  route mpls 102 via 192.0.2.9 mpls 202 via 192.0.2.10 mpls 203 weight 3;
+  route mpls 103 via "eth0";
+  route mpls 104 via 2001:db8::9 mpls 204;
+  route mpls 105 recursive 203.0.113.9 mpls 205;
 }
 protocol static s4 {
   igp table igp4;
@@ -73,7 +73,7 @@ def run(t):
     snap("递归的下一跳没了")
     d("enable anchor")
     snap("递归的下一跳回来")
-    d.write(CONF.replace("  route 100 via 192.0.2.9;\n", "").replace("mpls 201/301", "mpls 209").replace("mpls 400", "mpls 499"))
+    d.write(CONF.replace("  route mpls 100 via 192.0.2.9;\n", "").replace("mpls 201/301", "mpls 209").replace("mpls 400", "mpls 499"))
     t.cmd(d, "configure")
     snap("改配置之后")
     d.kill()

@@ -53,7 +53,7 @@ protocol static many {
   route 198.51.101.32/28 via 192.0.2.9;
 }
 protocol static other { ipv4 { table t4; }; mpls { domain dom1; table mt1; }; route 198.51.102.0/28 mpls 200 via 192.0.2.9; }
-protocol static only { mpls { domain dom2; table mt2; }; route 120 via 192.0.2.9 mpls 121; }
+protocol static only { mpls { domain dom2; table mt2; }; route mpls 120 via 192.0.2.9 mpls 121; }
 """
 
 
