@@ -47,6 +47,14 @@ def edge_doc(rows, ids):
                 skip[i] = why
             elif not m[3]:
                 sys.exit(f"edge.txt: 没有编号 {i}")
+    owner = {}
+    for l in (HERE / "owner.txt").read_text().split("\n"):
+        if l.strip() and not l.startswith("#"):
+            who, *some = l.split()
+            for i in some:
+                if i not in ids or i in owner:
+                    sys.exit(f"owner.txt: 没有编号或写了两次 {i}")
+                owner[i] = who
     need = [c for c in rows if c[0] not in skip]
     by = lambda st: [c for c in need if c[7] == st]
     ok, bad, un = by("通过"), by("不一致"), [c for c in need if c[7] not in ("通过", "不一致")]
@@ -57,7 +65,7 @@ def edge_doc(rows, ids):
            f"**必需 {len(need)} 条:绿 {len(ok)},红 {len(bad)},未测 {len(un)}**(其中没有用例 {sum(c[6] == '—' for c in un)})。全绿才可以上线。", "",
            "另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。", ""]
     for name, rs in (("红", bad), ("有用例,还没有有效结果", [c for c in un if c[6] != "—"]), ("没有用例", [c for c in un if c[6] == "—"])):
-        out += [f"## {name}({len(rs)})", ""] + (["| 编号 | 要求 | 用例 |", "|---|---|---|"] + [f"| {c[0]} | {short(c[2])} | {c[6]} |" for c in rs] if rs else ["无。"]) + [""]
+        out += [f"## {name}({len(rs)})", ""] + (["| 编号 | 归谁 | 要求 | 用例 |", "|---|---|---|---|"] + [f"| {c[0]} | {owner.get(c[0], c[5])} | {short(c[2])} | {c[6]} |" for c in rs] if rs else ["无。"]) + [""]
     out += [f"## 不需要的({len(skip)})", "", "| 编号 | 理由 |", "|---|---|"] + [f"| {i} | {w} |" for i, w in skip.items()]
     return "\n".join(out) + "\n"
 

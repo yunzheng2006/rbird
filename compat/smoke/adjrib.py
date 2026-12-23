@@ -5,7 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cases"))
-from common import head, link  # noqa: E402
+from common import counters, first_feed, head, link  # noqa: E402
 
 MUTATE = ("import table;", "")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
@@ -30,6 +30,8 @@ def run(t):
     d, p = t.dut(a, DUT), t.peer(b, PEER)
     est = lambda: "Established" in d("show protocols up").text
 
+    was = {}
+
     def look(what):
         t.rec("步骤", what)
         for c in ("show route all protocol up", "show route all import table up.ipv4", "show route all export table up.ipv4",
@@ -37,7 +39,12 @@ def run(t):
             t.cmd(d, c)
         # 被拒的路由再来一次:官方表里还留着没回收的空前缀时多记一次“忽略的撤销”,早晚由回收时机定,不比这一格
         x = re.sub(r"(Import withdraws: +\d+ +\d+ +--- +)\d+", r"\1?", d("show protocols all up").raw)
-        t.times("协议", x)
+        # 首次下发途中导出的累计次数可以不同(CMD-029):遮掉累计,改比每一步之间的增量
+        t.times("协议", first_feed(x))
+        now = counters(d, ["up"])
+        if was:
+            t.rec("计数增量", "\n".join(" ".join(k) + ": " + " ".join(b if b == "---" else str(int(b) - int(a)) for a, b in zip(was[k], now[k])) for k in now if k in was and "Import withdraws" not in k))
+        was.update(now)
 
     wait_until("建立", lambda: est() and "198.51.101.0/24" in d("show route protocol up").text and "203.0.113.0/24" in p("show route").text, 30)
     look("建立")

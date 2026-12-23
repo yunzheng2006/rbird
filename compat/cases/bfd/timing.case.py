@@ -50,6 +50,18 @@ def run(t):
         g = sorted(g)
         return bool(g) and lo - 0.03 <= g[len(g) // 10] and g[len(g) * 9 // 10] <= hi + 0.03
 
+    # 启动日志写完了才开始取位置,否则启动那几行算进哪一段不固定;它们单独比
+    boot = lambda: "\n".join(drop(x) for x in d.log().split("\n") if "fast:" in x)
+    seen = [None, 0.0]
+
+    def settled():
+        now = boot()
+        if now != seen[0]:
+            seen[:] = [now, time.monotonic()]
+        return bool(now) and time.monotonic() - seen[1] > 1
+
+    lab.wait_until("启动日志写完", settled, 15)
+    t.rec("启动日志", boot())
     for v6 in (False, True):
         w = "v6" if v6 else "v4"
         s, err, log = play([{"for": 5, "send": False}, {"for": 6, "tx": 100, "rx": 100}, {"for": 5, "tx": 100, "rx": 700}, {"for": 4, "send": False}], v6)

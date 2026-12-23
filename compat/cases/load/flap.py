@@ -1,6 +1,7 @@
 """长时间抖动:每 2 秒断一次线、断一次会话、改一次配置,持续 --secs 秒;最后状态要与从头启动的一样,内存不能一直涨。
 
-  python3 -B compat/cases/load/flap.py --impl bird|rbird [--secs 600]
+  python3 -B compat/cases/load/flap.py --impl bird|rbird [--secs 600] [--only 动作]
+--only:只反复做一种,看内存是哪一种在涨。eth0/eth1 断线,sess 重启会话,filter 改过滤器并 configure,same 配置不变也 configure,pipe 重启 pipe。
 """
 import argparse
 import os
@@ -36,6 +37,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--impl", required=True)
     ap.add_argument("--secs", type=int, default=600)
+    ap.add_argument("--only", choices=["eth0", "sess", "eth1", "filter", "same", "pipe"])
     o = ap.parse_args()
     with lab.Lab() as l:
         a, b = l.node("a"), l.node("b")
@@ -53,10 +55,17 @@ def main():
         lab.wait_until("开始", good, 60, 0.5)
         time.sleep(8)
         first, pid = view(), d.pid()
-        end, i, mem = time.monotonic() + o.secs, 0, []
+        fds = []
+        end, i, mem, book = time.monotonic() + o.secs, 0, [], [(0, d("show memory").text)]
         while time.monotonic() < end:
-            k = i % 5
-            if k == 0:
+            k = i % 5 if not o.only else {"eth0": 0, "sess": 1, "eth1": 2}.get(o.only, 9)
+            if o.only == "filter":
+                d.write(DUT.replace("import all; export where proto", "import filter { bgp_med = %d; accept; }; export where proto" % i)), d("configure"), time.sleep(1)
+            elif o.only == "same":
+                d("configure"), time.sleep(1)
+            elif o.only == "pipe":
+                d("restart pp"), time.sleep(1)
+            elif k == 0:
                 a.ip("link set eth0 down"), time.sleep(1), a.ip("link set eth0 up")
             elif k == 1:
                 p("restart b"), time.sleep(1)
@@ -73,6 +82,9 @@ def main():
                 sys.exit(1)
             if i % 15 == 0:
                 mem.append(d.rss_kb())
+                fds.append(len(os.listdir(f"/proc/{pid}/fd")))
+            if i % 100 == 0:
+                book.append((i, d("show memory").text))
         d.write(DUT)
         d("configure")
         lab.wait_until("恢复", good, 90, 0.5)
@@ -85,13 +97,20 @@ def main():
         # 每百轮涨多少:用后一半的点做直线拟合,真泄漏不会停
         half = mem[len(mem) // 2:]
         slope = statistics.linear_regression(range(len(half)), half).slope * 100 / 15 if len(half) > 2 else 0
+        if len(book) > 1:
+            for n, x in (book[1], book[-1]):
+                print(f"第 {n} 轮的 show memory\n{x}")
+        # 断线途中套接字数本来就在变,所以比前后两段的最大值
+        cut = max(1, len(fds) // 3)
+        leak = bool(fds) and max(fds[-cut:]) > max(fds[:cut]) + 2
+        print(f"描述符 {fds}{',在涨' if leak else ''}")
         print(f"后一半每百轮涨 {slope:.0f} KB")
         print(f"{o.impl}:{i} 轮,内存 KB {mem},后段/中段 {grow:.2f},与开始不同的:{bad or '没有'},BUG 日志 {len(odd)}")
         for x, y in zip(first, last):
             if x != y and isinstance(x, list):
                 print("\n".join([f"- {z}" for z in x if z not in y][:5] + [f"+ {z}" for z in y if z not in x][:5]))
         sys.stdout.flush()
-        os._exit(1 if bad or odd or grow > 1.1 else 0)
+        os._exit(1 if bad or odd or leak or grow > 1.1 else 0)
 
 
 main()

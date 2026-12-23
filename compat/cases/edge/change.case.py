@@ -30,6 +30,8 @@ def run(t):
     # 上游的线断:出口表换到另一条,收到的全撤
     a.ip("link set eth1 down")
     lab.wait_until("up1 断", lambda: e.info("up1_v4") != "Established" and e.info("up1_v6") != "Established", 60)  # 多跳会话要等保持时间
+    # 对端那侧也要等:它发现断线有早有晚,不等就去看它收到什么,结果取决于谁先断
+    lab.wait_until("up1 那侧也断", lambda: "Established" not in e.p["up1"]("show protocols").text, 60)
     e.steady()
     e.snap("up1 的线断", False)
     a.ip("link set eth1 up")

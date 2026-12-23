@@ -1,0 +1,74 @@
+"""各类协议从启动到停下的状态日志,逐个协议按行比:启动、停用、启用、重启、改配置、删掉、关进程。
+
+不同协议之间的先后不比(取决于谁先完成),同一个协议内部的次序和行数要一样。
+"""
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import head, link  # noqa: E402
+
+COVERS = ["CMD-073"]
+MUTATE = ("debug protocols { states };", "debug protocols { events };")
+T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
+CONF = head() + f"""debug protocols {{ states }};
+ipv4 table side;
+roa4 table r4;
+protocol direct di {{ ipv4; interface "eth*"; }}
+protocol bfd fast {{ interface "eth0" {{ min rx interval 300 ms; min tx interval 300 ms; multiplier 5; }}; neighbor 192.0.2.2 dev "eth0"; }}
+protocol ospf v2 core4 {{ ipv4 {{ import all; export none; }}; area 0 {{ interface "eth0" {{ type ptp; hello 1; dead 5; }}; }}; }}
+protocol ospf v3 core6 {{ ipv6 {{ import all; export none; }}; area 0 {{ interface "eth0" {{ type ptp; hello 1; dead 5; }}; }}; }}
+protocol static s1 {{ ipv4; route 198.18.1.0/24 unreachable; }}
+protocol pipe pp {{ table master4; peer table side; import none; export all; }}
+protocol kernel k4 {{ ipv4 {{ export where source = RTS_STATIC; }}; kernel table 3100; }}
+protocol rpki rtr {{ roa4 {{ table r4; }}; remote 192.0.2.9 port 8282; retry 600; }}
+protocol bgp wait1 {{ local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64504; passive; ipv4 {{ import all; export none; }}; }}
+protocol bgp off1 {{ disabled; local 192.0.2.1 as 64500; neighbor 192.0.2.6 as 64511; ipv4 {{ import all; export none; }}; }}
+"""
+ALL = ("di", "fast", "core4", "core6", "s1", "pp", "k4", "rtr", "wait1", "off1", "device1")
+
+
+def run(t):
+    import lab
+
+    a, b = t.lab.node("a"), t.lab.node("b")
+    link(a, b, "eth0", "eth0", ["192.0.2.1/24", "2001:db8::1/64"], ["192.0.2.2/24", "2001:db8::2/64"])
+    d = t.dut(a, CONF)
+    at = [0]
+
+    def snap(w):
+        """日志 1.5 秒不再变,才把这一段收下来。"""
+        seen = [None, 0.0]
+
+        def still():
+            now = d.log()
+            if now != seen[0]:
+                seen[:] = [now, time.monotonic()]
+            return time.monotonic() - seen[1] > 1.5
+
+        lab.wait_until(w, still, 20)
+        text = d.log()
+        part, at[0] = text[at[0]:].split("\n"), len(text)
+        for n in ALL:
+            rows = [re.sub(r"^\S+ \S+ ", "", x) for x in part if re.search(rf"> {n}(?:\.\S+)?(?: >|:)", x)]
+            t.rec(f"{w}:{n}", "\n".join(rows))
+
+    snap("启动")
+    for n in ("fast", "core4", "core6", "s1", "pp", "k4", "rtr", "wait1", "di"):
+        for c in ("disable", "enable", "restart"):
+            d(f"{c} {n}")
+            time.sleep(0.4)
+            snap(f"{c} {n}")
+    d.write(CONF.replace("route 198.18.1.0/24 unreachable;", "route 198.18.1.0/24 unreachable; route 198.18.2.0/24 unreachable;").replace("multiplier 5;", "multiplier 6;").replace("hello 1; dead 5;", "hello 2; dead 9;"))
+    d("configure")
+    snap("改参数")
+    d.write("\n".join(x for x in CONF.split("\n") if not re.match(r"protocol (?:bfd|ospf|pipe|rpki|bgp|kernel)", x)))
+    d("configure")
+    snap("删掉一批")
+    d.write(CONF)
+    d("configure")
+    snap("加回来")
+    d.stop()
+    snap("关进程")
