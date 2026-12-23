@@ -60,6 +60,15 @@ pub fn config(p: &rbird_conf::ProtoConfig, c: &rbird_conf::RpkiConfig) -> RpkiCo
     }
 }
 
+/// 系统给的原因(`gai_strerror`)。标准库在前面加了自己的一句。
+fn why_unresolved(e: &io::Error) -> String {
+    let s = rbird_sys::process::strerror(e);
+    match s.strip_prefix("failed to lookup address information: ") {
+        Some(t) => t.to_string(),
+        None => s,
+    }
+}
+
 struct Conn {
     id: SockId,
     stream: TcpStream,
@@ -71,6 +80,7 @@ struct Conn {
 
 struct Inst {
     proto: ProtoId,
+    name: Arc<str>,
     /// 不复用:旧实例的解析结果认不到新实例头上。
     serial: u32,
     p: Rpki,
@@ -79,6 +89,8 @@ struct Inst {
     vrf: IfIndex,
     /// 主线程要它停,不再自己重来。
     stopping: bool,
+    /// 上次启动以来连上过。
+    up: bool,
 }
 
 struct Worker {
@@ -184,6 +196,16 @@ impl Worker {
                 ),
                 Output::State(s) => {
                     let p = x.proto;
+                    // 通道连上了才起,之后断开退回 start(路由留着),与 BIRD 相同;
+                    // 从没连上过的一直是 down
+                    let was = x.up;
+                    x.up = s == ProtoState::Up || (was && s == ProtoState::Start);
+                    let chan = match s {
+                        ProtoState::Up => Some(ChannelState::Up),
+                        ProtoState::Start if was => Some(ChannelState::Start),
+                        ProtoState::Down if was && !x.stopping => Some(ChannelState::Down),
+                        _ => None,
+                    };
                     if s == ProtoState::Down && !x.stopping {
                         // 出错停下:清掉路由,马上再来
                         for c in x.chans.iter_mut().flatten() {
@@ -191,6 +213,9 @@ impl Worker {
                             c.op(ChannelOp::RefreshEnd);
                         }
                         x.p.start(BTime::now());
+                    }
+                    if let Some(c) = chan {
+                        self.notify(p, IgpNotice::Channel(c));
                     }
                     if s != ProtoState::Down {
                         self.notify(p, IgpNotice::State(s));
@@ -273,7 +298,7 @@ impl Worker {
                         .next()
                         .map(|a| a.ip())
                         .ok_or_else(|| "Name or service not known".to_string()),
-                    Err(e) => Err(rbird_sys::process::strerror(&e)),
+                    Err(e) => Err(why_unresolved(&e)),
                 };
                 let _ = mb.send_wait(Lane::Control, RpkiMsg::Resolved(serial, id, r));
             });
@@ -402,14 +427,15 @@ impl Worker {
                 p.start(now);
                 self.insts.push(Inst {
                     proto,
+                    name,
                     serial: self.serial,
                     p,
                     conn: None,
                     chans,
                     vrf,
                     stopping: false,
+                    up: false,
                 });
-                self.notify(proto, IgpNotice::Channel(ChannelState::Up));
             }
             RpkiMsg::Stop(proto) => {
                 if let Some(i) = self.at(proto) {
@@ -460,11 +486,26 @@ impl Worker {
                     Ok(ip) => self.connect_to(i, id, ip),
                     Err(e) => {
                         if let Some(x) = self.insts.get_mut(i) {
+                            let host = &x.p.config().host;
+                            log!(Err, "{}: Cannot resolve hostname '{host}': {e}", x.name);
                             x.p.closed(now, id, &e);
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolver_errors_use_the_system_text() {
+        // `.invalid` 按标准不会存在;有没有网络,文字不同
+        let e = ("no-such-host.invalid", 323).to_socket_addrs().unwrap_err();
+        let s = why_unresolved(&e);
+        assert!(!s.is_empty() && !s.contains("failed to lookup"), "{s}");
     }
 }
