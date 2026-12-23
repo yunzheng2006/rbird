@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head  # noqa: E402, F401
 
-COVERS = ["CMD-060", "CMD-061", "CMD-062", "CMD-063", "CMD-064", "CMD-065", "CMD-066", "RCF-006", "RCF-014", "LOG-003"]
+COVERS = ["CMD-060", "CMD-062", "CMD-063", "CMD-064", "CMD-065", "CMD-066", "RCF-006", "RCF-014", "LOG-003"]
 MUTATE = ("198.51.100.0/24", "198.51.99.0/24")
 
 A = head() + "protocol static s1 { ipv4; route 198.51.100.0/24 unreachable; }\n"

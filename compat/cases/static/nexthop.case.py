@@ -20,6 +20,9 @@ protocol static s1 {
   route 198.51.100.64/27 via 192.0.2.200%eth1 onlink;
   route 198.51.100.96/27 via 192.0.2.9 { krt_prefsrc = 192.0.2.1; bgp_large_community.add((64500, 1, 2)); bgp_path.prepend(64501); bgp_origin = ORIGIN_IGP; bgp_local_pref = 300; };
   route 198.51.100.128/27 via 192.0.2.9 via 192.0.2.10 weight 3;
+  route 198.51.100.224/28 blackhole;
+  route 198.51.100.240/29 prohibit;
+  route 198.51.100.248/29 unreachable;
   route 198.51.100.160/27 via 192.0.2.77;
   route 198.51.100.160/27 via 192.0.2.78;
 }

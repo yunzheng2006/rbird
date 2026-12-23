@@ -5,8 +5,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head  # noqa: E402, F401
 
-COVERS = ["CFG-055", "KRN-004", "KRN-005", "KRN-006", "KRN-007", "KRN-014", "KRN-015", "FLT-013", "FLT-015", "LIFE-012"]
-MUTATE = ("metric 2000", "metric 2001")
+COVERS = ["CFG-055", "KRN-004", "KRN-005", "KRN-006", "KRN-007", "KRN-014", "KRN-015", "FLT-013", "FLT-015"]
+MUTATE = ("dest = RTD_UNREACHABLE", "dest = RTD_BLACKHOLE")
 
 CONF = head() + """
 protocol static s1 {
@@ -30,6 +30,7 @@ protocol kernel k4 {
 
 def run(t):
     import signal
+    import lab
     import time
     a = t.lab.node("a")
     a.dummy("eth0", "192.0.2.1/24")
@@ -49,8 +50,8 @@ def run(t):
     snap("外部删掉一条之后")
     a.ip("route replace 198.18.0.0/24 via 192.0.2.5 metric 2000 proto bird table 1000")
     snap("外部改掉一条之后")
-    d.p.kill()
-    d.p.wait()
+    d.kill()
+    lab.wait_until("退出", lambda: d.pid() is None)
     snap("强杀之后", 0.2)
     d.write(CONF.replace("  route 198.18.0.0/24 via 192.0.2.9;\n", ""))
     d.start()

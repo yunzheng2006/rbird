@@ -5,8 +5,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head, link, wait_from  # noqa: E402, F401
 
-COVERS = ["CFG-030", "CFG-032", "CFG-034", "BGP-001", "BGP-003", "BGP-008", "BGP-025", "BGP-029", "BGP-030", "CMD-024", "CMD-025", "CMD-027", "CMD-028",
-          "CMD-030", "CMD-032", "CMD-033", "FLT-001", "FLT-002", "FLT-004", "FLT-011", "FLT-017", "FLT-018", "FLT-019", "FLT-020", "FLT-025", "FLT-026", "FLT-027", "EXC-001"]
+COVERS = ["CFG-030", "CFG-032", "CFG-034", "BGP-003", "BGP-025", "BGP-029", "CMD-024", "CMD-025", "CMD-028",
+          "CMD-030", "CMD-033", "FLT-001", "FLT-002", "FLT-004", "FLT-011", "FLT-017", "FLT-018", "FLT-019", "FLT-020", "FLT-025", "FLT-027", "EXC-001"]
 MUTATE = ("(MYAS, 6, 201..204)", "(MYAS, 6, 202..204)")
 
 DUT = head(1) + """
@@ -84,8 +84,8 @@ def run(t):
     snap("建立")
     # 更新条数取决于打包时机,不比统计行里的报文数
     t.times("协议详情", "\n".join(l for l in d("show protocols all up4").raw.split("\n") if "messages" not in l and "update elapsed" not in l))
-    p.p.kill()
-    p.p.wait()
+    p.kill()
+    lab.wait_until("对端退出", lambda: p.pid() is None)
     lab.wait_until("会话断", lambda: "Established" not in d("show protocols up4").text)
     lab.wait_until("内核清空", lambda: not a.routes(1000))
     lab.wait_until("连接被拒", lambda: "Connection refused" in d("show protocols up4").text)

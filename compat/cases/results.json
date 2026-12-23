@@ -1,0 +1,17 @@
+{
+ "bird": {
+  "cases/bgp/ebgp": "fail",
+  "cases/bgp/ibgp": "pass",
+  "cases/bgp/limit": "pass",
+  "cases/cli/order": "pass",
+  "cases/cli/show": "pass",
+  "cases/cli/write": "pass",
+  "cases/conf/errors": "pass",
+  "cases/daemon/unit": "pass",
+  "cases/filter/eval": "pass",
+  "cases/kernel/foreign": "pass",
+  "cases/pipe/island": "pass",
+  "cases/reconf/undo": "pass",
+  "cases/static/nexthop": "pass"
+ }
+}
