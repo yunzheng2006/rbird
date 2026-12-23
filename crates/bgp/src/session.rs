@@ -140,6 +140,17 @@ struct RxLimit {
     tokens: i64,
     at: BTime,
 }
+impl RxLimit {
+    /// 把到现在为止该得的额度加上。不足一个字节时先不动,免得问得太勤反而永远攒不起来。
+    fn settle(&mut self, now: BTime) {
+        let us = (now.0 - self.at.0).clamp(0, 10 * SEC);
+        let gain = us * self.rate / SEC;
+        if gain > 0 {
+            self.tokens = (self.tokens + gain).min(self.rate);
+            self.at = now;
+        }
+    }
+}
 
 impl Conn {
     fn new() -> Self {
@@ -2594,14 +2605,25 @@ impl Session {
         self.now = now;
         let Some(c) = self.est else { return };
         let floor = self.rx_floor() as i64;
+        // 先按旧速率结清:速率会随着一起分的会话进出反复变,不结清的话每变一次就白等一段,
+        // 一直变就一直读不到
+        if let Some(l) = &mut self.conns[c].limit {
+            l.settle(now);
+        }
         self.conns[c].limit = rate.map(|r| {
             let rate = (r as i64).max(floor);
-            // 刚开始限时只先给八分之一秒的量:会话多时,各给一整秒的合起来又是一大口
-            let tokens = self.conns[c].limit.map_or(rate / 8, |l| l.tokens.min(rate));
-            RxLimit {
-                rate,
-                tokens,
-                at: now,
+            match self.conns[c].limit {
+                Some(l) => RxLimit {
+                    rate,
+                    tokens: l.tokens.min(rate),
+                    at: l.at,
+                },
+                // 刚开始限时只先给八分之一秒的量:会话多时,各给一整秒的合起来又是一大口
+                None => RxLimit {
+                    rate,
+                    tokens: rate / 8,
+                    at: now,
+                },
             }
         });
     }
@@ -2613,7 +2635,9 @@ impl Session {
             (self.conns[c].max_len(), self.conns[c].hold_time)
         });
         let need = (6 * max as u32).checked_div(hold).unwrap_or(0);
-        need.max(1024)
+        // 再低我方不会断,对端会:收缓冲满了要腾出一截才重新开窗口,对端几分钟发不出一个字节,
+        // 它的发送保持时间就到了。会话极多时保底加起来会超过合计的限速,那也比大批断会话再重灌好
+        need.max(8192)
     }
     /// 现在可以读多少字节。为 0 时到第二个返回值的时刻再来问,这期间不要读这个套接字。
     pub fn read_budget(&mut self, now: BTime, s: SockId) -> (usize, Option<BTime>) {
@@ -2624,12 +2648,7 @@ impl Session {
         let Some(l) = &mut self.conns[c].limit else {
             return (usize::MAX, None);
         };
-        let us = (now.0 - l.at.0).clamp(0, 10 * SEC);
-        let gain = us * l.rate / SEC;
-        if gain > 0 {
-            l.tokens = (l.tokens + gain).min(l.rate);
-            l.at = now;
-        }
+        l.settle(now);
         if l.tokens > 0 {
             (l.tokens as usize, None)
         } else {

@@ -627,6 +627,34 @@ fn resend_end_needs_real_silence() {
     assert_eq!((p.n[B].recovered, end(&p)), (2, true));
 }
 
+/// 限速的数随着一起分的会话多少反复变:额度不能每变一次就白等,否则一直读不到、保持时间到了断开。
+#[test]
+fn a_rate_that_keeps_changing_still_reads() {
+    let mut p = pair(|c| c.hold_time = 9);
+    let floor = i64::from(p.n[B].s.rx_floor());
+    let got = |p: &mut Pair| p.n[B].s.info(p.now).stats.rx_bytes;
+    let (start, t0) = (got(&mut p), p.now);
+    let mut k = 0u32;
+    // 对端一直在灌;每十分之一秒左右换一次速率,都低于保底
+    while p.now.0 - t0.0 < 60_000_000 {
+        k += 1;
+        let now = p.now;
+        p.n[B].s.set_rx_rate(now, Some(1 + k % 2));
+        if p.n[A].s.room(0) > 0 {
+            for i in 0..200u32 {
+                let r = Some(static_route());
+                let n = format!("10.{}.{}.0/24", (k + i) >> 8 & 255, (k + i) & 255);
+                p.announce(A, 0, &n, r, k + i);
+            }
+        }
+        p.run_us(97_000);
+        assert!(p.is_up(), "{:#?}", p.n[B].log);
+    }
+    assert_eq!(p.n[B].ups, 1);
+    let rate = (got(&mut p) - start) as i64 / 60;
+    assert!(rate >= floor * 8 / 10, "{rate} < {floor}");
+}
+
 /// 对端收得慢:照 `room` 说的给,但按整批给、每次都会多出一截(路由表就是这样)。
 /// 一条都不该丢,更不该整张表重发。
 #[test]

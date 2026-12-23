@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """内存一直"危急"时,很多 eBGP 会话同时灌路由:合计读入速率不超过上限,各会话进度相近,都不断,最后逐条齐全。
 
-  python3 -B compat/cases/load/share.py [--sessions 20] [--routes 60000] [--json 文件]
-用 rbird.limits 的 memory-limit 造出"危急"(只影响判级,不会真的被杀)。先不限跑一遍作对照。只测 rbird:官方不限速。
+  python3 -B compat/cases/load/share.py [--sessions 20] [--routes 200000] [--json 文件]
+用 rbird.limits 的 memory-limit 造出"危急"(只影响判级,不会真的被杀);余量是零,所以不会放开。先不限跑一遍作对照。只测 rbird:官方不限速。
 """
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
 from common import head, link  # noqa: E402
 
-TOTAL = 1 << 20
+TOTAL = 4 << 20
 HOLD = 30
 
 
@@ -105,7 +105,7 @@ def once(o, squeeze):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sessions", type=int, default=20)
-    ap.add_argument("--routes", type=int, default=60000)
+    ap.add_argument("--routes", type=int, default=200000)
     ap.add_argument("--json")
     o = ap.parse_args()
     free, ok0 = once(o, False)

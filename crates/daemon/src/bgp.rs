@@ -5,7 +5,7 @@ use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
 use crate::dev::{device, ENODEV};
 use crate::listen::{may_claim, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
-use crate::overload::{reading, Act, Hungry, Seat};
+use crate::overload::{reading, Act, Meter, Seat};
 use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
@@ -151,7 +151,7 @@ struct Worker {
     hub: Arc<BfdHub>,
     ifaces: rbird_bgp::neigh::Ifaces,
     pressure: Arc<Pressure>,
-    hungry: Hungry,
+    meter: Meter,
     /// 内存危急时可以拒收新前缀(手工打开的)。
     refuse: bool,
     buf: Vec<u8>,
@@ -197,12 +197,12 @@ impl Pool {
         n: usize,
         main: Mailbox<Msg>,
         rib: &Arc<Rib>,
-        pressure: &Arc<Pressure>,
+        // 压力级别,限速要共用的数
+        (pressure, meter): (&Arc<Pressure>, &Meter),
         hub: &Arc<BfdHub>,
         policy: rbird_sys::thread::SchedPolicy,
         refuse: bool,
     ) -> io::Result<Self> {
-        let hungry = Hungry::default();
         let mut rs = Vec::new();
         for _ in 0..n.max(1) {
             rs.push(Reactor::new(ReactorSize {
@@ -228,7 +228,7 @@ impl Pool {
                 hub: hub.clone(),
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
-                hungry: hungry.clone(),
+                meter: meter.clone(),
                 refuse,
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
@@ -615,8 +615,8 @@ impl Worker {
         let mut buf = std::mem::take(&mut self.buf);
         let mut total = 0;
         while let Some(x) = self.sess.get_mut(&p) {
-            let others = self.hungry.count() - u32::from(x.seat.is_some());
-            let (turn, rate) = reading(&self.pressure, x.internal, others + 1);
+            let others = self.meter.count() - u32::from(x.seat.is_some());
+            let (turn, rate) = reading(&self.pressure, x.internal, &self.meter, others + 1);
             if rate.is_none() {
                 x.seat = None;
             }
@@ -630,7 +630,7 @@ impl Worker {
             let room = match x.s.read_budget(self.now, id) {
                 (0, Some(until)) => {
                     x.throttled = true;
-                    x.seat.get_or_insert_with(|| self.hungry.seat());
+                    x.seat.get_or_insert_with(|| self.meter.seat());
                     let t = TimerId(THROTTLE + u64::from(p.0));
                     self.r.timers.set(t, until);
                     self.rearm(p);
@@ -639,7 +639,12 @@ impl Worker {
                 (0, None) => break,
                 (n, _) => n.min(buf.len()),
             };
-            let Some(c) = x.conns.get(&id).filter(|_| !x.blocked) else {
+            if x.blocked {
+                // 路由表忙,读不了,份额先让给别的会话
+                x.seat = None;
+                break;
+            }
+            let Some(c) = x.conns.get(&id) else {
                 break;
             };
             match c.stream.read(buf.get_mut(..room).unwrap_or(&mut [])) {

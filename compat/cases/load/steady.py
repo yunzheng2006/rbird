@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""稳定运行时恰好贴着"危急"线的机器,重启后从头收几路全表:多久收齐、峰值多少、有没有被杀;收齐之后平时的变化有没有被拖慢。
+
+  python3 -B compat/cases/load/steady.py [--peers 5] [--routes 500000] [--at 96] [--json 文件]
+先不限跑一遍,记下收齐后稳定的占用;再把上限定成 占用 ÷ --at%,从启动第一条指令起就关在里面,从头收。只测 rbird。
+"""
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
+import lab  # noqa: E402
+from common import head, link  # noqa: E402
+from memory import Boxed, Group  # noqa: E402
+from share import digest  # noqa: E402
+
+
+def conf(n):
+    return head(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor 192.0.2.{i + 10} as {64510 + i}; hold time 90; ipv4 {{ import all; export none; }}; }}\n" for i in range(n))
+
+
+def once(o, limit):
+    info = {"上限 MB": limit and round(limit / 1e6, 1)}
+    with lab.Lab() as l:
+        a, f = l.node("a"), l.node("f")
+        link(a, f, "f0", "f0", ["192.0.2.1/24"], [f"192.0.2.{i + 10}/24" for i in range(o.peers)], 1)
+        d = a.daemon("rbird", conf(o.peers), start=False)
+        d.__class__ = Boxed
+        g = Group("steady" if limit else "free2")
+        g.set("memory.swap.max", 0)
+        if limit:
+            g.set("memory.max", int(limit))
+        d.inside(g)
+        d.start()
+        pid = d.pid()
+        states = [f"{f.dir}/inj{i}" for i in range(o.peers)]
+        for i, s in enumerate(states):
+            with open(s + ".cmd", "w") as fh:
+                fh.write("quiet")
+            f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
+        peak, stop, levels = [0, 0], threading.Event(), {}
+
+        def watch():
+            while not stop.is_set():
+                try:
+                    peak[0] = max(peak[0], d.rss_kb() * 1024)
+                    peak[1] = max(peak[1], int(g.get("memory.current")))
+                    x = d("show status load").text.split("\n")[0].split()[2]
+                    levels[x] = levels.get(x, 0) + 0.2
+                except Exception:  # noqa: BLE001
+                    pass
+                stop.wait(0.2)
+
+        threading.Thread(target=watch, daemon=True).start()
+        count = lambda i: int(d(f"show route protocol s{i} count").text.split(" ")[0])
+        t0 = time.monotonic()
+        full, alive = None, True
+        while time.monotonic() - t0 < 400:
+            alive = d.pid() == pid
+            if not alive:
+                break
+            if all(count(i) == o.routes for i in range(o.peers)):
+                full = time.monotonic() - t0
+                break
+            time.sleep(0.5)
+        info["收齐秒数"] = full and round(full, 1)
+        if alive and full:
+            time.sleep(12)
+            info["稳定占用 MB"] = [round(d.rss_kb() / 1e3, 1), round(int(g.get("memory.current")) / 1e6, 1)]
+            info["稳定时"] = d("show status load").text.split("\n")[0]
+            # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
+            with open(states[0] + ".cmd", "w") as fh:
+                fh.write("churn")
+            time.sleep(20)
+            with open(states[0] + ".cmd", "w") as fh:
+                fh.write("quiet")
+            t1 = time.monotonic()
+            quiet = lambda: json.load(open(states[0]))
+            while time.monotonic() - t1 < 120:
+                s = quiet()
+                if s["phase"] == "quiet" and not s.get("unsent"):
+                    break
+                time.sleep(0.2)
+            info["改动 20 秒,停后追平秒数"] = round(time.monotonic() - t1, 1)
+            info["改动轮数"] = quiet()["rounds"]
+            time.sleep(3)
+            alive = d.pid() == pid
+        stop.set()
+        ev = g.events()
+        info["峰值 MB(进程, 组)"] = [round(x / 1e6, 1) for x in peak]
+        info["各级停留秒数"] = {k: round(v) for k, v in levels.items()}
+        st = [json.load(open(s)) for s in states]
+        ok = {
+            "没被杀": alive and not ev["oom_kill"],
+            "收齐": bool(full),
+            "会话没断": all(s["drops"] == 0 and s["notify"] is None for s in st),
+        }
+        if alive and full:
+            info["摘要"] = [digest(d, f"s{i}") for i in range(1, o.peers)]
+        if d.pid():
+            d.stop(timeout=60)
+    os.rmdir(g.path)
+    return info, ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--peers", type=int, default=5)
+    ap.add_argument("--routes", type=int, default=500000)
+    ap.add_argument("--at", type=int, default=96)
+    ap.add_argument("--json")
+    o = ap.parse_args()
+    free, ok0 = once(o, None)
+    if not all(ok0.values()):
+        print("不限时就不过:", ok0, free)
+        sys.exit(2)
+    got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * 100 / o.at)
+    ok["稳定时落在危急"] = "critical" in got.get("稳定时", "")
+    ok["100 秒内收齐"] = bool(got["收齐秒数"]) and got["收齐秒数"] <= 100
+    ok["逐条与不限时相同"] = free["摘要"] == got.get("摘要")
+    for n, i in (("不限", free), ("贴着危急", got)):
+        print(n, json.dumps({k: v for k, v in i.items() if k != "摘要"}, ensure_ascii=False))
+    for k, v in ok.items():
+        print("达标" if v else "不达标", k)
+    if o.json:
+        with open(o.json, "w") as fh:
+            json.dump([free, got, ok], fh, ensure_ascii=False, indent=1)
+    sys.exit(0 if all(ok.values()) else 1)
+
+
+if __name__ == "__main__":
+    main()

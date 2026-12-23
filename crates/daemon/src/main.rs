@@ -311,7 +311,9 @@ fn assemble(
     )?;
     let n = pick(limits.bgp_threads);
     let rpki = rpkid::spawn(mb.clone(), rib.clone(), policy)?;
-    let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, &hub, policy, limits.refuse)?;
+    let meter = overload::Meter::default();
+    let load = (&pressure, &meter);
+    let bgp = bgp::Pool::new(n, mb.clone(), &rib, load, &hub, policy, limits.refuse)?;
     // 只看会话线程(分片自己另报)。内核线程排队多半是在等别人放开全机共用的内核锁,主线程排队
     // 多半是在读配置,都不是 CPU 不够;算进来会把一台好好的机器判成过载,白白减速十几秒
     let gauges = bgp.workers.iter().map(|w| w.gauge()).collect();
@@ -321,6 +323,7 @@ fn assemble(
         gauges,
         mb.clone(),
         backlog.clone(),
+        meter,
     )?;
     Ok(Daemon::new(Parts {
         args,
