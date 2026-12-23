@@ -92,7 +92,8 @@ struct Shared<M> {
     dirty: Box<[AtomicU64]>,
     gauge: Arc<QueueGauge>,
     wake: OwnedFd,
-    /// 已经写过唤醒描述符、对方还没处理。避免每条消息一次系统调用。
+    /// 不必写唤醒描述符:写过了,或者对方醒着。只在对方睡下前那一刻放开,见 `Reactor::poll`,
+    /// 所以处理事件时自己给自己置位、别的线程再来投递,都不花系统调用。
     signalled: AtomicBool,
     closed: AtomicBool,
 }
@@ -168,7 +169,7 @@ impl<M> Mailbox<M> {
     pub fn set_flag(&self, i: u32) {
         let at = i as usize / 64;
         if let (Some(w), Some(d)) = (self.0.flags.get(at), self.0.dirty.get(at / 64)) {
-            // 次序不能换:本字、汇总位、`signalled`。对方反过来取,见 `take_flags`
+            // 次序不能换:本字、汇总位、`signalled`。对方反过来看,见 `take_flags` 和 `busy`
             w.fetch_or(1 << (i % 64), Ordering::SeqCst);
             d.fetch_or(1 << (at % 64), Ordering::SeqCst);
             self.wake();
@@ -196,9 +197,17 @@ impl<M> Mailbox<M> {
 }
 
 impl<M> Shared<M> {
-    /// 取走置了的标志位。要在 `signalled` 清掉之后调:置位的一方若没被这里看到,
-    /// 它随后必然看到 `signalled` 已清,会再唤醒一次。两边都是"先写自己的、再读对方的",
-    /// 所以全用 `SeqCst`。
+    /// 有标志位或消息等着取。
+    ///
+    /// 睡下之前先放开 `signalled` 再看这里:投递的一方若没被看到,它随后必然看到 `signalled`
+    /// 已放开,会写唤醒描述符。两边都是"先写自己的、再读对方的",所以全用 `SeqCst`。
+    fn busy(&self) -> bool {
+        self.flagged() || !self.gauge.is_empty()
+    }
+    fn flagged(&self) -> bool {
+        self.dirty.iter().any(|d| d.load(Ordering::SeqCst) != 0)
+    }
+    /// 取走置了的标志位。取的时候又来的,这里没看到也不会丢:睡下之前 `busy` 会看到。
     fn take_flags(&self, mut f: impl FnMut(u32)) {
         for (k, d) in self.dirty.iter().enumerate() {
             if d.load(Ordering::SeqCst) == 0 {
@@ -401,7 +410,14 @@ impl<M> Reactor<M> {
             .timers
             .next()
             .map(|t| t.0.saturating_sub(BTime::now().0).max(0));
-        let wait = if self.retry {
+        // 上轮没取成的,下面最多睡 0.5 毫秒,这期间也要能叫醒
+        if self.retry || !self.shared.busy() {
+            // 要用读改写:读到投递方写的值,才保证看得到它在那之前放进队列的东西
+            self.shared.signalled.swap(false, Ordering::SeqCst);
+        }
+        let wait = if self.shared.flagged() {
+            Some(0)
+        } else if self.retry {
             Some(timer.map_or(RETRY_US, |t| t.min(RETRY_US)))
         } else if !self.shared.gauge.is_empty() {
             Some(0)
@@ -409,7 +425,11 @@ impl<M> Reactor<M> {
             timer
         };
         let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
-        let n = match self.wait(&mut evs, wait) {
+        let n = self.wait(&mut evs, wait);
+        // 从这里到下次睡下之前都不用别人叫。也用读改写:普通的写会截断投递方那边的次序,
+        // 下次放开时就不保证看得到它放进队列的东西
+        self.shared.signalled.swap(true, Ordering::SeqCst);
+        let n = match n {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
             Err(e) => return Err(e),
@@ -437,8 +457,6 @@ impl<M> Reactor<M> {
                 writable: bad || events & libc::EPOLLOUT != 0,
             });
         }
-        // 先清标志再取队列:之后到的消息会重新写唤醒描述符,不会漏。
-        self.shared.signalled.store(false, Ordering::SeqCst);
         self.shared.take_flags(|i| out.push(Event::Flag(i)));
         // 不等锁:发送方可能是低优先级线程,拿着锁被抢占时 BFD、OSPF 线程不能陪着等。
         let mut q = match self.shared.queues.try_lock() {
@@ -719,5 +737,74 @@ mod tests {
         }
         ts.into_iter().for_each(|t| t.join().unwrap());
         assert!((0..N).all(|i| seen[i] == count[i].load(Ordering::SeqCst)));
+    }
+
+    /// 醒着的时候不管谁来叫都不写唤醒描述符,下一轮照样取得到。
+    #[test]
+    fn no_syscall_while_awake() {
+        let (mut r, mb) = Reactor::<u8>::new(ReactorSize {
+            queue: 8,
+            flags: 100,
+            preallocate: false,
+        })
+        .unwrap();
+        let written = |r: &Reactor<u8>| {
+            let mut b = 0u64;
+            let to = (&mut b as *mut u64).cast();
+            // SAFETY: 读 8 字节到本地变量。
+            unsafe { libc::read(r.shared.wake.as_raw_fd(), to, 8) == 8 }
+        };
+        let mut ev = vec![];
+        r.timers.set(TimerId(1), BTime(0));
+        r.poll(&mut ev).unwrap();
+        ev.clear();
+        for _ in 0..3 {
+            mb.set_flag(70);
+            let m = mb.clone();
+            std::thread::spawn(move || m.try_send(Lane::Data, 5).unwrap())
+                .join()
+                .unwrap();
+            assert!(!written(&r));
+            r.poll(&mut ev).unwrap();
+            let n = ev.drain(..).map(|e| match e {
+                Event::Flag(i) => i,
+                Event::Msg(m) => m as u32,
+                _ => panic!(),
+            });
+            assert_eq!(n.collect::<Vec<_>>(), [70, 5]);
+        }
+    }
+
+    /// 消息同理:对方边取边睡,不能有一条留在队里没人叫。
+    #[test]
+    fn messages_are_never_stranded() {
+        let (mut r, mb) = Reactor::<u32>::new(ReactorSize {
+            queue: 64,
+            ..Default::default()
+        })
+        .unwrap();
+        const N: u32 = 100_000;
+        let ts = [0, 1].map(|t| {
+            let mb = mb.clone();
+            std::thread::spawn(move || {
+                for k in 0..N {
+                    mb.send_wait(Lane::Data, k).unwrap();
+                    // 让对方常常睡下
+                    if k % 8 == t {
+                        std::thread::yield_now();
+                    }
+                }
+            })
+        });
+        let (mut ev, mut n) = (vec![], 0);
+        while n < 2 * N {
+            r.timers.set(TimerId(1), BTime(BTime::now().0 + 10_000_000));
+            r.poll(&mut ev).unwrap();
+            for e in ev.drain(..) {
+                assert!(matches!(e, Event::Msg(_)), "睡过去了,收到 {n} 条");
+                n += 1;
+            }
+        }
+        ts.into_iter().for_each(|t| t.join().unwrap());
     }
 }

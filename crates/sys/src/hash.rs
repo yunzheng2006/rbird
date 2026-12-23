@@ -2,8 +2,8 @@
 
 use std::hash::Hasher;
 
-/// **只用于进程内部的编号和内核里已有的前缀**:常数固定,谁能挑选键谁就能凑出碰撞,
-/// 所以键由对端直接决定的地方不许用。
+/// **只用于进程内部的编号**:常数固定,谁能挑选键谁就能凑出碰撞,
+/// 所以键由对端决定的地方(前缀、属性)不许用。
 #[derive(Default)]
 pub(crate) struct FastHasher(u64);
 impl Hasher for FastHasher {
