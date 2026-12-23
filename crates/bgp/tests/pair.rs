@@ -762,6 +762,7 @@ fn update_decoder_fuzz() {
         rr_cluster_id: 0,
     };
     let mut accepted = 0;
+    let mut scratch = update::Scratch::default();
     for _ in 0..200_000 {
         let mut attrs = vec![];
         if r.below(4) > 0 {
@@ -806,7 +807,7 @@ fn update_decoder_fuzz() {
         b.extend(&attrs);
         b.extend((0..r.below(12)).map(|_| r.below(26) as u8));
         let mut log = vec![];
-        let Ok(u) = update::decode(&c, &cf, &b, &mut log) else {
+        let Ok(u) = update::decode(&c, &cf, &b, &mut log, &mut scratch) else {
             continue;
         };
         for (mut d, v4) in [(u.ip_reach, true), (u.ip_reach, false)] {
@@ -820,7 +821,10 @@ fn update_decoder_fuzz() {
                 assert_eq!((id, o.len()), (0, whole.len() - d.len()));
             }
         }
-        let Some(a) = u.attrs else { continue };
+        // 缓冲里不能留下上一条(多半是坏的)的东西
+        let clean = update::decode(&c, &cf, &b, &mut vec![], &mut Default::default());
+        assert_eq!(clean.unwrap().attrs, u.attrs);
+        let Some(mut a) = u.attrs else { continue };
         accepted += 1;
         let mut o = vec![];
         update::put_attrs(&mut o, &a, true, true, 4000).unwrap();
@@ -832,8 +836,12 @@ fn update_decoder_fuzz() {
         again.push(0);
         let mut c2 = cf.clone();
         c2.allow_local_pref = true;
-        let u2 = update::decode(&c, &c2, &again, &mut vec![]).unwrap();
+        let u2 = update::decode(&c, &c2, &again, &mut vec![], &mut scratch).unwrap();
         let mut a2 = u2.attrs.unwrap();
+        for x in [&mut a, &mut a2] {
+            x.unset(AttrCode::BGP_NEXT_HOP); // 第二遍的是上面补的
+            x.normalize();
+        }
         if !a.has(attr::LOCAL_PREF) {
             // 第一遍丢弃了外部邻居给的 LOCAL_PREF 又不补默认值(同 BIRD),第二遍没见过就会补
             a2.unset(AttrCode::BGP_LOCAL_PREF);

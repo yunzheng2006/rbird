@@ -49,14 +49,20 @@ pub struct Update<'a> {
     pub eor: Option<Af>,
 }
 
+/// 解析用的缓冲,由会话留着反复用。
+#[derive(Default, Debug)]
+pub struct Scratch {
+    to: ExtBuilder,
+    words: Vec<u32>,
+}
+
 struct Decoder<'c, 'a, 'l> {
     c: &'c Ctx,
     cf: &'c BgpConfig,
     log: &'l mut Vec<String>,
     seen: [u64; 4],
     u: Update<'a>,
-    to: ExtBuilder,
-    words: Vec<u32>,
+    s: &'l mut Scratch,
 }
 
 /// 解析报文体(不含 19 字节头)。`Err` 是 UPDATE 错误子码,会话要发 NOTIFICATION 断开。
@@ -66,6 +72,7 @@ pub fn decode<'a>(
     cf: &BgpConfig,
     body: &'a [u8],
     log: &mut Vec<String>,
+    s: &mut Scratch,
 ) -> Result<Update<'a>, u8> {
     let mut u = Update::default();
     let wl = be16(body, 0).ok_or(1u8)? as usize;
@@ -80,10 +87,11 @@ pub fn decode<'a>(
         log,
         seen: [0; 4],
         u,
-        to: ExtBuilder::new(),
-        words: vec![],
+        s,
     };
     if al > 0 {
+        // 上一条中途出错可能留了东西
+        let _ = d.s.to.finish();
         d.attributes(attrs)?;
     }
     let mut u = d.u;
@@ -173,9 +181,18 @@ impl<'a> Decoder<'_, 'a, '_> {
         // 看的是"出现过",不是"收下了":外部邻居给的 LOCAL_PREF 被丢弃时也不补默认值,同 BIRD
         if !self.seen(LOCAL_PREF) {
             let v = AttrRef::U32(self.cf.default_local_pref);
-            self.to.push(code(LOCAL_PREF), flags(LOCAL_PREF, 0), v);
+            self.s.to.push(code(LOCAL_PREF), flags(LOCAL_PREF, 0), v);
         }
-        let mut to = self.to.finish();
+        // 下一跳一起放进去,免得之后为它整块重建。两处都带前缀时(几乎没有)由会话分别改
+        let nh = match self.u.mp_reach {
+            Some((_, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => nh,
+            _ => self.u.ip_next_hop,
+        };
+        if let Some(nh) = decode_next_hop(nh) {
+            let to = &mut self.s.to;
+            to.push(code(NEXT_HOP), flags(NEXT_HOP, 0), nh.into());
+        }
+        let mut to = self.s.to.finish();
         if !self.c.as4 {
             as4_reconstruct(&mut to);
         }
@@ -238,7 +255,8 @@ impl<'a> Decoder<'_, 'a, '_> {
                 )));
             }
             let f = wire & (OPTIONAL | TRANSITIVE | PARTIAL);
-            self.to
+            self.s
+                .to
                 .push(code(ty), AttrFlags(f as u16), AttrRef::Opaque(d));
             return Ok(());
         };
@@ -269,10 +287,10 @@ impl<'a> Decoder<'_, 'a, '_> {
             }
         };
         let mut push = |v: AttrRef<'_>| {
-            self.to.push(code(ty), flags(ty, wire), v);
+            self.s.to.push(code(ty), flags(ty, wire), v);
             Ok(())
         };
-        let words = &mut self.words;
+        let words = &mut self.s.words;
         let read = |v: &mut Vec<u32>| {
             v.clear();
             v.extend(d.as_chunks::<4>().0.iter().map(|x| u32::from_be_bytes(*x)));

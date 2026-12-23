@@ -335,6 +335,10 @@ pub struct Session {
     log_tokens: i64,
     log_at: BTime,
     message: Option<String>,
+    /// 解析报文的缓冲,反复用。
+    scratch: update::Scratch,
+    /// 上一条更新的递归下一跳。邻居给的下一跳很少变,变了才新建。
+    recursive: Option<Arc<Recursive>>,
     /// 出方向组属性的缓冲,反复用。
     build: ExtBuilder,
 }
@@ -387,6 +391,8 @@ impl Session {
             log_at: BTime(0),
             message: None,
             build: ExtBuilder::new(),
+            scratch: Default::default(),
+            recursive: None,
             p,
             cf,
         }
@@ -1957,7 +1963,7 @@ impl Session {
             rr_cluster_id: self.rr_cluster_id,
         };
         let mut log = vec![];
-        let r = update::decode(&ctx, &cf, b, &mut log);
+        let r = update::decode(&ctx, &cf, b, &mut log, &mut self.scratch);
         for l in log {
             self.report(LogClass::Remote, l);
         }
@@ -2050,7 +2056,9 @@ impl Session {
             bad(self, format!("Invalid NEXT_HOP attribute - {e}"));
         }
         a.ext = ext.clone();
-        a.ext.put_bgp(attr::NEXT_HOP, nh.into());
+        if a.ext.find(attr::NEXT_HOP).map(|e| e.value) != Some(nh.into()) {
+            a.ext.put_bgp(attr::NEXT_HOP, nh.into());
+        }
         if aigp_seen && cc.aigp != Some(true) {
             self.report(
                 LogClass::Remote,
@@ -2079,7 +2087,7 @@ impl Session {
 
     /// 检查下一跳,填 `dest` 或 `recursive`(`bgp_apply_next_hop`)。
     fn resolve_next_hop(
-        &self,
+        &mut self,
         i: usize,
         cc: &BgpChannelConfig,
         nh: Nh,
@@ -2106,12 +2114,16 @@ impl Session {
             let ll = nh
                 .ll
                 .filter(|_| cc.next_hop_prefer == Some(NhPrefer::Local));
-            a.recursive = Some(Arc::new(Recursive {
+            let r = Recursive {
                 table,
                 via: nh.addr,
                 ll: ll.map(IpAddr::V6),
                 labels: Default::default(),
-            }));
+            };
+            if self.recursive.as_deref() != Some(&r) {
+                self.recursive = Some(Arc::new(r));
+            }
+            a.recursive = self.recursive.clone();
             return Ok(());
         }
         let (ip, on) = match (zero, nh.ll) {
