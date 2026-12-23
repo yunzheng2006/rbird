@@ -341,6 +341,8 @@ pub struct Session {
     message: Option<String>,
     /// 解析报文的缓冲,反复用。
     scratch: update::Scratch,
+    /// 以前解析过的属性。结果还取决于会话状态,一变就要清空。
+    seen: crate::seen::Seen,
     /// 上一条更新的递归下一跳。邻居给的下一跳很少变,变了才新建。
     recursive: Option<Arc<Recursive>>,
     /// 出方向组属性的缓冲,反复用。
@@ -396,6 +398,7 @@ impl Session {
             message: None,
             build: ExtBuilder::new(),
             scratch: Default::default(),
+            seen: Default::default(),
             recursive: None,
             p,
             cf,
@@ -721,6 +724,7 @@ impl Session {
     pub fn ifaces(&mut self, now: BTime, ifaces: Ifaces) {
         self.now = now;
         self.ifaces = ifaces;
+        self.seen.clear();
         if !self.single_hop() || !matches!(self.state, ProtoState::Start | ProtoState::Up) {
             return;
         }
@@ -884,6 +888,7 @@ impl Session {
             self.out.push_back(Output::Close(s));
         }
         self.neigh = None;
+        self.seen.clear();
         self.startup = None;
         self.gr_timer = None;
         self.peer = None;
@@ -1514,6 +1519,7 @@ impl Session {
             deterministic_med: cf.deterministic_med,
         });
         self.peer = Some(PeerRef(info.clone()));
+        self.seen.clear();
         self.xctx = Some(ExportCtx {
             proto: self.p.proto,
             is_interior: cf.is_interior(),
@@ -1964,6 +1970,26 @@ impl Session {
     }
 
     fn update_body(&mut self, c: usize, b: &[u8]) -> Result<(), u8> {
+        let split = self.seen.split(b);
+        if let Some(x) = &split {
+            if let Some((af, a)) = self.seen.get() {
+                if cfg!(debug_assertions) {
+                    self.check_seen(c, b, af, &a);
+                }
+                if !x.unreach.is_empty() {
+                    self.nlri(crate::af::Af::IPV4, x.unreach, None, false)?;
+                }
+                return self.nlri(af, x.nlri, Some(a), false);
+            }
+        }
+        let (u, quiet) = self.decode(c, b);
+        let u = u?;
+        let keep = split.is_some() && quiet && !u.aigp_seen;
+        self.updated(&u, keep)
+    }
+
+    /// 解析报文体并把日志报出去;第二个返回值为真表示什么都没报。
+    fn decode<'a>(&mut self, c: usize, b: &'a [u8]) -> (Result<update::Update<'a>, u8>, bool) {
         let cf = self.cf.clone();
         let ctx = Ctx {
             as4: self.conns[c].as4,
@@ -1975,10 +2001,28 @@ impl Session {
         };
         let mut log = vec![];
         let r = update::decode(&ctx, &cf, b, &mut log, &mut self.scratch);
+        let quiet = log.is_empty();
         for l in log {
             self.report(LogClass::Remote, l);
         }
-        let u = r?;
+        (r, quiet)
+    }
+
+    /// 只在调试版里用:沿用的结果必须和重新解析的一样,否则就是哪里变了却没清空。
+    fn check_seen(&mut self, c: usize, b: &[u8], af: crate::af::Af, old: &RouteAttrs) {
+        let u = self.decode(c, b).0.expect("解析过的又出错");
+        let (to, nh) = match u.mp_reach {
+            Some((to, nh, _)) => (to, nh),
+            None => (crate::af::Af::IPV4, u.ip_next_hop),
+        };
+        assert_eq!(to, af);
+        let ext = u.attrs.expect("解析过的又没有属性");
+        let i = self.channel(af).expect("通道没了");
+        let new = self.route_attrs(i, &ext, nh, u.aigp_seen);
+        assert_eq!(new.ok().flatten().as_ref(), Some(old));
+    }
+
+    fn updated(&mut self, u: &update::Update<'_>, keep: bool) -> Result<(), u8> {
         if let Some(af) = u.eor {
             self.trace(D_PACKETS, "Got END-OF-RIB");
             match self.channel(af) {
@@ -1997,11 +2041,11 @@ impl Session {
         let mut werr = u.err_withdraw;
         if !u.ip_reach.is_empty() {
             let a = u.attrs.as_ref().map(|a| (a, u.ip_next_hop, u.aigp_seen));
-            self.reach(Af::IPV4, u.ip_reach, a, &mut werr)?;
+            self.reach(Af::IPV4, u.ip_reach, a, &mut werr, keep)?;
         }
         if let Some((af, nh, d)) = u.mp_reach.filter(|x| !x.2.is_empty()) {
             let a = u.attrs.as_ref().map(|a| (a, nh, u.aigp_seen));
-            self.reach(af, d, a, &mut werr)?;
+            self.reach(af, d, a, &mut werr, keep)?;
         }
         Ok(())
     }
@@ -2029,6 +2073,7 @@ impl Session {
         d: &[u8],
         attrs: Option<(&ExtAttrs, &[u8], bool)>,
         werr: &mut bool,
+        keep: bool,
     ) -> Result<(), u8> {
         let Some(i) = self.channel(af) else {
             self.bad_af(af);
@@ -2038,6 +2083,9 @@ impl Session {
         if let Some((ext, nh, aigp)) = attrs {
             a = self.route_attrs(i, ext, nh, aigp)?.map(Arc::new);
             *werr |= a.is_none();
+            if let (true, Some(a)) = (keep, &a) {
+                self.seen.put(af, a.clone());
+            }
         }
         self.nlri(af, d, a, *werr)
     }
@@ -2698,6 +2746,7 @@ impl Session {
             }
         }
         self.cf = new;
+        self.seen.clear();
         self.chans.iter_mut().for_each(|c| c.memo = None);
         if self.start_state > Start::Prepare {
             self.update_bfd();

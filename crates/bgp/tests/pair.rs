@@ -8,6 +8,7 @@ use rbird_bgp::config::*;
 use rbird_bgp::types::attr;
 use rbird_bgp::*;
 use rbird_core::*;
+use std::sync::Arc;
 
 const E: [u32; 2] = [64496, 65551];
 
@@ -386,6 +387,36 @@ fn repeated_attributes_follow_the_config() {
     p.announce(A, 0, "198.51.100.0/26", Some(r), 0);
     p.run(1);
     assert_eq!(nh(&p, "198.51.100.0/26"), ip("192.0.2.9"));
+}
+
+/// 隔了别的更新再收到同样的属性,给出的是同一份(后面各处按指针认);接口一变就重新解析。
+#[test]
+fn seen_attributes_come_back_shared() {
+    let mut p = pair(|_| {});
+    let get = |p: &Pair, n: &str| p.n[B].rib[&(n.to_string(), 0)].clone();
+    let mut shared = 0;
+    for k in 0..8u32 {
+        let mut r = static_route();
+        let mut other = r.clone();
+        r.ext.put_bgp(attr::COMMUNITY, AttrRef::Clist(&[k]));
+        other.ext.put_bgp(attr::COMMUNITY, AttrRef::Clist(&[k, 7]));
+        let nets = [1, 2, 3, 4].map(|i| format!("198.{}.{i}.0/24", 51 + k));
+        for (n, r) in nets.iter().zip([&r, &other, &r]) {
+            p.announce(A, 0, n, Some(r.clone()), 0);
+            p.run(1);
+        }
+        shared += Arc::ptr_eq(&get(&p, &nets[0]), &get(&p, &nets[2])) as u32;
+        assert_eq!(get(&p, &nets[0]), get(&p, &nets[2]));
+        assert_ne!(get(&p, &nets[0]), get(&p, &nets[1]));
+        let now = p.now;
+        p.n[B].s.ifaces(now, iface(B, true));
+        p.announce(A, 0, &nets[3], Some(r), 0);
+        p.run(1);
+        assert!(!Arc::ptr_eq(&get(&p, &nets[2]), &get(&p, &nets[3])));
+        assert_eq!(get(&p, &nets[2]), get(&p, &nets[3]));
+    }
+    // 表是直接映射的,哈希的种子每次不同:两份落进同一格时(1/256)后来的会挤掉前面的
+    assert!(shared >= 6, "{shared}");
 }
 
 #[test]

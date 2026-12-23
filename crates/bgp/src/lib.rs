@@ -6,6 +6,7 @@ pub mod config;
 pub mod export;
 pub mod msg;
 pub mod neigh;
+mod seen;
 pub mod session;
 pub mod show;
 pub mod tx;
