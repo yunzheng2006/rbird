@@ -471,6 +471,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         export_batch: 1 + g.below(16) as usize,
         quantum: 1 + g.below(16) as usize,
         direct: [0, 2, 64][g.below(3) as usize],
+        max_missing: 5,
     };
     let (rib, _) = rib(shards, tuning);
     for (t, n) in [(T0, "a"), (T1, "b")] {

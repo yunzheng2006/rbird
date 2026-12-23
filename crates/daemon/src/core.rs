@@ -981,6 +981,16 @@ impl Daemon {
         .collect()
     }
 
+    /// 缺着的条数怎么说:明细不全时只知道至少几条。
+    pub fn missing_text(&self, c: ChannelId, n: u32) -> String {
+        let part = |s: rbird_rib::ChannelStats| s.missing_partial > 0;
+        if self.rib.channel_stats(c).is_some_and(part) {
+            format!("at least {n}")
+        } else {
+            n.to_string()
+        }
+    }
+
     fn overload_step(&mut self) {
         let mem = self.pressure.parts().0;
         let ebgp = |c: ChannelId| {
@@ -1017,7 +1027,8 @@ impl Daemon {
                 0 => log!(Info, "{p}.{name}: Table is complete again"),
                 n => log!(
                     Warn,
-                    "{p}.{name}: Table is INCOMPLETE, {n} routes refused or dropped under memory pressure"
+                    "{p}.{name}: Table is INCOMPLETE, {} routes refused or dropped under memory pressure",
+                    self.missing_text(c, n)
                 ),
             }
         }

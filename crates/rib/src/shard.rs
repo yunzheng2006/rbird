@@ -11,13 +11,13 @@ use crate::export::{Batch, NetState, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
 use crate::mailbox::Taken;
+use crate::missing::Missing;
 use crate::nets::{covering, NetTab};
 use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
-use ahash::AHashMap;
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -222,8 +222,8 @@ struct Chan {
     /// 从清理到的那一轮算起,又开始了几轮。轮次只有 8 位,不能让它绕回来。
     begins: u32,
     raw: Option<Raw>,
-    /// 因内存压力没收或丢掉、现在还缺着的,和最后一次见到它是哪一轮。只有打开了拒收或丢弃才会有。
-    missing: AHashMap<(Net, u32), u8>,
+    /// 因内存压力没收或丢掉、现在还缺着的。只有打开了拒收或丢弃才会有。接收上限把它们也数进去。
+    missing: Missing,
 }
 
 /// `import table`:过滤前的路由。和主表共用路由条目和属性的存放处,没被过滤器改过的
@@ -475,6 +475,9 @@ pub(crate) struct Shard {
     given: Vec<(Option<Given>, u32)>,
     /// 上次记账之后处理了多少条更新;上次记账的时刻。
     unaccounted: usize,
+    /// 正在处理的更新:原来就记在缺着的明细里;这次又没收下。
+    again: bool,
+    refused: bool,
     accounted: BTime,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
@@ -538,6 +541,8 @@ impl Shard {
             mats: Vec::new(),
             given: Vec::new(),
             unaccounted: 0,
+            again: false,
+            refused: false,
             accounted: BTime(0),
             last_out: NONE,
             next_bulk: None,
@@ -737,7 +742,7 @@ impl Shard {
                     reported: 0,
                     begins: 0,
                     raw,
-                    missing: AHashMap::new(),
+                    missing: Missing::new(self.rib.tuning.max_missing),
                 }));
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
@@ -918,14 +923,15 @@ impl Shard {
                     c.epoch = c.epoch.wrapping_add(1);
                     c.begins += 1;
                 }
+                c.missing.resend_begin();
             }
             ChannelOp::RefreshEnd => {
                 let keep = c.epoch;
                 // 重发了一整遍也没提到的,对端已经没有了
-                if !c.missing.is_empty() {
-                    c.missing.retain(|_, e| *e == keep);
-                    self.count_missing(ch);
-                }
+                self.recount(ch, |m| {
+                    m.keep_only(keep);
+                    m.resend_end();
+                });
                 self.add_job(
                     ch,
                     JobKind::Purge {
@@ -941,6 +947,8 @@ impl Shard {
                     },
                 );
             }
+            ChannelOp::ResendBegin => c.missing.resend_begin(),
+            ChannelOp::ResendEnd => self.recount(ch, Missing::resend_end),
             ChannelOp::ModifyStale => self.add_job(ch, JobKind::ModifyStale),
             ChannelOp::Flush => self.flush(ch, None),
         }
@@ -953,11 +961,8 @@ impl Shard {
             c.epoch = c.epoch.wrapping_add(1);
             c.begins += 1;
             keep = c.epoch;
-            if !c.missing.is_empty() {
-                c.missing.clear();
-                self.count_missing(ch);
-            }
         }
+        self.recount(ch, Missing::clear);
         self.add_job(
             ch,
             JobKind::Purge {
@@ -1051,7 +1056,12 @@ impl Shard {
         };
         for (on, was, cell, n) in [
             (l.import.is_some(), &mut c.count_imp, &c.l.sh.import, imp),
-            (l.receive.is_some(), &mut c.count_rx, &c.l.sh.receive, all),
+            (
+                l.receive.is_some(),
+                &mut c.count_rx,
+                &c.l.sh.receive,
+                all + c.missing.at_least(),
+            ),
         ] {
             if on && !*was {
                 cell.count.fetch_add(n, Relaxed);
@@ -1297,7 +1307,23 @@ impl Shard {
             return;
         };
         // 对端又说起它了:下面要么收下,要么重新记上
-        self.found(ch, &it.net, it.src);
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        if c.missing.count() == 0 {
+            return self.put(ch, t, it, seen);
+        }
+        let key = (it.net, it.src.private);
+        self.refused = false;
+        self.again = self.recount(ch, |m| m.mentioned(&key));
+        self.put(ch, t, it, seen);
+        self.again = false;
+        if !self.refused {
+            self.recount(ch, |m| m.gone(key));
+        }
+    }
+
+    fn put(&mut self, ch: ChannelId, t: TableId, it: Item, seen: u32) {
         if !self.raw_update(ch, &it) {
             return;
         }
@@ -1342,9 +1368,7 @@ impl Shard {
             && c.raw.is_none()
             && !found.is_some_and(|n| self.find_src(t, n, it.src).is_some())
         {
-            self.stat(ch, |s| inc(&s.shed_routes));
-            let epoch = c.epoch;
-            self.lost(ch, it.net, it.src, epoch);
+            self.refuse(ch, it.net, it.src);
             return;
         }
         let proto = c.l.sh.proto;
@@ -1410,8 +1434,7 @@ impl Shard {
             }
             RawPart::New(at) => {
                 if old == NONE && l.sh.intake.get() == Intake::KnownOnly {
-                    inc(&st.shed_routes);
-                    self.lost(ch, it.net, it.src, epoch);
+                    self.refuse(ch, it.net, it.src);
                     return false;
                 }
                 let src = SrcEnt {
@@ -1440,7 +1463,8 @@ impl Shard {
                 let n = l.sh.receive.count.fetch_add(1, Relaxed);
                 let lim = l.cfg.limits.receive;
                 let hit = |x| self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
-                if lim.is_some_and(|x| l.sh.receive.check(x, n, || hit(x))) {
+                // 原来缺着的已经数过了,不算新的
+                if !self.again && lim.is_some_and(|x| l.sh.receive.check(x, n, || hit(x))) {
                     l.sh.receive.count.fetch_sub(1, Relaxed);
                     inc(&st.imp_updates_ignored);
                     self.free_rte(new);
@@ -1548,12 +1572,29 @@ impl Shard {
         }
     }
 
+    /// 内存紧张,不收这条新路由。接收上限照数:收下的话它就占一条,对端灌得再多也一样会顶到。
+    fn refuse(&mut self, ch: ChannelId, net: Net, src: RouteSrc) {
+        let Some(Some(c)) = self.chans.get(ch.index()) else {
+            return;
+        };
+        let (l, epoch) = (c.l.clone(), c.epoch);
+        let st = &l.sh.stats[self.id];
+        if let Some(x) = l.cfg.limits.receive.filter(|_| c.count_rx && !self.again) {
+            let n = l.sh.receive.count.load(Relaxed);
+            let hit = || self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
+            if l.sh.receive.check(x, n, hit) {
+                inc(&st.imp_updates_ignored);
+                return;
+            }
+        }
+        inc(&st.shed_routes);
+        self.lost(ch, net, src, epoch);
+    }
+
     /// 记下一条因内存压力没进表的。
     fn lost(&mut self, ch: ChannelId, net: Net, src: RouteSrc, epoch: u8) {
-        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
-            c.missing.insert((net, src.private), epoch);
-            self.count_missing(ch);
-        }
+        self.refused = true;
+        self.recount(ch, |m| m.lost((net, src.private), epoch));
     }
 
     /// 同 [`lost`](Self::lost),原来在表里、最后一次出现在 `epoch` 那一轮。
@@ -1575,24 +1616,23 @@ impl Shard {
         }
     }
 
-    /// 对端又宣告或撤销了它:不再算缺。
-    fn found(&mut self, ch: ChannelId, net: &Net, src: RouteSrc) {
+    /// 改缺着的记录,条数、接收上限的计数跟着变。
+    fn recount<R: Default>(&mut self, ch: ChannelId, f: impl FnOnce(&mut Missing) -> R) -> R {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
-            return;
+            return R::default();
         };
-        if !c.missing.is_empty() && c.missing.remove(&(*net, src.private)).is_some() {
-            if c.missing.is_empty() {
-                c.missing = AHashMap::new();
-            }
-            self.count_missing(ch);
+        let was = c.missing.at_least();
+        let r = f(&mut c.missing);
+        let now = c.missing.at_least();
+        let sh = &c.l.sh;
+        if was != now && c.count_rx {
+            sh.receive.count.fetch_add(now.wrapping_sub(was), Relaxed);
         }
-    }
-
-    fn count_missing(&self, ch: ChannelId) {
-        if let Some(Some(c)) = self.chans.get(ch.index()) {
-            let n = c.missing.len() as u32;
-            self.stat(ch, |s| s.missing_routes.store(n, Relaxed));
-        }
+        let st = &sh.stats[self.id];
+        st.missing_routes.store(c.missing.count(), Relaxed);
+        st.missing_partial
+            .store(c.missing.partial().into(), Relaxed);
+        r
     }
 
     fn shed_raw_net(&mut self, ch: ChannelId, t: TableId, n: u32) {
@@ -1859,7 +1899,8 @@ impl Shard {
         if count_rx {
             if old == NONE {
                 let n = sh.receive.count.fetch_add(1, Relaxed);
-                if let Some(l) = cfg.limits.receive {
+                // 原来缺着的已经数过了,不算新的
+                if let Some(l) = cfg.limits.receive.filter(|_| !self.again) {
                     if sh.receive.check(l, n, || warn(LimitDir::Receive, l)) {
                         sh.receive.count.fetch_sub(1, Relaxed);
                         inc(&st.imp_updates_ignored);
@@ -3210,7 +3251,7 @@ impl Shard {
             let Some(Some(c)) = self.chans.get_mut(id.index()) else {
                 continue;
             };
-            n += c.raw.as_ref().map_or(0, |r| r.nets.bytes());
+            n += c.raw.as_ref().map_or(0, |r| r.nets.bytes()) + c.missing.bytes();
             if c.bytes > c.reported {
                 c.l.sh.mem.add(c.bytes - c.reported);
             } else if c.bytes < c.reported {

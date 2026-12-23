@@ -675,12 +675,16 @@ impl Daemon {
         if self.overload.may_lose() {
             let v = self.missing();
             let n: u64 = v.iter().map(|x| u64::from(x.1)).sum();
+            let part = v
+                .iter()
+                .any(|x| self.missing_text(x.0, 0).starts_with("at least"));
+            let least = if part { "at least " } else { "" };
             o.more(
                 1011,
                 match n {
                     0 => crate::core::MAY_LOSE.to_string(),
                     n => format!(
-                        "Routing tables are INCOMPLETE: {n} routes missing in {} channels",
+                        "Routing tables are INCOMPLETE: {least}{n} routes missing in {} channels",
                         v.len()
                     ),
                 },
@@ -769,6 +773,7 @@ impl Daemon {
         }
         for (c, k) in self.missing() {
             if let Some((p, n)) = self.find_channel(c) {
+                let k = self.missing_text(c, k);
                 row("Incomplete:", format!("{}.{n}, {k} routes missing", p.name));
             }
         }
@@ -1384,6 +1389,7 @@ impl Daemon {
         };
         let lost = self.rib.channel_stats(c.id).map_or(0, |s| s.missing_routes);
         if lost > 0 {
+            let lost = self.missing_text(c.id, lost);
             o.more(
                 1006,
                 format!("    Missing routes: {lost} (refused or dropped under memory pressure)"),

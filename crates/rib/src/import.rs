@@ -495,7 +495,7 @@ impl Importer {
     }
 
     /// 重置接收、导入上限的状态(请对端重发之前调,`channel_request_reload()`)。
-    pub fn reset_limits(&mut self) {
+    pub fn reset_limits(&self) {
         self.ch.receive.reset();
         self.ch.import.reset();
     }

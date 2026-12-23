@@ -152,3 +152,158 @@ fn missing_routes_are_counted_exactly() {
         assert_eq!(have, truth.len());
     }
 }
+
+fn limited(max: u32, action: LimitAction) -> Limits {
+    Limits {
+        receive: Some(Limit { max, action }),
+        ..Default::default()
+    }
+}
+fn nth(k: u32) -> Net {
+    Net::Ip4(Prefix4::masked((0x0a00_0000 + k).into(), 32).unwrap())
+}
+/// 一个分片、明细只记 `cap` 条的表,已经在拒收。
+fn refusing(cap: usize, f: impl FnOnce(&mut ChannelConfig)) -> (Rib, Arc<Log>, Importer) {
+    let t = Tuning {
+        max_missing: cap,
+        ..Default::default()
+    };
+    let (rib, log) = rib(1, t);
+    table(&rib);
+    let i = chan(&rib, 1, f);
+    rib.settle();
+    rib.set_intake(CH, Intake::KnownOnly);
+    (rib, log, i)
+}
+fn state(rib: &Rib) -> (u32, bool) {
+    rib.settle();
+    let s = rib.channel_stats(CH).unwrap();
+    (s.missing_routes, s.missing_partial > 0)
+}
+
+/// 刚好到上限仍是准的;多一条就是"明细不全",撤回了也不恢复,完整重发一遍才清掉。
+#[test]
+fn list_is_capped_and_only_a_full_resend_clears_it() {
+    for (begin, end) in [
+        (ChannelOp::RefreshBegin, ChannelOp::RefreshEnd),
+        (ChannelOp::ResendBegin, ChannelOp::ResendEnd),
+    ] {
+        let (rib, _, mut a) = refusing(100, |_| {});
+        for k in 0..100 {
+            put(&mut a, nth(k), 0, at(100));
+        }
+        assert_eq!(state(&rib), (100, false));
+        put(&mut a, nth(7), 0, at(120));
+        assert_eq!(state(&rib), (100, false), "更新已记着的不占新名额");
+        put(&mut a, nth(100), 0, at(100));
+        let (n, part) = state(&rib);
+        assert!(part && (100..=101).contains(&n), "{n}");
+        // 全撤回:真的一条不缺,但我们不能肯定
+        for k in 0..101 {
+            put(&mut a, nth(k), 0, None);
+        }
+        assert_eq!(state(&rib), (1, true));
+        // 拒收着重发一遍:又漏了,不能清
+        a.op(begin);
+        for k in 0..150 {
+            put(&mut a, nth(k), 0, at(100));
+        }
+        a.op(end);
+        a.flush_wait();
+        assert!(state(&rib).1);
+        // 放开重发,但没有起止:条数对了,标志还在
+        rib.set_intake(CH, Intake::Open);
+        for k in 0..150 {
+            put(&mut a, nth(k), 0, at(100));
+        }
+        assert!(state(&rib).1);
+        a.op(begin);
+        for k in 0..150 {
+            put(&mut a, nth(k), 0, at(100));
+        }
+        assert!(state(&rib).1, "没重发完就不能清");
+        a.op(end);
+        a.flush_wait();
+        assert_eq!(state(&rib), (0, false));
+        assert_eq!(dump(&rib, T0).len(), 150);
+    }
+}
+
+/// 拒收着的也算进接收上限:和全收下时一样,第 `max` 条之后触发;补齐途中不误触发。
+#[test]
+fn refused_routes_count_towards_the_receive_limit() {
+    for (import_table, refuse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (rib, log, mut a) = refusing(1000, |c| {
+            c.limits = limited(50, LimitAction::Block);
+            c.import_table = import_table;
+        });
+        if !refuse {
+            rib.set_intake(CH, Intake::Open);
+        }
+        let hits = || log.limits.lock().unwrap().len();
+        for _ in 0..3 {
+            for k in 0..50 {
+                put(&mut a, nth(k), 0, at(100));
+            }
+        }
+        rib.settle();
+        assert_eq!(hits(), 0, "刚好到上限不触发");
+        put(&mut a, nth(50), 0, at(100));
+        rib.settle();
+        assert_eq!(hits(), 1);
+        assert_eq!(missing(&rib), if refuse { 50 } else { 0 });
+        // 放开、补齐:原来缺着的 50 条照收,哪怕先来的是那条超出的
+        rib.set_intake(CH, Intake::Open);
+        a.op(ChannelOp::RefreshBegin);
+        for k in (0..51).rev() {
+            put(&mut a, nth(k), 0, at(100));
+        }
+        a.op(ChannelOp::RefreshEnd);
+        a.flush_wait();
+        rib.settle();
+        assert_eq!((missing(&rib), dump(&rib, T0).len()), (0, 50));
+        assert!(!dump(&rib, T0).contains_key(&nth(50)));
+    }
+}
+
+/// 明细记不下以后:反复更新同一批不会误触发,一直来新的一定触发;补齐途中也不误触发。
+#[test]
+fn receive_limit_beyond_the_list() {
+    let (rib, log, mut a) = refusing(100, |c| c.limits = limited(20_000, LimitAction::Block));
+    let hits = || log.limits.lock().unwrap().len();
+    let send = |a: &mut Importer, n: u32, med: u16| {
+        for k in 0..n {
+            let src = a.source(0);
+            let attrs = at(med).map(Arc::new);
+            a.update(RouteUpdate {
+                net: nth(k),
+                src,
+                attrs,
+            });
+            if !a.flush() {
+                a.flush_wait();
+            }
+        }
+        a.flush_wait();
+    };
+    for m in 0..5 {
+        send(&mut a, 20_000, 100 + m);
+    }
+    rib.settle();
+    assert_eq!(hits(), 0, "真正只有这么多,没有超");
+    rib.set_intake(CH, Intake::Open);
+    a.op(ChannelOp::RefreshBegin);
+    send(&mut a, 20_000, 100);
+    a.op(ChannelOp::RefreshEnd);
+    a.flush_wait();
+    assert_eq!(state(&rib), (0, false));
+    assert_eq!((hits(), dump(&rib, T0).len()), (0, 20_000));
+    // 全撤,再拒收着灌
+    a.op(ChannelOp::Flush);
+    a.flush_wait();
+    rib.settle();
+    rib.set_intake(CH, Intake::KnownOnly);
+    send(&mut a, 25_000, 100);
+    rib.settle();
+    assert_eq!(hits(), 1);
+}
