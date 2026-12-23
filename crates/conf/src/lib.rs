@@ -11,10 +11,12 @@ pub(crate) mod parser;
 pub mod sources;
 #[doc(hidden)]
 pub mod testing;
+pub mod ties;
 
 pub use config::*;
 pub use parser::{custom_attr_name, Symbol};
 pub use sources::Sources;
+pub use ties::{static_ties, Tie};
 
 /// BIRD 2.17.5 的全部关键字(配置和控制口共用一份),按字节序排好。不含 `RTS_BGP` 这类枚举常量。
 pub use parser::keywords::KEYWORDS;

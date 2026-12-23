@@ -21,6 +21,7 @@ rbird_filter::set_logger(f)                                         // print 与
   不碰磁盘;`Sources::changed_on_disk()` 找出之后改过的。内容可能含口令,`Debug` 只写文件名和字节数。
 - `diff::filter_same(新配置, 新编号, 旧配置, 旧编号)`:常量和集合按值比(编译时已代入),被调函数一层层比进去;
   具名过滤器或函数改名算变化,与 BIRD 相同;引用的 ROA 表只比表名,不看表里的内容。
+- `static_ties(&cfg)`:同表、同前缀、同优先级、来自不同静态协议的路由,按声明次序列出有关协议;`certain` 为假表示只是可能。
 - `rbird_conf::KEYWORDS`、`is_keyword`:全部关键字。
 - 控制口:`rbird_conf::cli::{parse_filter, eval, symbols}`。
 

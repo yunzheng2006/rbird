@@ -241,6 +241,27 @@ impl Program {
         }
     }
 
+    /// 过滤器(含它调用的函数)里有没有给 `preference` 赋值的语句。
+    pub fn sets_preference(&self, id: FilterId) -> bool {
+        let Some((f, _)) = self.filter(id) else {
+            return false;
+        };
+        let (mut todo, mut seen) = (vec![f.unit], vec![false; self.units.len()]);
+        while let Some(u) = todo.pop() {
+            if std::mem::replace(&mut seen[u as usize], true) {
+                continue;
+            }
+            for op in &self.units[u as usize].code {
+                match op {
+                    Op::SaSet(Sa::Preference) => return true,
+                    Op::Call(g) => todo.push(*g),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     /// 列出一个过滤器的字节码,调优时看。
     #[doc(hidden)]
     pub fn listing(&self, name: &str) -> String {
