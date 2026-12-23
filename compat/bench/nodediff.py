@@ -12,6 +12,7 @@
      另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
      --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
      --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值与出现时刻、换页、有没有被杀,停手后再等同样久看回落多少;--churn-rate 可给几档,逗号分开;档写 reset / cease 是喂全表的 eBGP 对端断开(直接断、或先发通知)再连上,整表换成新属性重灌;--back 换回来之后同样来一遍。
+     --flow:换的时候真的发包穿过被测,看断没断、断多久,并列出骨干邻居何时掉、何时回来。--hog 30:同一个核上另有一个进程占三成 CPU。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -28,11 +29,14 @@
   cli      用官方 birdc 执行的查询命令的输出
 """
 import argparse
+import ctypes
 import difflib
 import heapq
+import ipaddress
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -165,6 +169,74 @@ def commands(c, text, probe):
     for p in ospf:
         out.append(f"show route protocol {p} all")
     return list(dict.fromkeys(out))
+
+
+class Flow:
+    """换程序期间真的发包穿过被测,看断没断。out:从一个骨干口进、按全表从上联口出;back:从上联口进、去骨干邻居后面。"""
+
+    def __init__(self, shape, net, uplink):
+        import socket
+        import threading
+
+        d, port = net.d, sorted(net.near)[0]
+        near = net.near[port][0]
+        # 骨干口和上联口进来的都查平台那张表,与真机的策略路由一样
+        d.sh("sysctl -qw net.ipv4.ip_forward=1" + "".join(f"; ip rule add iif {i} lookup 1000 pref 91" for i in (port, uplink)))
+        far = [x.split()[0] for x in d.sh("ip -4 route show table 1000").splitlines() if f"dev {uplink}" in x and "via" in x]
+        behind = [str(a) for a, n in net.home.items() if n is near and a.version == 4]
+        far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)] if "/" in x][:40]
+        assert far and behind, f"没有可用的目的地 {len(far)} {behind}"
+        self.go, self.sent, self.got = True, {}, {}
+        for name, a, i, b, to in (("骨干进、上游出", near, port, net.up, far), ("上游进、骨干出", net.up, uplink, near, behind)):
+            mac = lambda n, x: bytes.fromhex(re.search(r"link/ether (\S+)", n.sh(f"ip -o link show {x}"))[1].replace(":", ""))
+            tx, rx = a.socket(socket.AF_PACKET, socket.SOCK_RAW, 0), b.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x800))
+            # 只要 UDP 目的端口 4009:灌表时这个口上流量很大
+            prog = [(0x30, 0, 0, 9), (0x15, 0, 4, 17), (0xB1, 0, 0, 0), (0x48, 0, 0, 2), (0x15, 0, 1, 4009), (6, 0, 0, 200), (6, 0, 0, 0)]
+            self.keep = getattr(self, "keep", []) + [ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *x) for x in prog))]
+            rx.setsockopt(socket.SOL_SOCKET, 26, struct.pack("HL", len(prog), ctypes.addressof(self.keep[-1])))
+            rx.bind(("e0", 0x800))
+            rx.settimeout(0.5)
+            tx.bind(("e0", 0))
+            head = mac(d, i) + mac(a, "e0") + b"\x08\x00"
+            self.sent[name], self.got[name] = [], set()
+            threading.Thread(target=self.send, args=(name, tx, head, to), daemon=True).start()
+            threading.Thread(target=self.recv, args=(name, rx), daemon=True).start()
+
+    def send(self, name, tx, head, to):
+        k = 0
+        while self.go:
+            for n, x in enumerate(to):
+                ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 36, k & 0xFFFF, 0, 60, 17, 0, bytes([198, 51, 100, 9]), ipaddress.ip_address(x).packed)
+                c = sum(struct.unpack("!10H", ip))
+                c = (c & 0xFFFF) + (c >> 16)
+                ip = ip[:10] + struct.pack("!H", ~(c + (c >> 16)) & 0xFFFF) + ip[12:]
+                self.sent[name].append((time.monotonic(), n, k))
+                tx.send(head + ip + struct.pack("!HHHHII", 4009, 4009, 16, 0, k, n))
+                k += 1
+            time.sleep(0.1)
+
+    def recv(self, name, rx):
+        while self.go:
+            try:
+                p = rx.recv(200)
+                self.got[name].add(struct.unpack("!I", p[28:32])[0])
+            except OSError:
+                pass
+
+    def take(self, since):
+        """每个方向:发了多少、丢了多少、第几秒丢的、单个目的地最长断多久。"""
+        time.sleep(1)
+        out = []
+        for name, all_ in self.sent.items():
+            w = [x for x in list(all_) if since <= x[0] < time.monotonic() - 0.8]
+            bad = [x for x in w if x[2] not in self.got[name]]
+            worst, was = 0, {}
+            for t, n, k in w:
+                if k in self.got[name]:
+                    was[n] = t
+                worst = max(worst, t - was.get(n, since))
+            out.append(f"{name}:{len({x[1] for x in w})} 个目的地,发 {len(w)} 丢 {len(bad)}" + (f"(第 {bad[0][0] - since:.1f} 到 {bad[-1][0] - since:.1f} 秒)" if bad else "") + f",单个目的地最长断 {worst if bad else 0:.1f} 秒")
+        return out
 
 
 def swap(a):
@@ -397,7 +469,11 @@ def swap(a):
             say(f"{tag} [{rate}]:" + ("整表重灌" if again else f"实际共改 {sum(told.values())} 条") + f",{len(who)} 个对端,用 {done:.0f} 秒;" + ("进程还在" if alive() else f"进程没了,退出码 {dut.returncode}") + f";改之前常驻加换出 {was:.0f} MB;最高 {best} MB;" + (f"最少余量 {room - max((x[3] for x in got), default=0):.0f} MB;" if room else "") + (f"第 {back:.0f} 秒落回(改之前的 105% 以内)" if back is not None else "没落回") + (f",最后 {sums():.0f} MB" if alive() else "") + f";掉的邻居 {gone or '无'};自报级别 {level or '-'};整机换出 {paged('pswpout') - o0} 页、换入 {paged('pswpin') - i0} 页;限额事件", {k: v - e0[k] for k, v in e1.items() if v != e0[k]})
 
         p0 = paged("pswpout"), paged("pswpin")
+        if a.hog:  # 真机上同一个核上还有别的进程
+            box_ = f"import time\nwhile 1:\n t=time.monotonic()+{a.hog / 1000}\n while time.monotonic()<t: pass\n time.sleep({(100 - a.hog) / 1000})"
+            shape.spawn([*(["taskset", "-c", a.cpus] if a.cpus else []), sys.executable, "-c", box_])
         dut = up(a.dut, "1-旧")
+        flow = Flow(shape, net, os.environ["UPLINK"]) if a.flow else None
         if a.avail:
             cap()
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
@@ -410,6 +486,7 @@ def swap(a):
                 f.cmd("mark")
             shape.until("各对端记下手上的前缀", lambda: len(had) == len(feeds), 60)
             seen.clear()
+            cut, wall = time.monotonic(), time.time()
             down(dut, tag.split("-")[0] + " 之前的")
             dut = up(exe, tag, a.how == "gr")
             time.sleep(1)
@@ -429,6 +506,18 @@ def swap(a):
             say(f"{tag}:从断开到最后一个对端收齐 {worst:.1f} 秒" if worst < 1e8 else f"{tag}:有对端没收齐")
             if a.avail:
                 say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {paged('pswpout') - p0[0]} 页、换入 {paged('pswpin') - p0[1]} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
+            for x in flow.take(cut) if flow else []:
+                say(f"{tag}:{x}")
+            for i in sorted(net.near):
+                ev = []
+                with open(f"{tmp}/{i}.log") as f:
+                    for ln in f:
+                        z = re.match(r"(\S+ \S+) <\w+> (\w+): Neighbor .* changed state from (\w+) to (\w+)", ln)
+                        if z and "Full" in z.groups()[2:]:
+                            t = __import__("datetime").datetime.fromisoformat(z[1]).timestamp() - wall
+                            if t > -1:
+                                ev.append(f"{z[2]} {'恢复' if z[4] == 'Full' else '掉'} {t:.1f}")
+                say(f"{tag}:骨干邻居 {i} 看到的(秒):" + ("、".join(ev) or "没掉"))
             no = [x for x in short if x >= at]
             say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
             gone = set()
@@ -841,6 +930,8 @@ q.add_argument("--cpus")
 q.add_argument("--avail", type=int, default=0)
 q.add_argument("--swap", type=int, default=0)
 q.add_argument("--churn", type=int, default=0)
+q.add_argument("--flow", action="store_true")
+q.add_argument("--hog", type=int, default=0)
 q.add_argument("--churn-rate", default="500,20000,reset,cease")
 q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
