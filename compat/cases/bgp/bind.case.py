@@ -1,4 +1,4 @@
-"""监听地址:strict bind 时本机地址还没配上、配上后恢复、地址又没了;同机既有 strict bind 又有通配监听的会话。"""
+"""监听地址:strict bind 时本机地址还没配上则会话停在 down,配上后也不自己恢复,哪些命令能救回来;同机既有 strict bind 又有通配监听的会话。"""
 import os
 import re
 import sys
@@ -42,14 +42,15 @@ def run(t):
     time.sleep(4)
     snap("地址还没配上")
     a.ip("addr add 198.18.255.1/32 dev dum0")
-    try:
-        lab.wait_until("自己恢复", lambda: info("x")[-1] == "Established", 30)
-    except lab.Timeout:
-        t.rec("配上地址 30 秒后", "没有自己恢复")
-        d("restart x")
-        time.sleep(8); raise lab.Fail(d.log()[-3000:] + d("show protocols all x").raw + a.sh(["ip", "route"]) + b.sh(["ip", "route"]) + b.sh(["ss","-tnl"]))
-        lab.wait_until("手工重启后", lambda: info("x")[-1] == "Established", 20)
-    snap("地址配上")
+    time.sleep(6)
+    snap("地址配上 6 秒后:有没有自己恢复")
+    # 依次试哪条命令能救回来
+    for cmd in ("reload x", "restart x", "enable x", "configure", "disable x", "enable x"):
+        t.times(f"依次执行 {cmd}", d(cmd).raw.replace(d.dir, "<目录>"))
+        time.sleep(5)
+        i = info("x")
+        t.rec(f"{cmd} 之后", [i[3], *i[6:]])
+    snap("救回来之后")
     # 再加一条不写 strict bind 的:通配监听与上面的具体地址冲突
     a.ip("addr add 198.18.255.3/32 dev dum0")
     d.write(one + ses("y", "198.18.255.3", "198.18.255.4", 64500, 64501))

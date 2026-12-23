@@ -1,11 +1,14 @@
 {
  "bird": {
   "cases/bfd/ospf": "pass",
+  "cases/bgp/bind": "pass",
   "cases/bgp/ebgp": "pass",
   "cases/bgp/faults": "pass",
   "cases/bgp/ibgp": "pass",
   "cases/bgp/limit": "pass",
+  "cases/bgp/options": "pass",
   "cases/bgp/refresh": "pass",
+  "cases/cli/clients": "pass",
   "cases/cli/order": "pass",
   "cases/cli/show": "pass",
   "cases/cli/write": "pass",
@@ -25,9 +28,20 @@
   "cases/ospf/change": "pass",
   "cases/ospf/leave": "pass",
   "cases/pipe/cond": "pass",
+  "cases/reconf/igp": "pass",
+  "cases/reconf/rules": "pass",
   "cases/reconf/undo": "pass",
   "cases/rpki/rtr": "pass",
   "cases/static/nexthop": "pass",
   "cases/static/pin": "pass"
+ },
+ "rbird": {
+  "cases/bgp/bind": "fail",
+  "cases/bgp/options": "fail",
+  "cases/bgp/refresh": "fail",
+  "cases/cli/clients": "fail",
+  "cases/daemon/args": "fail",
+  "cases/daemon/closing": "fail",
+  "cases/reconf/rules": "fail"
  }
 }

@@ -85,6 +85,11 @@ def run(t):
 
     # 逐项加一条会话
     def pair(name, ea, eb, good, more="", wait=30):
+        # 先两边都删掉 x:否则状态与应答取决于断开通知和 configure 谁先到
+        for q, c in ((d, conf_a("", more)), (p, conf_b())):
+            q.write(c)
+            q("configure")
+            lab.wait_until("x 已删", lambda: "\nx " not in q("show protocols").text and "Daemon is up" in q("configure status").text)
         d.write(conf_a(ea, more))
         p.write(conf_b(eb))
         p("configure")
