@@ -27,6 +27,7 @@ def run(t):
     a = t.lab.node("a")
     d = t.dut(a, conf(1))
     lab.wait_until("装满", lambda: "400002 of" in d("show route count").text, 60)
+    t.routes("开始", d("show route protocol mark").raw)
     c = d.ctl()
 
     def burst(w, *steps):

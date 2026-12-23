@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import exits  # noqa: E402
 
 COVERS = ["CFG-003", "CFG-005", "CFG-016", "CFG-035", "CFG-036", "CFG-052", "CFG-057", "FLT-029", "FLT-031", "FLT-034"]
-MUTATE = ('interface "dum*", -"dum3*", "eth0"', 'interface "dum*", "eth0"')
+MUTATE = ('interface -"dum3*", "dum*"', 'interface "dum*"')
 
 BASE = """log "log" all;
 protocol device { }
@@ -22,8 +22,9 @@ include "sessions/*.conf";
 define KEEP = [ 198.18.0.0/16+ ];
 protocol device 'dev-1' { description "带 # 号与中文 /* 不是注释 */"; }
 ipv4 table 'side-table';
-protocol direct d1 { ipv4; interface "dum*", -"dum3*", "eth0"; }
+protocol direct d1 { ipv4; interface -"dum3*", "dum*", "eth0"; }
 protocol direct d2 { ipv4; interface -"eth*", "dum1", "?um2"; }
+protocol direct d4 { ipv4 { table 'side-table'; preference 239; }; interface "dum*", -"dum3*"; }  # 否定写在后面不起作用:先中先得
 protocol direct d3 { ipv4 { table 'side-table'; }; }
 filter 'my-filter' {
   if net.type = NET_IP4 && !(net ~ KEEP) then reject;
