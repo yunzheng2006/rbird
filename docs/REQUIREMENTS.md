@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 225 | 213 | 3 | 212 | 2 |
+| 1 | 225 | 213 | 4 | 213 | 2 |
 | 2 | 102 | 89 | 1 | 86 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 83 | 7 | 41 | 56 | 3 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 309 (74%) | 49 | 358 | 8 |
-| 全部 | 841 | 310 (37%) | 50 | 360 | 8 |
+| **1–4 合计(替换前必须全绿)** | 415 | 309 (74%) | 50 | 359 | 8 |
+| 全部 | 841 | 310 (37%) | 51 | 361 | 8 |
 
-用例 79 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
+用例 80 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -210,7 +210,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-053 | 1 | 超限动作为 disable 时,对端灌超后自己断开也必须停用,不自动重连再灌。超限远早于断开:与官方相同;挤在一起:官方时停时不停,rbird 一律停用(**有意更严**,多一条警告日志,写进兼容说明);人重新启用、重启、换配置后,上一次迟到的通知作废 | B/nest/proto.c proto_schedule_down、proto_do_stop | 用例 | sys, bgp | bgp/limitgone<br>bgp/limitgone.only(专有) | 通过 |
 | BGP-054 | 1 | 对端收得慢时,每条路由的每一版最多发一遍,不反复整表重发;表不动之后队列能排空,End-of-RIB 发得出去;撤销一条不丢;对端最后收到的与官方逐条相同 | 实跑发现(整表重发一百多遍) | 用例:慢读的对端,数收到的宣告总数、End-of-RIB,逐前缀比 | bgp, rib | bgp/slowpeer | 通过 |
 | BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | — | 未测 |
-| BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来 | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | — | 未测 |
+| BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验 | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 通过 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 通过 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 通过 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 通过 |
