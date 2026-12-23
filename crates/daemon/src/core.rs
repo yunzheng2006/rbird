@@ -714,6 +714,21 @@ impl Daemon {
             }
         }
         let is_pipe = matches!(new.kind, ProtoKind::Pipe(_));
+        let changed: Vec<_> = new
+            .channels
+            .iter()
+            .zip(&reload)
+            .filter(|(_, r)| r.0 || r.1)
+            .map(|(c, _)| c.id)
+            .collect();
+        self.warn_roa(id, |c| {
+            let up = |p: &Proto| {
+                p.chans
+                    .iter()
+                    .any(|x| x.id == c && x.state == ChannelState::Up)
+            };
+            changed.contains(&c) && self.protos.iter().any(|p| p.id == id && up(p))
+        });
         self.submit(id, out);
         for (c, (i, o)) in new.channels.iter().zip(&reload) {
             let up = self.proto(id).is_some_and(|p| {
@@ -1207,6 +1222,7 @@ impl Daemon {
                         log!(Warn, "{w}");
                     }
                 }
+                self.warn_roa(id, |_| true);
                 self.refresh_local(id);
             }
             ProtoKind::Kernel(k) => {
@@ -1339,6 +1355,9 @@ impl Daemon {
                         c.state = s;
                         c.open = s != ChannelState::Down;
                     }
+                }
+                if s == ChannelState::Up {
+                    self.warn_roa(id, |_| true);
                 }
             }
             IgpNotice::State(s) => {
@@ -1963,6 +1982,7 @@ impl Daemon {
                         opened.push((c.id, o.limited));
                     }
                 }
+                self.warn_roa(id, |c| opened.iter().any(|o| o.0 == c));
                 for (c, limited) in opened {
                     self.overload.gone(c);
                     if limited {
@@ -2066,6 +2086,40 @@ impl Daemon {
         self.limit_down.push((id, why));
         // 与 BIRD 相同:重启缓 250 毫秒,停用马上做
         self.after(T_LIMIT, if restart { 250_000 } else { 0 });
+    }
+
+    /// 过滤器用到 ROA 表、要求自动重载,而通道做不到时提醒一句(`channel_roa_subscribe_filter`)。
+    fn warn_roa(&self, id: ProtoId, which: impl Fn(ChannelId) -> bool) {
+        let Some(p) = self.protos.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let is_bgp = matches!(p.driver, Driver::Bgp);
+        for c in p
+            .conf
+            .channels
+            .iter()
+            .filter(|c| c.rpki_reload && which(c.id))
+        {
+            let b = c.bgp.as_deref();
+            let can_in = match is_bgp {
+                true => b.is_some_and(|b| b.import_table),
+                false => p.chans.iter().any(|x| x.id == c.id && x.reloadable),
+            };
+            let can_out = !is_bgp || b.is_some_and(|b| b.export_table);
+            for (can, f, dir) in [
+                (can_in, c.in_filter, "import"),
+                (can_out, c.out_filter, "export"),
+            ] {
+                if !can && !filter(&p.conf.all, f).roa_tables().is_empty() {
+                    log!(
+                        Warn,
+                        "{}.{}: Automatic RPKI reload not active for {dir}",
+                        p.name,
+                        c.name
+                    );
+                }
+            }
+        }
     }
 
     /// ROA 表变了:用到它的通道重新来一遍。
