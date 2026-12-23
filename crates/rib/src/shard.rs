@@ -290,7 +290,10 @@ pub(crate) struct Shard {
     seeds: Seeds,
     now: BTime,
     tables: Vec<Option<Table>>,
-    chans: Vec<Option<Chan>>,
+    /// 按编号取。编号由使用者定,可能很稀疏(pipe 的对端一侧带着高位标志),所以装箱,
+    /// 需要逐个看的时候走 `live`。
+    chans: Vec<Option<Box<Chan>>>,
+    live: Vec<ChannelId>,
     subs: Vec<Option<Box<Sub>>>,
     ready: VecDeque<u32>,
     rtes: Slab<Rte>,
@@ -332,6 +335,7 @@ impl Shard {
             now: BTime::now(),
             tables: Vec::new(),
             chans: Vec::new(),
+            live: Vec::new(),
             subs: Vec::new(),
             ready: VecDeque::new(),
             rtes: Slab::default(),
@@ -505,7 +509,8 @@ impl Shard {
                     }),
                     _ => None,
                 };
-                *slot(&mut self.chans, id.index()) = Some(Chan {
+                self.live.push(id);
+                *slot(&mut self.chans, id.index()) = Some(Box::new(Chan {
                     table: cfg.table,
                     count_imp: cfg.limits.import.is_some(),
                     count_rx: cfg.limits.receive.is_some(),
@@ -518,7 +523,7 @@ impl Shard {
                     reported: 0,
                     begins: 0,
                     raw,
-                });
+                }));
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
             Msg::DelChannel(ch) => {
@@ -526,6 +531,7 @@ impl Shard {
                 for n in 0..top {
                     self.purge_raw_net(ch, n, |_, _| true);
                 }
+                self.live.retain(|c| *c != ch);
                 if let Some(c) = slot(&mut self.chans, ch.index()).take() {
                     c.l.sh.mem.sub(c.reported);
                     c.l.sh.stats[self.id].reset();
@@ -1915,14 +1921,13 @@ impl Shard {
     /// 填好解析结果的完整属性。
     fn materialize(&mut self, attr: u32) -> (Arc<RouteAttrs>, Option<NhGroup>) {
         const N: usize = 256;
-        let base = self.attrs.arc(attr).clone();
-        let Some(st) = self
-            .host_state(self.attrs.ents.get(attr).host, false)
-            .cloned()
-        else {
-            return (base, None);
-        };
+        // 引用计数由几个线程共用,争得厉害,命中时不碰 `base` 的
+        let base = self.attrs.arc(attr);
         let host = self.attrs.ents.get(attr).host;
+        let st = self.hosts.get(host as usize).and_then(|h| h.state.as_ref());
+        let Some(st) = st else {
+            return (base.clone(), None);
+        };
         let g = Some(NhGroup {
             id: host,
             version: st.version,
@@ -1949,7 +1954,7 @@ impl Shard {
         let full = Arc::new(RouteAttrs {
             dest: st.dest.clone(),
             igp_metric: st.igp_metric,
-            ..(*base).clone()
+            ..(**base).clone()
         });
         *slot = Some((attr, st.version, full.clone()));
         (full, g)
@@ -2412,7 +2417,7 @@ impl Shard {
     fn routes_of(&self, ch: ChannelId) -> u32 {
         self.chans
             .get(ch.index())
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
             .map_or(0, |c| {
                 let s = &c.l.sh.stats[self.id];
                 s.imp_routes.load(Relaxed) + s.filt_routes.load(Relaxed)
@@ -2654,11 +2659,11 @@ impl Shard {
         for t in self.tables.iter().flatten() {
             n += t.nets.bytes();
         }
-        for r in self.chans.iter().flatten().filter_map(|c| c.raw.as_ref()) {
-            n += r.nets.bytes();
-        }
-        self.mem.store(n);
-        for c in self.chans.iter_mut().flatten() {
+        for id in &self.live {
+            let Some(Some(c)) = self.chans.get_mut(id.index()) else {
+                continue;
+            };
+            n += c.raw.as_ref().map_or(0, |r| r.nets.bytes());
             if c.bytes > c.reported {
                 c.l.sh.mem.add(c.bytes - c.reported);
             } else if c.bytes < c.reported {
@@ -2666,6 +2671,7 @@ impl Shard {
             }
             c.reported = c.bytes;
         }
+        self.mem.store(n);
     }
 }
 
