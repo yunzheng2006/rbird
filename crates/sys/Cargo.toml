@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+libc.workspace = true
+smallvec.workspace = true

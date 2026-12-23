@@ -1,0 +1,60 @@
+# rbird-sys
+
+和内核打交道的部分。工作区里只有这里能写 `unsafe`。只支持 Linux。
+
+## 事件循环 `event`
+
+每个工作线程一个 `Reactor<M>`,别的线程只拿 `Mailbox<M>`。
+
+```rust
+let (mut r, mailbox) = Reactor::<Msg>::new(ReactorSize { queue: 4096, flags: 0, preallocate: false })?;
+r.register(&sock, Token(1), Interest::READ)?;          // 水平触发
+r.timers.set(TimerId(7), BTime(now.0 + 1_000_000));    // 同编号再设 = 改时间
+loop {
+    let mut ev = Vec::new();                           // 反复用同一个,别每次新建
+    r.poll(&mut ev)?;                                  // Io / Timer / Flag / Msg
+}
+```
+
+- **队列有上限**。工作线程之间只准 `try_send`,满了把消息还回来:更新类的按前缀合并,读套接字的停读,等 `has_room`。`send_wait` 会等,只给主线程、监视线程用。
+- 两条队:`Lane::Control` 先处理,只放个数天然有限的消息;有先后要求的消息走同一条。
+- `Mailbox::set_flag(i)` 不加锁、不分配、不失败,对方收到 `Event::Flag(i)`,重复置位合并。BFD 报告状态变化用它。
+- `Mailbox::gauge()` 给出队列长度和排队时延,登记给压力监视。
+- 计时器是微秒精度(`epoll_pwait2`)。`Timers` 可以单独拿去做纯逻辑测试。
+
+## 套接字 `sock`
+
+全部非阻塞,`WouldBlock` 原样返回。
+
+| 用途 | 用法 |
+|---|---|
+| BGP 监听 | `TcpListener::bind(地址, 端口, &SockOpts)`;每个对端 `add_md5(&Md5Key)`(可按网段);`accept()` 后按会话 `set_ttl` / `set_min_ttl` |
+| BGP 主动连接 | `TcpStream::connect(&ConnectOpts)`,可写时 `take_error()`:`None` = 连上 |
+| BFD | `DgramSocket::udp_port_range(af, 49152, 65535, 起点, &opts)` 发;`udp(af, 3784, …)` 收;`recv` 给出目的地址、接口、TTL |
+| OSPF | `DgramSocket::raw(af, 89, &opts)`,再 `setup_multicast` / `join_group`;v3 用 `set_ipv6_checksum(12)`;IPv4 收包已跳过 IP 头(`start..end`) |
+
+`SockOpts::bind_dev` 绑定接口或 VRF。发数据报时 `src` 指定源地址,`ifindex` 指定出接口。
+
+## 接口 `iface`
+
+- `Monitor`(接口线程独占)收 netlink、定期 `rescan`;`table.flush()` 给出 `IfaceNotice`;`snapshot()` 是只读快照,次序与 `show interfaces` 一致。
+- `find_neighbor(&快照, 地址, 接口, onlink, vrf)` 就是 BIRD 的 `neigh_find`:直连判断、本机地址(`Scope::Host`)、最长匹配、排除网络号与广播地址。
+- 变化太大(换编号、名字、类型、主设备)报 `Gone` 再报 `Update`,与 BIRD 的 IF_CHANGE_TOO_MUCH 对应。
+
+## 其他
+
+- `nl`:netlink 编解码。解析不会 panic,有随机变异测试。
+- `log`:`log!(Info, "…")`,限速用 `log_rl!`;格式、级别、轮转与 BIRD 相同,另有 `format_time`(支持 `%3f`)。
+- `thread::spawn(名字, Class, 策略, …)`:关键线程实时调度,工作线程降 nice 并让出核。没有权限只告警。`lock_stack` / `lock_slice` 锁内存。
+- `pressure`:取数(cgroup、PSI、换页)和判级;写进 `rbird_core::Pressure` 的是守护进程的监视线程。
+- `signal`:起线程之前建一次 `Signals`。
+
+## 和 BIRD 不一样的地方
+
+- 监听队列 128(BIRD 是 8):重启后大量对端同时连入时不丢。
+- TCP 都关了 Nagle。
+- netlink 通知丢失后立即重新扫描(BIRD 等下一个周期)。
+
+## 没做完
+
+内核路由同步(`krt`)。TCP-AO 不支持。

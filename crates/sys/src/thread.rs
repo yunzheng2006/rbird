@@ -1,0 +1,183 @@
+//! 线程封装:名字、调度优先级、留核、锁内存。
+
+use crate::fd::cvt;
+use std::io;
+use std::thread::{Builder, JoinHandle};
+
+/// 线程的重要程度(设计文档 5.1、5.5)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    /// BFD、OSPF:优先于其他线程得到 CPU。
+    Critical,
+    /// 主线程、接口监听、压力监视。
+    Normal,
+    /// 路由表分片、BGP 会话、内核写入:让着上面两类。
+    Worker,
+}
+
+/// 调度设置,由 `rbird.limits` 决定。
+#[derive(Clone, Copy, Debug)]
+pub struct SchedPolicy {
+    /// 关键线程用实时调度;否则(或没权限时)只降低 nice。
+    pub realtime: bool,
+    pub worker_nice: i32,
+    /// 给关键线程留几个核不让工作线程用。总核数不够时自动减少。
+    pub reserve_cores: usize,
+}
+
+impl Default for SchedPolicy {
+    fn default() -> Self {
+        Self {
+            realtime: true,
+            worker_nice: 5,
+            reserve_cores: 1,
+        }
+    }
+}
+
+/// 起一个有名字的线程(名字最多 15 字节,`top -H` 里能看到)。
+///
+/// 调度设置失败(没有权限)不算错,交给 `on_warn` 记日志后照常运行。
+/// 信号由主线程的 `signal::Signals` 收;新线程继承屏蔽字,这里不用管。
+pub fn spawn<T: Send + 'static>(
+    name: &str,
+    class: Class,
+    policy: SchedPolicy,
+    on_warn: fn(&str),
+    f: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<JoinHandle<T>> {
+    let n: String = name.chars().take(15).collect();
+    Builder::new().name(n.clone()).spawn(move || {
+        if let Err(e) = apply(class, policy) {
+            on_warn(&format!("Cannot set scheduling policy of thread {n}: {e}"));
+        }
+        f()
+    })
+}
+
+fn apply(class: Class, p: SchedPolicy) -> io::Result<()> {
+    match class {
+        Class::Normal => Ok(()),
+        Class::Critical => {
+            if p.realtime && set_realtime(10).is_ok() {
+                return Ok(());
+            }
+            set_nice(-10)
+        }
+        Class::Worker => {
+            reserve(p.reserve_cores)?;
+            set_nice(p.worker_nice)
+        }
+    }
+}
+
+/// 当前线程用实时调度。
+fn set_realtime(prio: i32) -> io::Result<()> {
+    let p = libc::sched_param {
+        sched_priority: prio,
+    };
+    // SAFETY: `p` 在调用期间有效;0 表示当前线程。
+    cvt(unsafe { libc::sched_setscheduler(0, libc::SCHED_RR, &p) }).map(drop)
+}
+
+/// Linux 上 nice 是逐线程的,`who = 0` 指当前线程。
+fn set_nice(n: i32) -> io::Result<()> {
+    // SAFETY: 不涉及内存。
+    cvt(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, n) }).map(drop)
+}
+
+/// 本进程可用的核。
+fn cpu_set() -> io::Result<libc::cpu_set_t> {
+    // SAFETY: 全零是合法的 `cpu_set_t`,长度与类型相符。
+    unsafe {
+        let mut s: libc::cpu_set_t = std::mem::zeroed();
+        cvt(libc::sched_getaffinity(
+            0,
+            std::mem::size_of_val(&s),
+            &mut s,
+        ))?;
+        Ok(s)
+    }
+}
+
+/// 从当前线程的可用核里去掉前 `n` 个;至少留一半(向上取整)给自己。
+fn reserve(n: usize) -> io::Result<()> {
+    let mut s = cpu_set()?;
+    // SAFETY: `CPU_*` 只读写 `s`,编号小于 CPU_SETSIZE。
+    unsafe {
+        let total = libc::CPU_COUNT(&s) as usize;
+        let mut left = n.min(total / 2);
+        for c in 0..libc::CPU_SETSIZE as usize {
+            if left > 0 && libc::CPU_ISSET(c, &s) {
+                libc::CPU_CLR(c, &mut s);
+                left -= 1;
+            }
+        }
+        cvt(libc::sched_setaffinity(0, std::mem::size_of_val(&s), &s)).map(drop)
+    }
+}
+
+/// 可用核数(已考虑亲和性与 cgroup 配额)。
+pub fn cpu_count() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// 把当前线程的栈锁在内存里,并保证 `depth` 字节以内的栈都已分配。
+/// 堆上的预留缓冲由使用者用 `lock_slice` 锁。
+pub fn lock_stack(depth: usize) -> io::Result<()> {
+    // 分块压栈,逐页写到,免得以后第一次用到时才缺页。
+    #[inline(never)]
+    fn touch(left: usize) -> io::Result<()> {
+        let mut page = [0u8; 4096];
+        std::hint::black_box(&mut page);
+        lock_slice(&page)?;
+        if left > 4096 {
+            touch(left - 4096)?;
+        }
+        std::hint::black_box(&page);
+        Ok(())
+    }
+    touch(depth.min(512 * 1024))
+}
+
+/// 锁住一段内存,不被换出。
+pub fn lock_slice<T>(s: &[T]) -> io::Result<()> {
+    if std::mem::size_of_val(s) == 0 {
+        return Ok(());
+    }
+    // SAFETY: 地址范围来自有效切片;mlock 不改内容。
+    cvt(unsafe { libc::mlock(s.as_ptr().cast(), std::mem::size_of_val(s)) }).map(drop)
+}
+
+/// 整个进程都锁住。全表时占用可观,默认不用。
+pub fn lock_all() -> io::Result<()> {
+    // SAFETY: 不涉及内存访问。
+    cvt(unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) }).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_leave_a_core_free() {
+        // SAFETY: 只读取刚填好的集合。
+        let count = || unsafe { libc::CPU_COUNT(&cpu_set().unwrap()) };
+        let total = count();
+        let p = SchedPolicy {
+            reserve_cores: 1,
+            ..Default::default()
+        };
+        let n = spawn("w", Class::Worker, p, |e| panic!("{e}"), count)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(n, if total >= 2 { total - 1 } else { total });
+    }
+
+    #[test]
+    fn missing_privilege_is_not_fatal() {
+        let r = spawn("bfd", Class::Critical, SchedPolicy::default(), |_| {}, || 7);
+        assert_eq!(r.unwrap().join().unwrap(), 7);
+    }
+}

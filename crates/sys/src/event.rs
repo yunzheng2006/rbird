@@ -1,0 +1,558 @@
+//! 单线程事件循环:描述符就绪、计时到点、别的线程发来的消息,统一从 `poll` 取。
+//!
+//! 每个工作线程自己有一个 `Reactor`,互不共享;别的线程只拿得到 `Mailbox`。
+
+use crate::fd::{cvt, own};
+use rbird_core::time::BTime;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+/// 描述符的标识,由使用者自己编号。`u64::MAX` 保留。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Token(pub u64);
+
+/// 计时器的标识,由使用者自己编号;同一编号再设一次等于改时间。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct TimerId(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Interest {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl Interest {
+    pub const READ: Self = Self {
+        read: true,
+        write: false,
+    };
+    pub const WRITE: Self = Self {
+        read: false,
+        write: true,
+    };
+    pub const BOTH: Self = Self {
+        read: true,
+        write: true,
+    };
+}
+
+#[derive(Debug)]
+pub enum Event<M> {
+    /// 出错和对端关闭都算可读,让调用者从 `read` 的返回值得知原因。
+    Io {
+        token: Token,
+        readable: bool,
+        writable: bool,
+    },
+    Timer(TimerId),
+    /// 别的线程用 `Mailbox::set_flag` 置了位。
+    Flag(u32),
+    Msg(M),
+}
+
+/// 消息分两条队,`Control` 总是先处理。
+///
+/// 会互相影响次序的消息必须走同一条:同一前缀的更新与撤销都走 `Data`,
+/// `Control` 只放个数天然有限的东西(协议启停、接口变化、命令)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lane {
+    Control,
+    Data,
+}
+
+/// 没投出去的消息原样还给调用者。
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError<M> {
+    /// 队满:该合并的合并,该停读的停读;等 `Mailbox::has_room` 再试。
+    Full(M),
+    /// 对方线程已经退出。
+    Closed(M),
+}
+
+struct Queues<M> {
+    /// 连同进队时刻,用来量排队时延。
+    control: VecDeque<(BTime, M)>,
+    data: VecDeque<(BTime, M)>,
+}
+
+struct Shared<M> {
+    queues: Mutex<Queues<M>>,
+    /// 队列腾出位置时唤醒 `send_wait`。
+    room: Condvar,
+    /// 每条队的上限。
+    cap: usize,
+    flags: Box<[AtomicU64]>,
+    gauge: Arc<QueueGauge>,
+    wake: OwnedFd,
+    /// 已经写过唤醒描述符、对方还没处理。避免每条消息一次系统调用。
+    signalled: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// 一个线程的排队情况,压力监视线程无锁读取。
+#[derive(Default)]
+pub struct QueueGauge {
+    len: AtomicUsize,
+    /// 队头消息的进队时刻(微秒);0 表示队空。
+    head_since: AtomicI64,
+    /// 上次读取以来处理过的消息里最长的等待(微秒)。
+    max_wait: AtomicI64,
+}
+
+impl QueueGauge {
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// 排队时延:已处理的最长等待与队头已等的时间,取大的。读一次就把前者清零。
+    pub fn take_delay(&self, now: BTime) -> i64 {
+        let done = self.max_wait.swap(0, Ordering::Relaxed);
+        let head = self.head_since.load(Ordering::Relaxed);
+        let cur = if head == 0 { 0 } else { now.0 - head };
+        done.max(cur)
+    }
+}
+
+/// 往另一个线程的事件循环投递消息。可以随便克隆。
+///
+/// 队列有上限。**工作线程之间只准用 `try_send`**:互相等对方腾位置会死锁。
+pub struct Mailbox<M>(Arc<Shared<M>>);
+
+impl<M> Clone for Mailbox<M> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<M> Mailbox<M> {
+    pub fn try_send(&self, lane: Lane, m: M) -> Result<(), SendError<M>> {
+        self.push(lock(&self.0.queues), lane, m)
+    }
+
+    /// 队满就等。只给不被对方等待的线程用(主线程、监视线程)。
+    pub fn send_wait(&self, lane: Lane, m: M) -> Result<(), SendError<M>> {
+        let mut q = lock(&self.0.queues);
+        while self.0.lane(&mut q, lane).len() >= self.0.cap && !self.is_closed() {
+            q = self.0.room.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        self.push(q, lane, m)
+    }
+
+    fn push(&self, mut q: MutexGuard<'_, Queues<M>>, lane: Lane, m: M) -> Result<(), SendError<M>> {
+        if self.is_closed() {
+            return Err(SendError::Closed(m));
+        }
+        let l = self.0.lane(&mut q, lane);
+        if l.len() >= self.0.cap {
+            return Err(SendError::Full(m));
+        }
+        l.push_back((BTime::now(), m));
+        self.0.publish(&q);
+        drop(q);
+        self.wake();
+        Ok(())
+    }
+
+    /// 置一个标志位,对方收到 `Event::Flag(i)`;重复置位合并成一次。
+    /// 不加锁、不分配内存、不会失败:BFD 报告状态变化只用这个。越界的编号忽略。
+    pub fn set_flag(&self, i: u32) {
+        if let Some(w) = self.0.flags.get(i as usize / 64) {
+            w.fetch_or(1 << (i % 64), Ordering::AcqRel);
+            self.wake();
+        }
+    }
+
+    pub fn has_room(&self, lane: Lane) -> bool {
+        self.0.lane(&mut lock(&self.0.queues), lane).len() < self.0.cap
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
+    }
+    pub fn gauge(&self) -> Arc<QueueGauge> {
+        self.0.gauge.clone()
+    }
+    fn wake(&self) {
+        if !self.0.signalled.swap(true, Ordering::AcqRel) {
+            let one: u64 = 1;
+            // SAFETY: 写 8 字节本地变量;eventfd 满了会返回 EAGAIN,此时对方必然会醒。
+            unsafe {
+                libc::write(self.0.wake.as_raw_fd(), (&one as *const u64).cast(), 8);
+            }
+        }
+    }
+}
+
+impl<M> Shared<M> {
+    fn lane<'a>(&self, q: &'a mut Queues<M>, lane: Lane) -> &'a mut VecDeque<(BTime, M)> {
+        match lane {
+            Lane::Control => &mut q.control,
+            Lane::Data => &mut q.data,
+        }
+    }
+    fn publish(&self, q: &Queues<M>) {
+        let head = [q.control.front(), q.data.front()]
+            .into_iter()
+            .flatten()
+            .map(|e| e.0 .0.max(1))
+            .min();
+        self.gauge
+            .head_since
+            .store(head.unwrap_or(0), Ordering::Relaxed);
+        self.gauge
+            .len
+            .store(q.control.len() + q.data.len(), Ordering::Release);
+    }
+}
+
+/// 线程 panic 会让整个进程退出(发布版 `panic = "abort"`),所以中毒的锁直接接着用。
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 计时器集合。也可以脱离 `Reactor` 单独用(协议的纯逻辑测试)。
+#[derive(Default)]
+pub struct Timers {
+    by_id: HashMap<TimerId, BTime>,
+    by_time: BTreeSet<(BTime, TimerId)>,
+}
+
+impl Timers {
+    pub fn set(&mut self, id: TimerId, at: BTime) {
+        self.cancel(id);
+        self.by_id.insert(id, at);
+        self.by_time.insert((at, id));
+    }
+    pub fn cancel(&mut self, id: TimerId) {
+        if let Some(t) = self.by_id.remove(&id) {
+            self.by_time.remove(&(t, id));
+        }
+    }
+    pub fn deadline(&self, id: TimerId) -> Option<BTime> {
+        self.by_id.get(&id).copied()
+    }
+    pub fn next(&self) -> Option<BTime> {
+        self.by_time.first().map(|e| e.0)
+    }
+    pub fn pop_expired(&mut self, now: BTime) -> Option<TimerId> {
+        let &(t, id) = self.by_time.first()?;
+        if t > now {
+            return None;
+        }
+        self.cancel(id);
+        Some(id)
+    }
+}
+
+pub struct Reactor<M> {
+    epoll: OwnedFd,
+    shared: Arc<Shared<M>>,
+    pub timers: Timers,
+}
+
+const WAKE: u64 = u64::MAX;
+/// 一轮最多取多少条消息,免得消息洪水饿死计时器和套接字。
+const MSG_BATCH: usize = 256;
+
+/// 事件循环的大小,建立时定死。
+#[derive(Clone, Copy, Debug)]
+pub struct ReactorSize {
+    /// 每条消息队列的上限。
+    pub queue: usize,
+    /// 标志位个数。
+    pub flags: usize,
+    /// 队列内存在建立时就分配好(BFD、OSPF 线程用)。
+    pub preallocate: bool,
+}
+
+impl Default for ReactorSize {
+    fn default() -> Self {
+        Self {
+            queue: 4096,
+            flags: 0,
+            preallocate: false,
+        }
+    }
+}
+
+impl<M> Reactor<M> {
+    pub fn new(size: ReactorSize) -> io::Result<(Self, Mailbox<M>)> {
+        // SAFETY: 不涉及内存,返回值由 `own` 检查。
+        let epoll = own(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+        // SAFETY: 同上。
+        let wake = own(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
+        let prealloc = if size.preallocate { size.queue } else { 0 };
+        let shared = Arc::new(Shared {
+            queues: Mutex::new(Queues {
+                control: VecDeque::with_capacity(prealloc),
+                data: VecDeque::with_capacity(prealloc),
+            }),
+            room: Condvar::new(),
+            cap: size.queue.max(1),
+            flags: (0..size.flags.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            gauge: Arc::default(),
+            wake,
+            signalled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let r = Self {
+            epoll,
+            shared: shared.clone(),
+            timers: Timers::default(),
+        };
+        r.ctl(
+            libc::EPOLL_CTL_ADD,
+            shared.wake.as_raw_fd(),
+            WAKE,
+            Interest::READ,
+        )?;
+        Ok((r, Mailbox(shared)))
+    }
+
+    pub fn mailbox(&self) -> Mailbox<M> {
+        Mailbox(self.shared.clone())
+    }
+
+    fn ctl(&self, op: libc::c_int, fd: libc::c_int, data: u64, i: Interest) -> io::Result<()> {
+        let mut events = 0;
+        if i.read {
+            events |= libc::EPOLLIN | libc::EPOLLRDHUP;
+        }
+        if i.write {
+            events |= libc::EPOLLOUT;
+        }
+        let mut ev = libc::epoll_event {
+            events: events as u32,
+            u64: data,
+        };
+        // SAFETY: `ev` 在调用期间有效,内核只读。
+        cvt(unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), op, fd, &mut ev) }).map(drop)
+    }
+
+    /// 水平触发。描述符关闭时内核会自动移除登记。
+    pub fn register(&self, fd: &impl AsRawFd, token: Token, i: Interest) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), token.0, i)
+    }
+    pub fn modify(&self, fd: &impl AsRawFd, token: Token, i: Interest) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_MOD, fd.as_raw_fd(), token.0, i)
+    }
+    pub fn deregister(&self, fd: &impl AsRawFd) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), 0, Interest::READ)
+    }
+
+    /// 等到至少有一件事发生(或被信号打断),把事件追加到 `out`。
+    /// 顺序:到点的计时器、描述符、标志位、消息(`Control` 在前)。
+    pub fn poll(&mut self, out: &mut Vec<Event<M>>) -> io::Result<()> {
+        let pending = !self.shared.gauge.is_empty();
+        let wait = if pending {
+            Some(0)
+        } else {
+            self.timers
+                .next()
+                .map(|t| t.0.saturating_sub(BTime::now().0).max(0))
+        };
+        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let n = match self.wait(&mut evs, wait) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+            Err(e) => return Err(e),
+        };
+
+        let now = BTime::now();
+        while let Some(id) = self.timers.pop_expired(now) {
+            out.push(Event::Timer(id));
+        }
+        for ev in evs.iter().take(n) {
+            let (events, data) = (ev.events as libc::c_int, ev.u64);
+            if data == WAKE {
+                let mut b = 0u64;
+                // SAFETY: 读 8 字节到本地变量。
+                unsafe {
+                    libc::read(self.shared.wake.as_raw_fd(), (&mut b as *mut u64).cast(), 8);
+                }
+                continue;
+            }
+            let bad = events & (libc::EPOLLERR | libc::EPOLLHUP) != 0;
+            out.push(Event::Io {
+                token: Token(data),
+                readable: bad || events & (libc::EPOLLIN | libc::EPOLLRDHUP) != 0,
+                writable: bad || events & libc::EPOLLOUT != 0,
+            });
+        }
+        // 先清标志再取队列:之后到的消息会重新写唤醒描述符,不会漏。
+        self.shared.signalled.store(false, Ordering::Release);
+        for (i, w) in self.shared.flags.iter().enumerate() {
+            let mut bits = w.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                out.push(Event::Flag(i as u32 * 64 + bits.trailing_zeros()));
+                bits &= bits - 1;
+            }
+        }
+        let mut q = lock(&self.shared.queues);
+        let c = q.control.len().min(MSG_BATCH);
+        let d = q.data.len().min(MSG_BATCH - c);
+        let mut oldest = now.0;
+        let Queues { control, data } = &mut *q;
+        out.extend(control.drain(..c).chain(data.drain(..d)).map(|(t, m)| {
+            oldest = oldest.min(t.0);
+            Event::Msg(m)
+        }));
+        self.shared.publish(&q);
+        drop(q);
+        if c + d > 0 {
+            self.shared
+                .gauge
+                .max_wait
+                .fetch_max(now.0 - oldest, Ordering::Relaxed);
+            self.shared.room.notify_all();
+        }
+        Ok(())
+    }
+
+    /// `wait` 是微秒;`None` 表示一直等。
+    fn wait(&self, evs: &mut [libc::epoll_event], wait: Option<i64>) -> io::Result<usize> {
+        let ts = wait.map(|us| libc::timespec {
+            tv_sec: us / 1_000_000,
+            tv_nsec: (us % 1_000_000) * 1000,
+        });
+        let p = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+        // SAFETY: 缓冲区长度与传入的个数一致,超时指针为空或指向本地变量。
+        let r = unsafe {
+            libc::epoll_pwait2(
+                self.epoll.as_raw_fd(),
+                evs.as_mut_ptr(),
+                evs.len() as libc::c_int,
+                p,
+                std::ptr::null(),
+            )
+        };
+        match cvt(r) {
+            // 5.11 之前的内核没有 epoll_pwait2:退回毫秒精度,向上取整免得空转。
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                let ms = wait.map_or(-1, |us| us.saturating_add(999) / 1000);
+                // SAFETY: 同上。
+                cvt(unsafe {
+                    libc::epoll_wait(
+                        self.epoll.as_raw_fd(),
+                        evs.as_mut_ptr(),
+                        evs.len() as libc::c_int,
+                        ms.min(i32::MAX as i64) as libc::c_int,
+                    )
+                })
+                .map(|n| n as usize)
+            }
+            r => r.map(|n| n as usize),
+        }
+    }
+}
+
+impl<M> Drop for Reactor<M> {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        let mut q = lock(&self.shared.queues);
+        q.control.clear();
+        q.data.clear();
+        self.shared.publish(&q);
+        drop(q);
+        self.shared.room.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timers_fire_in_order_and_can_be_moved() {
+        let mut t = Timers::default();
+        t.set(TimerId(1), BTime(30));
+        t.set(TimerId(2), BTime(10));
+        t.set(TimerId(1), BTime(5));
+        t.set(TimerId(3), BTime(7));
+        t.cancel(TimerId(3));
+        assert_eq!(t.next(), Some(BTime(5)));
+        assert_eq!(t.pop_expired(BTime(9)), Some(TimerId(1)));
+        assert_eq!(t.pop_expired(BTime(9)), None);
+        assert_eq!(t.pop_expired(BTime(10)), Some(TimerId(2)));
+        assert_eq!(t.next(), None);
+    }
+
+    #[test]
+    fn messages_wake_and_keep_order() {
+        let (mut r, mb) = Reactor::<u32>::new(ReactorSize {
+            queue: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let h = std::thread::spawn(move || {
+            for i in 0..5000 {
+                mb.send_wait(Lane::Data, i).unwrap();
+            }
+        });
+        let mut got = Vec::new();
+        while got.len() < 5000 {
+            let mut ev = Vec::new();
+            r.poll(&mut ev).unwrap();
+            got.extend(ev.into_iter().filter_map(|e| match e {
+                Event::Msg(m) => Some(m),
+                _ => None,
+            }));
+        }
+        h.join().unwrap();
+        assert!(got.iter().copied().eq(0..5000));
+    }
+
+    #[test]
+    fn timer_wakes_with_sub_millisecond_precision() {
+        let (mut r, _mb) = Reactor::<()>::new(ReactorSize::default()).unwrap();
+        let start = BTime::now();
+        r.timers.set(TimerId(7), BTime(start.0 + 1500));
+        let mut ev = Vec::new();
+        while ev.is_empty() {
+            r.poll(&mut ev).unwrap();
+        }
+        assert!(matches!(ev[0], Event::Timer(TimerId(7))));
+        assert!(BTime::now().0 - start.0 >= 1500);
+    }
+
+    #[test]
+    fn send_after_reactor_is_gone_returns_message() {
+        let (r, mb) = Reactor::<u8>::new(ReactorSize::default()).unwrap();
+        drop(r);
+        assert_eq!(mb.try_send(Lane::Data, 3), Err(SendError::Closed(3)));
+        assert_eq!(mb.send_wait(Lane::Data, 3), Err(SendError::Closed(3)));
+    }
+
+    #[test]
+    fn queue_is_bounded_and_control_goes_first() {
+        let (mut r, mb) = Reactor::<u8>::new(ReactorSize {
+            queue: 2,
+            flags: 70,
+            preallocate: true,
+        })
+        .unwrap();
+        for i in 0..2 {
+            mb.try_send(Lane::Data, i).unwrap();
+        }
+        assert_eq!(mb.try_send(Lane::Data, 9), Err(SendError::Full(9)));
+        assert!(!mb.has_room(Lane::Data));
+        mb.try_send(Lane::Control, 7).unwrap();
+        mb.set_flag(69);
+        mb.set_flag(69);
+        mb.set_flag(1000);
+        assert!(mb.gauge().take_delay(BTime(BTime::now().0 + 50_000)) >= 50_000);
+        let mut ev = Vec::new();
+        r.poll(&mut ev).unwrap();
+        assert!(matches!(
+            ev[..],
+            [Event::Flag(69), Event::Msg(7), Event::Msg(0), Event::Msg(1)]
+        ));
+        assert!(mb.has_room(Lane::Data) && mb.gauge().is_empty());
+    }
+}
