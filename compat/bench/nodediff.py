@@ -256,10 +256,10 @@ def swap(a):
         sock = tmp + "/dut.ctl"
         short = []
 
-        def refuse():  # 被测因为负载不收新路由的时刻
+        def refuse():  # 只有 rbird 有这条命令;官方报语法错,不算
             while not stop.wait(2):
                 try:
-                    if "No new routes" in shape.ctl(sock, "show status"):
+                    if re.search("No new routes:|Routes dropped:|Incomplete:", shape.ctl(sock, "show status load")):
                         short.append(round(time.monotonic() - t0, 1))
                 except OSError:
                     pass
@@ -338,7 +338,7 @@ def swap(a):
             if a.avail:
                 say(f"{tag}:限额内 上限触发与被杀 {dict(zip(mem('memory.events')[::2], mem('memory.events')[1::2]))};累计换出 {stat('pswpout') if 'pswpout' in mem('memory.stat') else '?'} 页、换入 {stat('pswpin') if 'pswpin' in mem('memory.stat') else '?'} 页;现在换出 {int(mem('memory.swap.current')[0]) >> 20} MB")
             no = [x for x in short if x >= at]
-            say(f"{tag}:控制口显示不收新路由 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
+            say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
             gone = set()
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             n_del = 0
