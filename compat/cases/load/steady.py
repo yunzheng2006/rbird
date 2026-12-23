@@ -92,7 +92,15 @@ def once(o, limit):
                 # 平时的变化:一个对端不停改 20 秒再停,看停下之后多久追平
                 with open(states[0] + ".cmd", "w") as fh:
                     fh.write("churn")
-                time.sleep(o.churn)
+                a0, t1 = json.load(open(states[0]))["ann"], time.monotonic()
+                series = info["改动期间(秒, 组 MB, 进程 MB, 记账 MB)"] = []
+                while time.monotonic() - t1 < o.churn:
+                    # 记账那几项里:分片一项含路由、属性和索引,跳一下就是哪张表翻倍了
+                    use = [x.split(":", 1)[1].split() for x in load() if x.startswith("Usage:")]
+                    use = {" ".join(x[2:]): round(float(x[0]) / {"kB": 1e3, "B": 1e6}.get(x[1], 1), 1) for x in use}
+                    series.append((round(time.monotonic() - t1, 1), round(int(g.get("memory.current")) / 1e6, 1), round(d.rss_kb() / 1e3, 1), {k: v for k, v in use.items() if v >= 1}))
+                    time.sleep(1)
+                info["改动期间每秒宣告"] = round((json.load(open(states[0]))["ann"] - a0) / (time.monotonic() - t1))
                 with open(states[0] + ".cmd", "w") as fh:
                     fh.write("quiet")
                 t1 = time.monotonic()
