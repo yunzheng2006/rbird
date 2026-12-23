@@ -196,7 +196,11 @@ impl Missing {
                 self.unsure = !marked;
             }
             Some(r) => {
-                o.all = r;
+                // 途中没放开过,这一遍的是 `all` 的一部分;放开过又停收,`all` 是从那时数起的,反而更少:
+                // 之前漏的可能已经补进表了,换回去就数了两次
+                if r.count() < o.all.count() {
+                    o.all = r;
+                }
                 o.recount();
             }
             None => {}
@@ -306,6 +310,28 @@ mod tests {
         assert_eq!(m.counted(), 0);
         m.set_refusing(true);
         assert!(m.counted() == 0 && m.beyond() > 0);
+    }
+
+    /// 一遍重发途中放开过又停收:先漏的那些已经进了表,收尾时不能再数回来。
+    #[test]
+    fn reopening_within_a_resend_does_not_count_twice() {
+        let mut m = Missing::new(0);
+        m.set_refusing(true);
+        m.resend_begin(true);
+        m.lost(key(0), 0, false);
+        m.resend_begin(true);
+        (0..3000).for_each(|k| m.lost(key(k), 1, false));
+        m.set_refusing(false);
+        m.set_refusing(true);
+        m.resend_end(true);
+        assert_eq!(m.counted(), 0);
+        assert!(m.beyond() > 0, "仍是不完整");
+        // 没放开过的照旧只留这一遍漏的
+        (0..3000).for_each(|k| m.lost(key(k), 1, false));
+        m.resend_begin(true);
+        (0..100).for_each(|k| m.lost(key(k), 2, false));
+        m.resend_end(true);
+        assert!((80..=100).contains(&m.counted()), "{}", m.counted());
     }
 
     /// 明细清空过一次,超出的那些再来一遍也不能重复计数。
