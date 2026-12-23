@@ -2179,6 +2179,17 @@ fn pipe_reports_when_fed() {
         rib.reload_pipe(cfg.proto, false, true);
         rib.settle();
         assert_eq!(take(), [a]);
+        // 软重配置:只换过滤器,已有的不动,也不报;`reload` 才重新过
+        let shut = PipeConfig {
+            export: FilterSpec::Reject,
+            ..cfg.clone()
+        };
+        rib.reconfigure_pipe(shut, false).unwrap();
+        rib.settle();
+        assert_eq!((take(), dump(&rib, T1).len()), (vec![], N));
+        rib.reload_pipe(cfg.proto, false, true);
+        rib.settle();
+        assert_eq!((take(), dump(&rib, T1).len()), (vec![a], 0));
         // 换过滤器引起的重灌
         let gate = Arc::new(std::sync::Mutex::new(()));
         let g = gate.clone();
