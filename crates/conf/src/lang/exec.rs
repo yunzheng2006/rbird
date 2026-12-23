@@ -569,7 +569,7 @@ impl<'a> State<'a> {
     }
 
     fn sa_set(&mut self, a: Sa, v: Value<'a>) -> Result<(), String> {
-        let (r, _) = self.rte()?;
+        self.rte()?;
         match (a, v) {
             (Sa::From, Value::Ip(ip)) => self.from = Some(ip),
             (Sa::Gw, Value::Ip(ip)) => {
