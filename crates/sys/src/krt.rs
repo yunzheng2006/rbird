@@ -901,6 +901,11 @@ impl<K: KernelIo> Syncer<K> {
         let left = all.filter(|e| !e.synced).count();
         (left.saturating_sub(failed), failed)
     }
+    /// 这份扫描结果属不属于正在进行的那一轮。协议停掉马上又起来时,旧的那一轮还会有迟到的。
+    pub fn is_current(&self, req: &ScanRequest) -> bool {
+        let t = self.tables.get(&req.id);
+        t.is_some_and(|t| t.scanning && t.epoch == req.epoch)
+    }
     pub fn is_initialized(&self, id: KrtId) -> bool {
         self.tables.get(&id).is_some_and(|t| t.initialized)
     }
@@ -1400,7 +1405,7 @@ mod tests {
         // 旧协议扫过几轮,新协议就试几轮,总会轮到同一个数
         for _ in 0..3 {
             let q = r.s.begin_scan(ID).unwrap();
-            assert_ne!(q.epoch, old.epoch);
+            assert!(r.s.is_current(&q) && !r.s.is_current(&old));
             for x in late.clone() {
                 r.s.scanned(&old, x);
             }

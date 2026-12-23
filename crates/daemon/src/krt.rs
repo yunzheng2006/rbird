@@ -658,6 +658,9 @@ impl Worker {
                 }
                 self.export(p);
             }
+            // 停掉之前那一轮迟到的:内容已经旧了,结束消息更不能算到新的一轮头上,
+            // 否则没学全就先交一次
+            KrtMsg::Scanned(q, _) | KrtMsg::ScanDone(q, _) if !self.s.is_current(&q) => {}
             KrtMsg::Scanned(q, v) => {
                 let p = self.protos.get_mut(&ProtoId(q.id.0));
                 let (name, trace, mut learn) = match p {
