@@ -38,8 +38,6 @@ pub struct Chan {
     pub open: bool,
     /// `c->reloadable`:入方向能重新来一遍。
     pub reloadable: bool,
-    /// 过载时丢过或拒收过路由,还没补齐。
-    pub degraded: bool,
     /// 会话拒绝过限制收路由,只限速。
     pub rate_only: bool,
     /// 上限到过没有(接收、导入、导出)。通道关了还留着给 `show protocols all` 看。

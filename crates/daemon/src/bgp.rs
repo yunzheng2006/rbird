@@ -149,6 +149,8 @@ struct Worker {
     hub: Arc<BfdHub>,
     ifaces: rbird_bgp::neigh::Ifaces,
     pressure: Arc<Pressure>,
+    /// 内存危急时可以拒收新前缀(手工打开的)。
+    refuse: bool,
     buf: Vec<u8>,
     syncs: Vec<Syncing>,
     /// 这一轮里投给路由表、还没处理的零散更新。
@@ -195,6 +197,7 @@ impl Pool {
         pressure: &Arc<Pressure>,
         hub: &Arc<BfdHub>,
         policy: rbird_sys::thread::SchedPolicy,
+        refuse: bool,
     ) -> io::Result<Self> {
         let mut rs = Vec::new();
         for _ in 0..n.max(1) {
@@ -221,6 +224,7 @@ impl Pool {
                 hub: hub.clone(),
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
+                refuse,
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
                 owed: rib.owed(),
@@ -449,8 +453,11 @@ impl Worker {
                     x.rate = None;
                 }
                 let limited = self.open_channels(p, &info);
+                // 没开成的通道(编号用完了)收到的路由没处放,不能还显示 up
+                let chans = self.sess.get(&p).map(|x| &x.chans);
+                let open = |i| chans.is_some_and(|c| c.get(i).is_some_and(Option::is_some));
                 let up = info.iter().enumerate().map(|(i, c)| Opened {
-                    active: c.active,
+                    active: c.active && open(i),
                     reloadable: c.reloadable,
                     limited: limited.contains(&i),
                 });
@@ -596,7 +603,7 @@ impl Worker {
 
     fn read(&mut self, p: ProtoId, id: SockId) {
         let mut buf = std::mem::take(&mut self.buf);
-        let level = self.pressure.level();
+        let level = self.pressure.now();
         let turn = read_turn(level);
         let mut total = 0;
         while total < turn {
@@ -791,10 +798,10 @@ impl Worker {
         limited
     }
 
-    /// 会话刚建立:危急就先拒收新前缀,否则放开(平滑重启留下来的通道可能还限制着)。
+    /// 会话刚建立:打开了拒收而且正危急就先拒收新前缀,否则放开(平滑重启留下来的通道可能还限制着)。
     /// 要在读到第一条更新之前做,不然对端发来的全量会漏。返回是否限制了。
     fn gate(&mut self, p: ProtoId, i: usize) -> bool {
-        let critical = self.pressure.parts().0 == PressureLevel::Critical;
+        let critical = self.refuse && self.pressure.parts().0 == PressureLevel::Critical;
         let Some(x) = self.sess.get_mut(&p) else {
             return false;
         };
@@ -831,6 +838,11 @@ impl Worker {
             Act::Reopen(_) => {
                 // 先放开再请对端重发
                 self.rib.set_intake(id, Intake::Open);
+                // 上次取回之后还缺的,会话以为已经补齐了
+                let missing = |s: rbird_rib::ChannelStats| s.missing_routes > 0;
+                if self.rib.channel_stats(id).is_some_and(missing) {
+                    let _ = x.s.shed(now, i);
+                }
                 if !x.s.recover(now, i) {
                     // 没有缺口,不会再有 `Recovered`
                     self.notify(p, BgpNotice::Recovered(i));
