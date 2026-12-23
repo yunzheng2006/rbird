@@ -2,6 +2,8 @@
 
 mod api;
 mod channel;
+#[cfg(all(test, not(loom)))]
+mod cost;
 mod drive;
 mod env;
 mod export;

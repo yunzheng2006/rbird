@@ -16,7 +16,7 @@ pub mod select;
 pub mod time;
 
 pub use attrs::{AttrCode, BgpPeer, PeerRef, Recursive, RouteAttrs, RtsSource, IGP_METRIC_UNKNOWN};
-pub use ext::{AttrFlags, AttrRef, AttrValue, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
+pub use ext::{AttrFlags, AttrRef, AttrValue, Bare, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
 pub use filter::{FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
 pub use ids::*;
 pub use iface::{AddrKind, Iface, IfaceAddr, IfaceEvent, IfaceFlags};
@@ -28,7 +28,7 @@ pub use route::{
     ChannelOp, ExportEvent, ExportMode, NhGroup, Route, RouteChange, RouteSrc, RouteUpdate,
 };
 pub use secret::Secret;
-pub use select::{RouteOps, RouteView, StaleAction};
+pub use select::{Brief, RouteOps, RouteView, StaleAction};
 pub use time::BTime;
 
 #[cfg(test)]

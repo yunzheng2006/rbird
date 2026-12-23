@@ -209,6 +209,20 @@ impl RouteAttrs {
             ext: ExtAttrs::default(),
         }
     }
+    /// 复制一份,换上下一跳的解析结果。比先整份复制再改省掉一次下一跳表的复制。
+    pub fn resolved(&self, dest: Dest, igp_metric: u32) -> Self {
+        Self {
+            dest,
+            igp_metric,
+            from: self.from,
+            preference: self.preference,
+            source: self.source,
+            scope: self.scope,
+            recursive: self.recursive.clone(),
+            bgp: self.bgp.clone(),
+            ext: self.ext.clone(),
+        }
+    }
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
         self.ext.get(code)
     }

@@ -191,6 +191,15 @@ pub const MAX_ATTR_LEN: usize = 0xff_ffff;
 /// 拼装缓冲最多留这么多个字(64 KB)。
 const KEEP_WORDS: usize = 16 << 10;
 
+/// 见 [`ExtAttrs::bare`]。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bare<'a> {
+    Int(u32),
+    Path(&'a [u8]),
+    List(&'a [u32]),
+    Other,
+}
+
 /// 按编号升序、不重复的扩展属性表。空表不占堆内存。
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ExtAttrs(Option<Arc<[u32]>>);
@@ -433,6 +442,19 @@ impl ExtAttrs {
     /// 按编号升序;已删除的不出现。
     pub fn iter(&self) -> impl Iterator<Item = ExtAttr<'_>> + '_ {
         self.raw().filter_map(|r| r.decode())
+    }
+    /// 按编号升序走一遍,只分出选路要的几种。每份属性都要做一次的地方用,比逐项解开省几倍。
+    pub fn bare(&self) -> impl Iterator<Item = (AttrCode, Bare<'_>)> + '_ {
+        let live = self.raw().filter(|r| r.kind != K_UNSET);
+        live.map(|r| {
+            let v = match (r.kind, r.words) {
+                (K_U32 | K_BITFIELD | K_ROUTER_ID, [v]) => Bare::Int(*v),
+                (K_AS_PATH, _) => Bare::Path(r.data),
+                (K_CLIST, l) => Bare::List(l),
+                _ => Bare::Other,
+            };
+            (AttrCode(r.code), v)
+        })
     }
     /// 是不是同一块内存(快速判等用)。
     pub fn ptr_eq(&self, o: &Self) -> bool {

@@ -9,7 +9,7 @@ use crate::host::{Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
-use crate::shard::{Given, Item, ItemKind, Msg, RawPart};
+use crate::shard::{Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
@@ -38,9 +38,8 @@ struct Prepared {
     given: Arc<RouteAttrs>,
     /// 填好解析结果,给过滤器看。
     full: Arc<RouteAttrs>,
-    /// 存进表的样子(没填解析结果),过滤器没改时直接用。
-    base: Arc<RouteAttrs>,
-    hash: u32,
+    /// 存进表的样子(没填解析结果)和它的哈希。过滤器改过的用不上它,所以用到才算。
+    base: Option<(Arc<RouteAttrs>, u32)>,
     host: Option<(Arc<Host>, Arc<HostState>)>,
     /// 上一条过滤后的结果和由它整理出来的样子。同一份属性的几条路由,过滤器常常给出同一个
     /// `Arc`,那就不必每条都重新整理、算哈希、去重。留着原件,地址不会被别的属性复用。
@@ -67,9 +66,9 @@ pub struct Importer {
     /// 跨前缀去重:过滤器逐条改属性,结果常常相同。各分片因此拿到同一份 `Arc`,
     /// 不会每个分片各存一份。
     cache: Vec<Option<(u32, Arc<RouteAttrs>)>>,
-    batch: Vec<Vec<Item>>,
+    batch: Vec<Items>,
     /// 各批用到的属性,与 `batch` 对应。
-    given: Vec<Vec<Given>>,
+    given: Vec<Gifts>,
     /// 各批第一条提交时是哪一代。
     waves: Vec<Waves>,
     /// 按分片排着还没送出去的。
@@ -81,7 +80,7 @@ pub struct Importer {
 
 /// 在这一批里排第几;刚用过的不再放一份(开了 `import table` 时过滤前后的两份交替出现,
 /// 所以看最后两份)。
-fn put(v: &mut Vec<Given>, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host>>) -> u32 {
+fn put(v: &mut Gifts, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host>>) -> u32 {
     let same = |g: &Given| {
         Arc::ptr_eq(&g.attrs, attrs) && g.host.as_ref().map(Arc::as_ptr) == host.map(Arc::as_ptr)
     };
@@ -112,8 +111,8 @@ impl Importer {
             at: 0,
             counted: [0; 2],
             cache: Vec::new(),
-            batch: (0..n).map(|_| Vec::new()).collect(),
-            given: (0..n).map(|_| Vec::new()).collect(),
+            batch: (0..n).map(|_| Items::new()).collect(),
+            given: (0..n).map(|_| Gifts::new()).collect(),
             waves: vec![Waves::default(); n],
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
@@ -177,10 +176,7 @@ impl Importer {
                 let last = self.recent.get(self.at).and_then(Option::as_ref);
                 raw = match (replay, last) {
                     (Some(a), _) => RawPart::Replay(a),
-                    (None, Some(p)) if self.cfg.import_table => {
-                        let host = p.host.as_ref().map(|h| &h.0);
-                        RawPart::New(put(&mut self.given[s], &p.base, p.hash, host))
-                    }
+                    (None, Some(_)) if self.cfg.import_table => RawPart::New(self.as_given(s)),
                     _ => RawPart::None,
                 };
                 k
@@ -343,9 +339,8 @@ impl Importer {
             }
         }
         let Some(full) = full else {
-            let host = p.host.as_ref().map(|h| &h.0);
             return ItemKind::Route {
-                at: put(&mut self.given[shard], &p.base, p.hash, host),
+                at: self.as_given(shard),
                 filtered: !ok,
             };
         };
@@ -397,7 +392,6 @@ impl Importer {
     }
 
     fn prepare(&mut self, given: Arc<RouteAttrs>) -> Prepared {
-        let mut base = given.clone();
         let mut full = given.clone();
         let mut host = None;
         if let Some(k) = &given.recursive {
@@ -414,27 +408,46 @@ impl Importer {
                 }
             };
             let s = h.state(HOST_WAIT);
-            strip(Arc::make_mut(&mut base));
-            let f = Arc::make_mut(&mut full);
-            f.dest = s.dest.clone();
-            f.igp_metric = s.igp_metric;
+            full = Arc::new(given.resolved(s.dest.clone(), s.igp_metric));
             host = Some((h, s));
         }
-        let mut ext = base.ext.clone();
-        ext.normalize();
-        if !ext.ptr_eq(&base.ext) {
-            Arc::make_mut(&mut base).ext = ext;
-        }
-        let hash = self.rib.attr_hash(&base);
-        let base = self.dedup(base, hash);
         Prepared {
             given,
             full,
-            base,
-            hash,
+            base: None,
             host,
             done: None,
         }
+    }
+
+    /// 正在处理的这条,按收到的样子放进这一批的属性里,返回第几份。
+    fn as_given(&mut self, shard: usize) -> u32 {
+        let Some(p) = &self.recent[self.at] else {
+            unreachable!("刚整理过")
+        };
+        let (attrs, hash) = match &p.base {
+            Some(b) => b.clone(),
+            None => {
+                let mut base = p.given.clone();
+                if p.host.is_some() {
+                    strip(Arc::make_mut(&mut base));
+                }
+                let mut ext = base.ext.clone();
+                ext.normalize();
+                if !ext.ptr_eq(&base.ext) {
+                    Arc::make_mut(&mut base).ext = ext;
+                }
+                let hash = self.rib.attr_hash(&base);
+                (self.dedup(base, hash), hash)
+            }
+        };
+        let Some(p) = &mut self.recent[self.at] else {
+            unreachable!("刚整理过")
+        };
+        let host = p.host.as_ref().map(|h| &h.0);
+        let at = put(&mut self.given[shard], &attrs, hash, host);
+        p.base = Some((attrs, hash));
+        at
     }
 
     fn trace(&self, text: &str, net: &Net, src: RouteSrc, dest: &'static str) {
@@ -533,7 +546,7 @@ impl Importer {
     /// 同 [`flush`](Self::flush),但只有零散几条时不叫醒分片,记在 `owed` 里:本轮的事都做完后
     /// 要调 [`Owed::settle`] 当场处理。
     pub fn flush_direct(&mut self, owed: &mut Owed) -> bool {
-        let n: usize = self.batch.iter().map(Vec::len).sum();
+        let n: usize = self.batch.iter().map(|b| b.len()).sum();
         let few = owed.fits(n)
             && self.backlog.iter().all(VecDeque::is_empty)
             && self.rib.pressure.level() == PressureLevel::Normal;

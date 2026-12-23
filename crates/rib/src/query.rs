@@ -455,15 +455,14 @@ impl QueryIter {
                             continue;
                         };
                         pass = true;
-                        let OutVerdict::Pass(mut b) = rules.run(r) else {
+                        let OutVerdict::Pass = rules.run(&mut r) else {
                             continue;
                         };
                         let rest = n.routes[i + 1..]
                             .iter()
                             .filter(|x| x.mergable)
                             .map(|x| x.route.clone());
-                        rules.merge(&mut b, rest, limit);
-                        r = b;
+                        rules.merge(&mut r, rest, limit);
                     }
                     _ => {
                         if matches!(cfg.mode, ExportMode::Optimal | ExportMode::Merged(_)) {
@@ -475,16 +474,10 @@ impl QueryIter {
                         }
                         if *view != ExportView::PreExport {
                             let orig = r.clone();
-                            let ok = match rules.run(r) {
-                                OutVerdict::Pass(x) => {
-                                    r = x;
-                                    true
-                                }
-                                _ => {
-                                    r = orig;
-                                    false
-                                }
-                            };
+                            let ok = matches!(rules.run(&mut r), OutVerdict::Pass);
+                            if !ok {
+                                r = orig;
+                            }
                             if ok != (*view == ExportView::Export) {
                                 continue;
                             }

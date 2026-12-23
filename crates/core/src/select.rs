@@ -22,6 +22,15 @@ pub struct RouteView<'a> {
     pub pflags: u8,
 }
 
+/// 不看属性就能拿到的比较依据,见 [`RouteOps::quick`]。
+#[derive(Clone, Copy, Debug)]
+pub struct Brief {
+    pub rank: u64,
+    pub pflags: u8,
+    /// 下一跳解析不到。
+    pub unreachable: bool,
+}
+
 /// `modify_stale` 的结果。
 #[derive(Clone, Debug)]
 pub enum StaleAction {
@@ -35,6 +44,18 @@ pub enum StaleAction {
 pub trait RouteOps: Send + Sync {
     /// `new` 比 `old` 好。一样好时返回假。
     fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool;
+
+    /// 把选路最先看的几项压成一个数(只用低 48 位),每份属性只算一次,和属性存在一起。
+    /// 0 表示没有。同样的属性必须得到同样的数。
+    fn rank(&self, _attrs: &RouteAttrs) -> u64 {
+        0
+    }
+
+    /// 只凭 [`Brief`] 分得出胜负就给出 [`better`](Self::better) 会给的答案,分不出为 `None`。
+    /// 一次更新要比好几回,绝大多数在头几项就分出来了,不必每回把两边的属性都解一遍。
+    fn quick(&self, _new: Brief, _old: Brief) -> Option<bool> {
+        None
+    }
 
     /// 两条能不能合并成多下一跳。
     fn mergable(&self, _pri: &RouteView<'_>, _sec: &RouteView<'_>) -> bool {

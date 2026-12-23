@@ -81,20 +81,21 @@ fn outcome(cfg: &ChannelConfig, env: &RibEnv, n: &NetView) -> Out {
     };
     let mut out = Out::new();
     for (i, f) in n.routes.iter().enumerate() {
-        let pass = rules.run(f.route.clone());
+        let mut r = f.route.clone();
+        let pass = rules.run(&mut r);
         match (cfg.mode, pass) {
-            (ExportMode::Any, OutVerdict::Pass(r)) => {
+            (ExportMode::Any, OutVerdict::Pass) => {
                 out.insert(r.src.global, r.attrs);
             }
             (ExportMode::Any, _) => {}
-            (ExportMode::Accepted, OutVerdict::Pass(r)) => {
+            (ExportMode::Accepted, OutVerdict::Pass) => {
                 out.insert(0, r.attrs);
                 break;
             }
             (ExportMode::Accepted, _) => {}
             // 其余两种只看最优的一条
             (mode, pass) => {
-                if let OutVerdict::Pass(mut r) = pass {
+                if let OutVerdict::Pass = pass {
                     if let ExportMode::Merged(limit) = mode {
                         let rest = n.routes[i + 1..].iter().filter(|x| x.mergable);
                         rules.merge(&mut r, rest.map(|x| x.route.clone()), limit);

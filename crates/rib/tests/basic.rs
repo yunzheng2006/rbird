@@ -960,6 +960,54 @@ fn replay_never_overwrites_newer() {
     assert!(!chan(&rib, 2, T0, |_| {}).importer().start_reload());
 }
 
+/// 收到的更新、撤销先攒着再记:平常送出、当场处理、句柄直接丢弃,都恰好记一次。
+#[test]
+fn received_counts_are_exact_on_every_path() {
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let c = chan(&rib, 1, T0, |_| {});
+    let mut owed = rib.owed();
+    let (mut up, mut down) = (0, 0);
+    for round in 0..300u32 {
+        let mut i = c.importer();
+        let src = i.source(0);
+        for k in 0..=round % 4 {
+            let n = Net::Ip4(
+                Prefix4::masked((0xf000_0000 | ((round + k) % 50) << 8).into(), 24).unwrap(),
+            );
+            let gone = (round + k) % 3 == 0;
+            i.update(RouteUpdate {
+                net: n,
+                src,
+                attrs: (!gone).then(|| Arc::new(attrs((round % 7) as u16, "198.51.100.1"))),
+            });
+            if gone {
+                down += 1
+            } else {
+                up += 1
+            }
+            if k == 1 && round % 5 == 0 {
+                i.flush_direct(&mut owed);
+                owed.settle();
+            }
+        }
+        match round % 3 {
+            0 => i.flush_wait(),
+            1 => {
+                i.flush_direct(&mut owed);
+                owed.settle();
+            }
+            _ => {} // 直接丢掉
+        }
+    }
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!(
+        (s.imp_updates_received, s.imp_withdraws_received),
+        (up, down)
+    );
+}
+
 /// 取到标记通过为止;不等分片闲下来。
 fn drain_to_mark(e: &mut Exporter, p: &mut Peer) {
     let m = e.mark();

@@ -38,12 +38,16 @@ pub(crate) struct NetState {
     pub blocked: bool,
 }
 
+/// 一批里用到的属性,各带下一跳组。
+pub(crate) type SentAttrs = SmallVec<[(Arc<RouteAttrs>, Option<NhGroup>); 1]>;
+
 pub(crate) struct Batch {
     pub gen: u32,
-    pub items: Vec<NetState>,
+    /// 平时一批只有一条,就放在消息里,见 `shard::Items`。
+    pub items: SmallVec<[NetState; 1]>,
     /// 用到的属性和各自的下一跳组。相邻路由的属性多半相同,一批里只带一份:引用计数由分片和
     /// 发送线程共用,逐条加减就要来回争同一个缓存行。
-    pub attrs: Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
+    pub attrs: SentAttrs,
     pub feed_end: Option<u32>,
     /// 放这个编号的标记时已经在排队的,到这一批为止都发完了。
     pub mark: Option<u64>,
@@ -99,8 +103,8 @@ impl<B> Queue<B> {
             }
         }
     }
-    /// 取一批。最后一个返回值:要不要去叫醒那个分片。
-    pub fn pop(&self) -> Option<(usize, B, bool)> {
+    /// 取一批。后两个返回值:要不要去叫醒那个分片,后面还有没有。
+    pub fn pop(&self) -> Option<(usize, B, bool, bool)> {
         let mut g = lock(&self.inner);
         let (s, b) = g.q.pop_front()?;
         g.out[s] -= 1;
@@ -108,7 +112,7 @@ impl<B> Queue<B> {
         if wake {
             g.stalled[s] = false;
         }
-        Some((s, b, wake))
+        Some((s, b, wake, !g.q.is_empty()))
     }
     pub fn is_empty(&self) -> bool {
         lock(&self.inner).q.is_empty()
@@ -304,33 +308,33 @@ pub(crate) struct OutRules<'a> {
 }
 
 pub(crate) enum OutVerdict {
-    Pass(Route),
+    Pass,
     /// 协议拒绝;参数是要不要写跟踪。
     Rejected(bool),
     Filtered,
 }
 
 impl OutRules<'_> {
-    pub fn run(&self, r: Route) -> OutVerdict {
-        match self.cfg.policy.preexport(&r) {
-            PreExport::Accept => return OutVerdict::Pass(r),
+    /// 过滤器可能改动 `r`。
+    pub fn run(&self, r: &mut Route) -> OutVerdict {
+        match self.cfg.policy.preexport(r) {
+            PreExport::Accept => return OutVerdict::Pass,
             PreExport::Reject => return OutVerdict::Rejected(true),
             PreExport::Drop => return OutVerdict::Rejected(false),
             PreExport::Process => {}
         }
         match &self.cfg.out_filter {
-            FilterSpec::Accept => OutVerdict::Pass(r),
+            FilterSpec::Accept => OutVerdict::Pass,
             FilterSpec::Reject => OutVerdict::Filtered,
             FilterSpec::Filter(f) => {
-                let mut r = r;
                 let ctx = FilterCtx {
                     proto: self.cfg.proto,
                     router_id: self.cfg.router_id,
                     silent: self.silent,
                     env: self.env,
                 };
-                match f.run(&ctx, &mut r) {
-                    Verdict::Accept => OutVerdict::Pass(r),
+                match f.run(&ctx, r) {
+                    Verdict::Accept => OutVerdict::Pass,
                     _ => OutVerdict::Filtered,
                 }
             }
@@ -347,8 +351,8 @@ impl OutRules<'_> {
             silent: true,
             ..*self
         };
-        for r in rest {
-            if let OutVerdict::Pass(r) = silent.run(r) {
+        for mut r in rest {
+            if let OutVerdict::Pass = silent.run(&mut r) {
                 merge_hops(&mut nhs, r.attrs.dest.next_hops(), limit);
             }
         }
@@ -496,7 +500,7 @@ impl Exporter {
         for s in &self.rib.shards {
             s.push_control(Msg::SubStop(self.ch.sub, Some(old)));
         }
-        while let Some((_, b, _)) = self.q.pop() {
+        while let Some((_, b, ..)) = self.q.pop() {
             self.q.taken(b.items.len());
         }
         self.void = self.mark;
@@ -562,10 +566,13 @@ impl Exporter {
         out.extend(self.begin.take());
         let base = out.len();
         let sent = self.sent.clone();
-        while out.len() - base < max {
-            let Some((shard, b, wake)) = self.q.pop() else {
+        // 取走最后一批时就知道后面没有了;再放进来的那一批会来叫,不用再空问一次
+        let mut more = true;
+        while more && out.len() - base < max {
+            let Some((shard, b, wake, left)) = self.q.pop() else {
                 return false;
             };
+            more = left;
             if wake {
                 self.rib.shards[shard].push_urgent(Urgent::Ready(self.ch.sub));
             }
@@ -582,7 +589,7 @@ impl Exporter {
             }
             {
                 let mut g = lock(&sent);
-                for n in b.items {
+                for n in &b.items {
                     self.net(&mut g, shard, n, &b.attrs, out);
                 }
             }
@@ -593,14 +600,14 @@ impl Exporter {
                 }
             }
         }
-        !self.q.is_empty()
+        more
     }
 
     fn net(
         &self,
         g: &mut Exported,
         shard: usize,
-        n: NetState,
+        n: &NetState,
         attrs: &[(Arc<RouteAttrs>, Option<NhGroup>)],
         out: &mut Vec<ExportEvent>,
     ) {
@@ -631,15 +638,16 @@ impl Exporter {
                     }
                     Some(r) => {
                         inc(&st.exp_updates_received);
-                        let mut p = self.filter(route(r), true);
-                        if let Some(x) = &mut p {
+                        let mut x = route(r);
+                        let ok = self.filter(&mut x, true);
+                        if ok {
                             if let ExportMode::Merged(limit) = self.cfg.mode {
-                                self.rules()
-                                    .merge(x, n.routes[1..].iter().map(route), limit);
+                                let rest = n.routes[1..].iter().map(route);
+                                self.rules().merge(&mut x, rest, limit);
                             }
-                            nh = same_hops(of(r), x);
+                            nh = same_hops(of(r), &x);
                         }
-                        p
+                        ok.then_some(x)
                     }
                 };
                 match self.notify(&mut g.table, (key, n.feed), n.net, None, new, had, nh, out) {
@@ -664,7 +672,8 @@ impl Exporter {
                     if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r.src, &of(r).0)) {
                         return; // 仍是原来那条
                     }
-                    if let Some(p) = self.filter(route(r), true) {
+                    let mut p = route(r);
+                    if self.filter(&mut p, true) {
                         new = Some((same_hops(of(r), &p), (r.src, of(r).0.clone()), p));
                         break;
                     }
@@ -699,7 +708,8 @@ impl Exporter {
                     if r.fresh {
                         inc(&st.exp_updates_received);
                     }
-                    let new = self.filter(route(r), r.fresh);
+                    let mut x = route(r);
+                    let new = self.filter(&mut x, r.fresh).then_some(x);
                     let nh = new.as_ref().and_then(|p| same_hops(of(r), p));
                     let had = old.is_some();
                     let (at, src) = ((key, n.feed), Some(r.src));
@@ -729,11 +739,11 @@ impl Exporter {
     }
 
     /// `export_filter()`。`count` 为假:这条没变过,上次数过也记过了。
-    fn filter(&self, r: Route, count: bool) -> Option<Route> {
+    fn filter(&self, r: &mut Route, count: bool) -> bool {
         let st = self.ch.exp();
-        let (net, src, dest) = (r.net, r.src, r.attrs.dest.as_str());
+        let dest = r.attrs.dest.as_str();
         let text = match self.rules().run(r) {
-            OutVerdict::Pass(r) => return Some(r),
+            OutVerdict::Pass => return true,
             OutVerdict::Rejected(trace) => {
                 if count {
                     inc(&st.exp_updates_rejected);
@@ -748,9 +758,9 @@ impl Exporter {
             }
         };
         if let (Some(t), true) = (text, count && self.cfg.trace_filters) {
-            self.trace(t, &net, src, dest);
+            self.trace(t, &r.net, r.src, dest);
         }
-        None
+        false
     }
 
     /// `do_rt_notify()`。返回之后这一条是不是"宣告着";`None` 表示没有变化。
@@ -877,7 +887,7 @@ mod loom_tests {
             let mut got = vec![];
             while got.len() < 2 {
                 match q.pop() {
-                    Some((_, x, wake)) => {
+                    Some((_, x, wake, _)) => {
                         got.push(x);
                         if wake {
                             bell.0.lock().unwrap().1 = true;

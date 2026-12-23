@@ -136,7 +136,14 @@ impl<T: Slot> Slab<T> {
 #[derive(Debug, Default)]
 pub(crate) struct PagedBits {
     pages: Vec<Option<Box<Page>>>,
+    /// 刚空出来的几页(已经全 0),下次直接用。待发集合平时只有一两个前缀,来一条置一位、发完
+    /// 又清掉,每次都申请、清零、释放一页的话,比记这一位本身贵几十倍。
+    #[allow(clippy::vec_box)] // 整页在两处之间换手,不能拆了盒子复制
+    spare: Vec<Box<Page>>,
 }
+
+/// 至多留几页备用,每页约 500 字节。
+const SPARE: usize = 4;
 
 #[derive(Debug)]
 struct Page {
@@ -161,10 +168,13 @@ impl PagedBits {
         if p >= self.pages.len() {
             self.pages.resize_with(p + 1, || None);
         }
+        let spare = &mut self.spare;
         let pg = self.pages[p].get_or_insert_with(|| {
-            Box::new(Page {
-                bits: [0; 64],
-                ones: 0,
+            spare.pop().unwrap_or_else(|| {
+                Box::new(Page {
+                    bits: [0; 64],
+                    ones: 0,
+                })
             })
         });
         let was = pg.bits[w] & m != 0;
@@ -187,7 +197,8 @@ impl PagedBits {
         pg.bits[w] &= !m;
         pg.ones -= 1;
         if pg.ones == 0 {
-            self.pages[p] = None;
+            let page = self.pages[p].take();
+            self.spare.extend(page.filter(|_| self.spare.len() < SPARE));
         }
         true
     }

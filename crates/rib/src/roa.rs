@@ -303,7 +303,7 @@ impl RoaBuild {
     }
 
     pub fn poll(&mut self, hooks: &dyn RibHooks) {
-        while let Some((shard, b, wake)) = self.q.pop() {
+        while let Some((shard, b, wake, _)) = self.q.pop() {
             if wake {
                 self.shards[shard].push_urgent(Urgent::Ready(self.q.id));
             }

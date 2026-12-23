@@ -389,6 +389,27 @@ impl Rib {
         &self.drivers
     }
 
+    /// 只起解析下一跳的线程,分片由测速程序自己一步一步推。
+    #[cfg(test)]
+    pub(crate) fn by_hand(cfg: RibConfig) -> (Self, Shard) {
+        let inner = Inner::build(RibConfig { shards: 1, ..cfg });
+        let s = Shard::new(0, inner.clone());
+        let a = Aux::new(inner.clone());
+        let threads = vec![spawn("rib-aux".into(), move || a.run())];
+        let r = Self {
+            inner,
+            threads,
+            drivers: Vec::new(),
+            trials: std::sync::Mutex::default(),
+        };
+        (r, s)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mailbox(&self, i: usize) -> &Mailbox<Tagged<Urgent>, Tagged<Msg>> {
+        &self.inner.shards[i]
+    }
+
     pub fn shards(&self) -> usize {
         self.inner.shards.len()
     }

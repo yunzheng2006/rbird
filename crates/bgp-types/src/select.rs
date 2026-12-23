@@ -177,7 +177,57 @@ fn compare(a: &RouteView<'_>, b: &RouteView<'_>, with_aigp: bool) -> Ordering {
         .then_with(|| x.igp().cmp(&y.igp()))
 }
 
+/// 低位:路径长度和起源各几位。
+const TAIL: u32 = 14;
+const LONGEST: u32 = 4095;
+
 impl RouteOps for BgpOps {
+    /// 从高到低:有效位、不是陈旧的、本地优先级、路径短的程度、起源。后两项合起来为 0 表示不能
+    /// 只看它们:带 AIGP、会话不比路径长度,或者值超出了范围。
+    fn rank(&self, a: &RouteAttrs) -> u64 {
+        let p = a.bgp.as_deref();
+        let mut stale = false;
+        let mut pref = p.map_or(100, |p| p.default_local_pref);
+        let (mut len, mut origin) = (aspath::MAXLEN, 2);
+        let mut plain = p.is_some_and(|p| p.compare_path_lengths);
+        for (code, v) in a.ext.bare() {
+            match (code, v) {
+                (AttrCode::BGP_ORIGIN, Bare::Int(v)) => origin = v,
+                (AttrCode::BGP_LOCAL_PREF, Bare::Int(v)) => pref = v,
+                (AttrCode::BGP_AS_PATH, Bare::Path(b)) => len = aspath::length(b),
+                (AttrCode::BGP_COMMUNITY, Bare::List(l)) => stale = l.contains(&com::LLGR_STALE),
+                (AttrCode::BGP_AIGP, _) => plain = false,
+                _ => {}
+            }
+        }
+        let head = 2 | !stale as u64;
+        plain &= len < LONGEST && origin <= 2;
+        let tail = match plain {
+            true => (LONGEST - len) << 2 | (2 - origin),
+            false => 0,
+        };
+        (head << 32 | pref as u64) << TAIL | tail as u64
+    }
+
+    fn quick(&self, new: Brief, old: Brief) -> Option<bool> {
+        if new.rank == 0 || old.rank == 0 {
+            return None;
+        }
+        let low = |b: Brief| (b.pflags & SUPPRESSED != 0, b.unreachable);
+        let tail = |b: Brief| b.rank & ((1 << TAIL) - 1);
+        let (n, o) = (new.rank >> TAIL, old.rank >> TAIL);
+        // 前两项是小的好,后面是大的好
+        let c =
+            low(old)
+                .cmp(&low(new))
+                .then(n.cmp(&o))
+                .then_with(|| match (tail(new), tail(old)) {
+                    (0, _) | (_, 0) => Ordering::Equal,
+                    (n, o) => n.cmp(&o),
+                });
+        c.is_ne().then_some(c.is_gt())
+    }
+
     fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
         let c = compare(new, old, true);
         if c.is_ne() {
@@ -354,6 +404,75 @@ mod tests {
             igp_metric: a.igp_metric,
             pflags: 0,
         }
+    }
+
+    /// 只看压好的数就下结论的,必须和逐项比的一样。
+    #[test]
+    fn quick_agrees_with_full() {
+        let mut x = 7u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % n
+        };
+        let mut peers = Vec::new();
+        for k in 0..6 {
+            let mut p = (*peer(k, k % 2 == 0, false).0).clone();
+            p.compare_path_lengths = k != 5;
+            p.default_local_pref = 100 + k / 3;
+            p.prefer_older = k == 4;
+            peers.push(PeerRef(Arc::new(p)));
+        }
+        let mut one = |bare: bool| {
+            let path: Vec<u32> = (0..rnd(4)).map(|_| 64500 + rnd(2) as u32).collect();
+            let mut a = route(&peers[rnd(6) as usize], &path, rnd(2) as u32);
+            let t = AttrFlags(0x40);
+            if rnd(2) == 0 {
+                a.put(
+                    AttrCode::BGP_LOCAL_PREF,
+                    t,
+                    AttrRef::U32(99 + rnd(3) as u32),
+                );
+            }
+            a.put(AttrCode::BGP_ORIGIN, t, AttrRef::U32(rnd(4) as u32));
+            match rnd(12) {
+                0 => a.put(
+                    AttrCode::BGP_COMMUNITY,
+                    t,
+                    AttrRef::Clist(&[1, com::LLGR_STALE]),
+                ),
+                1 => {
+                    let mut b = vec![1, 0, 11];
+                    b.extend(rnd(3).to_be_bytes());
+                    a.put(AttrCode::BGP_AIGP, t, AttrRef::Opaque(&b));
+                }
+                2 => a.dest = Dest::Unreachable,
+                3 => {
+                    let long: Vec<u8> = [[2u8, 255].to_vec(), vec![0; 1020]].concat().repeat(17);
+                    a.put(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&long));
+                }
+                4 if bare => a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100),
+                _ => {}
+            }
+            (a, rnd(5) as u8 / 4)
+        };
+        let (mut sure, mut all) = (0, 0);
+        for _ in 0..200_000 {
+            let ((a, p), (b, q)) = (one(true), one(true));
+            let mut v = [view(&a, 1), view(&b, 2)];
+            (v[0].pflags, v[1].pflags) = (p, q);
+            let [n, o] = v.map(|v| Brief {
+                rank: BgpOps.rank(v.attrs),
+                pflags: v.pflags,
+                unreachable: *v.dest == Dest::Unreachable,
+            });
+            assert!(n.rank >> 48 == 0 && n.rank != 0);
+            all += 1;
+            if let Some(q) = BgpOps.quick(n, o) {
+                sure += 1;
+                assert_eq!(q, BgpOps.better(&v[0], &v[1]), "{v:?}");
+            }
+        }
+        assert!(sure * 2 > all, "{sure} / {all}");
     }
 
     #[test]

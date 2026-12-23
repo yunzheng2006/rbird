@@ -7,7 +7,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
-use crate::export::{Batch, NetState, RouteOut, SubQueue};
+use crate::export::{Batch, NetState, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
 use crate::mailbox::Taken;
@@ -86,11 +86,16 @@ pub(crate) enum RawPart {
     Replay(Arc<RouteAttrs>),
 }
 
+/// 一批更新。平时一个报文只有一两个前缀,就放在消息里,不去申请内存:由一个线程申请、另一个
+/// 线程释放的尤其贵。
+pub(crate) type Items = SmallVec<[Item; 1]>;
+pub(crate) type Gifts = SmallVec<[Given; 1]>;
+
 pub(crate) enum Msg {
     Updates {
         ch: ChannelId,
-        items: Vec<Item>,
-        attrs: Vec<Given>,
+        items: Items,
+        attrs: Gifts,
         at: BTime,
     },
     Op {
@@ -184,6 +189,8 @@ struct Table {
     nets: NetTab,
     /// 导出订阅编号。
     subs: Vec<u32>,
+    /// 其中不止看最优路由的(不是 `Optimal`)有几个。没有的话,落选的路由变了不用告诉谁。
+    every: u32,
     /// (这张表一侧的通道, 对端表一侧的通道)
     pipes: Vec<(ChannelId, ChannelId)>,
     /// 正在经 pipe 往外送:再绕回来就是环(`pipe_busy`)。
@@ -251,6 +258,63 @@ struct Sub {
     /// 能就地挡下的才有。每次变化、每个订阅都要查,所以要用的都摆在手边。
     gate: Option<Gate>,
 }
+impl Sub {
+    /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
+    /// `first`:前缀没了或下一跳变了,要优先发。返回真:新记的,前缀要多占一个引用。
+    fn mark(
+        &mut self,
+        me: usize,
+        ready: &mut VecDeque<u32>,
+        id: u32,
+        net: u32,
+        first: bool,
+    ) -> bool {
+        let fresh = self.pending.set(net);
+        if first {
+            if self.pending_first.set(net) {
+                self.first.push_back(net);
+            }
+        } else if fresh {
+            self.changed.push_back(net);
+        }
+        self.q
+            .set_waiting(me, self.first.len() + self.changed.len());
+        Shard::enqueue(ready, self, id);
+        fresh
+    }
+
+    /// 不用告诉它:没送过,现在也送不出去,只计数;或者首次下发还没走到这里,轮到时自然会送,
+    /// 现在再送就重复了(BIRD 是先下发完才收下一条更新)。`feeding`:正是下发走到了这里。
+    /// `blocked`:最优路由过不过得了关,没有或无效为 `None`。
+    fn skip(
+        &self,
+        me: usize,
+        net: u32,
+        blocked: impl FnOnce(&Gate) -> Option<bool>,
+        feeding: bool,
+    ) -> bool {
+        let Some(g) = &self.gate else {
+            return false;
+        };
+        if self.sent.test(net) || self.pending.test(net) {
+            return false;
+        }
+        if !feeding && self.feed.is_some_and(|f| net >= f.1) {
+            return true;
+        }
+        let st = &g.ch.stats[me];
+        match blocked(g) {
+            None => inc(&st.exp_withdraws_received),
+            Some(true) => {
+                inc(&st.exp_updates_received);
+                inc(&st.exp_updates_rejected);
+            }
+            Some(false) => return false,
+        }
+        true
+    }
+}
+
 struct Gate {
     ch: Arc<ChannelShared>,
     policy: Arc<dyn ExportPolicy>,
@@ -583,26 +647,27 @@ impl Shard {
                 self.rib
                     .pressure
                     .report_delay((self.now.0 - at.0).clamp(0, u32::MAX as i64) as u32);
-                self.given = attrs.into_iter().map(|g| (Some(g), NONE)).collect();
-                let mut items = items.into_iter().peekable();
-                while items.peek().is_some() {
+                self.given.clear();
+                self.given
+                    .extend(attrs.into_iter().map(|g| (Some(g), NONE)));
+                let mut items = items.into_iter();
+                while !items.as_slice().is_empty() {
                     // 先成批查一遍:几次内存缺失叠在一起等,比一条一条等快
-                    let some: SmallVec<[Item; LOOKAHEAD]> =
-                        items.by_ref().take(LOOKAHEAD).collect();
-                    let mut at: SmallVec<[u32; LOOKAHEAD]> = SmallVec::new();
+                    let mut found = [NONE; LOOKAHEAD];
+                    let some = items.as_slice().iter().take(LOOKAHEAD);
+                    let n = some.len();
                     if let Some(t) = self.table_of(ch) {
                         let nets = &self.tab(t).nets;
-                        at.extend(
-                            some.iter()
-                                .map(|i| nets.find_hashed(&i.net, i.hash).unwrap_or(NONE)),
-                        );
+                        for (at, i) in found.iter_mut().zip(some) {
+                            *at = nets.find_hashed(&i.net, i.hash).unwrap_or(NONE);
+                        }
                     }
-                    for (k, it) in some.into_iter().enumerate() {
-                        self.update(ch, it, at.get(k).copied().unwrap_or(NONE));
+                    for (it, at) in items.by_ref().take(n).zip(found) {
+                        self.update(ch, it, at);
                     }
                 }
                 // 这一批自己占着的引用
-                for (_, h) in std::mem::take(&mut self.given) {
+                while let Some((_, h)) = self.given.pop() {
                     if h != NONE {
                         self.free_attr(h);
                     }
@@ -628,6 +693,7 @@ impl Shard {
                             nets: NetTab::new(cfg.net_type, self.seeds.clone()),
                             cfg,
                             subs: Vec::new(),
+                            every: 0,
                             pipes: Vec::new(),
                             busy: false,
                             watched,
@@ -1064,9 +1130,28 @@ impl Shard {
         if !self.valid(new) {
             return false;
         }
-        let (n, o) = (self.view(new), self.view(old));
-        if n.attrs.preference != o.attrs.preference {
-            return n.attrs.preference > o.attrs.preference;
+        let brief = |r: u32| {
+            let e = self.rtes.get(r);
+            let a = self.attrs.ents.get(e.attr);
+            let dest = match self.host_state(a.host, false) {
+                Some(s) => &s.dest,
+                None => &self.attrs.arc(e.attr).dest,
+            };
+            Brief {
+                rank: a.rank,
+                pflags: e.pflags,
+                unreachable: *dest == Dest::Unreachable,
+            }
+        };
+        let (mut n, mut o) = (brief(new), brief(old));
+        let pref = |b: &mut Brief| {
+            let p = b.rank >> 48;
+            b.rank &= (1 << 48) - 1;
+            p
+        };
+        let (np, op) = (pref(&mut n), pref(&mut o));
+        if np != op {
+            return np > op;
         }
         let (nc, oc) = (self.src(new).class, self.src(old).class);
         if nc != oc {
@@ -1075,6 +1160,12 @@ impl Shard {
         let Some(f) = self.ops.get(nc) else {
             return false;
         };
+        let quick = f.quick(n, o);
+        if let (Some(v), false) = (quick, cfg!(debug_assertions)) {
+            return v;
+        }
+        let (n, o) = (self.view(new), self.view(old));
+        debug_assert!(quick.is_none_or(|v| v == f.better(&n, &o)));
         if f.better(&n, &o) {
             return true;
         }
@@ -1104,6 +1195,11 @@ impl Shard {
     /// 最优。BIRD 的度量存在每条路由里,到重算时才一起换,没有这个窗口。所以窗口里
     /// "表头就是最优"不成立,凡是要靠它的捷径都不能走。
     fn unsettled(&self, t: TableId, net: u32, new: u32, old: u32) -> bool {
+        // 平时没有正在换的,不用逐条去查
+        if self.nhu.is_none() && !self.nhu_again && !self.in_nhu {
+            debug_assert!(self.hosts.iter().all(|h| !h.dirty && !h.active));
+            return false;
+        }
         let moving = |r: u32| {
             let h = self.attrs.ents.get(self.rtes.get(r).attr).host;
             h != NONE && (self.hosts[h as usize].dirty || self.hosts[h as usize].active)
@@ -1251,6 +1347,7 @@ impl Shard {
             sender: ch,
             sender_proto: proto,
             class: it.class,
+            peer: None,
             refs: 0,
         };
         let new = self.given_rte(ch, at, src, filtered);
@@ -1304,6 +1401,7 @@ impl Shard {
                     sender: ch,
                     sender_proto: l.sh.proto,
                     class: it.class,
+                    peer: None,
                     refs: 0,
                 };
                 self.given_rte(ch, *at, src, false)
@@ -1458,19 +1556,29 @@ impl Shard {
         };
         let mut attr = *attr;
         if let Some(g) = g.take() {
-            attr = self.keep(ch, g);
+            attr = self.keep(ch, src.class, g);
             self.given[at as usize].1 = attr;
         }
         self.attrs.add_ref(attr);
         self.add_rte(ch, attr, src, filtered)
     }
 
+    /// 新放进属性表的,算好选路最先看的几项。
+    fn set_rank(&mut self, attr: u32, class: ProtoClass) {
+        let a = self.attrs.arc(attr);
+        let rank = self.ops.get(class).map_or(0, |f| f.rank(a));
+        debug_assert!(rank >> 48 == 0);
+        let rank = (a.preference as u64) << 48 | rank;
+        self.attrs.ents.get_mut(attr).rank = rank;
+    }
+
     /// 放进属性表,引用数加一。
-    fn keep(&mut self, ch: ChannelId, g: Given) -> u32 {
+    fn keep(&mut self, ch: ChannelId, class: ProtoClass, g: Given) -> u32 {
         let Given { attrs, hash, host } = g;
         let h = host.as_ref().map_or(NONE, |h| h.id);
         let (attr, fresh) = self.attrs.intern(attrs, hash, h, ch.0);
         if fresh {
+            self.set_rank(attr, class);
             let cost = attr_cost(self.attrs.arc(attr));
             if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
                 c.bytes += cost;
@@ -1493,9 +1601,10 @@ impl Shard {
 
     /// `attr` 的引用数已经加过。
     fn add_rte(&mut self, ch: ChannelId, attr: u32, src: SrcEnt, filtered: bool) -> u32 {
-        let (s, fresh) = self.srcs.intern(src);
+        let (peer, from) = (self.attrs.arc(attr).bgp.as_ref(), src.src);
+        let (s, fresh) = self.srcs.intern(src, peer);
         if fresh {
-            self.rib.sources.hold(src.src);
+            self.rib.sources.hold(from);
         }
         let epoch = match self.chans.get_mut(ch.index()) {
             Some(Some(c)) => {
@@ -1866,39 +1975,44 @@ impl Shard {
         if best_moved && !self.tab(t).watched.is_empty() {
             self.report_cover(t, net);
         }
-        // 先挑出要告诉谁,再记:来历借着路由表里的数据
-        let mut tell: SmallVec<[u32; 16]> = SmallVec::new();
-        let mut each: SmallVec<[u32; 4]> = SmallVec::new();
         let gone = new == NONE && old != NONE;
-        let origin = self.origin(nb);
-        for &id in &self.tab(t).subs {
-            let Some(Some(s)) = self.subs.get(id as usize) else {
-                continue;
-            };
-            let hit = match s.mode {
-                ExportMode::Optimal => best_moved && !self.skip(s, net, origin, false),
-                ExportMode::Any | ExportMode::Accepted => one_moved || best_moved,
-                ExportMode::Merged(_) => {
-                    best_moved
-                        || (one.is_none() && best.is_some())
-                        || self.mergable(nb, new)
-                        || self.mergable(ob, old)
-                }
-            };
-            if hit {
-                tell.push(id);
-            }
-            if gone && s.mode == ExportMode::Any {
-                each.push(id);
-            }
-        }
         let first = self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net));
-        for id in tell {
-            self.mark(id, t, net, first);
-        }
-        for id in each {
-            if let Some(Some(s)) = self.subs.get_mut(id as usize) {
-                s.gone += 1;
+        let every = self.tab(t).every > 0;
+        let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
+        let me = self.id;
+        let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);
+        let from = |r: u32| {
+            let s = self.srcs.ents.get(self.rtes.get(r).src);
+            Origin {
+                src: s.src.proto,
+                peer: s.peer.as_ref(),
+            }
+        };
+        let origin = (nb != NONE && best_moved).then(|| from(nb));
+        let tab = tables[t.index()].as_mut();
+        if let Some(tab) = tab.filter(|_| best_moved || every) {
+            for &id in &tab.subs {
+                let Some(Some(s)) = subs.get_mut(id as usize) else {
+                    continue;
+                };
+                let hit = match s.mode {
+                    ExportMode::Optimal => {
+                        let blocked = |g: &Gate| origin.map(|o| g.blocks(o));
+                        best_moved && !s.skip(me, net, blocked, false)
+                    }
+                    ExportMode::Any => {
+                        s.gone += gone as u32;
+                        one_moved || best_moved
+                    }
+                    ExportMode::Accepted => one_moved || best_moved,
+                    ExportMode::Merged(_) => {
+                        best_moved || (one.is_none() && best.is_some()) || near
+                    }
+                };
+                if hit && s.mark(me, ready, id, net, first) {
+                    tab.nets.add_ref(net);
+                }
             }
         }
         if one_moved {
@@ -2017,7 +2131,7 @@ impl Shard {
         }
         // 之前送过去没有:看对端表里有没有这条 pipe 送的同一来源
         let key = if new != NONE { new } else { old };
-        let src = *self.src(key);
+        let src = self.src(key).bare();
         let there = self.tab(dst).nets.find(&n);
         let sent = |s: &Self, src: RouteSrc| {
             there
@@ -2126,6 +2240,7 @@ impl Shard {
         let h = self.rib.attr_hash(&out);
         let (i, fresh) = self.attrs.intern(out, h, NONE, owner);
         if fresh {
+            self.set_rank(i, self.src(r).class);
             let cost = attr_cost(self.attrs.arc(i));
             if let Some(Some(c)) = self.chans.get_mut(owner as usize) {
                 c.bytes += cost;
@@ -2170,11 +2285,7 @@ impl Shard {
                 return (m.full.clone(), g);
             }
         }
-        let full = Arc::new(RouteAttrs {
-            dest: st.dest.clone(),
-            igp_metric: st.igp_metric,
-            ..(**base).clone()
-        });
+        let full = Arc::new(base.resolved(st.dest.clone(), st.igp_metric));
         *slot = Some(Mat {
             base: base.clone(),
             host,
@@ -2221,7 +2332,9 @@ impl Shard {
             gate: None,
         }));
         self.ready.push_back(id);
-        self.tab_mut(t).subs.push(id);
+        let tab = self.tab_mut(t);
+        tab.subs.push(id);
+        tab.every += (mode != ExportMode::Optimal) as u32;
     }
 
     fn sub_stop(&mut self, id: u32) {
@@ -2233,7 +2346,9 @@ impl Shard {
         if !matches!(self.tables.get(t.index()), Some(Some(_))) {
             return;
         }
-        self.tab_mut(t).subs.retain(|x| *x != id);
+        let tab = self.tab_mut(t);
+        tab.subs.retain(|x| *x != id);
+        tab.every -= (s.mode != ExportMode::Optimal) as u32;
         for n in s.pending.iter() {
             self.tab_mut(t).nets.drop_ref(n);
             self.reap(t, n);
@@ -2247,23 +2362,11 @@ impl Shard {
         }
     }
 
-    /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
-    /// `first`:前缀没了或下一跳变了,要优先发。
     fn mark(&mut self, id: u32, t: TableId, net: u32, first: bool) {
         let Some(Some(s)) = self.subs.get_mut(id as usize) else {
             return;
         };
-        let fresh = s.pending.set(net);
-        if first {
-            if s.pending_first.set(net) {
-                s.first.push_back(net);
-            }
-        } else if fresh {
-            s.changed.push_back(net);
-        }
-        s.q.set_waiting(self.id, s.first.len() + s.changed.len());
-        Self::enqueue(&mut self.ready, s, id);
-        if fresh {
+        if s.mark(self.id, &mut self.ready, id, net, first) {
             self.tab_mut(t).nets.add_ref(net);
         }
     }
@@ -2289,41 +2392,20 @@ impl Shard {
         if r == NONE {
             return None;
         }
-        let a = self.attrs.ents.get(self.rtes.get(r).attr);
+        let s = self.src(r);
+        debug_assert_eq!(s.peer, self.attrs.arc(self.rtes.get(r).attr).bgp);
         Some(Origin {
-            src: self.src(r).src.proto,
-            peer: a.arc.as_ref().and_then(|a| a.bgp.as_ref()),
+            src: s.src.proto,
+            peer: s.peer.as_ref(),
         })
     }
 
-    /// 不用告诉它:没送过,现在也送不出去,只计数;或者首次下发还没走到这里,轮到时自然会送,
-    /// 现在再送就重复了(BIRD 是先下发完才收下一条更新)。`feeding`:正是下发走到了这里。
-    /// `origin` 是最优路由(没有或无效为 `None`)的来历。
-    fn skip(&self, s: &Sub, net: u32, origin: Option<Origin<'_>>, feeding: bool) -> bool {
-        let Some(g) = &s.gate else {
-            return false;
-        };
-        if s.sent.test(net) || s.pending.test(net) {
-            return false;
-        }
-        if !feeding && s.feed.is_some_and(|f| net >= f.1) {
-            return true;
-        }
-        let st = &g.ch.stats[self.id];
-        match origin {
-            None => inc(&st.exp_withdraws_received),
-            Some(o) if g.blocks(o) => {
-                inc(&st.exp_updates_received);
-                inc(&st.exp_updates_rejected);
-            }
-            _ => return false,
-        }
-        true
-    }
-    /// 现在的最优路由的来历。
-    fn best_origin(&self, t: TableId, net: u32) -> Option<Origin<'_>> {
-        let r = self.tab(t).nets.head(net);
-        self.origin(if self.valid(r) { r } else { NONE })
+    /// 现在的最优路由过不过得了关:没有这道关、没有最优的或它无效,为 `None`。
+    fn blocked(&self, s: &Sub, net: u32) -> Option<bool> {
+        let g = s.gate.as_ref()?;
+        let r = self.tab(s.table).nets.head(net);
+        let o = self.origin(if self.valid(r) { r } else { NONE })?;
+        Some(g.blocks(o))
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
@@ -2368,12 +2450,20 @@ impl Shard {
         let max = self.rib.tuning.export_batch;
         let mut b = Batch {
             gen: s.gen,
-            items: Vec::new(),
-            attrs: Vec::new(),
+            items: SmallVec::new(),
+            attrs: SmallVec::new(),
             feed_end: None,
             mark: None,
             gone: std::mem::take(&mut s.gone),
         };
+        // 有几条就一次要够,不逐次翻倍
+        let due = match s.feed {
+            Some(_) if bulk => max,
+            _ => s.first.len() + s.changed.len(),
+        };
+        if due > 1 {
+            b.items.reserve(due.min(max));
+        }
         self.last_out = NONE;
         let mut turn = 0u32;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
@@ -2392,8 +2482,9 @@ impl Shard {
             s.popped[other as usize] += 1;
             s.pending_first.clear(n);
             if s.pending.clear(n) {
-                if !self.skip(s, n, self.best_origin(s.table, n), false) {
-                    let it = self.snapshot(s, n, false, &mut b.attrs);
+                let blocked = self.blocked(s, n);
+                if !s.skip(self.id, n, |_| blocked, false) {
+                    let it = self.snapshot(s, n, false, blocked == Some(true), &mut b.attrs);
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -2435,8 +2526,9 @@ impl Shard {
                     if s.pending.clear(n) {
                         self.tab_mut(s.table).nets.drop_ref(n);
                     }
-                    if !self.skip(s, n, self.best_origin(s.table, n), true) {
-                        let it = self.snapshot(s, n, true, &mut b.attrs);
+                    let blocked = self.blocked(s, n);
+                    if !s.skip(self.id, n, |_| blocked, true) {
+                        let it = self.snapshot(s, n, true, blocked == Some(true), &mut b.attrs);
                         b.items.push(it);
                     }
                 }
@@ -2472,15 +2564,19 @@ impl Shard {
         s: &mut Sub,
         net: u32,
         feed: bool,
-        attrs: &mut Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
+        blocked: bool,
+        attrs: &mut SentAttrs,
     ) -> NetState {
         let head = self.tab(s.table).nets.head(net);
         let mut routes: SmallVec<[RouteOut; 1]> = SmallVec::new();
-        let blocked = match (&s.gate, self.best_origin(s.table, net)) {
-            (Some(g), Some(o)) => g.blocks(o),
-            _ => false,
-        };
         let mut r = if blocked { NONE } else { head };
+        if s.mode == ExportMode::Optimal {
+            // 只看表头,它无效就没有有效的;`fresh` 只有逐条导出的才看
+            if self.valid(r) {
+                routes.push(self.route_out(r, attrs));
+            }
+            r = NONE;
+        }
         // 不排序的表里,被过滤的可能夹在中间:跳过,不能停
         while r != NONE {
             let take = match s.mode {
@@ -2495,9 +2591,6 @@ impl Shard {
                 let moved = self.hosts.get(host).is_some_and(|h| h.moved > s.clean);
                 o.fresh = feed || o.lastmod > s.clean || moved;
                 routes.push(o);
-            }
-            if s.mode == ExportMode::Optimal {
-                break; // 最优的无效,就没有有效的
             }
             r = self.rtes.get(r).next;
         }
@@ -2517,11 +2610,7 @@ impl Shard {
         }
     }
 
-    fn route_out(
-        &mut self,
-        r: u32,
-        attrs: &mut Vec<(Arc<RouteAttrs>, Option<NhGroup>)>,
-    ) -> RouteOut {
+    fn route_out(&mut self, r: u32, attrs: &mut SentAttrs) -> RouteOut {
         let attr = self.rtes.get(r).attr;
         // 组一批的途中路由和下一跳都不会变,编号相同就是同一份
         if self.last_out != attr || attrs.is_empty() {
@@ -2865,7 +2954,8 @@ impl Shard {
         };
         for r in v {
             let e = *self.rtes.get(r);
-            let src = *self.srcs.ents.get(e.src);
+            let src = self.src(r).bare();
+            let from = src.src;
             match f.modify_stale(self.attrs.arc(e.attr)) {
                 StaleAction::Keep => {}
                 StaleAction::Drop => self.recalc(ch, t, net, NONE, src.src),
@@ -2877,11 +2967,11 @@ impl Shard {
                         .flatten();
                     let hash = self.rib.attr_hash(&a);
                     let attrs = Arc::new(a);
-                    let attr = self.keep(ch, Given { attrs, hash, host });
+                    let attr = self.keep(ch, class, Given { attrs, hash, host });
                     let new = self.add_rte(ch, attr, src, false);
                     // 仍然是陈旧的
                     self.rtes.get_mut(new).epoch = e.epoch;
-                    self.recalc(ch, t, net, new, src.src);
+                    self.recalc(ch, t, net, new, from);
                 }
             }
         }
@@ -3058,6 +3148,7 @@ impl Shard {
 mod tests {
     use super::*;
     use crate::rib::RibConfig;
+    use smallvec::smallvec;
 
     /// 不重不漏;而且不管删到哪一步,剩下的里面最靠前的一块都离开头不远。
     #[test]
@@ -3126,7 +3217,7 @@ mod tests {
     }
     fn put(s: &mut Shard, k: u32) {
         let a = Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Blackhole, 100));
-        let items = vec![Item {
+        let items = smallvec![Item {
             net: nth(k),
             hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
@@ -3145,7 +3236,7 @@ mod tests {
         s.message(Msg::Updates {
             ch: CH,
             items,
-            attrs: vec![Given {
+            attrs: smallvec![Given {
                 attrs: a,
                 hash: 1,
                 host: None,
@@ -3158,7 +3249,7 @@ mod tests {
         let mut a = RouteAttrs::new(RtsSource::Static, Dest::None, 100);
         a.recursive = h.map(|h| h.key.clone());
         let id = h.map_or(0, |h| h.id + 1);
-        let attrs: Vec<_> = h
+        let attrs: Gifts = h
             .map(|h| Given {
                 attrs: Arc::new(a),
                 hash: id,
@@ -3167,7 +3258,7 @@ mod tests {
             .into_iter()
             .collect();
         let kind = route_or_not(&attrs);
-        let items = vec![Item {
+        let items = smallvec![Item {
             net: nth(k),
             hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
@@ -3395,9 +3486,9 @@ mod tests {
                 host: Some(h.clone()),
             }
         });
-        let attrs: Vec<_> = given.into_iter().collect();
+        let attrs: Gifts = given.into_iter().collect();
         let kind = route_or_not(&attrs);
-        let items = vec![Item {
+        let items = smallvec![Item {
             net: nth(k),
             hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {

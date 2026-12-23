@@ -21,6 +21,8 @@ pub(crate) struct AttrEnt {
     pub host: u32,
     /// 记在哪个通道账上。
     pub owner: u32,
+    /// 选路用:高 16 位是优先级,其余见 [`RouteOps::rank`]。
+    pub rank: u64,
 }
 impl Slot for AttrEnt {
     fn link(&self) -> u32 {
@@ -36,7 +38,7 @@ impl Slot for AttrEnt {
 
 /// 一份属性大约占多少内存:本体、`Arc` 头、扩展属性块、分配器开销、表项。
 pub(crate) fn attr_cost(a: &RouteAttrs) -> usize {
-    std::mem::size_of::<RouteAttrs>() + 16 + a.ext.heap_bytes() + 16 + 31
+    std::mem::size_of::<RouteAttrs>() + 16 + a.ext.heap_bytes() + 16 + 39
 }
 
 /// 32 位哈希展开成哈希表要的 64 位。
@@ -73,6 +75,7 @@ impl AttrTab {
             refs: 1,
             host,
             owner,
+            rank: 0,
         });
         let ents = &self.ents;
         self.idx
@@ -117,13 +120,14 @@ impl AttrTab {
 }
 
 /// 来源 × 发送通道。每条路由只存 4 字节编号。
-#[derive(Clone, Copy)]
 pub(crate) struct SrcEnt {
     pub src: RouteSrc,
     pub sender: ChannelId,
     /// 发送通道所属的协议:pipe 防环、冲突检测用。
     pub sender_proto: ProtoId,
     pub class: ProtoClass,
+    /// 哪个 BGP 对端。属性里也有,放在这里是因为每个订阅都要问一遍,不必为此去翻属性。
+    pub peer: Option<PeerRef>,
     pub refs: u32,
 }
 impl Default for SrcEnt {
@@ -137,7 +141,18 @@ impl Default for SrcEnt {
             sender: ChannelId(0),
             sender_proto: ProtoId(0),
             class: ProtoClass::None,
+            peer: None,
             refs: 0,
+        }
+    }
+}
+impl SrcEnt {
+    /// 不带对端的一份,用来放进表里。
+    pub fn bare(&self) -> Self {
+        Self {
+            peer: None,
+            refs: 0,
+            ..*self
         }
     }
 }
@@ -174,8 +189,10 @@ impl SrcTab {
         s.h1((g as u64) << 32 | c.0 as u64)
     }
     /// 找到或放入,引用数加一。第二个返回值:是不是新放入的。
-    pub fn intern(&mut self, e: SrcEnt) -> (u32, bool) {
-        let same = |x: &SrcEnt| x.src == e.src && x.sender == e.sender;
+    ///
+    /// 会话重建后来源不变而对端换了一份,那是另一项:旧路由留着旧的。
+    pub fn intern(&mut self, e: SrcEnt, peer: Option<&PeerRef>) -> (u32, bool) {
+        let same = |x: &SrcEnt| x.src == e.src && x.sender == e.sender && x.peer.as_ref() == peer;
         if self.last != NONE && self.ents.get(self.last).refs > 0 && same(self.ents.get(self.last))
         {
             self.ents.get_mut(self.last).refs += 1;
@@ -188,7 +205,11 @@ impl SrcTab {
             self.last = i;
             return (i, false);
         }
-        let i = self.ents.insert(SrcEnt { refs: 1, ..e });
+        let i = self.ents.insert(SrcEnt {
+            refs: 1,
+            peer: peer.cloned(),
+            ..e
+        });
         let (ents, s) = (&self.ents, &self.seeds);
         self.idx.insert_unique(h, i, |&j| {
             let x = ents.get(j);

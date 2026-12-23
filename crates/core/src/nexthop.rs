@@ -9,7 +9,7 @@ use std::net::IpAddr;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Label(pub u32);
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(PartialEq, Eq, Hash, Debug)]
 pub struct NextHop {
     /// `None` 表示直连。
     pub gw: Option<IpAddr>,
@@ -18,6 +18,24 @@ pub struct NextHop {
     /// Bird 语义:实际权重减 1。
     pub weight: u8,
     pub labels: SmallVec<[Label; 2]>,
+}
+
+// 每条宣告出去的路由都要复制几回属性,连带复制下一跳。`SmallVec` 自带的复制走通用的逐个追加,
+// 只有一个元素、或者空着的时候要多花一百多条指令,所以这两处自己写。
+impl Clone for NextHop {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            gw: self.gw,
+            iface: self.iface,
+            onlink: self.onlink,
+            weight: self.weight,
+            labels: match self.labels.as_slice() {
+                [] => SmallVec::new(),
+                l => SmallVec::from_slice(l),
+            },
+        }
+    }
 }
 
 impl NextHop {
@@ -55,7 +73,7 @@ impl NextHop {
 pub type NextHops = SmallVec<[NextHop; 1]>;
 
 /// 对应 Bird 的 RTD_*。
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(PartialEq, Eq, Hash, Debug, Default)]
 pub enum Dest {
     /// 没有下一跳:ROA 一类的表,以及还没解析的递归路由。
     #[default]
@@ -64,6 +82,22 @@ pub enum Dest {
     Blackhole,
     Unreachable,
     Prohibit,
+}
+
+impl Clone for Dest {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Unicast(n) => Self::Unicast(match n.as_slice() {
+                [one] => NextHops::from_buf([one.clone()]),
+                more => more.iter().cloned().collect(),
+            }),
+            Self::Blackhole => Self::Blackhole,
+            Self::Unreachable => Self::Unreachable,
+            Self::Prohibit => Self::Prohibit,
+        }
+    }
 }
 
 impl Dest {
