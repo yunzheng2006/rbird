@@ -7,7 +7,7 @@ use crate::fd::Af;
 use crate::nl::link::{dump_addrs, dump_links, parse_addr, parse_link, AddrMsg, LinkMsg};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 use rbird_core::net::{host_scope4, host_scope6};
-use rbird_core::{IfIndex, IfaceAddr, IfaceFlags, Net, Scope};
+use rbird_core::{AddrKind, IfIndex, Iface, IfaceAddr, IfaceFlags, Scope};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -21,44 +21,6 @@ pub fn host_scope(ip: IpAddr) -> Option<Scope> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IfaKind {
-    /// 普通网段地址。
-    Net,
-    /// 点对点:对端在 `opposite`,`prefix` 是对端的主机路由。
-    Peer,
-    /// /32 或 /128。
-    Host,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Ifa {
-    pub ip: IpAddr,
-    /// 所在网段(主机位为 0);对端地址见 `IfaKind::Peer`。
-    pub prefix: IpAddr,
-    pub plen: u8,
-    pub brd: Option<IpAddr>,
-    /// 点对点对端,或 /30、/31、/127 的另一头。
-    pub opposite: Option<IpAddr>,
-    pub scope: Scope,
-    pub kind: IfaKind,
-    pub secondary: bool,
-    /// 该接口在本地址族(IPv6 再分全局与本地链路)的首选地址。
-    pub primary: bool,
-}
-
-impl Ifa {
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        masked(ip, self.plen) == Some(self.prefix)
-    }
-    pub fn net(&self) -> Option<Net> {
-        Some(match self.prefix {
-            IpAddr::V4(a) => Net::Ip4(rbird_core::Prefix4::new(a, self.plen)?),
-            IpAddr::V6(a) => Net::Ip6(rbird_core::Prefix6::new(a, self.plen)?),
-        })
-    }
-}
-
 fn masked(ip: IpAddr, plen: u8) -> Option<IpAddr> {
     Some(match ip {
         IpAddr::V4(a) => rbird_core::Prefix4::masked(a, plen)?.addr().into(),
@@ -66,100 +28,8 @@ fn masked(ip: IpAddr, plen: u8) -> Option<IpAddr> {
     })
 }
 
-/// 接口标志,含义同 BIRD 的 `IF_*`。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct IfFlags {
-    /// 可用:管理状态开启,且所属主设备已知。
-    pub up: bool,
-    pub admin_up: bool,
-    pub link_up: bool,
-    pub multiaccess: bool,
-    pub broadcast: bool,
-    pub multicast: bool,
-    pub loopback: bool,
-    /// 路由协议默认不用(环回)。
-    pub ignore: bool,
-    pub vrf: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IfaceInfo {
-    pub index: IfIndex,
-    pub name: String,
-    pub mtu: u32,
-    pub master: IfIndex,
-    /// 主设备还没见到时为 `None`。
-    pub master_name: Option<String>,
-    pub flags: IfFlags,
-    pub addrs: Vec<Ifa>,
-}
-
-impl IfaceInfo {
-    pub fn addr4(&self) -> Option<&Ifa> {
-        self.addrs.iter().find(|a| a.primary && a.ip.is_ipv4())
-    }
-    pub fn addr6(&self) -> Option<&Ifa> {
-        self.addrs
-            .iter()
-            .find(|a| a.primary && a.ip.is_ipv6() && !crate::fd::is_v6_link_local(a.ip))
-    }
-    pub fn llv6(&self) -> Option<&Ifa> {
-        self.addrs
-            .iter()
-            .find(|a| a.primary && crate::fd::is_v6_link_local(a.ip))
-    }
-    /// `if_in_vrf`:`vrf` 为 `None` 表示默认 VRF。
-    pub fn in_vrf(&self, vrf: Option<IfIndex>) -> bool {
-        if self.flags.vrf {
-            vrf == Some(self.index)
-        } else {
-            vrf.unwrap_or(IfIndex(0)) == self.master
-        }
-    }
-    pub fn to_core(&self) -> rbird_core::Iface {
-        let f = self.flags;
-        rbird_core::Iface {
-            index: self.index,
-            name: self.name.clone(),
-            mtu: self.mtu,
-            flags: IfaceFlags {
-                up: f.up,
-                ignore: f.ignore,
-                vrf: f.vrf,
-                admin_up: f.admin_up,
-                link_up: f.link_up,
-                loopback: f.loopback,
-                broadcast: f.broadcast,
-                multicast: f.multicast,
-                multiaccess: f.multiaccess,
-            },
-            master: self.master,
-            master_name: self.master_name.clone(),
-            addrs: self
-                .addrs
-                .iter()
-                .map(|a| IfaceAddr {
-                    ip: a.ip,
-                    prefix: a.prefix,
-                    plen: a.plen,
-                    peer: a.opposite,
-                    brd: a.brd,
-                    scope: a.scope,
-                    kind: match a.kind {
-                        IfaKind::Net => rbird_core::AddrKind::Net,
-                        IfaKind::Peer => rbird_core::AddrKind::Peer,
-                        IfaKind::Host => rbird_core::AddrKind::Host,
-                    },
-                    secondary: a.secondary,
-                    primary: a.primary,
-                })
-                .collect(),
-        }
-    }
-}
-
 /// 某一时刻的全部接口,次序与 `show interfaces` 相同。
-pub type Snapshot = Arc<Vec<Arc<IfaceInfo>>>;
+pub type Snapshot = Arc<Vec<Arc<Iface>>>;
 
 /// 接口的变化。地址变化由使用者比较前后两份 `addrs`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -175,9 +45,9 @@ pub struct Change {
 #[derive(Clone, Debug)]
 pub enum IfaceNotice {
     /// 变化后的完整状态。
-    Update(Arc<IfaceInfo>, Change),
+    Update(Arc<Iface>, Change),
     /// 接口消失,或者变化太大(换了类型、编号、VRF),随后会作为新接口再出现。
-    Gone(Arc<IfaceInfo>),
+    Gone(Arc<Iface>),
 }
 
 /// `device` 协议里配置的首选地址。
@@ -192,7 +62,7 @@ pub struct Preferred {
 pub type PreferredFn = Box<dyn Fn(&str) -> Preferred + Send>;
 
 struct Entry {
-    info: IfaceInfo,
+    info: Iface,
     seen: bool,
     addr_seen: Vec<bool>,
 }
@@ -200,7 +70,7 @@ struct Entry {
 #[derive(Default)]
 pub struct IfaceTable {
     list: Vec<Entry>,
-    published: Vec<Arc<IfaceInfo>>,
+    published: Vec<Arc<Iface>>,
     /// `flush` 要当成先消失再出现的接口。
     broken: Vec<IfIndex>,
     preferred: Option<PreferredFn>,
@@ -246,7 +116,7 @@ impl IfaceTable {
             same
         });
         let has = |f: libc::c_int| m.flags & f as u32 != 0;
-        let mut fl = IfFlags {
+        let mut fl = IfaceFlags {
             admin_up: has(libc::IFF_UP),
             link_up: has(libc::IFF_LOWER_UP),
             multicast: has(libc::IFF_MULTICAST),
@@ -262,8 +132,8 @@ impl IfaceTable {
         } else {
             fl.multiaccess = true;
         }
-        let too_much = |o: &IfaceInfo| {
-            let strip = |f: IfFlags| IfFlags {
+        let too_much = |o: &Iface| {
+            let strip = |f: IfaceFlags| IfaceFlags {
                 up: false,
                 admin_up: false,
                 link_up: false,
@@ -286,7 +156,7 @@ impl IfaceTable {
             }
         }
         self.list.push(Entry {
-            info: IfaceInfo {
+            info: Iface {
                 index: m.index,
                 name: m.name,
                 mtu: m.mtu,
@@ -335,24 +205,24 @@ impl IfaceTable {
                 e.info.name, m.plen
             ));
         }
-        let mut a = Ifa {
+        let mut a = IfaceAddr {
             ip,
             prefix: address,
             plen: m.plen,
             brd: None,
-            opposite: None,
+            peer: None,
             scope,
-            kind: IfaKind::Net,
+            kind: AddrKind::Net,
             secondary: m.secondary,
             primary: false,
         };
         if m.plen == max {
             a.brd = Some(address);
             if ip == address {
-                a.kind = IfaKind::Host;
+                a.kind = AddrKind::Host;
             } else {
-                a.kind = IfaKind::Peer;
-                a.opposite = Some(address);
+                a.kind = AddrKind::Peer;
+                a.peer = Some(address);
             }
         } else {
             a.prefix = masked(ip, m.plen).unwrap_or(ip);
@@ -360,8 +230,8 @@ impl IfaceTable {
                 IpAddr::V4(v) => {
                     let v = u32::from(v);
                     match m.plen {
-                        31 => a.opposite = Some(Ipv4Addr::from(v ^ 1).into()),
-                        30 => a.opposite = Some(Ipv4Addr::from(v ^ 3).into()),
+                        31 => a.peer = Some(Ipv4Addr::from(v ^ 1).into()),
+                        30 => a.peer = Some(Ipv4Addr::from(v ^ 3).into()),
                         _ => {}
                     }
                     if e.info.flags.broadcast {
@@ -373,7 +243,7 @@ impl IfaceTable {
                     }
                 }
                 IpAddr::V6(v) if m.plen == 127 => {
-                    a.opposite = Some(Ipv6Addr::from(u128::from(v) ^ 1).into());
+                    a.peer = Some(Ipv6Addr::from(u128::from(v) ^ 1).into());
                 }
                 _ => {}
             }
@@ -474,8 +344,8 @@ impl IfaceTable {
 }
 
 /// `if_recalc_preferred`:配置指定的 > 原来的 > 第一个;secondary 不选。
-fn choose_primary(addrs: &mut [Ifa], of: impl Fn(&IpAddr) -> bool, pref: Option<IpAddr>) {
-    let cand = |a: &Ifa| of(&a.ip) && !a.secondary;
+fn choose_primary(addrs: &mut [IfaceAddr], of: impl Fn(&IpAddr) -> bool, pref: Option<IpAddr>) {
+    let cand = |a: &IfaceAddr| of(&a.ip) && !a.secondary;
     let best = addrs
         .iter()
         .position(|a| cand(a) && Some(a.ip) == pref)
@@ -490,8 +360,8 @@ fn choose_primary(addrs: &mut [Ifa], of: impl Fn(&IpAddr) -> bool, pref: Option<
 
 /// `if_choose_router_id`:可用接口上最小的非本地 IPv4 地址。`allow` 是 `router id from` 的匹配。
 pub fn choose_router_id(
-    s: &[Arc<IfaceInfo>],
-    allow: impl Fn(&IfaceInfo, &Ifa) -> bool,
+    s: &[Arc<Iface>],
+    allow: impl Fn(&Iface, &IfaceAddr) -> bool,
 ) -> Option<(Ipv4Addr, String)> {
     s.iter()
         .filter(|i| i.flags.admin_up)
@@ -507,16 +377,16 @@ pub fn choose_router_id(
 /// 直连邻居的判断结果。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Neighbor {
-    pub iface: Arc<IfaceInfo>,
+    pub iface: Arc<Iface>,
     /// 匹配到的本机地址;只靠 `onlink` 成立时为 `None`。
-    pub ifa: Option<Ifa>,
+    pub ifa: Option<IfaceAddr>,
     /// `Scope::Host` 表示这就是本机地址。
     pub scope: Scope,
 }
 
 /// `if_connected`
-fn connected(ip: IpAddr, i: &Arc<IfaceInfo>, onlink: bool) -> Option<Neighbor> {
-    let hit = |ifa: Option<&Ifa>, scope| {
+fn connected(ip: IpAddr, i: &Arc<Iface>, onlink: bool) -> Option<Neighbor> {
+    let hit = |ifa: Option<&IfaceAddr>, scope| {
         Some(Neighbor {
             iface: i.clone(),
             ifa: ifa.cloned(),
@@ -530,11 +400,11 @@ fn connected(ip: IpAddr, i: &Arc<IfaceInfo>, onlink: bool) -> Option<Neighbor> {
     if !i.flags.up {
         return None;
     }
-    let mut best: Option<&Ifa> = None;
+    let mut best: Option<&IfaceAddr> = None;
     for a in &i.addrs {
         let better = best.is_none_or(|b| a.plen > b.plen);
-        if a.kind == IfaKind::Peer {
-            if a.opposite == Some(ip) && better {
+        if a.kind == AddrKind::Peer {
+            if a.peer == Some(ip) && better {
                 best = Some(a);
             }
         } else if a.contains(ip) && better {
@@ -557,7 +427,7 @@ fn connected(ip: IpAddr, i: &Arc<IfaceInfo>, onlink: bool) -> Option<Neighbor> {
 /// `vrf`:`None` 不限;`Some(None)` 限默认 VRF;`Some(Some(i))` 限指定 VRF。
 /// 本地链路地址和 `onlink` 必须给出接口。
 pub fn find_neighbor(
-    s: &[Arc<IfaceInfo>],
+    s: &[Arc<Iface>],
     ip: IpAddr,
     iface: Option<IfIndex>,
     onlink: bool,
@@ -777,7 +647,7 @@ mod tests {
             t.end_scan();
             assert_eq!(t.flush().len(), if round == 0 { 2 } else { 0 });
         }
-        assert_eq!(t.snapshot()[0].addrs[0].opposite, Some(ip("192.0.2.0")));
+        assert_eq!(t.snapshot()[0].addrs[0].peer, Some(ip("192.0.2.0")));
         t.begin_scan();
         t.link(link(1, "a", UP));
         t.end_scan();

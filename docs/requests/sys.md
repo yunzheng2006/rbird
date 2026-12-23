@@ -2,7 +2,7 @@
 
 ## 路由表(rib)
 
-1. **遍历次序。** `show route` 要逐字一致,次序就得和 BIRD 的 FIB 一样:按**完整的 32 位 net hash 升序**(`rt-fib.c` 的 `FIB_INSERT`,扩容不改变相对次序),hash 相同的后插入的在前。IPv4 是 `addr * 2902958171 ^ plen << 26`(`px4_hash`),IPv6 见 `px6_hash`。各分片按这个次序吐,我来归并。`show route in <前缀>` 在有 trie 的表里按前缀次序走。
+1. (作废)遍历次序:验收允许不同前缀之间的先后不同。
 2. **分批遍历。** 给一个可以续的游标:一次取几百条就让出分片;客户端读得慢时不占着分片。取的时候要能带条件(前缀相等 / 最长匹配 / 在内 / 某协议 / 只要最优),`count` 在分片里数完只回数字。
 3. **查询过滤。** `show route where …`、`export <协议>`、`noexport`、`preexport` 需要在分片里跑一个临时过滤器或通道的出方向过滤器。
 4. **每条路由要带**:是否最优、是否 `filtered`、是否已导出给某通道(`exported`)。
@@ -19,8 +19,7 @@
 
 ## 公共类型(core)
 
-`Iface` 缺:所属 VRF 名、`up`(可用)、`ignore`、是否 VRF 主设备;`IfaceAddr` 缺:`scope`、`prefix`、`brd`、是否首选。
-完整的定义现在在 `rbird_sys::iface::{IfaceInfo, Ifa}`(纯数据)。建议整体搬进 core 取代原来的两个,OSPF 也要用首选地址和本地链路地址。你同意就直接搬,我这边改成引用。
+已完成:接口类型、口令类型都在 core。
 
 ## OSPF / BFD(igp)、BGP
 

@@ -4,6 +4,7 @@
 pub mod event;
 pub mod fd;
 pub mod iface;
+pub mod krt;
 pub mod log;
 pub mod nl;
 pub mod pressure;
@@ -14,4 +15,4 @@ pub mod thread;
 pub use event::{
     Event, Interest, Lane, Mailbox, QueueGauge, Reactor, ReactorSize, SendError, TimerId, Token,
 };
-pub use iface::{Ifa, IfaceInfo, IfaceTable};
+pub use iface::IfaceTable;

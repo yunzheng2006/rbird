@@ -35,7 +35,7 @@ loop {
 
 `SockOpts::bind_dev` 绑定接口或 VRF。发数据报时 `src` 指定源地址,`ifindex` 指定出接口。
 
-- 口令一律用 `Secret`:`Debug` / `Display` 只显示 `(set)` / `(unset)`,内容要用 `expose()` 取。
+- 口令一律用 `rbird_core::Secret`:`Debug` / `Display` 只显示 `(set)` / `(unset)`,内容要用 `expose()` 取。
 - `min_ttl`:TCP 由内核执行;UDP 和 raw 套接字上内核接受这个选项但不拦包(已在构建机实测),所以由 `recv` 检查,TTL 不足或取不到就返回 `InvalidData`(丢这一个,接着收)。**BFD 和 OSPF 不设它**:它们像 BIRD 一样在协议里检查并记 `wrong TTL`,只查一处。
 - UDP 端口默认独占。BIRD 只要绑了端口就开 `SO_REUSEADDR`,那样别的进程也能绑同一端口截走报文;UDP 没有 TIME_WAIT,重启不需要它。确实要共用时写 `reuse_addr`。TCP 监听仍开着(否则重启要等 TIME_WAIT);Linux 上它不允许两个监听并存。
 
@@ -44,6 +44,14 @@ loop {
 - `Monitor`(接口线程独占)收 netlink、定期 `rescan`;`table.flush()` 给出 `IfaceNotice`;`snapshot()` 是只读快照,次序与 `show interfaces` 一致。
 - `find_neighbor(&快照, 地址, 接口, onlink, vrf)` 就是 BIRD 的 `neigh_find`:直连判断、本机地址(`Scope::Host`)、最长匹配、排除网络号与广播地址。
 - 变化太大(换编号、名字、类型、主设备)报 `Gone` 再报 `Update`,与 BIRD 的 IF_CHANGE_TOO_MUCH 对应。
+
+## 内核路由 `krt`
+
+- `Syncer` 由内核写入线程独占。`set(协议, 前缀, 属性)` 记下应有的样子,`flush()` 批量下发;`feed_end` 之后做第一轮扫描,对账完才开始写内核。
+- `scan()` 在另一个线程、另一个套接字上读内核表,分批送回 `scanned`,最后 `end_scan`。扫描期间改过的路由不参加本轮对账。
+- 只动 `proto bird` 且在自己表里的。`remove(协议, 是否清空)` 对应 `persist`。
+- 每条路由占 16 字节(IPv4),属性去重后只存一份。
+- 应答溢出时把整批算作没同步,由调用者立即安排重新对账(`Notice::Overrun`)。
 
 ## 其他
 
@@ -59,6 +67,10 @@ loop {
 - TCP 都关了 Nagle。
 - netlink 通知丢失后立即重新扫描(BIRD 等下一个周期)。
 
+- 内核路由重启后先对账:内容一致的一条都不写(BIRD 会把全部路由重写一遍)。
+
 ## 没做完
 
-内核路由同步(`krt`)。TCP-AO 不支持。
+- `learn`:`Syncer::scanned` 已把别人写的路由交出来,导入路由表还没做。
+- 下一跳对象没做。
+- TCP-AO 不支持。

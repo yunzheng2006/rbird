@@ -5,7 +5,7 @@ use crate::fd::{
     cvt, cvt_len, fill_sockaddr, get_int, own, read_sockaddr, set_int, set_nonblocking, setsockopt,
     zeroed_storage, Af,
 };
-use rbird_core::IfIndex;
+use rbird_core::{IfIndex, Secret};
 use std::ffi::OsStr;
 use std::io;
 use std::mem;
@@ -103,36 +103,6 @@ fn set_min_ttl(fd: RawFd, af: Af, ttl: u8) -> io::Result<()> {
     match af {
         Af::V4 => set_int(fd, libc::IPPROTO_IP, libc::IP_MINTTL, ttl.into()),
         Af::V6 => set_int(fd, libc::IPPROTO_IPV6, IPV6_MINHOPCOUNT, ttl.into()),
-    }
-}
-
-/// 口令。`Debug` / `Display` 只说有没有,内容只能用 `expose` 明确取出来。
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct Secret(Vec<u8>);
-
-impl Secret {
-    pub fn new(v: impl Into<Vec<u8>>) -> Self {
-        Self(v.into())
-    }
-    /// 交给内核时才用。不要拿去格式化。
-    pub fn expose(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_empty() {
-            "(unset)"
-        } else {
-            "(set)"
-        })
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
     }
 }
 
