@@ -4,7 +4,8 @@
   python3 -B compat/cases/load/stress.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--secs 60] [--json 文件]
 
 被测进程 a:一个 OSPFv2 邻居带 BFD(对端官方 bird)、一条灌全表并不停变动的 eBGP、一条普通 eBGP(看我方宣告变没变)。
-不写内核。内存上限由外面的 cgroup 给(`systemd-run -p MemoryMax=…`);--hog 另起抢 CPU 与内存的程序。
+不写内核。--hog 另起抢 CPU 与内存的程序。--squeeze:灌完后把被测进程和一个反复申请内存的程序关进同一个 cgroup,
+上限只比被测进程当时的用量多 --room MB,不许换页;看进程死没死、cgroup 里被测进程有没有被 OOM 杀掉。
 """
 import argparse
 import json
@@ -41,6 +42,8 @@ PROBES = [
     (("-r", "show", "route", "protocol", "small"), 8, 10, "CMD-083"),
     (("-r", "show", "route", "where", "(64500, 27, 7) ~ bgp_large_community"), 30, 20, "CMD-083"),
 ]
+# 反复申请、写满、放掉:一直顶着 cgroup 的上限
+MEMHOG = "import time\nwhile 1:\n b=bytearray(%d<<20)\n for i in range(0,len(b),4096): b[i]=1\n time.sleep(0.05)\n del b\n"
 HOG = "import os,time\nif os.fork():\n b=bytearray(200<<20)\n while 1:\n  for i in range(0,len(b),4096): b[i]=1\nwhile 1: pass\n"
 
 
@@ -53,6 +56,8 @@ def main():
     ap.add_argument("--hog", action="store_true")
     ap.add_argument("--secs", type=int, default=60)
     ap.add_argument("--json")
+    ap.add_argument("--squeeze", action="store_true")
+    ap.add_argument("--room", type=int, default=60)
     o = ap.parse_args()
     with lab.Lab() as l:
         a, p, f, s = (l.node(x) for x in ("a", "p", "f", "s"))
@@ -109,7 +114,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             except (OSError, ValueError):
                 return {}
 
-        peak, loaded = 0, None
+        peak, loaded, cg = 0, None, None
         while True:
             time.sleep(1)
             if d.pid() is None:
@@ -117,9 +122,25 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             peak = max(peak, d.rss_kb())
             if loaded is None and inj().get("phase") == "churn":
                 loaded = time.monotonic() - t0
+                if o.squeeze:
+                    cg = f"/sys/fs/cgroup/compat-squeeze-{os.getpid()}"
+                    os.mkdir(cg)
+                    hog = a.ask(op="spawn", argv=["python3", "-c", MEMHOG % int(o.room * 0.85)], cwd="/", output="/dev/null")["pid"]
+                    lim = d.rss_kb() // 1024 + o.room
+                    for k, v in (("memory.swap.max", "0"), ("memory.max", f"{lim}M"), ("cgroup.procs", str(d.pid())), ("cgroup.procs", str(hog))):
+                        with open(f"{cg}/{k}", "w") as fh:
+                            fh.write(v)
             if (loaded and time.monotonic() - t0 > loaded + o.secs) or time.monotonic() - t0 > 600:
                 break
-        alive = d.pid() is not None
+        alive, squeezed = d.pid() is not None, {}
+        if cg:
+            with open(f"{cg}/memory.events") as fh:
+                squeezed = {k: int(v) for k, v in (x.split() for x in fh)}
+            with open(f"{cg}/memory.peak") as fh:
+                squeezed["峰值 MB"] = int(fh.read()) >> 20
+            squeezed["上限 MB"] = lim
+            with open(f"{cg}/memory.max", "w") as fh:
+                fh.write("max")
         with open(state + ".cmd", "w") as fh:
             fh.write("quiet")
         stop.set()
@@ -173,7 +194,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             extra["关闭耗时"], extra["退出码"] = round(time.monotonic() - t1, 1), rc
             res["关闭 ≤ 90 秒"] = (extra["关闭耗时"] <= 90 and rc == 0, "LIFE-018")
             res["客户端走后不再算"] = (extra["客户端走后 3 秒里的 CPU 秒数"] < 0.5, "RIB-009")
-        info = {"实现": o.impl, "核": o.cpus, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra}
+        if cg:
+            # 没顶到上限就等于没测
+            res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
+        info = {"实现": o.impl, "核": o.cpus, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if cg else {})}
         for k, (cmd, lim, _, rid) in enumerate(PROBES):
             v = lat[k]
             worst = max((x for x, _ in v), default=None)

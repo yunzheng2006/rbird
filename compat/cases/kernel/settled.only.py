@@ -94,7 +94,7 @@ def run(t):
         need(d("configure").code in (3, 4), "configure 没有成功")
         r0 = d(f"{WAIT} timeout 0")
         now = kern(3100)
-        full = {x for x in own} <= now and (big or len(now) < 1000)
+        full = set(own) <= now and not (set(nets(20, 20000)) - set(own)) & now  # 该有的都在,该删的都没了
         if r0.code >= 8000:
             timeouts += 1
             need(r0.code == 8012, f"超时的编号应是 8012:{r0.raw}")

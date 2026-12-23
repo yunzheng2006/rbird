@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 213 | 209 | 2 | 208 | 3 |
-| 2 | 96 | 87 | 1 | 84 | 5 |
+| 1 | 213 | 209 | 2 | 212 | 0 |
+| 2 | 97 | 89 | 1 | 90 | 1 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 74 | 7 | 38 | 47 | 3 |
+| 4 | 75 | 7 | 38 | 47 | 4 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
-| 6 | 425 | 2 | 1 | 1 | 2 |
-| **1–4 合计(替换前必须全绿)** | 388 | 303 (78%) | 45 | 343 | 11 |
-| 全部 | 815 | 305 (37%) | 46 | 344 | 13 |
+| 6 | 424 | 1 | 1 | 2 | 0 |
+| **1–4 合计(替换前必须全绿)** | 390 | 305 (78%) | 45 | 353 | 5 |
+| 全部 | 816 | 306 (38%) | 46 | 355 | 5 |
 
-用例 69 个已在官方 bird 上跑通且两遍一致。
+用例 73 个已在官方 bird 上跑通且两遍一致。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -121,7 +121,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | SW-011 | 2 | OSPF stub router、部分直连主机路由作 E1 外部路由导出 | 上层系统 | 用例(见 OSPF-*) | ospf | edge/policy | 通过 |
 | SW-012 | 2 | 配置里有 / 没有 RPKI 两种情况;运行中从没有改成有 | 上层系统 | 用例(见 RPKI-*) | rpki | edge/rov | 通过 |
 | SW-013 | 2 | 与本机另一个 BGP 进程的会话:`local 127.0.0.2 as X; neighbor 127.0.0.1 port 1790 as X; multihop;`(绑 lo 的第二地址、非标端口) | 上层系统 | 用例 | bgp, sys | bgp/options | 通过 |
-| SW-014 | 2 | 会话的可选项全组合:link-local 邻居(`fe80::…%if` + `interface`)、source address、strict bind、multihop 带 / 不带 TTL、password、graceful restart、extended next hop、allow local as、双栈单会话 | 上层系统 | 用例:每项至少一个会话真的建立 | bgp, sys | — | 未测 |
+| SW-014 | 2 | 会话的可选项全组合:link-local 邻居(`fe80::…%if` + `interface`)、source address、strict bind、multihop 带 / 不带 TTL、password、graceful restart、extended next hop、allow local as、双栈单会话 | 上层系统 | 用例:每项至少一个会话真的建立 | bgp, sys | bgp/combo | 通过 |
 | SW-015 | 2 | 路由服务器:单文件配置,成员双族会话、前缀集过滤、RPKI、transit 会话与默认路由起源、passive 与非 passive 成员 | 上层系统 | 用例:三成员互通 | bgp, filter, rib | ix/rs | 通过 |
 | SW-016 | 2 | 同机两个以上进程,各自的套接字、端口绑定互不影响(`strict bind`) | 上层系统 | 用例:两实例同时绑 179 的不同地址 | bgp, sys, daemon | ix/rs | 通过 |
 | SW-017 | 2 | 热补丁文件(`sessions/*.conf`、`protocols/custom-*.conf`)单个增删后 `configure`,只影响涉及的协议 | 上层系统 | 用例(见 RCF-*) | daemon | edge/change | 通过 |
@@ -195,9 +195,9 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-003 | 1 | `next hop self;`(eBGP) `next hop keep;` | 上层系统 | 用例 | bgp | bgp/ebgp | 通过 |
 | BGP-047 | 1 | IPv6 直连会话宣告的下一跳带本机链路本地地址;该地址在**会话建立时**取定,当时接口还没有就只发全局地址,之后不补 | B/proto/bgp/bgp.c:2363-2375;实跑 | 用例:先起会话后给链路本地地址 | bgp | bgp/linklocal | 通过 |
 | BGP-048 | 6 | 发给 eBGP 时 `bgp_med` 的去留:别人发来的去掉,导出过滤器里赋值的照发;`allow bgp_med` 时都发;iBGP 都发 | B/proto/bgp/attrs.c:1854-1857 | 用例:逐种来源 | bgp, filter, rib | bgp/med | 通过 |
-| BGP-049 | 6 | **有意差异(协调方定):** 在静态路由、导入过滤器、pipe 过滤器里设的 `bgp_med` 一律不发给 eBGP(官方在路由没有别的属性时会发,是内部标记漏清);加载时若有 eBGP 通道会导出它,日志给 `<WARN>` 并点名文件与行列;严格模式也只警告。写进兼容说明,附替代写法:在导出过滤器里设,或 `allow bgp_med` | 协调方定;B/nest/rt-attr.c:ea_do_prune | 用例:四种来源 | bgp, conf | bgp/med.only(专有) | 不一致 |
+| BGP-049 | 6 | **有意差异(协调方定):** 在静态路由、导入过滤器、pipe 过滤器里设的 `bgp_med` 一律不发给 eBGP(官方在路由没有别的属性时会发,是内部标记漏清);加载时若有 eBGP 通道会导出它,日志给 `<WARN>` 并点名文件与行列;严格模式也只警告。写进兼容说明,附替代写法:在导出过滤器里设,或 `allow bgp_med` | 协调方定;B/nest/rt-attr.c:ea_do_prune | 用例:四种来源 | bgp, conf | bgp/med.only(专有) | 通过 |
 | BGP-050 | 1 | 本机设的 `bgp_next_hop` 发出去是什么,与官方逐格一致:设的位置(静态 / 导入 / pipe / 导出过滤器)× 有没有别的属性 × 路由有没有网关 × eBGP / iBGP × 默认 / `next hop self` / `next hop keep`;只有 BGP-051 那几格除外 | B/proto/bgp/packets.c:1184 | 用例:对照表 | bgp, filter, rib | bgp/sethop | 通过 |
-| BGP-051 | 1 | **有意差异(协调方定),上线阻断项:** 不在导出过滤器里设的 `bgp_next_hop`,发给没写 self / keep 的 eBGP 时,一律发本机 / 网关地址(官方在路由没有别的属性时发设的地址,多一个属性就不发)。加载时必须警告:点名过滤器、文件与行列、受影响的 eBGP 协议,日志与 `rbird -p` 都要有。目标节点的真实配置触发该警告就不换 | 协调方定;B/nest/rt-attr.c:ea_do_prune | 用例:四种位置;不该警告的四种 | bgp, conf | bgp/sethop.only(专有) | 未测 |
+| BGP-051 | 1 | **有意差异(协调方定),上线阻断项:** 不在导出过滤器里设的 `bgp_next_hop`,发给没写 self / keep 的 eBGP 时,一律发本机 / 网关地址(官方在路由没有别的属性时发设的地址,多一个属性就不发)。加载时必须警告:点名过滤器、文件与行列、受影响的 eBGP 协议,日志与 `rbird -p` 都要有。目标节点的真实配置触发该警告就不换 | 协调方定;B/nest/rt-attr.c:ea_do_prune | 用例:四种位置;不该警告的四种 | bgp, conf | bgp/sethop.only(专有) | 通过 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 通过 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 通过 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 通过 |
@@ -271,15 +271,15 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| RPKI-001 | 2 | `protocol rpki { roa4 { table r4; }; roa6 { table r6; }; remote "主机名或地址" port N; retry N; refresh N; expire N; }`,主机名要解析 | 上层系统 | 用例:本地假 RTR 服务 | rpki | rpki/life | 不一致 |
+| RPKI-001 | 2 | `protocol rpki { roa4 { table r4; }; roa6 { table r6; }; remote "主机名或地址" port N; retry N; refresh N; expire N; }`,主机名要解析 | 上层系统 | 用例:本地假 RTR 服务 | rpki | rpki/life | 通过 |
 | RPKI-002 | 2 | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | B/proto/rpki/packets.c | 用例 | rpki | rpki/rtr | 通过 |
-| RPKI-003 | 2 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | B/proto/rpki/rpki.c:512 | 用例 | rpki | rpki/life | 不一致 |
+| RPKI-003 | 2 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | B/proto/rpki/rpki.c:512 | 用例 | rpki | rpki/life | 通过 |
 | RPKI-004 | 2 | 两个以上 rpki 协议共用同一对 ROA 表;一个断开不影响另一个提供的记录 | 上层系统 | 用例 | rpki, rib | rpki/rtr | 通过 |
 | RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 必须一样,不得自作主张重载(会多向对端发刷新请求) | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr | 通过 |
 | RPKI-008 | 6 | 配了 `import table on` 的 BGP 通道、以及 pipe 等非 BGP 通道:ROA 变化后在安定时间(1–20 秒)后自动重新过滤 | B/nest/proto.c:315-345;B/doc/bird.sgml:780 | 用例 | rib | — | 未测 |
 | RPKI-009 | 5 | **可选,默认关闭**(关着时行为与 RPKI-005 完全一致):不配 `import table on`,也能在 ROA 变化后只重新判定受影响的前缀(被变化的 ROA 覆盖的那些),不全表重载、不影响其他路由。开关不写进 bird 配置语法。需要保留过滤前属性的代价(内存)要写明并实测 | rbird 新增 | 用例:开关两种状态;判定从有效变无效、从无效变有效、从未知变有效;统计被重算的条数 | rib, rpki, bgp | — | 未测 |
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 通过 |
-| RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 不一致 |
+| RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 通过 |
 
 ## 8. 控制口与命令
 
@@ -313,12 +313,12 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-024 | 1 | 类型名大小写:`BGP OSPF Static Direct Device Kernel Pipe BFD RPKI`;状态 `up start down stop` | 上层系统 | 用例 | cli | bgp/ebgp | 通过 |
 | CMD-025 | 1 | Info 列末词 `Established` 恰为一个词(调用方取最后一列比较) | 上层系统 | 用例 | cli | bgp/ebgp | 通过 |
 | CMD-026 | 1 | `show protocols 名`、`show protocols "通配"` | 上层系统 | 用例 | cli | cli/show | 通过 |
-| CMD-027 | 1 | `show protocols all`:BGP 段(`BGP state:` `Neighbor address:` `Neighbor AS:` `Local AS:` `Last error:` 能力、计时器、`Channel ipv4`、`Routes: N imported, N exported, N preferred`、五列统计) | 上层系统 | 用例:每种状态一份 | cli, bgp | cli/states | 不一致 |
+| CMD-027 | 1 | `show protocols all`:BGP 段(`BGP state:` `Neighbor address:` `Neighbor AS:` `Local AS:` `Last error:` 能力、计时器、`Channel ipv4`、`Routes: N imported, N exported, N preferred`、五列统计) | 上层系统 | 用例:每种状态一份 | cli, bgp | cli/states | 通过 |
 | CMD-028 | 1 | `Routes:` 行**没有** filtered 一段(只有 `import keep filtered` 时才有);`imported,` 后面直接是 `exported` | 上层系统 | 用例 | cli | bgp/ebgp | 通过 |
-| CMD-029 | 1 | `show protocols all` 里 pipe、static、kernel、direct、device、ospf、bfd 各段;**已知差异(协调方定):** 首次下发途中"导出更新 / 撤销"的累计值可与官方不同,现存条数与之后的增量必须一致 | B/proto/pipe/pipe.c:208-268;B/nest/proto.c:2098 | 用例 | cli | cli/states | 不一致 |
+| CMD-029 | 1 | `show protocols all` 里 pipe、static、kernel、direct、device、ospf、bfd 各段;**已知差异(协调方定):** 首次下发途中"导出更新 / 撤销"的累计值可与官方不同,现存条数与之后的增量必须一致 | B/proto/pipe/pipe.c:208-268;B/nest/proto.c:2098 | 用例 | cli | cli/states | 通过 |
 | CMD-030 | 1 | `show route`:`Table 名:` 头、`%-20s` 前缀列、同前缀续行前缀留空、`类型 [协议 时间 from 源] * (优先级/度量) [AS来源i]`、`\tvia X on 接口 [onlink] [weight N]`、`\tdev 接口` | 上层系统;B/nest/rt-show.c:41-100 | 用例 | cli | bgp/ebgp | 通过 |
 | CMD-031 | 1 | 目的类型字样:`unicast blackhole unreachable prohibited`(是 `prohibited`,不是 `prohibit`) | 实跑 | 用例 | cli | cli/show | 通过 |
-| CMD-032 | 1 | `show route all` 的属性行:`Type: BGP univ`、`BGP.origin: IGP`、`BGP.as_path:`、`BGP.next_hop:`(v6 可两个)、`BGP.local_pref:`、`BGP.med:`、`BGP.community: (a,b)`、`BGP.large_community: (a, b, c)`、`Kernel.prefsrc:`、`OSPF.metric1:` 等,次序与格式 | 上层系统;B/nest/rt-attr.c rta_show | 用例:各属性一份 | cli | cli/states | 不一致 |
+| CMD-032 | 1 | `show route all` 的属性行:`Type: BGP univ`、`BGP.origin: IGP`、`BGP.as_path:`、`BGP.next_hop:`(v6 可两个)、`BGP.local_pref:`、`BGP.med:`、`BGP.community: (a,b)`、`BGP.large_community: (a, b, c)`、`Kernel.prefsrc:`、`OSPF.metric1:` 等,次序与格式 | 上层系统;B/nest/rt-attr.c rta_show | 用例:各属性一份 | cli | cli/states | 通过 |
 | CMD-033 | 1 | `show route protocol 名 [all]`:只列该协议的路由,不是最优的也列、不带 `*` | 上层系统 | 用例 | cli | bgp/ebgp | 通过 |
 | CMD-034 | 1 | `show route primary protocol X count` → `N of M routes for K networks in table T`,每张表一行 | 上层系统 | 用例 | cli | cli/show | 通过 |
 | CMD-035 | 1 | `show route 前缀 protocol 协议 primary`:有 → 列出;前缀存在但最优的不是该协议 → 没有路由行;前缀不存在 → `8001 Network not found`,退出码 1 | 上层系统 | 用例:三种情况 | cli | cli/show<br>ospf/leave | 通过 |
@@ -327,7 +327,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-038 | 1 | `show route where 过滤表达式`(整个表达式作为一个参数传入;`(a, b, c) ~ bgp_large_community`) | 上层系统 | 用例 | cli, filter | cli/show | 通过 |
 | CMD-039 | 1 | `show route for 前缀\|地址 [all]`:最长匹配 | 上层系统 | 用例 | cli | cli/show | 通过 |
 | CMD-040 | 1 | `show route 前缀 all`、`show route all for 前缀`、`show route table T all`、`show route export 协议`、`import/noexport/filtered` 等组合 | 上层系统 | 用例:常用组合 | cli | cli/detail | 通过 |
-| CMD-041 | 2 | 遍历期间发生重配置:输出到此为止,末行 `8004 Stopped due to reconfiguration` | 上层系统 | 用例 | cli, rib | cli/states | 不一致 |
+| CMD-041 | 2 | 遍历期间发生重配置:输出到此为止,末行 `8004 Stopped due to reconfiguration` | 上层系统 | 用例 | cli, rib | cli/states | 通过 |
 | CMD-042 | 1 | `show interfaces`:`名 up\|down (index=N)`、标志行、`\t地址/长度 (Preferred, scope …)`;调用方据此判断地址去留,不得多报、错报 | 上层系统 | 用例:含 dummy、别名地址、peer 地址 | cli, sys | cli/show | 通过 |
 | CMD-043 | 1 | `show interfaces summary` | 上层系统 | 用例 | cli | cli/show | 通过 |
 | CMD-044 | 1 | `show memory`(字样与列;数值不比) | 上层系统 | 用例 | cli | cli/detail | 通过 |
@@ -336,7 +336,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-047 | 2 | `show ospf topology 协议`:空行分段,`\trouter R`、`\t\tdistance N`、`\t\trouter R metric N`、`unreachable` | 上层系统 | 用例 | cli, ospf | ospf/basic<br>ospf/leave | 通过 |
 | CMD-048 | 2 | `show ospf topology all 协议`、`show ospf state [all]`、`show ospf interface`、`show ospf`、`show ospf lsadb` | 上层系统 | 用例 | cli, ospf | ospf/basic | 通过 |
 | CMD-049 | 2 | `show bfd sessions [协议]`(含表头列宽)与 `all` | 上层系统;B/proto/bfd/bfd.c:1189-1285 | 用例 | cli, bfd | bfd/ospf | 通过 |
-| CMD-050 | 1 | `show static [协议]`、`show symbols` | 上层系统 | 用例 | cli | cli/show<br>static/pin | 通过 |
+| CMD-050 | 1 | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必须一致,且同一份配置多次执行、重启之后次序固定 | 上层系统 | 用例 | cli | cli/show<br>cli/symbols<br>static/pin | 通过 |
 | CMD-051 | 2 | `eval 表达式` | 上层系统 | 用例 | cli, filter | filter/eval | 通过 |
 
 ### 8.3 写命令
@@ -356,7 +356,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 通过 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 通过 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states | 不一致 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states | 通过 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 通过 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
@@ -369,7 +369,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-082 | 4 | `show protocols`、`show route count` 在 20 秒内 | 上层系统 | 压力用例 | cli | — | 通过 |
 | CMD-083 | 4 | `show route protocol X`(按会话列源)在 8 秒内;全表 `show route where …` 30 秒内 | 上层系统 | 压力用例 | cli, rib | — | 通过 |
 | CMD-084 | 4 | `configure` 不比 bird 慢 | 上层系统 | 性能用例 | daemon | — | 未测 |
-| CMD-085 | 6 | 协议名、表名恰好是命令里的关键字(如 `off`、`primary`、`count`)时,命令行按 bird 的规矩认:名字优先,同一处的关键字用法随之失效 | B/conf/cf-lex.l | 用例 | cli | cli/names | 不一致 |
+| CMD-085 | 2 | 协议名、表名恰好是命令里的关键字(如 `all`、`out`、`table`、`off`)时:同一位置上名字与关键字都说得通的,**只认名字**,与官方逐字一致;尤其会改状态的命令(`disable all`、`reload in` 等)绝不能扩大成"全部"。官方因此报错的写法,rbird 也报错 | B/conf/cf-lex.l | 用例:名为 all / table / out / soft | cli, sys | cli/names<br>cli/shadow | 不一致 |
+| CMD-086 | 4 | **有意差异(协调方定):** 官方从不因客户端收得慢而断开。rbird 只在查询名额全部占满、且确有查询因此排队时才断;只要名额有空,停在分页器里多久都不断。受限口有自己的名额(12 个):它占满、且受限口有查询在排队时,断一个受限口的,这种情况不得断管理口的。先断受限口的,再断管理口的;同类里先断累计拖得最久的。断开前尽量给客户端一行说明,日志记一条;写进兼容说明 | 协调方定 | 用例:单个停住的分页器;正常速度读完整张大表;名额占满时断最久的、排队的随后完成;受限口优先;受限口自己占满 | cli, daemon | — | 未测 |
 
 ## 9. 重配置
 
@@ -491,7 +492,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 通过 |
 | OVL-016 | 4 | 阈值只在 `rbird.limits` 或命令行;没有该文件时用默认值;bird 配置语法不扩展 | DESIGN 5.5 | 用例 | conf, daemon | daemon/limits.only(专有) | 通过 |
 | OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 未测 |
-| OVL-018 | 4 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢 | DESIGN 1 | `compat/bench` | 全部 | — | 未测 |
+| OVL-018 | 4 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;**CPU 低于官方:** 全表在位时,空闲与每秒 60 条零散更新两档,同场景用户态指令 ≤ 官方 0.85 倍、CPU 秒 ≤ 0.9 倍;500、2000 条两档一并列出,作参考。不因绝对值小而放宽(业主要求) | DESIGN 1 | `compat/bench` | 全部 | — | 不一致 |
 | OVL-019 | 4 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | DESIGN 5.4 | 用例 | daemon, sys | — | 未测 |
 | OVL-020 | 4 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0) | DESIGN 5.6 | 压力用例,单独判定 | daemon, rib | — | 未测 |
 | OVL-021 | 4 | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | DESIGN 5.6 | 压力用例,单独判定 | bfd, ospf | — | 未测 |

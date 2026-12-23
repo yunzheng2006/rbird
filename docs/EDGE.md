@@ -3,47 +3,38 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 323 条:绿 294,红 11,未测 18**(其中没有用例 17)。全绿才可以上线。
+**必需 325 条:绿 304,红 5,未测 16**(其中没有用例 16)。全绿才可以上线。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
-## 红(11)
+## 红(5)
 
 | 编号 | 要求 | 用例 |
 |---|---|---|
-| RPKI-001 | … | rpki/life |
-| RPKI-003 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | rpki/life |
-| RPKI-007 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | rpki/life |
-| CMD-027 | `show protocols all`:BGP 段(`BGP state:` `Neighbor address:` `Neighbor AS:` `Local AS:` … | cli/states |
-| CMD-029 | `show protocols all` 里 pipe、static、kernel、direct、device、ospf、bfd 各段;**已知差异(协调方定):** 首次下发途中… | cli/states |
-| CMD-032 | `show route all` 的属性行:`Type: BGP univ`、`BGP.origin: IGP`、`BGP.as_path:`、`BGP.next_hop:`(v6… | cli/states |
-| CMD-041 | 遍历期间发生重配置:输出到此为止,末行 `8004 Stopped due to reconfiguration` | cli/states |
-| CMD-073 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | cli/states |
 | CMD-080 | `show ospf neighbors` 在 1 秒内答完 | — |
 | CMD-081 | 单条精确前缀的 `show route P protocol X primary`、`show ospf topology X` 在 2 秒内 | — |
+| CMD-085 | 协议名、表名恰好是命令里的关键字(如 `all`、`out`、`table`、`off`)时:同一位置上名字与关键字都说得通的,**只认名字**,与官方逐字一致;尤其会改状态的命令… | cli/names<br>cli/shadow |
 | OVL-003 | 过载时控制口仍可用(见 CMD-080…082) | — |
+| OVL-018 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;**CPU 低于官方:** 全表在位时,空闲与每秒 60 条零散更… | — |
 
-## 有用例,还没有有效结果(1)
+## 有用例,还没有有效结果(0)
 
-| 编号 | 要求 | 用例 |
-|---|---|---|
-| BGP-051 | **有意差异(协调方定),上线阻断项:** 不在导出过滤器里设的 `bgp_next_hop`,发给没写 self / keep 的 eBGP 时,一律发本机 / 网关地址(官方在… | bgp/sethop.only(专有) |
+无。
 
-## 没有用例(17)
+## 没有用例(16)
 
 | 编号 | 要求 | 用例 |
 |---|---|---|
 | CFG-010 | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | — |
-| SW-014 | 会话的可选项全组合:link-local 邻居(`fe80::…%if` + `interface`)、source address、strict bind、multihop 带 … | — |
 | RIB-008 | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | — |
 | BGP-045 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | — |
 | BFD-007 | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | — |
 | CMD-084 | `configure` 不比 bird 慢 | — |
+| CMD-086 | **有意差异(协调方定):** 官方从不因客户端收得慢而断开。rbird 只在查询名额全部占满、且确有查询因此排队时才断;只要名额有空,停在分页器里多久都不断。受限口有自己的名额(… | — |
 | EXC-006 | 长时间抖动(每 2 秒断一次,持续 10 分钟)后状态正确、内存不涨 | — |
 | EXC-008 | 上层系统自己的集成实验在换成 rbird 后结果不变 | — |
 | OVL-001 | BFD、OSPF hello、keepalive 永远先发:全表收敛 + CPU 被抢占时邻居不掉 | — |
 | OVL-017 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | — |
-| OVL-018 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢 | — |
 | OVL-019 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | — |
 | OVL-020 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0) | — |
 | OVL-021 | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | — |
@@ -51,7 +42,7 @@
 | OVL-023 | 同样压力下,对外宣告不变:对端收到的我方前缀没有撤销、没有属性变化 | — |
 | OVL-025 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | — |
 
-## 不需要的(68)
+## 不需要的(67)
 
 | 编号 | 理由 |
 |---|---|
@@ -121,5 +112,4 @@
 | OVL-014 | 分级限速与丢弃:默认不丢弃,是 bird 没有的附加保护 |
 | OVL-024 | 默认不丢弃就没有要补的 |
 | BGP-048 | 现有配置都不设 bgp_med |
-| CMD-085 | 现有配置没有与关键字同名的协议和表 |
 | BGP-049 | 现有配置都不设 bgp_med |
