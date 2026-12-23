@@ -5,8 +5,9 @@ use crate::channel::ChannelShared;
 use crate::env::RibEnv;
 use crate::host::{Countdown, Host, HostState};
 use crate::mailbox::Waker;
+use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
-use crate::shard::{Item, ItemKind, Msg};
+use crate::shard::{Item, ItemKind, Msg, RawPart};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::*;
@@ -48,6 +49,8 @@ pub struct Importer {
     /// 按分片排着还没送出去的。
     backlog: Vec<VecDeque<(usize, Msg)>>,
     blocked: bool,
+    /// 正在从 `import table` 重放:(分片, 走到哪)。
+    replay: Option<(usize, u32)>,
 }
 
 impl Importer {
@@ -67,6 +70,7 @@ impl Importer {
             batch: (0..n).map(|_| Vec::new()).collect(),
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
+            replay: None,
             rib,
             ch,
         }
@@ -106,7 +110,14 @@ impl Importer {
     /// 提交一条更新。不阻塞(第一次见到的递归下一跳除外,最多等一圈分片的答复)。
     /// 处理完一批后要调 [`flush`](Self::flush)。
     pub fn update(&mut self, u: RouteUpdate) {
+        self.refresh();
+        self.submit(u, None);
+    }
+
+    /// `replay` 是从 `import table` 取出来的那份属性。
+    fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>) {
         let st = self.ch.imp();
+        let (mut rejected, mut raw) = (false, RawPart::None);
         let kind = match u.attrs {
             None => {
                 st.imp_withdraws_received.fetch_add(1, Relaxed);
@@ -114,7 +125,17 @@ impl Importer {
             }
             Some(a) => {
                 st.imp_updates_received.fetch_add(1, Relaxed);
-                self.route(u.net, u.src, a)
+                let k = self.route(u.net, u.src, a, &mut rejected);
+                raw = match (replay, &self.last) {
+                    (Some(a), _) => RawPart::Replay(a),
+                    (None, Some(p)) if self.cfg.import_table => RawPart::New {
+                        attrs: p.base.clone(),
+                        hash: p.hash,
+                        host: p.host.as_ref().map(|h| h.0.clone()),
+                    },
+                    _ => RawPart::None,
+                };
+                k
             }
         };
         let class = if u.src.proto == self.ch.proto {
@@ -130,6 +151,8 @@ impl Importer {
             src: u.src,
             class,
             kind,
+            rejected,
+            raw,
         });
         if self.batch[s].len() >= self.rib.tuning.import_batch {
             self.seal(s);
@@ -137,7 +160,76 @@ impl Importer {
         }
     }
 
-    fn route(&mut self, net: Net, src: RouteSrc, given: Arc<RouteAttrs>) -> ItemKind {
+    /// 入方向过滤器换了:从 `import table` 重放,不用请对端重发。返回假表示通道没开它,
+    /// 只能走路由刷新。之后反复调 [`step_reload`](Self::step_reload) 直到做完;再调一次
+    /// 是从头重来。上限状态一并重置(`channel_request_reload()`)。
+    ///
+    /// 同一通道有几个导入句柄时,改完配置要让**其余**句柄都先 `flush()` 过(返回真),再由
+    /// 一个句柄重放:它们手里攒着的是用旧过滤器算的。
+    pub fn start_reload(&mut self) -> bool {
+        self.refresh();
+        if !self.cfg.import_table {
+            return false;
+        }
+        self.reset_limits();
+        self.replay = Some((0, 0));
+        true
+    }
+
+    /// 重放一小批(约 256 个前缀),之间可以照常处理对端的报文。返回真表示还没完。
+    /// 分片忙时什么也不做,等 waker。
+    pub fn step_reload(&mut self) -> bool {
+        let Some((shard, at)) = self.replay else {
+            return false;
+        };
+        if !self.flush() {
+            return true;
+        }
+        let (to, rx) = std::sync::mpsc::channel();
+        // 走主道:已经提交、还排着的更新用的是旧过滤器,要等它们进了表再取,否则会漏掉
+        self.rib.shards[shard].push_control(Msg::Scan(Scan {
+            table: self.cfg.table,
+            pick: Pick::Within(None),
+            at,
+            max: 256,
+            proto: None,
+            primary: false,
+            filtered: false,
+            count_only: false,
+            store: Store::Import(self.ch.id),
+            base: true,
+            to,
+        }));
+        let Ok(r) = rx.recv() else {
+            self.replay = None; // 正在退出
+            return false;
+        };
+        for n in r.nets {
+            for f in n.routes {
+                let a = f.route.attrs;
+                let u = RouteUpdate {
+                    net: n.net,
+                    src: f.route.src,
+                    attrs: Some(a.clone()),
+                };
+                self.submit(u, Some(a));
+            }
+        }
+        self.replay = match r.next {
+            Some(at) => Some((shard, at)),
+            None => (shard + 1 < self.rib.shards.len()).then_some((shard + 1, 0)),
+        };
+        self.flush();
+        self.replay.is_some()
+    }
+
+    fn route(
+        &mut self,
+        net: Net,
+        src: RouteSrc,
+        given: Arc<RouteAttrs>,
+        rejected: &mut bool,
+    ) -> ItemKind {
         if !self
             .last
             .as_ref()
@@ -186,7 +278,7 @@ impl Importer {
             }
         };
         if !ok {
-            st.imp_updates_filtered.fetch_add(1, Relaxed);
+            *rejected = true;
             self.trace("filtered out", &net, src, full.dest.as_str());
             if !self.cfg.keep_filtered {
                 return ItemKind::Drop;

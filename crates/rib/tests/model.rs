@@ -7,7 +7,7 @@ use common::*;
 use rbird_bgp_types::select::BgpOps;
 use rbird_core::*;
 use rbird_rib::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -40,7 +40,12 @@ struct Model {
     s: BTreeMap<ChannelId, S>,
     /// pipe:表 0 → 表 1 过滤,表 1 → 表 0 全收。
     pipe: bool,
+    /// 开了 `import table` 的通道:过滤前的路由,(属性, 陈旧)。
+    raw: BTreeMap<ChannelId, RawMap>,
+    /// 停收新路由的通道。
+    known_only: BTreeSet<ChannelId>,
 }
+type RawMap = BTreeMap<Net, Vec<(RouteSrc, RouteAttrs, bool)>>;
 
 const PIPE: ProtoId = ProtoId(9);
 const PRI: ChannelId = ChannelId(10);
@@ -225,6 +230,97 @@ impl Model {
         }
     }
 
+    /// `rte_update_in()`;返回假就不进主表。
+    fn raw_update(&mut self, ch: ChannelId, n: Net, src: RouteSrc, a: Option<&RouteAttrs>) -> bool {
+        let known_only = self.known_only.contains(&ch);
+        let Some(raw) = self.raw.get_mut(&ch) else {
+            return true; // 没开的,停收在 `apply` 里判
+        };
+        let l = raw.entry(n).or_default();
+        let i = l.iter().position(|r| r.0 == src);
+        match (a, i) {
+            (None, None) => {
+                self.st(ch).wd_ign += 1;
+                return false;
+            }
+            (None, Some(i)) => {
+                l.remove(i);
+            }
+            (Some(_), None) if known_only => return false,
+            (Some(a), None) => l.push((src, a.clone(), false)),
+            (Some(a), Some(i)) if l[i].1 == *a => {
+                let stale = std::mem::take(&mut l[i].2);
+                if !stale {
+                    self.st(ch).upd_ign += 1;
+                }
+                return stale;
+            }
+            (Some(a), Some(i)) => l[i] = (src, a.clone(), false),
+        }
+        true
+    }
+
+    /// `rte_update2()`:过滤,然后进主表。
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        t: usize,
+        n: Net,
+        ch: ChannelId,
+        class: ProtoClass,
+        src: RouteSrc,
+        a: Option<RouteAttrs>,
+        variant: u32,
+    ) {
+        let proto = ProtoId(ch.0);
+        let mut r = None;
+        if let Some(mut a) = a {
+            let ok = import_rule(&mut a, variant);
+            a.ext.normalize();
+            // 编号为偶数的通道保留被过滤的
+            if ok || ch.0.is_multiple_of(2) {
+                r = Some(R {
+                    src,
+                    sender: ch,
+                    proto,
+                    class,
+                    attrs: a,
+                    filtered: !ok,
+                    pflags: 0,
+                    stale: false,
+                });
+            } else if self.t[t].get(&n).is_none_or(|l| l.is_empty()) {
+                return;
+            }
+        }
+        if r.is_some() && self.known_only.contains(&ch) && !self.raw.contains_key(&ch) {
+            let l = self.t[t].get(&n);
+            if !l.is_some_and(|l| l.iter().any(|x| x.src == src)) {
+                return;
+            }
+        }
+        self.recalc(t, n, ch, proto, src, r);
+    }
+
+    /// 过载丢弃:有别的可达路由的、以及被过滤的,两张表一起丢。
+    fn shed(&mut self, t: usize, ch: ChannelId) {
+        self.known_only.insert(ch);
+        for n in self.t[t].keys().copied().collect::<Vec<_>>() {
+            let l = self.t[t][&n].clone();
+            let other = l.iter().any(|r| !r.filtered && r.sender != ch);
+            for r in l.iter().filter(|r| r.sender == ch && (other || r.filtered)) {
+                self.recalc(t, n, ch, r.proto, r.src, None);
+            }
+        }
+        let main = &self.t[t];
+        for (n, l) in self.raw.get_mut(&ch).into_iter().flatten() {
+            l.retain(|r| {
+                main.get(n)
+                    .is_some_and(|m| m.iter().any(|x| x.src == r.0 && x.sender == ch))
+            });
+        }
+    }
+
     fn pipe(&mut self, t: usize, net: Net, new: Option<R>, old: Option<R>) {
         let to = if t == 0 { SEC } else { PRI };
         let src = new.as_ref().or(old.as_ref()).unwrap().src;
@@ -327,7 +423,11 @@ fn rand_attrs(g: &mut Rng, class: ProtoClass, peer: Option<&PeerRef>) -> RouteAt
 }
 
 /// 入方向过滤器:按属性拒绝一部分,改一部分。
-fn import_rule(a: &mut RouteAttrs) -> bool {
+fn import_rule(a: &mut RouteAttrs, variant: u32) -> bool {
+    if !variant.is_multiple_of(2) {
+        a.preference = 200 - a.preference % 7;
+        return a.igp_metric == 0;
+    }
     if a.preference == 102 && a.igp_metric == 1 {
         // 先改再拒绝:留下来的是改过的
         a.preference = 103;
@@ -337,6 +437,18 @@ fn import_rule(a: &mut RouteAttrs) -> bool {
         a.set(AttrCode::custom(1), AttrFlags::NONE, &AttrValue::U32(7));
     }
     true
+}
+
+fn in_filter(variant: u32) -> FilterSpec {
+    let name = ["import0", "import1"][variant as usize % 2];
+    filter(name, move |_, r| {
+        let mut a = (*r.attrs).clone();
+        let ok = import_rule(&mut a, variant);
+        if a != *r.attrs {
+            r.attrs = Arc::new(a);
+        }
+        ok
+    })
 }
 
 fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usize) {
@@ -359,7 +471,14 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         t: Default::default(),
         s: BTreeMap::new(),
         pipe,
+        raw: BTreeMap::new(),
+        known_only: BTreeSet::new(),
     };
+    // 各通道的对端眼下宣告着什么:恢复接收后由它重发
+    let mut truth: [BTreeMap<(Net, u32), RouteAttrs>; 5] = Default::default();
+    // 刷新开始时宣告着、之后还没重新出现的
+    let mut unsent: [BTreeSet<(Net, u32)>; 5] = Default::default();
+    let mut variant = [0u32; 5];
     if pipe {
         rib.add_proto(PIPE, "pipe", ProtoClass::Pipe);
         rib.open_pipe(PipeConfig {
@@ -394,14 +513,12 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
         let t = if id == 5 { T1 } else { T0 };
         let mut cfg = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv4", t);
         cfg.keep_filtered = id.is_multiple_of(2);
-        cfg.in_filter = filter("import", |_, r| {
-            let mut a = (*r.attrs).clone();
-            let ok = import_rule(&mut a);
-            if a != *r.attrs {
-                r.attrs = Arc::new(a);
-            }
-            ok
-        });
+        cfg.in_filter = in_filter(0);
+        // 1、2 号开 `import table`
+        cfg.import_table = seed.is_multiple_of(2) && id <= 2;
+        if cfg.import_table {
+            m.raw.insert(ChannelId(id), RawMap::new());
+        }
         im.push(rib.open_channel(cfg).unwrap().importer());
         peers.push((*c == ProtoClass::Bgp).then(|| bgp_peer(id, det && id != 3, id == 2)));
     }
@@ -434,7 +551,11 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
             0 => {
                 // 刷新:开始之后只重发一部分,结束时其余的删掉
                 im[k].op(ChannelOp::RefreshBegin);
+                unsent[k] = truth[k].keys().copied().collect();
                 im[k].flush_wait();
+                for l in m.raw.get_mut(&ch).into_iter().flat_map(|x| x.values_mut()) {
+                    l.iter_mut().for_each(|r| r.2 = true);
+                }
                 for l in m.t[t].values_mut() {
                     l.iter_mut()
                         .filter(|r| r.sender == ch)
@@ -450,6 +571,12 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 });
                 im[k].flush_wait(); // 收件箱满时 `op` 会留在句柄里
                 rib.settle();
+                for l in m.raw.get_mut(&ch).into_iter().flat_map(|x| x.values_mut()) {
+                    l.retain(|r| !flush && !r.2);
+                }
+                // 没在这一轮重发的、会话断开的,对端不再宣告
+                truth[k].retain(|(n, p), _| !flush && !unsent[k].contains(&(*n, *p)));
+                unsent[k].clear();
                 for n in &nets {
                     let gone: Vec<RouteSrc> = m.t[t]
                         .get(n)
@@ -463,38 +590,73 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                     }
                 }
             }
+            3 | 4 if m.raw.contains_key(&ch) => {
+                // 换过滤器,从 `import table` 重放
+                variant[k] += 1;
+                let mut c = (*rib.channel_config(ch).unwrap()).clone();
+                c.in_filter = in_filter(variant[k]);
+                assert!(rib.reconfigure_channel(c).unwrap().import);
+                assert!(im[k].start_reload());
+                while im[k].step_reload() {}
+                im[k].flush_wait();
+                for (n, l) in m.raw[&ch].clone() {
+                    for (src, a, stale) in l {
+                        if !stale {
+                            m.apply(t, n, ch, classes[k], src, Some(a), variant[k]);
+                        }
+                    }
+                }
+            }
+            5 => {
+                if m.known_only.remove(&ch) {
+                    // 恢复:对端把现在宣告着的原样重发一遍
+                    // 开关是立即生效的,先让还排着的按"停收"处理完,才和模型同步
+                    rib.settle();
+                    rib.set_intake(ch, Intake::Open);
+                    unsent[k].clear();
+                    for ((n, p), a) in truth[k].clone() {
+                        let src = im[k].source(p);
+                        im[k].update(RouteUpdate {
+                            net: n,
+                            src,
+                            attrs: Some(Arc::new(a.clone())),
+                        });
+                        if m.raw_update(ch, n, src, Some(&a)) {
+                            m.apply(t, n, ch, classes[k], src, Some(a), variant[k]);
+                        }
+                    }
+                    im[k].flush_wait();
+                    rib.settle();
+                    // 一条不少:开了 `import table` 的直接看那边
+                    if let Some(raw) = m.raw.get(&ch) {
+                        assert_eq!(raw.values().map(Vec::len).sum::<usize>(), truth[k].len());
+                    }
+                } else {
+                    rib.settle();
+                    rib.shed(ch);
+                    rib.settle();
+                    m.shed(t, ch);
+                }
+            }
             x => {
                 let n = nets[g.below(12) as usize];
-                let src = im[k].source(g.below(3) as u32);
+                let p = g.below(3) as u32;
+                let src = im[k].source(p);
                 let a = (x < 75).then(|| rand_attrs(g, classes[k], peers[k].as_ref()));
+                unsent[k].remove(&(n, p));
+                match &a {
+                    Some(a) => truth[k].insert((n, p), a.clone()),
+                    None => truth[k].remove(&(n, p)),
+                };
                 im[k].update(RouteUpdate {
                     net: n,
                     src,
                     attrs: a.clone().map(Arc::new),
                 });
                 im[k].flush_wait();
-                let known = m.t[t].get(&n).is_some_and(|l| !l.is_empty());
-                let mut r = None;
-                if let Some(mut a) = a {
-                    let ok = import_rule(&mut a);
-                    a.ext.normalize();
-                    // 编号为偶数的通道保留被过滤的
-                    if ok || k % 2 == 1 {
-                        r = Some(R {
-                            src,
-                            sender: ch,
-                            proto,
-                            class: classes[k],
-                            attrs: a,
-                            filtered: !ok,
-                            pflags: 0,
-                            stale: false,
-                        });
-                    } else if !known {
-                        continue;
-                    }
+                if m.raw_update(ch, n, src, a.as_ref()) {
+                    m.apply(t, n, ch, classes[k], src, a, variant[k]);
                 }
-                m.recalc(t, n, ch, proto, src, r);
             }
         }
         if g.chance(10) {
@@ -551,6 +713,25 @@ fn check(
             assert_eq!(got, want, "{at} 表 {t} {n}");
         }
         assert!(have.is_empty(), "{at} 多出 {have:?}");
+    }
+    for (ch, raw) in &m.raw {
+        let q = Query {
+            store: Store::Import(*ch),
+            ..Query::all(T0)
+        };
+        assert_eq!(
+            rib.query_count(q.clone()).shown as usize,
+            raw.values().map(Vec::len).sum::<usize>()
+        );
+        for n in rib.query(q).unwrap() {
+            let got: Vec<_> = n
+                .routes
+                .iter()
+                .map(|r| (r.route.src, &*r.route.attrs))
+                .collect();
+            let want: Vec<_> = raw[&n.net].iter().map(|r| (r.0, &r.1)).collect();
+            assert_eq!(got, want, "{at} import table {}", n.net);
+        }
     }
     for (ch, s) in &m.s {
         let g = rib.channel_stats(*ch).unwrap();
