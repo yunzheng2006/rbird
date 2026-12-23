@@ -19,7 +19,7 @@ def run(t):
     a = t.lab.node("a")
     low = f"{a.dir}/r.ctl"
     d = t.dut(a, CONF + f'cli "{low}" {{ restrict }};\n')
-    d.wait_proto("s")
+    lab.wait_until("s 起来", lambda: " up " in d("show protocols s").text)
     # 只读会话打开 echo:看得到转来的日志
     spy = lab.Ctl(low)
     spy("echo all")
