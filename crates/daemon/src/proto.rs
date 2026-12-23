@@ -34,8 +34,10 @@ pub struct Chan {
     pub importer: Option<Importer>,
     /// 平滑重启恢复要等它。
     pub gr_lock: bool,
-    /// pipe:正从这一头往对面灌,灌完要写一行 `UP/READY`。
+    /// 正在完整下发,灌完要写一行 `UP/READY`。
     pub feeding: bool,
+    /// 上次写进日志的状态。
+    pub logged: &'static str,
     /// 路由表里的通道开着,停的时候要等它清完。
     pub open: bool,
     /// `c->reloadable`:入方向能重新来一遍。

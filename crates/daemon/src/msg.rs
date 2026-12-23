@@ -12,8 +12,8 @@ pub enum Msg {
     /// 某个通道的路由在所有分片里都清完了。
     Flushed(ChannelId),
     LimitHit(ChannelId, LimitDir, Limit),
-    /// pipe 从这个通道往对面灌,所有分片都灌完了。
-    PipeFed(ChannelId),
+    /// 这个通道的完整下发做完了(pipe:往对面灌完了)。只用来写日志。
+    Fed(ChannelId),
     RoaChanged(TableId),
     Trace {
         channel: ChannelId,
@@ -60,7 +60,7 @@ impl Msg {
             Msg::Flushed(_) => "table flushed",
             Msg::Bgp(..) => "BGP state",
             Msg::Igp(..) => "protocol state",
-            Msg::PipeFed(_) => "pipe fed",
+            Msg::Fed(_) => "feed done",
             Msg::RoaChanged(_) => "ROA change",
             Msg::LimitHit(..) => "route limit",
             Msg::Pressure(_) => "load level",
@@ -124,7 +124,7 @@ impl RibHooks for Hooks {
         self.must(Msg::Flushed(channel));
     }
     fn pipe_fed(&self, from: ChannelId) {
-        self.must(Msg::PipeFed(from));
+        self.must(Msg::Fed(from));
     }
     fn roa_changed(&self, table: TableId) {
         self.must(Msg::RoaChanged(table));

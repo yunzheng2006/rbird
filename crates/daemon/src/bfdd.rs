@@ -36,6 +36,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum IgpNotice {
     State(ProtoState),
     Channel(ChannelState),
+    /// 完整下发做完了。
+    Fed,
 }
 
 /// 线程启动时锁住这么多栈。

@@ -470,6 +470,9 @@ impl Worker {
         let mut ev = Vec::new();
         x.pending = x.exporter.poll(EXPORT_TURN, &mut ev);
         for e in ev {
+            if matches!(e, ExportEvent::FeedEnd { .. }) {
+                self.back.give(Back::Notice(x.proto, IgpNotice::Fed));
+            }
             x.p.handle(
                 now,
                 match e {
@@ -849,6 +852,8 @@ mod tests {
                 let mut ev = vec![];
                 r.poll(&mut ev).unwrap();
                 v.extend(ev.into_iter().filter_map(|e| match e {
+                    // 停得早时灌完的通知可能来不及发
+                    Event::Msg(Msg::Igp(_, IgpNotice::Fed)) => None,
                     Event::Msg(Msg::Igp(_, n)) => Some(format!("{n:?}")),
                     Event::Msg(Msg::Flushed(c)) => Some(format!("flushed {}", c.0)),
                     _ => None,

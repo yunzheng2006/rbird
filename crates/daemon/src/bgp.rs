@@ -1008,7 +1008,12 @@ impl Worker {
             match e {
                 ExportEvent::Route(r) => x.s.announce(i, &r),
                 ExportEvent::FeedBegin { initial, .. } => x.s.feed_begin(i, initial),
-                ExportEvent::FeedEnd { .. } => x.s.feed_end(i),
+                ExportEvent::FeedEnd { .. } => {
+                    x.s.feed_end(i);
+                    // 只用来写日志,丢了不要紧
+                    let fed = Msg::Fed(c.exporter.channel());
+                    let _ = self.main.try_send(Lane::Control, fed);
+                }
             }
         }
         if c.pending {

@@ -863,6 +863,9 @@ impl Worker {
         if ready {
             let name = p.name.clone();
             self.s.feed_end(kid(id));
+            // 只用来写日志,丢了不要紧
+            let fed = Msg::Fed(p.exporter.channel());
+            let _ = self.main.try_send(Lane::Control, fed);
             if !self.s.is_initialized(kid(id)) {
                 if p.debug & rbird_conf::debug::EVENTS != 0 {
                     log!(Trace, "{name}: Scanning routing table");
