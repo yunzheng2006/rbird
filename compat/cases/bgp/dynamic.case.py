@@ -39,7 +39,10 @@ def dyn_log(d):
     """生成、起停的日志,去掉时刻;同一个会话的行保持先后,会话之间的先后不比。"""
     keep = re.compile(r"(Adding|Removing|Restarting) protocol|(rs\d*|dynbgp\d*|v6): (Initializing|Starting|State|Connected|Incoming|Down|Shutting)|Unexpected connect")
     out = [re.sub(r"port \d+", "port N", l.split(" ", 2)[2]) for l in d.log().splitlines() if keep.search(l)]
-    return "\n".join(sorted(out, key=lambda l: l.split(":")[0]))
+    # 重连时谁先连上看时机;同时来的几个对端先后也不定
+    out = [l for l in out if not re.search(r"rs\d+: (Connected|Incoming)", l)]
+    first = {l: k for k, l in reversed(list(enumerate(out))) if "Incoming" not in l}
+    return "\n".join(sorted(out, key=lambda l: (l.split(":")[0], "Incoming" in l, first.get(l, 0), l)))
 
 
 def run(t):

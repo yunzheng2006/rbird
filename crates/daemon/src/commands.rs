@@ -79,10 +79,17 @@ fn class(s: &Symbol) -> SymClass {
     }
 }
 
-struct Syms<'a>(&'a Config);
+/// 配置里的符号,加上途中生成的会话(动态邻居):它们的名字也能用在命令里。
+struct Syms<'a>(&'a Config, &'a [Proto]);
+/// 途中生成、还没要删的会话叫这个名字的。
+fn spawned<'a>(l: &'a [Proto], name: &str) -> Option<&'a Proto> {
+    l.iter()
+        .find(|p| *p.name == *name && p.conf.child.is_some() && p.reconfiguring.is_none())
+}
 impl SymTab for Syms<'_> {
     fn class(&self, name: &str) -> Option<SymClass> {
-        self.0.symbols.get(name).map(class)
+        let s = self.0.symbols.get(name).map(class);
+        s.or_else(|| spawned(self.1, name).map(|_| SymClass::Proto))
     }
     fn net_const(&self, name: &str) -> Option<(Net, bool)> {
         use rbird_conf::lang::net::FNet;
@@ -193,7 +200,7 @@ impl Daemon {
             Input::TooLong => o.end(9000, "Command too long"),
             Input::Line(l) => {
                 let cfg = self.cfg.clone();
-                let c = rbird_cli::parse(&l, &Syms(&cfg));
+                let c = rbird_cli::parse(&l, &Syms(&cfg, &self.protos));
                 what = c.as_ref().map_or(INVALID, Command::name);
                 // 日志能经 `echo` 转给别的客户端,只读的也行,所以也只写命令名
                 if self.cfg.cli_debug > 1 {
@@ -311,6 +318,8 @@ impl Daemon {
                 if let Some(n) = name {
                     if let Some(s) = self.cfg.symbols.get(n.as_str()) {
                         o.end(1010, format!("{n:<8}\t{}", s.class_name()));
+                    } else if spawned(&self.protos, &n).is_some() {
+                        o.end(1010, format!("{n:<8}\tprotocol"));
                     }
                     return;
                 }

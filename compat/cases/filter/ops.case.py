@@ -106,7 +106,7 @@ protocol static two { disabled; ipv4 { import filter chk; };
 
 # 运行时出错:写日志、按出错处理
 filter zero { print "before"; if net.len / (net.len - 25) > 0 then accept; reject; }
-filter badmask { print 192.0.2.1.mask(net.len + 9); accept; }
+filter badmask { print 192.0.2.1.mask(net.len + 8), " ", 2001:db8::1.mask(net.len + 105); accept; }
 filter tst { bt_assert(1 = 1); accept; }
 protocol static err3 { disabled; ipv4 { import filter tst; }; route 198.18.4.0/24 unreachable; }
 protocol static err1 { disabled; ipv4 { import filter zero; }; route 198.18.1.0/25 unreachable; route 198.18.2.0/26 unreachable; }
@@ -129,6 +129,6 @@ def run(t):
     skip = ("Started", "Reconfig", "Chosen", "Enabling", "Restarting")
     body = [l.split(" ", 2)[2] for l in d.log().splitlines() if not any(s in l for s in skip)]
     t.rec("日志", "\n".join(body))
-    for e in ("7 * 6", "7 / 0", "from_hex(\"0g\")", "from_hex(\"012\")", "192.0.2.1.mask(33)", "format(1.2.3.4) = \"1.2.3.4\"",
+    for e in ("7 * 6", "7 / 0", "from_hex(\"0g\")", "from_hex(\"012\")", "2001:db8::1.mask(129)", "format(1.2.3.4) = \"1.2.3.4\"",
               "(rt, 1, 4294967295)", "(rt, 65536, 65536)", "(rt, 192.0.2.1, 65536)", "198.51.100.0/24.src", "198.51.100.0/24.rd", "add(-empty-, 1).filter([(0,1)])"):
         t.rec("eval " + e, d("eval " + e).raw)
