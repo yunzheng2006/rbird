@@ -514,6 +514,11 @@ impl Session {
                 self.gr_done(i);
             }
             if due(&mut self.chans[i].recover) {
+                // 对端不标明重发到哪里为止,静下来就当收完了。一直没静下来的不算
+                if !self.enhanced_refresh && now < self.chans[i].recover_by {
+                    let end = Output::Channel(i, ChannelOp::ResendEnd);
+                    self.out.push_back(end);
+                }
                 self.recovered(i);
             }
         }
@@ -2670,6 +2675,10 @@ impl Session {
             k.intake = Intake::Recovering;
             k.recover_by = by;
             k.recover = Some(if self.enhanced_refresh { by } else { idle });
+            if !self.enhanced_refresh {
+                let begin = Output::Channel(ch, ChannelOp::ResendBegin);
+                self.out.push_back(begin);
+            }
         }
         true
     }

@@ -836,6 +836,8 @@ impl Worker {
             Act::Reopen(_) => {
                 // 先放开再请对端重发
                 self.rib.set_intake(id, Intake::Open);
+                // 请对端重发之前都要重置上限的状态,否则原来挡住的会把补发的也挡掉
+                c.importer.reset_limits();
                 // 上次取回之后还缺的,会话以为已经补齐了
                 let missing = |s: rbird_rib::ChannelStats| s.missing_routes > 0;
                 if self.rib.channel_stats(id).is_some_and(missing) {

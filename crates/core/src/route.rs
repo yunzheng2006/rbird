@@ -122,6 +122,11 @@ pub enum ChannelOp {
     RefreshEnd,
     /// 对这一轮里没有重新出现过的路由调用 `RouteOps::modify_stale`(LLGR,`rt_modify_stale`)。
     ModifyStale,
+    /// 已经请对端把路由整份重发,而对端不标明起止(不支持增强刷新)。不影响已有路由,
+    /// 只用来判断因内存压力没收的那些补齐了没有。
+    ResendBegin,
+    /// 整份重发收完了。
+    ResendEnd,
     /// 协议停止:删掉这个通道的全部路由。所有分片删完后通知一次。
     Flush,
 }
