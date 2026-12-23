@@ -261,6 +261,8 @@ pub struct Bfd {
     stats: Stats,
     /// 最早一个 `Session::recheck`;可能偏早,不会偏晚。
     recheck_at: Option<BTime>,
+    /// Up 会话里最短的检测时间;可能偏短,不会偏长。醒晚了不到这么久的,一个会话都不用看。
+    min_detect: i64,
 }
 
 fn tx_timer(slot: u32) -> u32 {
@@ -308,6 +310,7 @@ impl Bfd {
             tbf: Tbf::new(1, 5),
             stats: Stats::default(),
             recheck_at: None,
+            min_detect: i64::MAX,
             cf,
         };
         b.start_neighbors(now);
@@ -348,9 +351,17 @@ impl Bfd {
     ///
     /// 与 BIRD 不同:它没有这一层,停顿后断不断取决于主线程取到的是哪个中间状态。
     pub fn stalled(&mut self, now: BTime, late: i64) {
+        // 计时器总会晚几十微秒,所以几乎每次醒来都会走到这里
+        if late < self.min_detect {
+            return;
+        }
+        self.min_detect = i64::MAX;
         let mut n = 0;
         for s in self.sessions.iter_mut().flatten() {
             let detect = s.detect_time();
+            if s.loc_state == State::Up {
+                self.min_detect = self.min_detect.min(detect);
+            }
             if s.recheck.is_some() || s.loc_state != State::Up || late < detect {
                 continue;
             }
@@ -416,10 +427,24 @@ impl Bfd {
 
     /// 处理到点的计时器。**先收完套接字里已有的报文再调用**,否则本线程被耽误时会误判超时。
     pub fn poll(&mut self, now: BTime) {
+        self.fire(now, true);
+    }
+
+    /// 同上,但遇到要判超时的就停下返回假:调用方去把套接字收空,再调 [`poll`](Self::poll)。
+    /// 到点多半只是要发包,用不着每次都去收一遍。
+    #[must_use]
+    pub fn poll_sends(&mut self, now: BTime) -> bool {
+        self.fire(now, false)
+    }
+
+    fn fire(&mut self, now: BTime, timeouts: bool) -> bool {
         while let Some((when, id)) = self.timers.first().filter(|t| t.0 <= now) {
             let slot = id / 2;
             let late = now.0 - when.0;
             if id % 2 == 1 {
+                if !timeouts {
+                    return false;
+                }
                 self.timers.stop(id);
                 self.stats.hold_late.add(late);
                 self.timeout(slot, now);
@@ -441,8 +466,12 @@ impl Bfd {
             self.send(slot, false, now);
         }
         if self.recheck_at.is_some_and(|t| t <= now) {
+            if !timeouts {
+                return false;
+            }
             self.recheck_expired(now);
         }
+        true
     }
 
     pub fn command(&mut self, now: BTime, c: Command) {
@@ -621,6 +650,12 @@ impl Bfd {
         if let Some((st, d)) = next {
             self.set_state(slot, st, d, now);
         }
+        // 对端的间隔、倍数,或刚到 Up,都可能让最短的变短
+        if let Some(s) = self.sessions[slot as usize].as_ref() {
+            if s.loc_state == State::Up {
+                self.min_detect = self.min_detect.min(s.detect_time());
+            }
+        }
         self.control_tx(slot, false, now);
         if flags & F_POLL != 0 {
             self.send(slot, true, now);
@@ -709,6 +744,7 @@ impl Bfd {
         if s.loc_state != State::Up || v > s.req_min_rx_int {
             s.req_min_rx_int = v;
             Self::update_detection(s, slot, &mut self.timers);
+            self.min_detect = self.min_detect.min(s.detect_time());
         }
         self.request_poll(slot, POLL_RX, now);
     }

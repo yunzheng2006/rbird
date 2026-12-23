@@ -719,3 +719,102 @@ fn an_admin_down_does_not_wait() {
     assert!(e.len() == 1 && e[0].1 == p.now && !e[0].2.down, "{e:?}");
     assert_ne!(e[0].2.state, State::Up);
 }
+
+/// 醒晚了多少才算停顿,以最短的检测时间为界;比它短时一个会话都不看。
+#[test]
+fn only_a_stall_as_long_as_the_shortest_detection_time_counts() {
+    let mut p = settled();
+    let detect = p.info(0).timeout;
+    assert_eq!((detect, p.n[0].min_detect), (150 * MS, 150 * MS));
+    let graced = |b: &Bfd| b.sessions.iter().flatten().any(|s| s.recheck.is_some());
+    p.n[0].stalled(p.now, detect - 1);
+    assert!(!graced(&p.n[0]) && p.n[0].pop_output().is_none());
+    // 刚好等于就给
+    p.n[0].stalled(p.now, detect);
+    assert!(graced(&p.n[0]));
+    p.drain();
+
+    // 对端改快了:界限跟着变短
+    let mut p = settled();
+    let o = RequestOptions {
+        min_rx: Some(10_000),
+        min_tx: Some(10_000),
+        ..Default::default()
+    };
+    for i in 0..2 {
+        p.n[i].command(
+            p.now,
+            Command::Update {
+                id: ReqId(1),
+                opts: o.clone(),
+            },
+        );
+    }
+    p.run(5_000 * MS);
+    let detect = p.info(0).timeout;
+    assert!(detect < 150 * MS && p.n[0].min_detect <= detect, "{detect}");
+    p.n[0].stalled(p.now, detect);
+    assert!(graced(&p.n[0]));
+
+    // 改慢了:界限可以偏短,真碰到时再重新算准;判断本身不变
+    let mut p = settled();
+    let o = RequestOptions {
+        min_rx: Some(400_000),
+        min_tx: Some(400_000),
+        ..Default::default()
+    };
+    for i in 0..2 {
+        p.n[i].command(
+            p.now,
+            Command::Update {
+                id: ReqId(1),
+                opts: o.clone(),
+            },
+        );
+    }
+    p.run(20_000 * MS);
+    let detect = p.info(0).timeout;
+    assert!(detect > 150 * MS);
+    p.n[0].stalled(p.now, detect - 1);
+    assert!(!graced(&p.n[0]));
+    assert_eq!(p.n[0].min_detect, detect);
+    p.n[0].stalled(p.now, detect);
+    assert!(graced(&p.n[0]));
+
+    // 没有 Up 的会话:多久都不算
+    let mut b = node(opts(), 1, A[0]);
+    b.stalled(BTime(0), i64::MAX - 1);
+    assert!(b.pop_output().is_none());
+}
+
+/// 只管发包的那种处理:遇到要判超时的就停下,什么都不改,收空之后再判。
+#[test]
+fn sends_go_out_but_timeouts_wait_for_the_sockets() {
+    let mut p = settled();
+    p.cut = true;
+    let end = p.now.0 + 1_000 * MS;
+    let mut asked = 0;
+    while p.now.0 < end && p.info(0).state == State::Up {
+        p.now = p.now.max(p.n[0].next_deadline().unwrap());
+        let sent = p.sent[0].len();
+        if !p.n[0].poll_sends(p.now) {
+            asked += 1;
+            // 还没判:等调用方收空
+            assert_eq!(p.info(0).state, State::Up);
+            assert!(p.events.is_empty());
+            p.n[0].poll(p.now);
+        }
+        while let Some(o) = p.n[0].pop_output() {
+            match o {
+                Output::Send { .. } => p.sent[0].push(p.now),
+                Output::Notify(e) => p.events.push((0, p.now, e)),
+                _ => {}
+            }
+        }
+        assert!(p.sent[0].len() > sent || asked > 0);
+    }
+    assert_eq!(
+        (asked, p.info(0).state, p.downs().len()),
+        (1, State::Down, 1)
+    );
+}

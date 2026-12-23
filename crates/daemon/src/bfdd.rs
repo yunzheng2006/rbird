@@ -25,6 +25,7 @@ use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, Timer
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -504,6 +505,7 @@ struct Inst {
     name: String,
     b: Bfd,
     /// (套接字, 是不是多跳端口, `strict bind` 时属于哪个发送套接字)
+    /// (套接字, 多跳, 属于哪个发送套接字)
     rx: Vec<(DgramSocket, bool, Option<SockId>)>,
     tx: HashMap<SockId, (DgramSocket, TxSocket)>,
     /// 设备还不在、没开成的;接口有变化时再试。状态机只要一次,不会再来要。
@@ -524,6 +526,36 @@ struct Worker {
     ifaces: Snapshot,
     ops: Vec<Op>,
     ops_due: bool,
+    /// 这一轮报了可读的接收套接字。
+    ready: Vec<Token>,
+}
+
+/// 拿描述符当编号。关掉后号被别的套接字用上也不要紧,至多多收一次空的。
+fn token(s: &DgramSocket) -> Token {
+    Token(s.as_raw_fd() as u64)
+}
+
+impl Inst {
+    fn receive(&mut self, which: impl Fn(Token) -> bool) {
+        let mut buf = [0u8; 256];
+        for (s, multihop, _) in self.rx.iter().filter(|r| which(token(&r.0))) {
+            for _ in 0..RX_TURN {
+                let p = match s.recv(&mut buf) {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                    Err(_) => break,
+                };
+                let r = Rx {
+                    multihop: *multihop,
+                    iface: p.ifindex,
+                    src: p.src,
+                    ttl: p.ttl,
+                    data: buf.get(p.start..p.end).unwrap_or(&[]),
+                };
+                self.b.rx(BTime::now(), r);
+            }
+        }
+    }
 }
 
 /// 拿不到锁、通道满时隔多久再试,微秒。
@@ -558,6 +590,8 @@ pub fn spawn(
         ops: Vec::with_capacity(1024),
         // 起线程之前就有的请求
         ops_due: true,
+        // 一次最多取这么多个事件
+        ready: Vec::with_capacity(512),
     };
     let warn = |w: &str| log!(Warn, "{w}");
     spawn_thread("bfd", Class::Critical, policy, warn, move || w.run(lock))?;
@@ -600,48 +634,35 @@ impl Worker {
                     x.b.stalled(now, stall);
                 }
             }
-            let mut ready = false;
+            self.ready.clear();
             for e in ev.drain(..) {
                 match e {
-                    Event::Io { .. } => ready = true,
+                    Event::Io { token, .. } => self.ready.push(token),
                     Event::Flag(_) => self.ops_due = true,
                     Event::Msg(m) => self.msg(m),
                     Event::Timer(_) => {}
                 }
             }
-            self.turn(ready);
+            self.turn();
         }
     }
 
     /// 收包、判超时、把要发的发掉。
-    fn turn(&mut self, ready: bool) {
-        let mut buf = [0u8; 256];
+    fn turn(&mut self) {
         for i in 0..self.insts.len() {
             let Some(x) = self.insts.get_mut(i) else {
                 return;
             };
-            // 先定时刻、再收空、最后判超时:本线程被耽误过的话,对方的报文其实已经在套接字里
             let now = BTime::now();
-            if ready || x.b.next_deadline().is_some_and(|t| t <= now) {
-                for (s, multihop, _) in &x.rx {
-                    for _ in 0..RX_TURN {
-                        let p = match s.recv(&mut buf) {
-                            Ok(p) => p,
-                            Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
-                            Err(_) => break,
-                        };
-                        let r = Rx {
-                            multihop: *multihop,
-                            iface: p.ifindex,
-                            src: p.src,
-                            ttl: p.ttl,
-                            data: buf.get(p.start..p.end).unwrap_or(&[]),
-                        };
-                        x.b.rx(BTime::now(), r);
-                    }
-                }
+            if !self.ready.is_empty() {
+                x.receive(|t| self.ready.contains(&t));
             }
-            x.b.poll(now);
+            // 要判超时的先把全部套接字收空:本线程被耽误过的话,对方的报文其实已经在里面,
+            // 而一次醒来不保证报全。时刻在收之前就定好
+            if !x.b.poll_sends(now) {
+                x.receive(|_| true);
+                x.b.poll(now);
+            }
             self.outputs(i);
         }
     }
@@ -952,7 +973,7 @@ fn open_rx(
         CONTROL_PORT
     };
     let s = DgramSocket::udp(af, port, &o)?;
-    r.register(&s, Token(0), Interest::READ)?;
+    r.register(&s, token(&s), Interest::READ)?;
     Ok(s)
 }
 
@@ -1008,6 +1029,7 @@ mod tests {
             ifaces: Arc::default(),
             ops: Vec::new(),
             ops_due: false,
+            ready: Vec::new(),
         }
     }
 
