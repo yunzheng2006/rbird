@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""对拍:同一个用例先用官方 bird 跑、再用 rbird 跑,逐项比较记录下来的内容。
+
+用法:
+  compat/run.py [选项] [用例路径或名字片段 …]
+    --impl bird|rbird|both   只跑一种;默认 both
+    --twice                  官方 bird 跑两遍,互相比较,证明用例本身稳定
+    --mutate                 官方 bird 跑两遍,第二遍按 MUTATE 改坏被测配置,必须比出差异
+    --json 文件              写出每个用例的结果:pass / fail / error
+    -v                       打印全部记录
+  KEEP=1 失败时保留现场目录
+
+用例放 compat/cases/,文件名以 .case.py 结尾。顶部可以写:
+  COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
+  MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动
+里面有 `run(t)`:
+  t.lab        实验网(harness/lab.py 的 Lab)
+  t.dut(node, conf, …)   起被测守护进程(官方 bird 或 rbird,由运行器决定)
+  t.peer(node, conf, …)  起对端,永远是官方 bird
+  t.rec("名字", 文字)     记录一项,参加比较;t.times / t.routes 先规整再记录
+  t.cmd(d, "show …")     执行并记录原始应答(编号 + 文字)
+"""
+import argparse
+import difflib
+import glob
+import importlib.util
+import json
+import os
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "harness"))
+import lab  # noqa: E402
+import norm  # noqa: E402
+
+
+class T:
+    def __init__(self, impl, l, mutate=None):
+        self.impl, self.lab, self.items = impl, l, []
+        self.mutate, self.mutated = mutate, False
+
+    def dut(self, node, conf, **kw):
+        if self.mutate and self.mutate[0] in conf:
+            conf = conf.replace(*self.mutate)
+            self.mutated = True
+        return node.daemon(self.impl, conf, **kw)
+
+    def peer(self, node, conf, **kw):
+        return node.daemon("bird", conf, **kw)
+
+    def rec(self, name, text):
+        self.items.append((name, str(text)))
+
+    def times(self, name, text):
+        self.rec(name, norm.times(str(text)))
+
+    def routes(self, name, text):
+        self.rec(name, norm.routes(norm.times(str(text))))
+
+    def cmd(self, d, cmd, routes=None):
+        """`show route` 自动忽略不同前缀之间的先后。返回应答供用例继续判断。"""
+        r = d(cmd)
+        if routes is None:
+            routes = cmd.startswith("show route")
+        (self.routes if routes else self.times)(cmd, r.raw.replace(d.dir, "<目录>"))
+        return r
+
+
+def one(path, impl, mutate=False):
+    spec = importlib.util.spec_from_file_location("case", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    if mutate and not getattr(m, "MUTATE", None):
+        return None
+    with lab.Lab() as l:
+        t = T(impl, l, m.MUTATE if mutate else None)
+        try:
+            m.run(t)
+        except Exception:
+            for n in l.nodes.values():
+                for d in n.daemons:
+                    if d.spawned and not mutate:
+                        print(f"--- {n.name} {d.impl} 的输出\n{d.stderr()[-3000:]}")
+            raise
+        if mutate and not t.mutated:
+            raise lab.Fail("MUTATE 的原文没有出现在被测配置里")
+        return t.items
+
+
+def compare(a, b, names):
+    """返回不一致的说明;空表示一致。"""
+    out = []
+    if [n for n, _ in a] != [n for n, _ in b]:
+        out.append(f"记录项不同:{[n for n, _ in a]} / {[n for n, _ in b]}")
+    for (n, x), (_, y) in zip(a, b):
+        if x != y:
+            d = difflib.unified_diff(
+                x.split("\n"), y.split("\n"), names[0], names[1], lineterm="", n=2
+            )
+            out.append(f"[{n}]\n" + "\n".join(d))
+    return out
+
+
+def find(args):
+    every = sorted(
+        glob.glob(f"{HERE}/smoke/*.py") + glob.glob(f"{HERE}/cases/**/*.case.py", recursive=True)
+    )
+    if not args:
+        return every
+    r = []
+    for a in args:
+        r += [a] if os.path.isfile(a) else [p for p in every if a in p]
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--impl", default="both", choices=["bird", "rbird", "both"])
+    ap.add_argument("--twice", action="store_true")
+    ap.add_argument("--mutate", action="store_true")
+    ap.add_argument("--json")
+    ap.add_argument("-v", action="store_true")
+    ap.add_argument("cases", nargs="*")
+    o = ap.parse_args()
+    impls = ["bird", "bird"] if o.twice or o.mutate else ["bird", "rbird"] if o.impl == "both" else [o.impl]
+    cases, result = find(o.cases), {}
+    if not cases:
+        sys.exit("没有匹配的用例")
+    for p in cases:
+        name = os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
+        t0 = time.monotonic()
+        got = []
+        try:
+            for k, i in enumerate(impls):
+                got.append(one(p, i, o.mutate and k == 1))
+        except Exception as e:
+            # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
+            if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):
+                result[name] = "pass"
+                print(f"有效 {name}:{e}")
+                continue
+            result[name] = "error"
+            print(f"出错 {name}\n{traceback.format_exc()}")
+            continue
+        if got[-1] is None:
+            print(f"跳过 {name}:没有写 MUTATE")
+            continue
+        if o.v:
+            for n, x in got[-1]:
+                print(f"[{n}]\n{x}")
+        diff = compare(got[0], got[1], impls) if len(got) == 2 else []
+        took = f"({len(got[0])} 项,{time.monotonic() - t0:.1f} 秒)"
+        if o.mutate:
+            result[name] = "pass" if diff else "fail"
+            print(f"{'有效' if diff else '无效:改坏了也比不出来'} {name}{took}")
+            continue
+        result[name] = "fail" if diff else "pass"
+        what = "不一致" if diff else "一致" if len(got) == 2 else "跑完"
+        print(f"{what} {name}{took}")
+        for d in diff:
+            print(d)
+    bad = sum(v != "pass" for v in result.values())
+    print(f"共 {len(cases)} 个,{bad} 个有问题")
+    if o.json:
+        with open(o.json, "w") as f:
+            json.dump(result, f, ensure_ascii=False, indent=1)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    main()
