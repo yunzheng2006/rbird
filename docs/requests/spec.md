@@ -23,3 +23,24 @@
 ## 运行框架(系统)
 
 对照用例用系统负责人的 `compat/run.py`,放在 `compat/cases/**/*.case.py`,顶部写 `COVERS = [需求编号]`。覆盖率由 `compat/cases/coverage.py` 统计。
+
+## 配置提交与回退(DESIGN 第 6 节):用例依赖的写法
+
+DESIGN 没有写死下面这些,用例需要一个确定的写法。集中写在 `compat/cases/commitlib.py`,要改只改那一处。官方 `birdc` 会把 `configure plan / commit / rollback / history` 原样发给守护进程,不用改客户端就能用。
+
+| 项目 | 提案 |
+|---|---|
+| 设置 | 放在 `rbird.limits`:`config-mode = compat|strict`、`state-dir = 路径`、`config-history = 20`、`plan-time = 毫秒`(试算时限) |
+| 应答码 | 拒绝一律 ≥ 8000,成功 < 8000。脚本靠 `birdc` 的退出码判断 |
+| `configure plan` | 一行 `Plan <编号>`;宣告增减写成 `会话.通道: +增 -减`;没算完写 `not finished`;会重启的会话写 `restart` |
+| `configure history` | 每个版本一行,行首是版本号;行里有 `confirmed` / `unconfirmed`,当前版本带 `current` |
+| 与磁盘不一致 | 应答与日志里含 `differs from`;`show status` 的**最后一行不变**(上层会看它),说明加在前面 |
+| 客户端 | rbird 自带的客户端与守护进程同目录,叫 `birdc`;提示里含 `yes` |
+| 不带版本号的 `rollback` | 退到"内容与当前不同的、最近一个确认过的版本"。这样连做两次能退回来 |
+
+## 配置提交与回退:DESIGN 里要先定的几处
+
+1. **退回之后再重启,用哪份?** 6.4 只说"有没确认的提交时用上一个确认过的版本"。但自动退回已经完成后,磁盘上仍是那份坏配置;这时进程重启,按现有文字会读磁盘,坏配置又生效。建议:只要上次运行的版本是退回得来的、磁盘内容仍是被退掉的那份,就继续用存档。用例 `commit/crash` 按这个建议写。
+2. **存档写不进时的 `configure timeout N`。** 6.5 说需要确认的提交要拒绝,6.2 又说 `compat` 下 bird 原有命令不变。两条冲突。建议:`compat` 下照 bird 执行(内存里仍留着旧配置,能退),同时写错误日志;`strict` 下拒绝。
+3. **应用后短时间内崩溃(CMT-038)。** 对已经确认的、以及 `compat` 下脚本直接 `configure` 的版本算不算"没确认"?如果算,磁盘是新的、跑的却是旧的,调用方会以为新配置在跑。"短时间"是多久也没写。定下来之前这条不写用例。
+4. **过滤器试算与没建立的会话。** 会话没起来时没有宣告可算,应写"会话未建立",不写成"没有变化"。

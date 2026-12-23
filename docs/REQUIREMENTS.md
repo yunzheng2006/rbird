@@ -3,18 +3,18 @@
 rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一行不改。这张表逐条列出"上层系统依赖 bird 的什么"。**里程碑 1–4 的条目没有全绿,就不叫能替代。**
 
 <!-- 统计开始 -->
-| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | rbird 通过 | 不一致 |
-|---|---|---|---|---|
-| 1 | 210 | 129 | 0 | 0 |
-| 2 | 94 | 4 | 0 | 0 |
-| 3 | 1 | 0 | 0 | 0 |
-| 4 | 30 | 0 | 0 | 0 |
-| 5 | 1 | 0 | 0 | 0 |
-| 6 | 422 | 0 | 0 | 0 |
-| **1–4 合计(替换前必须全绿)** | 335 | 133 (40%) | 0 | 0 |
-| 全部 | 758 | 133 (18%) | 0 | 0 |
+| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有,未经验证) | rbird 通过 | 不一致 |
+|---|---|---|---|---|---|
+| 1 | 210 | 129 | 0 | 0 | 0 |
+| 2 | 94 | 4 | 0 | 0 | 0 |
+| 3 | 1 | 0 | 0 | 0 | 0 |
+| 4 | 71 | 0 | 34 | 0 | 0 |
+| 5 | 2 | 0 | 0 | 0 | 0 |
+| 6 | 422 | 0 | 0 | 0 | 0 |
+| **1–4 合计(替换前必须全绿)** | 376 | 133 (35%) | 34 | 0 | 0 |
+| 全部 | 800 | 133 (17%) | 34 | 0 | 0 |
 
-用例 13 个已在官方 bird 上跑通且两遍一致。
+用例 13 个已在官方 bird 上跑通且两遍一致,1 个还没有:cases/commit/compat。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -271,6 +271,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RPKI-004 | 2 | 两个以上 rpki 协议共用同一对 ROA 表;一个断开不影响另一个提供的记录 | 上层系统 | 用例 | rpki, rib | — | 未测 |
 | RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 必须一样,不得自作主张重载(会多向对端发刷新请求) | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | — | 未测 |
 | RPKI-008 | 6 | 配了 `import table on` 的 BGP 通道、以及 pipe 等非 BGP 通道:ROA 变化后在安定时间(1–20 秒)后自动重新过滤 | B/nest/proto.c:315-345;B/doc/bird.sgml:780 | 用例 | rib | — | 未测 |
+| RPKI-009 | 5 | **可选,默认关闭**(关着时行为与 RPKI-005 完全一致):不配 `import table on`,也能在 ROA 变化后只重新判定受影响的前缀(被变化的 ROA 覆盖的那些),不全表重载、不影响其他路由。开关不写进 bird 配置语法。需要保留过滤前属性的代价(内存)要写明并实测 | rbird 新增 | 用例:开关两种状态;判定从有效变无效、从无效变有效、从未知变有效;统计被重算的条数 | rib, rpki, bgp | — | 未测 |
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | — | 未测 |
 | RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | — | 未测 |
 
@@ -487,11 +488,86 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-024 | 4 | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 未测 |
 | OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 未测 |
 
-## 14. 里程碑 6:bird 2.17.5 有而上层系统没用到的功能
+## 14. 配置提交与回退(DESIGN 第 6 节)
 
-由脚本从手册、语法文件、过滤器指令表机械提取后减去上面各节已覆盖的,不凭印象。没做之前配置里遇到一律明确报错(CFG-014)。同一选项在 1–13 节已有条目的不再列。
+**替换前必须全部通过。** 除 CMT-010、011、028、052 外 bird 没有对应功能,没有"标准答案",按 DESIGN 的文字判定;这类用例只跑 rbird,不计入"官方 bird 已跑通"。
 
-### 14.1 手册(doc/bird.sgml)列出而上层系统没用到的选项
+### 14.1 流程(DESIGN 6.1)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-001 | 4 | 检查不通过就停:在跑的配置、版本记录都不变 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-002 | 4 | 列出影响:增、删、改的协议,会重启的会话,变了的过滤器。没有变化时如实说没有 | DESIGN 6.1 | 用例:每类一处改动 | daemon, conf | commit/plan.only(专有) | 未测 |
+| CMT-003 | 4 | 列出每个会话对外宣告的增减条数。用新过滤器试算,**不改路由表、不发报文** | DESIGN 6.1 | 用例:与真正应用后的增减相等;试算期间对端收不到报文 | daemon, rib, bgp | commit/plan.only(专有) | 未测 |
+| CMT-004 | 4 | 限时内算不完时写"未算完",不得写成没有变化 | DESIGN 6.1 | 用例:大表 + 很短的时限 | daemon, rib | commit/plan.only(专有) | 未测 |
+| CMT-005 | 4 | 第一次确认只认 `yes`;其他输入、回车、断开连接都不应用 | DESIGN 6.1 | 用例:伪终端 | cli, daemon | commit/tty.only(专有) | 未测 |
+| CMT-006 | 4 | 应用后开始倒计时,默认 300 秒,可指定 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-007 | 4 | 到时没有 `configure confirm`:自动退回应用前的版本,并写日志 | DESIGN 6.1 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+
+### 14.2 两种模式(DESIGN 6.2)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-010 | 4 | 默认是 `compat`:没有终端时 `configure` 与 bird 相同,立即应用、不等确认、不会自动退回 | DESIGN 6.2 | 对照用例 | daemon, cli | — | 未测 |
+| CMT-011 | 4 | `compat` 下 SIGHUP 与 bird 相同 | DESIGN 6.2 | 对照用例 | daemon | — | 未测 |
+| CMT-012 | 4 | `strict` 下没有终端的 `configure` 被拒绝(应答码 ≥ 8000),并提示两段式命令;配置不变 | DESIGN 6.2 | 用例 | daemon, cli | commit/strict.only(专有) | 未测 |
+| CMT-013 | 4 | `strict` 下 SIGHUP 被拒绝并写日志;配置不变 | DESIGN 6.2 | 用例 | daemon | commit/strict.only(专有) | 未测 |
+| CMT-014 | 4 | 有没有终端由客户端在请求里说明;**官方 `birdc` 不说明,即使在终端里也按脚本处理** | DESIGN 6.2 | 用例:伪终端里跑官方 birdc | daemon, cli | commit/tty.only(专有) | 未测 |
+| CMT-015 | 4 | rbird 自带的客户端在终端里执行 `configure`:两种模式都要两次确认 | DESIGN 6.2 | 用例:伪终端 | cli, daemon | commit/tty.only(专有) | 未测 |
+| CMT-016 | 4 | 模式不写进 bird 配置语法 | DESIGN 6.2 | 用例 | daemon, conf | commit/strict.only(专有) | 未测 |
+
+### 14.3 两段式命令(DESIGN 6.3)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-020 | 4 | `configure plan ["文件"]`:只检查和列影响,返回计划编号;不应用。用官方 `birdc` 就能执行 | DESIGN 6.3 | 用例 | daemon, cli | commit/plan.only(专有) | 未测 |
+| CMT-021 | 4 | `configure commit <编号> [timeout N]`:应用这份计划并开始倒计时 | DESIGN 6.3 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-022 | 4 | `configure confirm [编号]`:编号对不上时拒绝,倒计时继续 | DESIGN 6.3 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-023 | 4 | `configure rollback [版本号]`:不带版本号退回上一个确认过的版本;版本号不存在时报错且配置不变 | DESIGN 6.3 | 用例 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-024 | 4 | `configure history`:编号、时间、来源、内容摘要、是否确认过 | DESIGN 6.3 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
+| CMT-025 | 4 | 计划绑定内容:计划之后主配置或**任何一个 include** 变了(改、删、通配目录里新增),`commit` 拒绝并要求重新计划 | DESIGN 6.3 | 用例:四种改法 | daemon, conf | commit/plan.only(专有) | 未测 |
+| CMT-026 | 4 | 计划绑定当时运行的版本:之后别人先提交了,`commit` 拒绝 | DESIGN 6.3 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-027 | 4 | 同一份计划不能提交两次;编号不存在时报错 | DESIGN 6.3 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-028 | 4 | bird 原有的 `configure`、`timeout`、`confirm`、`undo`、`check`、`status`、`soft`:官方 `birdc` 看到的应答(编号与文字)与 2.17.5 相同 | DESIGN 6.3 | 对照用例:单独与交叉使用 | daemon, cli | — | 未测 |
+
+### 14.4 回退(DESIGN 6.4)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-030 | 4 | 存的是主配置与全部 include 的内容:提交后把磁盘上的文件全删掉,回退仍成功 | DESIGN 6.4 | 用例 | daemon, conf | commit/rollback.only(专有) | 未测 |
+| CMT-031 | 4 | 默认留 20 份;清理旧份时不得删掉当前版本和上一个确认过的版本 | DESIGN 6.4 | 用例:连续提交 25 次 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-032 | 4 | 存档目录 0700、文件 0600;密码不进日志,`history` 与影响清单不显示内容 | DESIGN 6.4 | 用例:搜日志与应答里的密码 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-033 | 4 | 回退不要求第一次确认;回退本身也留版本,可以再退回来 | DESIGN 6.4 | 用例 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-034 | 4 | 回退走正常的重配置:只重启真正变了的协议 | DESIGN 6.4 | 用例:其余会话的建立时间不变 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-035 | 4 | 运行的配置与磁盘不一致时,`configure status`、`show status`、日志都说明,一致后不再提示;两边一致时应答与 bird 完全相同 | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 未测 |
+| CMT-036 | 4 | 程序不改写用户的配置文件 | DESIGN 6.4 | 用例:前后比对文件 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-037 | 4 | 倒计时中进程崩溃、被强杀或重启:用**上一个确认过的版本**启动,并写日志 | DESIGN 6.4 | 用例:`kill -9` 后再起 | daemon | commit/crash.only(专有) | 未测 |
+| CMT-038 | 4 | 应用后短时间内崩溃:按没确认处理,下次启动用上一个确认过的版本;与反复崩溃保护共用记录 | DESIGN 6.4 | 用例 | daemon | — | 未测 |
+
+### 14.5 硬性规则(DESIGN 6.5)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-040 | 4 | 同一时间只有一个未确认的提交;期间两段式的 `commit` 被拒绝,说明在等谁、还剩多久 | DESIGN 6.5 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-041 | 4 | 倒计时用单调时钟:系统时间前后跳不影响 | DESIGN 6.5 | 在临时虚拟机里验(沙箱不能改时钟) | daemon | — | 未测 |
+| CMT-042 | 4 | 发起提交的连接断开后,倒计时与回退照常 | DESIGN 6.5 | 用例 | daemon | commit/plan.only(专有) | 未测 |
+| CMT-043 | 4 | 过载时回退不推迟 | DESIGN 6.5 | 压力用例 | daemon | — | 未测 |
+| CMT-044 | 4 | 存档写不进磁盘(满、只读)时,需要确认的提交被拒绝,配置不变 | DESIGN 6.5 | 用例:只读与写满各一 | daemon | commit/rollback.only(专有) | 未测 |
+| CMT-045 | 4 | 回退失败时写错误日志并继续运行,不退出进程 | DESIGN 6.5 | 用例:让旧版本里的某个套接字绑不上 | daemon | commit/rollback.only(专有) | 未测 |
+
+### 14.6 验收场景(DESIGN 6.6)
+
+| 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
+|---|---|---|---|---|---|---|---|
+| CMT-050 | 4 | 应用一份断掉管理通路的配置而不确认:到时自动退回,会话恢复,对外宣告与提交前逐条一致 | DESIGN 6.6 | 用例 | 全部 | commit/rollback.only(专有) | 未测 |
+| CMT-051 | 4 | 只改一个过滤器再回退:没有任何会话重启 | DESIGN 6.6 | 用例 | daemon, bgp | commit/rollback.only(专有) | 未测 |
+| CMT-052 | 4 | `compat` 下现有的脚本下发流程(检查 → 换文件 → `configure`,失败时 `undo` 或换回旧文件再 `configure`)不改就能用 | DESIGN 6.6 | 对照用例 | daemon | — | 未测 |
+
+## 15. 里程碑 6:bird 2.17.5 有而上层系统没用到的功能
+
+由脚本从手册、语法文件、过滤器指令表机械提取后减去上面各节已覆盖的,不凭印象。没做之前配置里遇到一律明确报错(CFG-014)。同一选项在 1–14 节已有条目的不再列。
+
+### 15.1 手册(doc/bird.sgml)列出而上层系统没用到的选项
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
@@ -847,7 +923,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-flow6-next-header | 6 | `next header numbers-match` | B/doc/bird.sgml:6616 | 用例 | filter, bgp | — | 未测 |
 | M6-flow6-label | 6 | `label numbers-match` | B/doc/bird.sgml:6619 | 用例 | filter, bgp | — | 未测 |
 
-### 14.2 语法文件里有、手册没单独列出的命令
+### 15.2 语法文件里有、手册没单独列出的命令
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
@@ -872,7 +948,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-cmd-show-rip-neighbors | 6 | 命令 `show rip neighbors` | B/proto/rip/config.Y:202 | 用例 | cli | — | 未测 |
 | M6-cmd-graceful-restart | 6 | 命令 `graceful restart` | B/sysdep/unix/config.Y:196 | 用例 | cli | — | 未测 |
 
-### 14.3 过滤器内建函数与方法(filter/f-inst.c)里没用到的
+### 15.3 过滤器内建函数与方法(filter/f-inst.c)里没用到的
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|

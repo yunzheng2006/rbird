@@ -1,0 +1,66 @@
+"""`compat`(默认)模式:官方 birdc 的 configure 各条命令单独与交叉使用,应答与 bird 相同;脚本下发流程不改就能用。"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from commitlib import BASE, V2, V3  # noqa: E402
+from common import exits  # noqa: E402
+
+COVERS = ["CMT-010", "CMT-011", "CMT-028", "CMT-052"]
+MUTATE = ("198.51.100.0/24", "198.51.99.0/24")
+BAD = BASE.replace("route 198", "rout 198")
+
+
+def run(t):
+    import os
+    import signal
+
+    import lab
+    d = t.dut(t.lab.node("a"), BASE)
+    d.wait_route("198.51.100.0/24")
+    route, status = ("show", "route"), ("configure", "status")
+
+    # 立即应用,没有倒计时,没有东西可确认
+    d.write(V2)
+    exits(t, d, ("configure",), route, status, ("configure", "confirm"), ("show", "status"))
+
+    # 倒计时中:再 configure 会取消倒计时;再 configure timeout 会重新计时;confirm 后 undo 仍可用
+    d.write(V3)
+    exits(t, d, ("configure", "timeout", "60"), status, ("configure",), status, ("configure", "undo"), route)
+    exits(t, d, ("configure", "timeout", "60"), ("configure", "timeout", "90"), status, ("configure", "confirm"),
+          ("configure", "confirm"), status, ("configure", "undo"), ("configure", "undo"), route)
+    # 倒计时中:检查、配置写错都不影响倒计时
+    exits(t, d, ("configure", "timeout", "4"), ("configure", "check"))
+    d.write(BAD)
+    exits(t, d, ("configure",), ("configure", "check"), status)
+    lab.wait_until("到时退回", lambda: "Config timeout expired" in d.log(), 8)
+    exits(t, d, route, status, ("configure", "confirm"), ("configure", "undo"))
+
+    # 发起的连接已经断开,倒计时照样到点(birdc 执行完就退出)
+    d.write(V2)
+    exits(t, d, ("configure", "timeout", "2"))
+    n = d.log().count("Config timeout expired")
+    lab.wait_until("再次退回", lambda: d.log().count("Config timeout expired") > n, 6)
+    exits(t, d, route)
+
+    # 倒计时中收到 SIGHUP:与 configure 相同
+    exits(t, d, ("configure", "timeout", "60"))
+    d.write(V3)
+    n = d.log().count("<INFO> Reconfigured")
+    d.signal(signal.SIGHUP)
+    lab.wait_until("SIGHUP 生效", lambda: d.log().count("<INFO> Reconfigured") > n)
+    exits(t, d, route, status)
+
+    # 脚本下发流程:检查暂存目录 → 换文件 → configure;失败就换回旧文件再 configure
+    os.makedirs(f"{d.dir}/staging")
+    d.write(BAD, "staging/bird.conf")
+    exits(t, d, ("configure", "check", f'"{d.dir}/staging/bird.conf"'), route)
+    d.write(V2, "staging/bird.conf")
+    exits(t, d, ("configure", "check", f'"{d.dir}/staging/bird.conf"'))
+    os.rename(f"{d.dir}/staging/bird.conf", d.conf_path)
+    exits(t, d, ("configure",), route)
+    d.write(BAD)
+    exits(t, d, ("configure",), route)
+    d.write(BASE)
+    exits(t, d, ("configure",), route, ("configure", "soft"), status)
+    t.times("日志", d.log().replace(d.dir, "<目录>"))
