@@ -117,7 +117,7 @@ pub struct Totals {
     pub networks: u64,
 }
 
-/// 压力大,拒绝全表遍历。
+/// 不会再出现;等调用方改完就去掉。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Overloaded;
 
@@ -324,7 +324,22 @@ impl QueryIter {
         c.is_some_and(|c| c.load(Relaxed))
     }
 
+    /// 压力大时,遍历的各批之间歇一会儿。一百万个前缀约四千批:三档分别多花约 4、20、80 秒。
+    /// 一次最多歇 20 毫秒,取消最迟这么久之后生效。
+    fn pace(&self) {
+        let ms = match self.rib.pressure.level() {
+            PressureLevel::Normal => return,
+            PressureLevel::Elevated => 1,
+            PressureLevel::High => 5,
+            PressureLevel::Critical => 20,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
     fn fetch(&mut self) {
+        if matches!(self.q.pick, Pick::Within(_)) && (self.shard, self.at) != (0, 0) {
+            self.pace();
+        }
         if self.cancelled() {
             self.done = true;
             self.ready.clear();
@@ -397,6 +412,9 @@ impl QueryIter {
             let Ok(r) = rx.recv() else {
                 break;
             };
+            if r.next.is_some() {
+                self.pace();
+            }
             t.shown += r.shown;
             t.routes += r.routes;
             t.networks += r.networks;

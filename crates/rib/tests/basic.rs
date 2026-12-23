@@ -667,10 +667,7 @@ fn feed_completes_under_pressure() {
             seen.apply(std::mem::take(&mut v));
             seen.have.len() == 298
         });
-        assert_eq!(
-            rib.query(Query::all(T0)).is_err(),
-            level >= PressureLevel::High
-        );
+        assert_eq!(rib.query(Query::all(T0)).unwrap().count(), 298);
         assert_eq!(rib.query_count(Query::all(T0)).networks, 298);
     }
 }
@@ -1398,6 +1395,49 @@ fn queries_run_elsewhere_and_can_be_cancelled() {
     rib.delete_table(T0).unwrap();
     let left = std::thread::spawn(move || it.count());
     assert!(left.join().unwrap() < 20_000);
+}
+
+/// 压力再大也不拒绝查询,只是走得慢;歇着的时候照样能取消。
+#[test]
+fn queries_slow_down_but_are_never_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let p = Arc::new(Pressure::default());
+    let rib = Rib::new(RibConfig {
+        shards: 2,
+        pressure: p.clone(),
+        ..RibConfig::new(Arc::new(Log::default()))
+    });
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..5000u32 {
+        let net = Net::Ip4(Prefix4::masked((0xf000_0000 | k << 8).into(), 24).unwrap());
+        let src = i.source(0);
+        let attrs = Some(Arc::new(attrs(1, "198.51.100.1")));
+        i.update(RouteUpdate { net, src, attrs });
+    }
+    i.flush_wait();
+    rib.settle();
+    p.set(PressureLevel::Critical, PressureLevel::Normal);
+    let t = Instant::now();
+    assert_eq!(rib.query(Query::all(T0)).unwrap().count(), 5000);
+    // 每个分片约 10 批
+    assert!(
+        t.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        t.elapsed()
+    );
+    // 只数个数的在分片里数,一批能走几千个前缀,本来就快
+    assert_eq!(rib.query_count(Query::all(T0)).routes, 5000);
+    // 取消随时生效
+    let stop = Arc::new(AtomicBool::new(false));
+    let q = Query {
+        cancel: Some(stop.clone()),
+        ..Query::all(T0)
+    };
+    let mut it = rib.query(q).unwrap();
+    assert!(it.next().is_some());
+    stop.store(true, Relaxed);
+    assert!(it.count() < 512);
 }
 
 /// 两条 pipe 连着同样两张表,路由先在:与 BIRD 2.17.5 一样报一次环、两边各报一次冲突。

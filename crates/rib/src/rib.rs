@@ -678,12 +678,8 @@ impl Rib {
         }
     }
 
-    /// 压力大时拒绝全表遍历;单个前缀的查询和计数总是可以。
+    /// 从不拒绝:压力大时遍历走得慢一些。上层程序会把拒绝当成"没有路由"。
     pub fn query(&self, q: Query) -> Result<QueryIter, Overloaded> {
-        let big = matches!(q.pick, Pick::Within(_));
-        if big && self.inner.pressure.level() >= PressureLevel::High {
-            return Err(Overloaded);
-        }
         Ok(QueryIter::new(self.inner.clone(), q))
     }
 

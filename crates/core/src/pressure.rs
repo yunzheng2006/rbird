@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 pub enum PressureLevel {
     #[default]
     Normal = 0,
-    /// 约 70%:暂停完整下发、重载、遍历;归还空闲内存;批量改小。
+    /// 约 70%:完整下发、重载、遍历改成小步慢走;归还空闲内存;批量改小。
     Elevated = 1,
-    /// 约 85%:限速读取 eBGP;拒绝新的大查询。
+    /// 约 85%:限速读取 eBGP;遍历再放慢。
     High = 2,
     /// 约 95%:停止接受 eBGP 新前缀;必要时丢弃收到的路由。
     Critical = 3,
