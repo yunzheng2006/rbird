@@ -85,6 +85,9 @@ struct Shared<M> {
     /// 每条队的上限。
     cap: usize,
     flags: Box<[AtomicU64]>,
+    /// `flags` 里哪些字可能有事,一位对应一个字:标志位按最多的通道数预留,
+    /// 每次醒来全扫一遍比处理一条更新还贵。
+    dirty: Box<[AtomicU64]>,
     gauge: Arc<QueueGauge>,
     wake: OwnedFd,
     /// 已经写过唤醒描述符、对方还没处理。避免每条消息一次系统调用。
@@ -161,8 +164,11 @@ impl<M> Mailbox<M> {
     /// 置一个标志位,对方收到 `Event::Flag(i)`;重复置位合并成一次。
     /// 不加锁、不分配内存、不会失败:BFD 报告状态变化只用这个。越界的编号忽略。
     pub fn set_flag(&self, i: u32) {
-        if let Some(w) = self.0.flags.get(i as usize / 64) {
-            w.fetch_or(1 << (i % 64), Ordering::AcqRel);
+        let at = i as usize / 64;
+        if let (Some(w), Some(d)) = (self.0.flags.get(at), self.0.dirty.get(at / 64)) {
+            // 次序不能换:本字、汇总位、`signalled`。对方反过来取,见 `take_flags`
+            w.fetch_or(1 << (i % 64), Ordering::SeqCst);
+            d.fetch_or(1 << (at % 64), Ordering::SeqCst);
             self.wake();
         }
     }
@@ -177,7 +183,7 @@ impl<M> Mailbox<M> {
         self.0.gauge.clone()
     }
     fn wake(&self) {
-        if !self.0.signalled.swap(true, Ordering::AcqRel) {
+        if !self.0.signalled.swap(true, Ordering::SeqCst) {
             let one: u64 = 1;
             // SAFETY: 写 8 字节本地变量;eventfd 满了会返回 EAGAIN,此时对方必然会醒。
             unsafe {
@@ -188,6 +194,29 @@ impl<M> Mailbox<M> {
 }
 
 impl<M> Shared<M> {
+    /// 取走置了的标志位。要在 `signalled` 清掉之后调:置位的一方若没被这里看到,
+    /// 它随后必然看到 `signalled` 已清,会再唤醒一次。两边都是"先写自己的、再读对方的",
+    /// 所以全用 `SeqCst`。
+    fn take_flags(&self, mut f: impl FnMut(u32)) {
+        for (k, d) in self.dirty.iter().enumerate() {
+            if d.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut words = d.swap(0, Ordering::SeqCst);
+            while words != 0 {
+                let at = k * 64 + words.trailing_zeros() as usize;
+                words &= words - 1;
+                let Some(w) = self.flags.get(at) else {
+                    continue;
+                };
+                let mut bits = w.swap(0, Ordering::SeqCst);
+                while bits != 0 {
+                    f(at as u32 * 64 + bits.trailing_zeros());
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
     fn lane<'a>(&self, q: &'a mut Queues<M>, lane: Lane) -> &'a mut VecDeque<(BTime, M)> {
         match lane {
             Lane::Control => &mut q.control,
@@ -292,6 +321,8 @@ impl<M> Reactor<M> {
         // SAFETY: 同上。
         let wake = own(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
         let prealloc = if size.preallocate { size.queue } else { 0 };
+        let words = size.flags.div_ceil(64);
+        let zeros = |n: usize| (0..n).map(|_| AtomicU64::new(0)).collect();
         let shared = Arc::new(Shared {
             queues: Mutex::new(Queues {
                 control: VecDeque::with_capacity(prealloc),
@@ -299,9 +330,8 @@ impl<M> Reactor<M> {
             }),
             room: Condvar::new(),
             cap: size.queue.max(1),
-            flags: (0..size.flags.div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            flags: zeros(words),
+            dirty: zeros(words.div_ceil(64)),
             gauge: Arc::default(),
             wake,
             signalled: AtomicBool::new(false),
@@ -405,14 +435,8 @@ impl<M> Reactor<M> {
             });
         }
         // 先清标志再取队列:之后到的消息会重新写唤醒描述符,不会漏。
-        self.shared.signalled.store(false, Ordering::Release);
-        for (i, w) in self.shared.flags.iter().enumerate() {
-            let mut bits = w.swap(0, Ordering::AcqRel);
-            while bits != 0 {
-                out.push(Event::Flag(i as u32 * 64 + bits.trailing_zeros()));
-                bits &= bits - 1;
-            }
-        }
+        self.shared.signalled.store(false, Ordering::SeqCst);
+        self.shared.take_flags(|i| out.push(Event::Flag(i)));
         // 不等锁:发送方可能是低优先级线程,拿着锁被抢占时 BFD、OSPF 线程不能陪着等。
         let mut q = match self.shared.queues.try_lock() {
             Ok(q) => q,
@@ -643,5 +667,54 @@ mod tests {
         mb.set_flag(0);
         r.poll(&mut ev).unwrap();
         assert_eq!(r.stall(), 0);
+    }
+
+    /// 多个线程同时置位、对方边取边睡:一个都不能漏,也不能睡过去。
+    #[test]
+    fn flags_are_never_lost() {
+        const N: usize = 20_000;
+        let (mut r, mb) = Reactor::<()>::new(ReactorSize {
+            queue: 1,
+            flags: N,
+            preallocate: false,
+        })
+        .unwrap();
+        let count: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
+        let ts: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (mb, count) = (mb.clone(), count.clone());
+                std::thread::spawn(move || {
+                    let mut x = t * 2 + 1;
+                    for k in 0..100_000 {
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        // 一半挤在少数几个上
+                        let i = (x >> 33) as usize % if k % 2 == 0 { 3 } else { N };
+                        count[i].fetch_add(1, Ordering::SeqCst);
+                        mb.set_flag(i as u32);
+                        if k % 64 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut seen = vec![0; N];
+        let total = |s: &[u64]| s.iter().sum::<u64>();
+        let mut ev = Vec::new();
+        // 漏了一次唤醒就会一直睡,靠定时器醒来判失败
+        while total(&seen) < 400_000 {
+            r.timers.set(TimerId(1), BTime(BTime::now().0 + 10_000_000));
+            r.poll(&mut ev).unwrap();
+            for e in ev.drain(..) {
+                match e {
+                    Event::Flag(i) => seen[i as usize] = count[i as usize].load(Ordering::SeqCst),
+                    _ => panic!("还差 {} 次", 400_000 - total(&seen)),
+                }
+            }
+        }
+        ts.into_iter().for_each(|t| t.join().unwrap());
+        assert!((0..N).all(|i| seen[i] == count[i].load(Ordering::SeqCst)));
     }
 }
