@@ -1,6 +1,6 @@
 {
  "bird": {
-  "cases/bgp/ebgp": "fail",
+  "cases/bgp/ebgp": "pass",
   "cases/bgp/ibgp": "pass",
   "cases/bgp/limit": "pass",
   "cases/cli/order": "pass",

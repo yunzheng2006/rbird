@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | rbird 通过 | 不一致 |
 |---|---|---|---|---|
-| 1 | 209 | 107 | 0 | 0 |
+| 1 | 210 | 129 | 0 | 0 |
 | 2 | 94 | 4 | 0 | 0 |
 | 3 | 1 | 0 | 0 | 0 |
 | 4 | 30 | 0 | 0 | 0 |
 | 5 | 1 | 0 | 0 | 0 |
 | 6 | 421 | 0 | 0 | 0 |
-| **1–4 合计(替换前必须全绿)** | 334 | 111 (33%) | 0 | 0 |
-| 全部 | 756 | 111 (15%) | 0 | 0 |
+| **1–4 合计(替换前必须全绿)** | 335 | 133 (40%) | 0 | 0 |
+| 全部 | 757 | 133 (18%) | 0 | 0 |
 
-用例 12 个已在官方 bird 上跑通且两遍一致,1 个还没有:cases/bgp/ebgp。
+用例 13 个已在官方 bird 上跑通且两遍一致。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -67,11 +67,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| CFG-030 | 1 | `ipv4;` `ipv6;` 空通道与 `ipv4 { … };`;`table`、`import/export all\|none\|filter 名\|filter {…}\|where 表达式` | T/protocols 全文 | 用例 | conf, rib | — | 未测 |
+| CFG-030 | 1 | `ipv4;` `ipv6;` 空通道与 `ipv4 { … };`;`table`、`import/export all\|none\|filter 名\|filter {…}\|where 表达式` | T/protocols 全文 | 用例 | conf, rib | bgp/ebgp | 未测 |
 | CFG-031 | 1 | 默认值:多数协议 `import all; export none`;eBGP 按 RFC 8212 不写即报错(`EBGP requires explicit import policy`) | B/nest/proto.c:763、B/proto/bgp/bgp.c:2625-2640 | 用例:不写 import/export 的 eBGP 报错;iBGP 不报错 | conf, bgp | conf/errors | 未测 |
-| CFG-032 | 1 | `preference N;` 在通道里(static 250 / 140) | T/protocols:335、363、585 | 用例:与 direct、BGP 同前缀竞争 | conf, rib | — | 未测 |
+| CFG-032 | 1 | `preference N;` 在通道里(static 250 / 140) | T/protocols:335、363、585 | 用例:与 direct、BGP 同前缀竞争 | conf, rib | bgp/ebgp | 未测 |
 | CFG-033 | 2 | `import limit N action restart;` 与 `action disable;` | T/upstream:45、IX:182 | 用例(见 BGP-040) | conf, rib, bgp | bgp/limit | 未测 |
-| CFG-034 | 1 | `description "…";` 出现在 `show protocols all` | T/upstream:28 | 用例 | conf, cli | — | 未测 |
+| CFG-034 | 1 | `description "…";` 出现在 `show protocols all` | T/upstream:28 | 用例 | conf, cli | bgp/ebgp | 未测 |
 | CFG-035 | 1 | `interface "模式", -"模式", …;`:shell 通配、否定、先中先得 | T/protocols:24-26 | 用例:真接口列表对照 | conf, sys | — | 未测 |
 | CFG-036 | 1 | 单引号串不是平台写法,但 `'名'` 作符号要能解析(CLI 与配置) | B/conf/cf-lex.l | 用例 | conf | — | 未测 |
 
@@ -142,33 +142,33 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| FLT-001 | 1 | `filter 名 { … }`、匿名 `filter { … }`、`where 表达式`;没走到 accept / reject 就结束时按 bird 的处理(报错并拒绝) | T/upstream:19-25;B/filter/filter.c | 用例 | filter | — | 未测 |
-| FLT-002 | 1 | `function 名(int a) -> bool { … }`、无参、无返回类型、`-> enum roa`;函数里可以 `reject`(`basic()`) | T/function.conf 全文、T/rpki.conf:19 | 用例 | filter | — | 未测 |
+| FLT-001 | 1 | `filter 名 { … }`、匿名 `filter { … }`、`where 表达式`;没走到 accept / reject 就结束时按 bird 的处理(报错并拒绝) | T/upstream:19-25;B/filter/filter.c | 用例 | filter | bgp/ebgp | 未测 |
+| FLT-002 | 1 | `function 名(int a) -> bool { … }`、无参、无返回类型、`-> enum roa`;函数里可以 `reject`(`basic()`) | T/function.conf 全文、T/rpki.conf:19 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-003 | 1 | `if … then … else …`、`else if` 链、语句块、`then` 与 `else` 之间允许分号的写法(`if c then a = a; else b = b;`) | IT:48-50;P/services/ownerTableFollow.ts:81 | 用例 | conf, filter | — | 未测 |
-| FLT-004 | 1 | `case net.type { NET_IP4: …; NET_IP6: …; }`:没匹配到的往下走 | T/function.conf:6-10、T/rpki.conf:20 | 用例 | filter | — | 未测 |
+| FLT-004 | 1 | `case net.type { NET_IP4: …; NET_IP6: …; }`:没匹配到的往下走 | T/function.conf:6-10、T/rpki.conf:20 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-005 | 1 | `&&` `\|\|` `!` 短路求值与优先级;括号 | T/function.conf:67、123 | 用例:右侧会出错的表达式在短路时不求值 | filter | filter/eval | 未测 |
 | FLT-006 | 1 | 比较 `= != < <= > >=`,整数加减 | T/function.conf:7;策略 0027 | 用例 | filter | filter/eval | 未测 |
 | FLT-007 | 1 | 前缀集匹配 `net ~ [ … ]`:裸前缀、`+`、`-`、`{a,b}`;`{a,b}` 中 a 小于前缀长度;空集合占位 `0.0.0.0/32{32,32}`、`::/128{128,128}` | T/define.conf 全文 | 用例:边界长度逐个 | filter | filter/eval | 未测 |
 | FLT-008 | 1 | 集合里 v4 / v6 混用报错的条件;拿 v6 路由去比 v4 集合得 FALSE 而不是出错 | T/function.conf:62-63(`is_self_net` 不分族) | 用例 | filter | filter/eval | 未测 |
 | FLT-009 | 1 | `net = 0.0.0.0/0`:族不同时得 FALSE | T/protocols:268;IX:291 | 用例 | filter | filter/eval | 未测 |
 | FLT-010 | 1 | `net.len`、`net.type`、`net.ip` | T/function.conf:7 | 用例 | filter | filter/eval | 未测 |
-| FLT-011 | 1 | `source` 与 `RTS_STATIC/RTS_BGP/RTS_DEVICE/RTS_OSPF/RTS_OSPF_IA/RTS_OSPF_EXT1/RTS_OSPF_EXT2` 的比较与 `source ~ [ 枚举集 ]` | T/protocols:104、429 | 用例 | filter | — | 未测 |
+| FLT-011 | 1 | `source` 与 `RTS_STATIC/RTS_BGP/RTS_DEVICE/RTS_OSPF/RTS_OSPF_IA/RTS_OSPF_EXT1/RTS_OSPF_EXT2` 的比较与 `source ~ [ 枚举集 ]` | T/protocols:104、429 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-012 | 1 | `proto = "名"`、`proto ~ "island*"`(shell 通配);经 pipe 之后仍是原协议名 | T/protocols:89、93、99;R:41 | 用例 | filter | pipe/island | 未测 |
 | FLT-013 | 1 | `dest` 读与写:`dest != RTD_UNICAST`、`dest = RTD_UNREACHABLE` 赋值后下一跳清空 | T/protocols:89、296 | 用例:写进内核是 unreachable | filter, sys | kernel/foreign | 未测 |
 | FLT-014 | 1 | `ifname = / != / ~ "模式"`;`ifname = ifname;`、`gw = gw;` 赋值会把多下一跳收成一个;`gw = ::` 判断没有网关 | P/services/ownerTableFollow.ts:79-81;T/protocols:661 | 用例:等价多路径 | filter | — | 未测 |
 | FLT-015 | 1 | `krt_prefsrc = IP;`、`unset(krt_prefsrc);` | T/protocols:100-114 | 用例:内核 src | filter, sys | kernel/foreign | 未测 |
 | FLT-016 | 2 | `ospf_metric1 = 10;` 在导出过滤器里把路由定为 E1 | T/protocols:660 | 用例:对端见 E1 | filter, ospf | — | 未测 |
-| FLT-017 | 1 | `bgp_large_community`:`(a,b,c) ~ 列表`(b、c 可以是变量 / 参数)、`.add((a,b,变量))`、`列表 ~ [(a, b, *)]` | T/function.conf:70-82、180;IT:40、46 | 用例 | filter | — | 未测 |
-| FLT-018 | 1 | `bgp_large_community.delete([ … ])`:`(a, b, *)`、`(a, *, *)`、`(a, m..n, *)`、`(a, 6, 201..204)`、`(0..x, *, *)`、单个值、多行 | T/function.conf:133-207;R:importPreamble;IT:29-30 | 用例:每种写法 | filter | — | 未测 |
-| FLT-019 | 1 | `bgp_community`:`(a,b) ~`、`~ [(a, *)]`、`.add((a,b))`、`.delete([(*,*)])`、`.delete([(0, *), (a, *)])`、`.delete([(a,b)])` | IT:45-52;R:importPreamble、communityDeleteLines | 用例 | filter | — | 未测 |
-| FLT-020 | 1 | 对**没有**团体属性的路由做 `~`、`.delete`、`.add`:不出错,语义按空列表 | 全部策略 | 用例 | filter | — | 未测 |
+| FLT-017 | 1 | `bgp_large_community`:`(a,b,c) ~ 列表`(b、c 可以是变量 / 参数)、`.add((a,b,变量))`、`列表 ~ [(a, b, *)]` | T/function.conf:70-82、180;IT:40、46 | 用例 | filter | bgp/ebgp | 未测 |
+| FLT-018 | 1 | `bgp_large_community.delete([ … ])`:`(a, b, *)`、`(a, *, *)`、`(a, m..n, *)`、`(a, 6, 201..204)`、`(0..x, *, *)`、单个值、多行 | T/function.conf:133-207;R:importPreamble;IT:29-30 | 用例:每种写法 | filter | bgp/ebgp | 未测 |
+| FLT-019 | 1 | `bgp_community`:`(a,b) ~`、`~ [(a, *)]`、`.add((a,b))`、`.delete([(*,*)])`、`.delete([(0, *), (a, *)])`、`.delete([(a,b)])` | IT:45-52;R:importPreamble、communityDeleteLines | 用例 | filter | bgp/ebgp | 未测 |
+| FLT-020 | 1 | 对**没有**团体属性的路由做 `~`、`.delete`、`.add`:不出错,语义按空列表 | 全部策略 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-021 | 1 | 重复 `.add` 不产生重复项;输出顺序与 bird 相同 | T/function.conf:180 | 用例:对端收到的原始字节 | filter, bgp | — | 未测 |
 | FLT-022 | 1 | `bgp_path ~ [= * N * =]`、`[= * a..b * =]`;32 位 ASN;ASN 0 与 23456 | T/function.conf:64;IT:28 | 用例 | filter | filter/eval | 未测 |
 | FLT-023 | 1 | `bgp_path.len / .first / .last / .last_nonaggregated`;空路径时的值 | T/rpki.conf:21;IT:25-26、48 | 用例:空路径、AS_SET 结尾 | filter | filter/eval | 未测 |
 | FLT-024 | 1 | `bgp_path.prepend(N)` 与 `bgp_path.prepend(bgp_path.first)` 连续多次;对空路径 prepend | T/function.conf:154;IT:48;T/protocols:590 | 用例 | filter, bgp | filter/eval | 未测 |
-| FLT-025 | 1 | `bgp_local_pref` 读、写、相减;没有该属性时读到的值(eBGP 导入时) | 策略 0027 | 用例 | filter | — | 未测 |
+| FLT-025 | 1 | `bgp_local_pref` 读、写、相减;没有该属性时读到的值(eBGP 导入时) | 策略 0027 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-026 | 1 | `bgp_next_hop` 比较与赋值;在导出过滤器里赋值后覆盖 `next hop self/keep` 的结果 | IT:27、38;T/function.conf:174 | 用例:对端收到的下一跳 | filter, bgp | — | 未测 |
-| FLT-027 | 1 | `bgp_origin = ORIGIN_IGP;` | T/protocols:591 | 用例 | filter | — | 未测 |
+| FLT-027 | 1 | `bgp_origin = ORIGIN_IGP;` | T/protocols:591 | 用例 | filter | bgp/ebgp | 未测 |
 | FLT-028 | 2 | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | T/rpki.conf:21-24;IX:278-286 | 用例:maxlen、多条 ROA、AS0 | filter, rib | — | 未测 |
 | FLT-029 | 1 | `net.type = NET_IP4 && !(net ~ 集合)` | T/downstream:17 | 用例 | filter | — | 未测 |
 | FLT-030 | 1 | 常量表达式与集合里用已 `define` 的名字 | T/function.conf:28 等 | 用例 | conf, filter | filter/eval | 未测 |
@@ -200,7 +200,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | BGP-001 | 1 | eBGP 会话建立、收发 IPv4 / IPv6 单播(双栈单会话、v4 邻居发 v6 及反向) | T/upstream | 用例 | bgp | — | 未测 |
 | BGP-002 | 1 | iBGP 会话,`multihop;`、loopback 源地址、`next hop keep ibgp; next hop self ebgp;` | T/ibgp:20-47 | 用例:对端收到的下一跳 | bgp | bgp/ibgp | 未测 |
-| BGP-003 | 1 | `next hop self;`(eBGP 与收集器) `next hop keep;`(IX transit) | T/upstream:44;IX:232 | 用例 | bgp | — | 未测 |
+| BGP-003 | 1 | `next hop self;`(eBGP 与收集器) `next hop keep;`(IX transit) | T/upstream:44;IX:232 | 用例 | bgp | bgp/ebgp | 未测 |
+| BGP-047 | 1 | IPv6 直连会话宣告的下一跳带本机链路本地地址;该地址在**会话建立时**取定,当时接口还没有就只发全局地址,之后不补 | B/proto/bgp/bgp.c:2363-2375;实跑 | 用例:先起会话后给链路本地地址 | bgp | — | 未测 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | T/ibgp:37 | 用例:三节点 | bgp | bgp/ibgp | 未测 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 未测 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | IX:173 | 用例 | bgp | — | 未测 |
@@ -222,11 +223,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-022 | 1 | 未知可选传递属性原样转发并置 partial 位 | B/proto/bgp/attrs.c | 用例 | bgp | — | 未测 |
 | BGP-023 | 1 | 出错 UPDATE 按 RFC 7606 处理:按撤销对待、丢属性、断会话三档与 bird 相同 | B/proto/bgp/packets.c、attrs.c | 用例:一组坏报文 | bgp | — | 未测 |
 | BGP-024 | 1 | 选路次序:可解析、local_pref、路径长、origin、MED(同邻居 AS)、eBGP 优先、IGP 度量、陈旧、router id / originator、cluster 长、邻居地址 | B/proto/bgp/attrs.c:2015-2160 | 用例:每一步一组 | bgp, rib | — | 未测 |
-| BGP-025 | 1 | eBGP 默认 local_pref 100;iBGP 传 local_pref;eBGP 出方向去掉 local_pref 与(非起源的)MED | B/proto/bgp/attrs.c:1814-1985 | 用例 | bgp | — | 未测 |
+| BGP-025 | 1 | eBGP 默认 local_pref 100;iBGP 传 local_pref;eBGP 出方向去掉 local_pref 与(非起源的)MED | B/proto/bgp/attrs.c:1814-1985 | 用例 | bgp | bgp/ebgp | 未测 |
 | BGP-026 | 1 | 收到路由刷新请求重发;`reload in` 发刷新请求;`reload out` 重发 | A/api/birdreload.go:50 | 用例 | bgp | — | 未测 |
 | BGP-027 | 1 | 连接冲突处理(两边同时连) | B/proto/bgp/bgp.c:1690、packets.c | 用例:双向主动 | bgp | — | 未测 |
 | BGP-028 | 1 | 断会话的 NOTIFICATION 代码:管理员关闭、重启、配置变更、协议删除、前缀超限各不相同,带说明文字 | B/proto/bgp/bgp.c:2215-2290 | 用例:对端日志 | bgp | — | 未测 |
-| BGP-029 | 1 | 收到 NOTIFICATION / 连接被拒 / 对端不可达时 `show protocols` Info 列的字样(`Active        Socket: Connection refused` 等) | A/telemetry/telemetry.go:291;B/proto/bgp/bgp.c:2950-3000 | 用例 | bgp, cli | — | 未测 |
+| BGP-029 | 1 | 收到 NOTIFICATION / 连接被拒 / 对端不可达时 `show protocols` Info 列的字样(`Active        Socket: Connection refused` 等) | A/telemetry/telemetry.go:291;B/proto/bgp/bgp.c:2950-3000 | 用例 | bgp, cli | bgp/ebgp | 未测 |
 | BGP-030 | 1 | 状态字样 `Idle Connect Active OpenSent OpenConfirm Established Close Passive Down` | A/api/handlers_s5.go:238、A/bird/policyrule.go:4523、P/services/ix/ixObserve.ts:18;B/bgp.c:2950 | 用例 | bgp, cli | — | 未测 |
 | BGP-040 | 1 | `import limit … action restart`:断开后按错误等待时间自动重连;日志 `Protocol X hits route import limit (N), action: restart` | T/upstream:45;B/nest/proto.c:1870 | 用例 | bgp, rib | bgp/limit | 未测 |
 | BGP-041 | 1 | `action disable`:协议停在 `down`,Info 列 `Automatic shutdown: Route limit exceeded`,不自动恢复;`enable` 之后重新连 | A/bird/ixwatch.go:31-55;P/services/ix/ixObserve.ts:19 | 用例 | bgp, cli | bgp/limit | 未测 |
@@ -311,16 +312,16 @@ agent、守护、平台、实验脚本实际执行的每一条命令。"依赖"�
 | CMD-021 | 2 | 重配置没完成时末行为 `Reconfiguration in progress`(平台的收敛接口靠它) | A/api/handlers.go:1128 | 用例:制造慢关闭的会话 | cli, daemon | — | 未测 |
 | CMD-022 | 1 | `show protocols`:表头 `Name Proto Table State Since Info`,列宽 10/10/10/6/12;单通道协议显示表名,多通道显示 `---` | A/bird/policyrule.go:4475(按空白分列:0 名 1 类型 3 状态,末列 Info);A/telemetry/telemetry.go:317;A/api/handlers_s5.go:123 | 用例 | cli | cli/show | 未测 |
 | CMD-023 | 1 | `Since` 列:`iso long` 时是"日期 时间"两个词;默认格式是一个词(当天 `HH:MM:SS.mmm`,更早只有日期);**Active↔Connect 重试不刷新它** | P/routes/overview.ts:80-96;A/bird/ixwatch.go:44-48 | 用例 | cli, bgp | cli/show | 未测 |
-| CMD-024 | 1 | 类型名大小写:`BGP OSPF Static Direct Device Kernel Pipe BFD RPKI`;状态 `up start down stop` | A/guard/selfcheck.go:167;A/bird/ixwatch.go:42 | 用例 | cli | — | 未测 |
-| CMD-025 | 1 | Info 列末词 `Established` 恰为一个词(agent 取最后一列比较) | A/bird/policyrule.go:4523 | 用例 | cli | — | 未测 |
+| CMD-024 | 1 | 类型名大小写:`BGP OSPF Static Direct Device Kernel Pipe BFD RPKI`;状态 `up start down stop` | A/guard/selfcheck.go:167;A/bird/ixwatch.go:42 | 用例 | cli | bgp/ebgp | 未测 |
+| CMD-025 | 1 | Info 列末词 `Established` 恰为一个词(agent 取最后一列比较) | A/bird/policyrule.go:4523 | 用例 | cli | bgp/ebgp | 未测 |
 | CMD-026 | 1 | `show protocols 名`、`show protocols "通配"` | 实验脚本 | 用例 | cli | cli/show | 未测 |
 | CMD-027 | 1 | `show protocols all`:BGP 段(`BGP state:` `Neighbor address:` `Neighbor AS:` `Local AS:` `Last error:` 能力、计时器、`Channel ipv4`、`Routes: N imported, N exported, N preferred`、五列统计) | A/api/handlers_s5.go:117-180;A/telemetry/telemetry.go:323;A/bird/instance.go:457-468 | 用例:每种状态一份 | cli, bgp | — | 未测 |
-| CMD-028 | 1 | `Routes:` 行**没有** filtered 一段(只有 `import keep filtered` 时才有);agent 正则要求 `imported,` 后直接 `exported` | A/api/handlers_s5.go:117 | 用例 | cli | — | 未测 |
+| CMD-028 | 1 | `Routes:` 行**没有** filtered 一段(只有 `import keep filtered` 时才有);agent 正则要求 `imported,` 后直接 `exported` | A/api/handlers_s5.go:117 | 用例 | cli | bgp/ebgp | 未测 |
 | CMD-029 | 1 | `show protocols all` 里 pipe、static、kernel、direct、device、ospf、bfd 各段 | B/proto/pipe/pipe.c:208-268、B/nest/proto.c:2098 | 用例 | cli | — | 未测 |
-| CMD-030 | 1 | `show route`:`Table 名:` 头、`%-20s` 前缀列、同前缀续行前缀留空、`类型 [协议 时间 from 源] * (优先级/度量) [AS来源i]`、`\tvia X on 接口 [onlink] [weight N]`、`\tdev 接口` | A/bird/policyrule.go:2789-2815(正则取行首前缀;`" * "` 判最优);P/services/ix/ixObserve.ts:165-180;B/nest/rt-show.c:41-100 | 用例 | cli | — | 未测 |
+| CMD-030 | 1 | `show route`:`Table 名:` 头、`%-20s` 前缀列、同前缀续行前缀留空、`类型 [协议 时间 from 源] * (优先级/度量) [AS来源i]`、`\tvia X on 接口 [onlink] [weight N]`、`\tdev 接口` | A/bird/policyrule.go:2789-2815(正则取行首前缀;`" * "` 判最优);P/services/ix/ixObserve.ts:165-180;B/nest/rt-show.c:41-100 | 用例 | cli | bgp/ebgp | 未测 |
 | CMD-031 | 1 | 目的类型字样:`unicast blackhole unreachable prohibited`(是 `prohibited`,不是 `prohibit`) | 实跑 | 用例 | cli | cli/show | 未测 |
 | CMD-032 | 1 | `show route all` 的属性行:`Type: BGP univ`、`BGP.origin: IGP`、`BGP.as_path:`、`BGP.next_hop:`(v6 可两个)、`BGP.local_pref:`、`BGP.med:`、`BGP.community: (a,b)`、`BGP.large_community: (a, b, c)`、`Kernel.prefsrc:`、`OSPF.metric1:` 等,次序与格式 | P/services/ix/ixObserve.ts:172-181;B/nest/rt-attr.c rta_show | 用例:各属性一份 | cli | — | 未测 |
-| CMD-033 | 1 | `show route protocol 名 [all]`:只列该协议的路由,不是最优的也列、不带 `*` | A/bird/policyrule.go:945;P/services/ix/ixObserve.ts:209;A/bird/birdc.go:ShowRoute | 用例 | cli | — | 未测 |
+| CMD-033 | 1 | `show route protocol 名 [all]`:只列该协议的路由,不是最优的也列、不带 `*` | A/bird/policyrule.go:945;P/services/ix/ixObserve.ts:209;A/bird/birdc.go:ShowRoute | 用例 | cli | bgp/ebgp | 未测 |
 | CMD-034 | 1 | `show route primary protocol X count` → `N of M routes for K networks in table T`,每张表一行;agent 正则按表名末位 4 / 6 分族 | A/bird/sessionlimit.go:935-950 | 用例 | cli | cli/show | 未测 |
 | CMD-035 | 1 | `show route 前缀 protocol 协议 primary`:有 → 列出;前缀存在但最优的不是该协议 → 没有路由行;前缀不存在 → `8001 Network not found`,退出码 1 | A/bird/sourceegress_live.go:92-110、199-203 | 用例:三种情况 | cli | cli/show | 未测 |
 | CMD-036 | 1 | `show route count` → 每表一行 + `Total: N of M routes for K networks in T tables`;不带 table 时走**每种类型的第一张表**:`master4`、`master6`,开了 RPKI 还有第一张 `roa4` / `roa6` 表(它们也计入 Total) | A/guard/selfcheck.go:181-201;B/nest/rt-show.c:403、B/nest/rt-table.c:2933 | 用例 | cli | cli/show | 未测 |
@@ -453,7 +454,7 @@ agent、守护、平台、实验脚本实际执行的每一条命令。"依赖"�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| EXC-001 | 1 | 对端进程被杀(RST):会话立即断,路由撤,重连后全量恢复 | 实验 fault.sh | 用例 | bgp | — | 未测 |
+| EXC-001 | 1 | 对端进程被杀(RST):会话立即断,路由撤,重连后全量恢复 | 实验 fault.sh | 用例 | bgp | bgp/ebgp | 未测 |
 | EXC-002 | 1 | 对端静默消失(丢包):按 hold time 断开;`Received`/`Error: Hold timer expired` | 同上 | 用例 | bgp | — | 未测 |
 | EXC-003 | 1 | 接口 down/up、改地址、删接口再建同名 | 同上 | 用例 | sys, bgp, ospf | — | 未测 |
 | EXC-004 | 1 | 本机进程崩溃重启:会话重建、路由对账、与崩溃前一致 | DESIGN 5.4 | 用例 | daemon | — | 未测 |

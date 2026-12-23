@@ -31,6 +31,11 @@ def link(a, b, an, bn, a_addrs=(), b_addrs=(), k=1):
     a.ip(f"link add {an} address 02:00:00:00:{k:02x}:01 type veth peer name {bn} address 02:00:00:00:{k:02x}:02 netns {b.p.pid}")
     a.up(an, *a_addrs)
     b.up(bn, *b_addrs)
+    import lab
+
+    # bird 在会话建立那一刻定下自己的链路本地地址,接口还没生成就不带:等两端都有了再起进程
+    for n, i in ((a, an), (b, bn)):
+        lab.wait_until(f"{i} 的链路本地地址", lambda: "fe80::" in (o := n.sh(["ip", "-6", "addr", "show", "dev", i, "scope", "link"])) and "tentative" not in o)
 
 
 def wait_from(d, proto, prefix, timeout=20):
