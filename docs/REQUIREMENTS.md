@@ -8,13 +8,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 211 | 158 | 0 | 116 | 20 |
 | 2 | 94 | 51 | 0 | 10 | 41 |
 | 3 | 1 | 0 | 0 | 0 | 0 |
-| 4 | 73 | 5 | 36 | 41 | 0 |
+| 4 | 74 | 5 | 37 | 42 | 0 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 422 | 0 | 0 | 0 | 0 |
-| **1–4 合计(替换前必须全绿)** | 379 | 214 (56%) | 36 | 167 | 61 |
-| 全部 | 803 | 214 (27%) | 36 | 167 | 61 |
+| **1–4 合计(替换前必须全绿)** | 380 | 214 (56%) | 37 | 168 | 61 |
+| 全部 | 804 | 214 (27%) | 37 | 168 | 61 |
 
-用例 34 个已在官方 bird 上跑通且两遍一致。
+用例 34 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/session、cases/bgp/wire、cases/cli/detail、cases/conf/lang、cases/kernel/restart、cases/reconf/queue、cases/rib/select、cases/static/tables。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -565,6 +565,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-052 | 4 | `compat` 下现有的脚本下发流程(检查 → 换文件 → `configure`,失败时 `undo` 或换回旧文件再 `configure`)不改就能用 | DESIGN 6.6 | 对照用例 | daemon | commit/compat | 通过 |
 | CMT-053 | 4 | 自动退回之后又重启:磁盘上仍是被退掉的那份内容时继续用存档并说明;磁盘内容一变就读磁盘 | DESIGN 6.4 | 用例:退回后强杀两次,再改磁盘 | daemon | commit/crash.only(专有) | 通过 |
 | CMT-054 | 4 | bird 的倒计时中,`configure`(或 SIGHUP)读到**写错的**配置:本次应用失败,同时**倒计时取消、旧配置丢弃**,之后 `confirm`、`undo` 都答 `Nothing to do`,不会再自动退回。`configure check` 不影响倒计时。`compat` 下照此 | B/sysdep/unix/main.c cmd_reconfig 先调 config_free_old;实跑 | 对照用例:命令与 SIGHUP 各一 | daemon | commit/compat | 通过 |
+| CMT-055 | 4 | **两段式提交**的倒计时中,普通 `configure`(或 SIGHUP)读到写错的配置:本次失败,倒计时**不取消**,仍可确认、回退,到时照样自动退回。与 bird 自己的 `configure timeout`(CMT-054)不同 | 主线定 | 用例:命令与 SIGHUP 各一 | daemon | commit/plan.only(专有) | 通过 |
 
 ## 15. 里程碑 6:bird 2.17.5 有而上层系统没用到的功能
 

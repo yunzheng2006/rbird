@@ -68,10 +68,12 @@ def run(t):
         k.s.settimeout(3)
         k.s.sendall(x)
         try:
-            t.rec(name, k.read().raw)
+            r = k.read()
+            # 已接受的差异(docs/modules/daemon.md):一行太长时 bird 直接断开,rbird 答 9000
+            t.rec(name, "拒绝" if name == "超长" and r.code == 9000 else r.raw)
         except TimeoutError:
             t.rec(name, "没有应答")
         except (OSError, EOFError, lab.Fail) as e:
-            t.rec(name, f"连接断开({type(e).__name__})")
+            t.rec(name, "拒绝" if name == "超长" else f"连接断开({type(e).__name__})")
         k.close()
     t.rec("之后仍正常", d("show status").code)

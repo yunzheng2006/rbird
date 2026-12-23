@@ -47,7 +47,7 @@ DESIGN 没有写死下面这些,用例需要一个确定的写法。集中写在
 
 对 rbird 的结果见 `docs/STATUS.md`。
 
-## 要主线定的
+## 已定
 
-1. 两段式 `configure commit … timeout` 的倒计时中,普通 `configure` 读到写错的配置怎么办。bird 自己的倒计时会因此取消(CMT-054);建议两段式的不取消。定之前不写用例。
-2. 一行超过上限时,bird 断开连接,rbird 答 `9000 Command too long`(cli/clients)。能不能接受;建议接受。
+1. 两段式提交的倒计时中,普通 `configure` 读到写错的配置:倒计时不取消(CMT-055)。
+2. 一行命令太长:rbird 答 9000、不断连接,接受。

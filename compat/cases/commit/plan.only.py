@@ -1,6 +1,7 @@
 """两段式:计划、影响清单、提交、确认、超时退回、计划失效。只跑 rbird。"""
 import os
 import re
+import signal
 import sys
 import time
 
@@ -9,7 +10,7 @@ from commitlib import BASE, MARK2, V2, V3, C, need  # noqa: E402
 from common import head, link, wait_from  # noqa: E402
 
 COVERS = ["CMT-001", "CMT-002", "CMT-003", "CMT-004", "CMT-006", "CMT-007", "CMT-020", "CMT-021", "CMT-022", "CMT-025", "CMT-026", "CMT-027",
-          "CMT-040", "CMT-042"]
+          "CMT-040", "CMT-042", "CMT-055"]
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 
 
@@ -67,6 +68,39 @@ def lifecycle(t):
     c.ask(f"configure commit {i}", ok=False)
     c.running()
     t.rec("生命周期", "通过")
+
+
+def badfile(t):
+    """倒计时中普通 configure 或 SIGHUP 读到写错的配置:倒计时不取消;能确认、能回退、到时照样退。"""
+    bad = BASE.replace("route 198", "rout 198")
+    for n, how in enumerate(("configure", "SIGHUP")):
+        c = C(t, t.lab.node(f"bad{n}"), BASE)
+        d = c.d
+
+        def attempt():
+            d.write(bad)
+            if how == "configure":
+                c.ask("configure", ok=False)
+            else:
+                k = d.log().count("syntax error")
+                d.signal(signal.SIGHUP)
+                c.wait("SIGHUP 报错", lambda: d.log().count("syntax error") > k)
+            need("undo in" in c.ask("configure status"), f"{how} 读到错的配置,倒计时没了")
+
+        i = c.commit(V2, timeout=4)
+        attempt()
+        c.running(v2=True)
+        c.wait("到时照样退回", lambda: not c.has(MARK2), 8)
+        c.running()
+        i = c.commit(V2, timeout=60)
+        attempt()
+        c.ask(f"configure confirm {i}")
+        c.running(v2=True)
+        c.commit(V3, timeout=60)
+        attempt()
+        c.ask("configure rollback")
+        c.running(v2=True)
+        t.rec("倒计时中读到错的配置:" + how, "通过")
 
 
 def stale(t):
@@ -185,6 +219,7 @@ def slow(t):
 
 def run(t):
     lifecycle(t)
+    badfile(t)
     stale(t)
     impact(t)
     norefresh(t)
