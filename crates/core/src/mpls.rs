@@ -7,6 +7,7 @@
 //! 没有 `mpls` 通道的协议不建 [`FecMap`],这里的东西一点都不碰。
 
 use crate::attrs::{AttrCode, Recursive, RouteAttrs};
+use crate::ext::{AttrFlags, AttrRef};
 use crate::ids::IfIndex;
 use crate::net::Net;
 use crate::nexthop::Dest;
@@ -346,6 +347,33 @@ pub struct Assigned {
     pub vrf: Option<IfIndex>,
 }
 
+impl Assigned {
+    /// 写进路由。
+    pub fn apply(&self, a: &mut RouteAttrs) {
+        let f = AttrFlags::default();
+        a.ext.set(AttrCode::MPLS_LABEL, f, AttrRef::U32(self.label));
+        if let Some(i) = self.vrf {
+            (a.dest, a.recursive) = (Dest::device(i), None);
+        }
+    }
+}
+
+/// 通道怎么要标签、还标签,由守护进程实现;没有 `mpls` 通道的协议没有它。
+///
+/// 数目要对得上:[`assign`](Self::assign) 每给出一次,就要有一次对应的
+/// [`give_back`](Self::give_back),不管路由进没进表。
+pub trait Labels: Send + Sync {
+    /// 过滤之后、送往分片之前,在导入的一侧调。`Err`:这条路由当作撤销,原因已经记了日志。
+    fn assign(
+        &self,
+        net: &Net,
+        path: PathId,
+        a: &RouteAttrs,
+    ) -> Result<Option<Assigned>, LabelError>;
+    /// 带标签的路由没了,在分片线程上调,攒一批调一次;同一个标签可以出现多次。不会等。
+    fn give_back(&self, labels: &[u32]);
+}
+
 /// 定不下来:这条路由不能要(当作撤销),原因要写进日志。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LabelError {
@@ -387,12 +415,54 @@ struct Fec {
     /// `None`:换了配置,标签不在新的段里了。用它的路由重新来过之前先留着。
     key: Option<Key>,
     range: RangeId,
-    /// 用它的路由数。
+    /// 用它的路由数:每次定标签加一,分片还回来减一。
     users: u32,
     announced: bool,
 }
 
-/// 一个协议的 FEC。只归一个线程用。
+/// 分片还回来的标签:带标签的路由从表里没了(撤销、被新的替换、过期清掉、内存危急丢弃、
+/// 送到时发现没变化),每条还一次。
+///
+/// 导入的一侧看不到后几种,所以只由分片来还;也因此不必另记"每条路由用哪个标签"。
+/// 攒着由协议线程取走,最多占标签个数那么多。
+pub struct Returns {
+    pending: Mutex<HashMap<u32, u32>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for Returns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Returns").finish_non_exhaustive()
+    }
+}
+
+impl Returns {
+    /// `wake`:从空变成不空时叫醒协议线程。会在分片线程上调用,不能等。
+    pub fn new(wake: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            pending: Mutex::default(),
+            wake,
+        }
+    }
+    /// 还一批,同一个标签可以出现多次。
+    pub fn give(&self, labels: impl IntoIterator<Item = u32>) {
+        let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = p.is_empty();
+        for l in labels {
+            *p.entry(l).or_default() += 1;
+        }
+        let wake = was && !p.is_empty();
+        drop(p);
+        if wake {
+            (self.wake)();
+        }
+    }
+    fn take(&self) -> HashMap<u32, u32> {
+        std::mem::take(&mut self.pending.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// 一个协议的 FEC。活得和通道一样长,不随会话重建:平滑重启时表里留着的路由还占着标签。
 #[derive(Debug)]
 pub struct FecMap {
     domain: Arc<Domain>,
@@ -402,8 +472,6 @@ pub struct FecMap {
     fecs: HashMap<u32, Fec>,
     /// 写死的标签不在这里,直接按标签找。
     index: HashMap<Key, u32>,
-    /// 每条路由现在用哪个标签。
-    routes: HashMap<(Net, PathId), u32>,
 }
 
 impl FecMap {
@@ -417,7 +485,6 @@ impl FecMap {
             vrf,
             fecs: HashMap::new(),
             index: HashMap::new(),
-            routes: HashMap::new(),
         }
     }
 
@@ -453,56 +520,51 @@ impl FecMap {
         (self.dynamic, self.fixed) = (range, fixed);
     }
 
-    /// 一条路由(过滤之后)来了或变了:按它的 `mpls_policy` 定标签。`Ok(None)` 是不带标签。
-    /// 出错时这条路由不能要,原来占着的已经放掉。
-    pub fn update(
+    /// 一条路由过滤之后、送进表之前:按它的 `mpls_policy` 定标签。`Ok(None)` 是不带标签;
+    /// 出错时这条路由不能要,当作撤销。
+    ///
+    /// 每次 `Ok(Some(_))` 占用一次,由分片经 [`Returns`] 还;没送进表的由调用者还。
+    pub fn assign(
         &mut self,
         net: &Net,
         path: PathId,
         a: &RouteAttrs,
         out: &mut Vec<LabelRoute>,
     ) -> Result<Option<Assigned>, LabelError> {
-        let got = self.assign(net, path, a);
-        // 先占新的再放旧的:同一个 FEC 就不会撤了又加
-        if let Ok(Some(x)) = &got {
-            if let Some(f) = self.fecs.get_mut(&x.label) {
-                f.users += 1;
-                // 前缀和写死的标签,下一跳可能变了,每次都送
-                let same = matches!(x.policy, LabelPolicy::Aggregate | LabelPolicy::Vrf);
-                if !(f.announced && same) {
-                    f.announced = true;
-                    let to = match x.vrf {
-                        Some(i) => Target {
-                            dest: Dest::device(i),
-                            recursive: None,
-                        },
-                        None => Target::of(a),
-                    };
-                    out.push(LabelRoute {
-                        label: x.label,
-                        to: Some(to),
-                    });
-                }
-            }
-        }
-        let old = match &got {
-            Ok(Some(x)) => self.routes.insert((*net, path), x.label),
-            _ => self.routes.remove(&(*net, path)),
+        let got = self.find(net, path, a)?;
+        let Some((x, f)) = got.and_then(|x| Some((x, self.fecs.get_mut(&x.label)?))) else {
+            return Ok(None);
         };
-        if let Some(l) = old {
-            self.unuse(l, out);
+        f.users += 1;
+        // 前缀和写死的标签,下一跳可能变了,每次都送
+        let same = matches!(x.policy, LabelPolicy::Aggregate | LabelPolicy::Vrf);
+        if !(f.announced && same) {
+            f.announced = true;
+            let to = match x.vrf {
+                Some(i) => Target {
+                    dest: Dest::device(i),
+                    recursive: None,
+                },
+                None => Target::of(a),
+            };
+            out.push(LabelRoute {
+                label: x.label,
+                to: Some(to),
+            });
         }
-        got
+        Ok(Some(x))
     }
 
-    /// 路由撤了。
-    pub fn withdraw(&mut self, net: &Net, path: PathId, out: &mut Vec<LabelRoute>) {
-        if let Some(l) = self.routes.remove(&(*net, path)) {
-            self.unuse(l, out);
+    /// 收下分片还回来的;没人用了的标签撤掉路由,号码可以再分配。
+    ///
+    /// `out` 要排在之后 [`assign`](Self::assign) 产生的前面送,号码被再次用上时才不会撤错。
+    pub fn collect(&mut self, r: &Returns, out: &mut Vec<LabelRoute>) {
+        for (label, n) in r.take() {
+            self.unuse(label, n, out);
         }
     }
 
-    fn assign(
+    fn find(
         &mut self,
         net: &Net,
         path: PathId,
@@ -569,11 +631,11 @@ impl FecMap {
         Some(())
     }
 
-    fn unuse(&mut self, label: u32, out: &mut Vec<LabelRoute>) {
+    fn unuse(&mut self, label: u32, n: u32, out: &mut Vec<LabelRoute>) {
         let Some(f) = self.fecs.get_mut(&label) else {
             return;
         };
-        f.users = f.users.saturating_sub(1);
+        f.users = f.users.saturating_sub(n);
         if f.users > 0 {
             return;
         }
@@ -614,7 +676,6 @@ impl Drop for FecMap {
 mod tests {
     use super::*;
     use crate::attrs::RtsSource;
-    use crate::ext::{AttrFlags, AttrRef};
     use crate::net::Prefix4;
 
     fn spec(name: &str, start: u32, length: u32) -> RangeSpec {
@@ -628,8 +689,43 @@ mod tests {
         let r = [spec("static", 16, 984), spec("dynamic", 1000, 9000)];
         Arc::new(Domain::new("m".into(), &r))
     }
-    fn map(d: &Arc<Domain>) -> FecMap {
-        FecMap::new(d.clone(), d.range_id(1).unwrap(), None)
+    /// 协议加上表:记着每条路由的标签,没了就还。
+    struct Table {
+        m: FecMap,
+        back: Returns,
+        routes: HashMap<(Net, PathId), u32>,
+    }
+    impl Table {
+        fn new(d: &Arc<Domain>, vrf: Option<IfIndex>) -> Self {
+            Self {
+                m: FecMap::new(d.clone(), d.range_id(1).unwrap(), vrf),
+                back: Returns::new(Box::new(|| ())),
+                routes: HashMap::new(),
+            }
+        }
+        fn update(
+            &mut self,
+            net: &Net,
+            path: PathId,
+            a: &RouteAttrs,
+            out: &mut Vec<LabelRoute>,
+        ) -> Result<Option<Assigned>, LabelError> {
+            let got = self.m.assign(net, path, a, out);
+            let old = match &got {
+                Ok(Some(x)) => self.routes.insert((*net, path), x.label),
+                _ => self.routes.remove(&(*net, path)),
+            };
+            self.back.give(old);
+            self.m.collect(&self.back, out);
+            got
+        }
+        fn withdraw(&mut self, net: &Net, path: PathId, out: &mut Vec<LabelRoute>) {
+            self.back.give(self.routes.remove(&(*net, path)));
+            self.m.collect(&self.back, out);
+        }
+    }
+    fn map(d: &Arc<Domain>) -> Table {
+        Table::new(d, None)
     }
     fn net(i: u8) -> Net {
         Net::Ip4(Prefix4::new([198, 51, 100, i].into(), 32).unwrap())
@@ -681,6 +777,33 @@ mod tests {
         assert_eq!((moves(&mut out), labels(&d)[1]), (vec![-1000], (1, 1001)));
     }
 
+    /// 还得晚也不会算错:旧的还没还,同一个标签又占上了;叫醒只在从空变不空时。
+    #[test]
+    fn late_returns_do_not_free_a_label_in_use() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let (d, mut out) = (domain(), vec![]);
+        let mut m = FecMap::new(d.clone(), d.range_id(1).unwrap(), None);
+        let woken = Arc::new(AtomicU32::new(0));
+        let w = woken.clone();
+        let back = Returns::new(Box::new(move || {
+            w.fetch_add(1, Relaxed);
+        }));
+        for _ in 0..3 {
+            m.assign(&net(1), 0, &route(1, 2, 0), &mut out).unwrap();
+        }
+        back.give([1000]);
+        back.give([1000]);
+        back.give([]);
+        assert_eq!(woken.load(Relaxed), 1);
+        out.clear();
+        m.collect(&back, &mut out);
+        assert_eq!((moves(&mut out), labels(&d)[1]), (vec![], (1, 1000)));
+        back.give([1000]);
+        m.collect(&back, &mut out);
+        assert_eq!((moves(&mut out), labels(&d)[1]), (vec![-1000], (0, 0)));
+        assert_eq!(woken.load(Relaxed), 2);
+    }
+
     #[test]
     fn aggregation_shares_a_label_per_next_hop() {
         let (d, mut out) = (domain(), vec![]);
@@ -700,8 +823,7 @@ mod tests {
     fn fixed_labels_and_their_failures() {
         let (d, mut out) = (domain(), vec![]);
         let (mut m, mut other) = (map(&d), map(&d));
-        let up =
-            |m: &mut FecMap, n, l, out: &mut Vec<_>| m.update(&net(n), 0, &route(1, 1, l), out);
+        let up = |m: &mut Table, n, l, out: &mut Vec<_>| m.update(&net(n), 0, &route(1, 1, l), out);
         assert_eq!(up(&mut m, 1, 100, &mut out).unwrap().unwrap().label, 100);
         // 同一个协议里可以共用,别的协议不行
         assert!(up(&mut m, 2, 100, &mut out).is_ok());
@@ -741,7 +863,7 @@ mod tests {
     #[test]
     fn one_label_for_a_whole_vrf() {
         let (d, mut out) = (domain(), vec![]);
-        let mut m = FecMap::new(d.clone(), d.range_id(1).unwrap(), Some(IfIndex(7)));
+        let mut m = Table::new(&d, Some(IfIndex(7)));
         for n in 1..4 {
             let a = m.update(&net(n), 0, &route(n, 4, 0), &mut out).unwrap();
             let a = a.unwrap();
@@ -765,7 +887,7 @@ mod tests {
         assert_eq!(d.range_id(1), Some(r));
         // 起点挪到中间:另起一段,1000 放不下
         d.reconfigure(&[spec("static", 16, 984), spec("dynamic", 1001, 20)]);
-        m.reconfigure(d.range_id(1).unwrap());
+        m.m.reconfigure(d.range_id(1).unwrap());
         assert_eq!(labels(&d)[1], (2, 1002));
         moves(&mut out);
         for n in 1..4 {
