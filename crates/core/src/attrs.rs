@@ -330,9 +330,9 @@ impl RouteAttrs {
     /// 协议自己放属性(解码、协议内部改写),见 [`ExtAttrs::put`]。标签没有标志位。
     pub fn put(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
         match (code, v) {
-            (AttrCode::MPLS_LABEL, v) => self.set_label(v.as_u32()),
+            (AttrCode::MPLS_LABEL, AttrRef::U32(l)) => self.set_label(Some(l)),
             (AttrCode::BGP_MPLS_LABEL_STACK, AttrRef::Clist(l)) => self.set_stack(l),
-            (AttrCode::BGP_MPLS_LABEL_STACK, _) => debug_assert!(false, "标签栈的类型不对"),
+            _ if code.is_mpls() => debug_assert!(false, "标签的类型不对:{v:?}"),
             _ => self.ext.put(code, flags, v),
         }
     }
