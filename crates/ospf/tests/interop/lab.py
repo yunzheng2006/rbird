@@ -4,7 +4,7 @@
 每条链路是主命名空间里的一个网桥,各节点用 veth 接上去;"静默切断"是把网桥端口设为不转发,
 两头都看不到断链。只用内核自带或已加载的功能(bridge、veth),不会触发加载模块。
 """
-import os, re, shutil, signal, socket, subprocess, sys, time
+import atexit, ctypes, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../compat/harness"))
 import guard
@@ -13,7 +13,15 @@ guard.isolate()  # 下面直接在当前命名空间里建网卡:先换进新的
 
 IGPD = os.environ.get("IGPD", "igpd")
 BIRD = os.environ.get("BIRD", "bird")
-DIR = os.environ.get("LABDIR", "/tmp/lab")
+DIR = tempfile.mkdtemp(prefix="igp-lab-")
+atexit.register(shutil.rmtree, DIR, ignore_errors=True)
+
+
+def spawn(c, **kw):
+    """起一个随本脚本一起结束的子进程:脚本被强杀也不留残余。"""
+    PR_SET_PDEATHSIG = 1
+    libc = ctypes.CDLL(None)
+    return subprocess.Popen(c, preexec_fn=lambda: libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL), **kw)
 
 
 def sh(c, check=True):
@@ -26,7 +34,7 @@ def sh(c, check=True):
 class Node:
     def __init__(self, lab, i, kind):
         self.lab, self.i, self.kind = lab, i, kind
-        self.ns = subprocess.Popen(["unshare", "-n", "sleep", "100000"])
+        self.ns = spawn(["unshare", "-n", "sleep", "100000"])
         for _ in range(200):
             a, b = (os.readlink(f"/proc/{p}/ns/net") for p in ("self", self.ns.pid))
             if a != b:
@@ -58,7 +66,7 @@ class Node:
             c = [IGPD, f"{self.d}/conf", self.sock]
         log = open(f"{self.d}/log", "a")
         pre = self.lab.prefix(self)
-        self.p = subprocess.Popen(
+        self.p = spawn(
             ["nsenter", "-t", str(self.ns.pid), "-n"] + pre + c, stdout=log, stderr=log)
         for _ in range(300):
             if os.path.exists(self.sock):
@@ -142,16 +150,8 @@ class Node:
         return {k: (i, one(n)) for k, (i, n) in r.items()}
 
 
-def guard():
-    """只许在实验虚拟机里、与 1 号进程不同的网络命名空间里建网口。"""
-    own, init = (os.stat(f"/proc/{p}/ns/net").st_ino for p in ("self", 1))
-    if not os.path.exists("/etc/rbird-lab") or own == init:
-        raise SystemExit("拒绝:要在实验虚拟机里用 unshare -n 跑")
-
-
 class Lab:
     def __init__(self, kinds, insts, prefix=lambda n: []):
-        guard()
         self.insts, self.prefix = insts, prefix
         shutil.rmtree(DIR, ignore_errors=True)
         os.makedirs(DIR)

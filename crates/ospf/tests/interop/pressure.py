@@ -67,9 +67,9 @@ def main():
         print("空载:\n" + n1.cmd("stats"))
         pos = [os.path.getsize(f"{n.d}/log") for n in (n1, n2)]
         v0 = vmstat()
-        hogs = [subprocess.Popen(pre + ["python3", "-c", BURN]) for _ in range(burn)]
+        hogs = [spawn(pre + ["python3", "-c", BURN]) for _ in range(burn)]
         if eat:
-            hogs.append(subprocess.Popen(pre + ["python3", "-c", EAT, str(eat)]))
+            hogs.append(spawn(pre + ["python3", "-c", EAT, str(eat)]))
         t0, k = time.monotonic(), 0
         while time.monotonic() - t0 < secs:
             time.sleep(5)
