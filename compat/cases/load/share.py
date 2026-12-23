@@ -52,7 +52,7 @@ def once(o, squeeze):
         d = a.daemon("rbird", conf(o.sessions), start=False)
         if squeeze:
             with open(f"{d.dir}/rbird.limits", "a") as fh:
-                fh.write("memory-limit = 8M\n")
+                fh.write("memory-limit = 4M\n")
         d.start()
         if squeeze:
             lab.wait_until("危急", lambda: "critical" in d("show status load").text.split("\n")[0], 20)
