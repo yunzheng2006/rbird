@@ -1,0 +1,21 @@
+[package]
+name = "rbird"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rbird-core.workspace = true
+rbird-conf.workspace = true
+rbird-filter.workspace = true
+rbird-rib.workspace = true
+rbird-bgp.workspace = true
+rbird-rpki.workspace = true
+rbird-ospf.workspace = true
+rbird-bfd.workspace = true
+rbird-sys.workspace = true
+rbird-cli.workspace = true

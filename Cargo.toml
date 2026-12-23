@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace.dependencies]
+rbird-core = { path = "crates/core" }
+rbird-conf = { path = "crates/conf" }
+rbird-filter = { path = "crates/filter" }
+rbird-rib = { path = "crates/rib" }
+rbird-bgp = { path = "crates/bgp" }
+rbird-rpki = { path = "crates/rpki" }
+rbird-ospf = { path = "crates/ospf" }
+rbird-bfd = { path = "crates/bfd" }
+rbird-sys = { path = "crates/sys" }
+rbird-cli = { path = "crates/cli" }
+smallvec = { version = "1", features = ["union", "const_generics"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+debug = "line-tables-only"
