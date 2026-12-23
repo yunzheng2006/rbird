@@ -56,6 +56,8 @@ fn parse(text: &str) -> (HashMap<String, String>, Vec<(String, BgpConfig)>) {
         if let Some(n) = l.strip_prefix('[') {
             let c = BgpConfig {
                 connect_delay_time: 1,
+                error_delay_time_min: 1,
+                error_delay_time_max: 2,
                 ..Default::default()
             };
             out.push((n.trim_end_matches(']').into(), c));
@@ -446,6 +448,7 @@ fn main() {
                 D_EVENTS
             },
             tx_cap: g.get("tx_cap").map_or(100_000, |v| v.parse().unwrap()),
+            log_rate: 0,
         };
         let mut s = Session::new(p, Arc::new(cf));
         s.start(now, ifaces.clone(), false);

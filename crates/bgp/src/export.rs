@@ -390,20 +390,20 @@ mod tests {
     #[test]
     fn confederation_segments() {
         let p = aspath::prepend_kind(&[], SEQUENCE, 64510);
-        let p = aspath::prepend_kind(&p, CONFED_SEQUENCE, 65001);
+        let p = aspath::prepend_kind(&p, CONFED_SEQUENCE, 64505);
         assert_eq!(
             export(&mut base(64496, 64497), &p),
             "64496 64510",
             "普通 eBGP 去掉"
         );
-        let mut member = base(65002, 65003);
+        let mut member = base(64506, 64507);
         member.confederation = 64496;
         member.confederation_member = true;
-        assert_eq!(export(&mut member, &p), "(64496 65001) 64510");
+        assert_eq!(export(&mut member, &p), "(64496 64505) 64510");
         // BIRD 2.17.5 算出了剥掉联盟段的路径却没写回属性(attrs.c 的 bgp_update_attrs),
         // 所以发给 rs client 的路径里带着联盟内部的 AS。以 BIRD 为准,见 docs/modules/bgp.md
         let mut rs = base(64496, 64497);
         rs.rs_client = true;
-        assert_eq!(export(&mut rs, &p), "(65001) 64510");
+        assert_eq!(export(&mut rs, &p), "(64505) 64510");
     }
 }
