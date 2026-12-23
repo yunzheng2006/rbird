@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+
+[[package]]
 name = "rbird"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +93,7 @@ dependencies = [
 name = "rbird-rib"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "rbird-core",
  "smallvec",
 ]

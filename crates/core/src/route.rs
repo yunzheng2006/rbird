@@ -74,17 +74,18 @@ pub enum ExportMode {
 
 /// 路由表 → 通道,**已经过出方向过滤器**。
 ///
-/// 同一 (`net`, `src`) 的事件有序;通道处理得慢时,同一前缀的多次变化会合并成最后一次。
+/// 同一条目(前缀;`Any` 模式下是前缀加来源)的事件有序。通道处理得慢时,多次变化会合并成
+/// 最后一次,所以不带旧路由:要按旧属性去删的(内核的 metric)自己记。
 #[derive(Clone, Debug)]
 pub struct RouteChange {
     pub net: Net,
+    /// 只在 `Any` 模式下有:这个前缀下的哪一条(add-path 用 `src.global` 作 path id)。
+    /// 其余模式每个前缀只宣告一条,为 `None`。
+    pub path: Option<RouteSrc>,
     /// 要宣告的路由;`None` 是撤销。
     pub new: Option<Route>,
-    /// 之前宣告过、现在被替换或撤销的那条的来源;`None` 表示这是新增。
-    /// `Any` 模式下 `new` 和 `old` 同时有时来源必然相同,其余模式可能不同。
-    ///
-    /// 不带旧路由的属性:路由表不为此另存一份。要按旧属性去删(内核的 metric)的,自己记。
-    pub old: Option<RouteSrc>,
+    /// 这一条之前宣告过:与 `new` 同时成立是替换。撤销时必为真。
+    pub replaces: bool,
     /// `new` 的下一跳来自哪个共享解析结果,见 [`NhGroup`]。
     pub nh_group: Option<NhGroup>,
 }

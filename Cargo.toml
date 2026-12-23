@@ -21,6 +21,7 @@ rbird-ospf = { path = "crates/ospf" }
 rbird-bfd = { path = "crates/bfd" }
 rbird-sys = { path = "crates/sys" }
 rbird-cli = { path = "crates/cli" }
+hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
 bytemuck = { version = "1", features = ["min_const_generics"] }
 smallvec = { version = "1", features = ["union", "const_generics"] }
 
