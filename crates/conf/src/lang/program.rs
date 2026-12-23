@@ -200,6 +200,16 @@ impl Unit {
             && self.masks == o.masks
     }
 
+    /// 只有原型、还没有代码的函数:先登记,函数体里才能递归调用。
+    pub(crate) fn stub(name: Arc<str>, args: Vec<FType>, ret: FType) -> Unit {
+        Unit {
+            name: Some(name),
+            args,
+            ret,
+            ..Unit::default()
+        }
+    }
+
     pub(crate) fn compile(
         name: Option<Arc<str>>,
         args: Vec<FType>,
