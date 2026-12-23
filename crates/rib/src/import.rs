@@ -5,7 +5,7 @@ use crate::channel::ChannelShared;
 use crate::drive::Owed;
 use crate::env::RibEnv;
 use crate::hash::Seeds;
-use crate::host::{Countdown, Host, HostState};
+use crate::host::{bare, Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
@@ -404,6 +404,7 @@ impl Importer {
         let mut full = given.clone();
         let mut host = None;
         if let Some(k) = &given.recursive {
+            let k = &bare(k);
             let h = match self.hosts.get(k) {
                 Some(h) => h.clone(),
                 None => {
@@ -417,7 +418,7 @@ impl Importer {
                 }
             };
             let s = h.state(HOST_WAIT);
-            full = Arc::new(given.resolved(s.dest.clone(), s.igp_metric));
+            full = Arc::new(given.resolved(&s.dest, s.igp_metric));
             host = Some((h, s));
         }
         Prepared {

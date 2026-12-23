@@ -159,12 +159,15 @@ pub(crate) struct Hosts {
 }
 
 impl Hosts {
+    /// 按地址登记,不看路由自带的标签:标签往往每条路由都不同,解析结果却只取决于地址。各登记
+    /// 各的话,十万条带标签的路由就要跟踪十万个下一跳。标签由 [`RouteAttrs::resolved`] 接上。
     pub fn get(
         &self,
         key: &Arc<Recursive>,
         aux: &Mailbox<Tagged<AuxMsg>, ()>,
         waves: Waves,
     ) -> Arc<Host> {
+        let key = &bare(key);
         let mut g = lock(&self.map);
         if let Some(h) = g.by_key.get(key) {
             return h.clone();
@@ -189,6 +192,17 @@ impl Hosts {
     }
     pub fn len(&self) -> usize {
         lock(&self.map).by_key.len()
+    }
+}
+
+/// 去掉路由自带的标签,只留解析要用的。
+pub(crate) fn bare(key: &Arc<Recursive>) -> Arc<Recursive> {
+    match key.labels.is_empty() {
+        true => key.clone(),
+        false => Arc::new(Recursive {
+            labels: Default::default(),
+            ..(**key).clone()
+        }),
     }
 }
 
@@ -495,7 +509,6 @@ fn resolve_one(
             weight: nh.weight,
             labels: nh.labels.clone(),
         };
-        n.labels.extend_from_slice(&key.labels);
         if nh.gw.is_none() {
             if let Some(i) = ifc.filter(|i| i.addrs.iter().any(|a| a.ip == key.via)) {
                 warn(&format!(
