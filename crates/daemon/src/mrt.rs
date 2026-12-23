@@ -540,6 +540,7 @@ mod tests {
                 filtered: false,
             },
             best: true,
+            pflags: 0,
         };
         let e = Entry {
             net: &s.route.net,
