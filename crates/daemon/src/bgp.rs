@@ -508,7 +508,10 @@ impl Worker {
 
     fn tell_bmp(&self, p: ProtoId, what: rbird_bgp::Tapped) {
         let Some(x) = self.sess.get(&p) else { return };
-        let conn = x.conns.values().find(|c| !c.connecting);
+        let conn = match &what {
+            rbird_bgp::Tapped::Up(u) => u.sock.and_then(|s| x.conns.get(&s)),
+            _ => None,
+        };
         let port = |r: io::Result<(std::net::IpAddr, u16, IfIndex)>| r.map_or(0, |a| a.1);
         let ports = conn.map_or((0, 0), |c| (port(c.stream.local()), port(c.stream.peer())));
         crate::bmpd::peer(crate::bmpd::PeerEvent {

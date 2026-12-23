@@ -2,6 +2,7 @@
 //! 起落的通知总是标成过滤前,只有对端断开时才标"不支持四字节 AS 号"。
 
 use crate::af::Af;
+use crate::api::SockId;
 use crate::config::LlnhFormat;
 use crate::msg;
 use crate::update::{put_attrs, put_next_hop, put_nlri};
@@ -32,6 +33,8 @@ pub struct BmpPeer {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BmpUp {
     pub peer: BmpPeer,
+    /// 建立着的是哪条连接:两边同时连上时,输的那条可能还没关。
+    pub sock: Option<SockId>,
     pub local: Option<IpAddr>,
     /// 两边的 OPEN,整条报文。
     pub sent: Vec<u8>,

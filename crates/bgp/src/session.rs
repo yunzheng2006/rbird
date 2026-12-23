@@ -506,6 +506,7 @@ impl Session {
         let families = self.cf.channels.iter().zip(&self.chans).map(family);
         let up = BmpUp {
             peer,
+            sock: k.sock,
             local: k.local,
             sent,
             received,

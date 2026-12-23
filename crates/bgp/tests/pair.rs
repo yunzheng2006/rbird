@@ -879,6 +879,7 @@ fn connection_collision() {
     for (peer_id, keep_incoming) in [(0x0a000002, true), (0x09000001, false)] {
         for incoming_first in [true, false] {
             let mut s = session(A, config(A, E));
+            s.set_tap(tap::PEER);
             let mut now = BTime(1);
             s.start(now, iface(A, true), false);
             s.acquired(now);
@@ -928,13 +929,19 @@ fn connection_collision() {
             s.transmit(now, lose, &mut d, 4096);
             s.recv(now, keep, &message(4, &[]));
             assert_eq!(s.state(), ProtoState::Up);
-            let mut closed = vec![];
+            let (mut closed, mut up) = (vec![], vec![]);
             while let Some(o) = s.poll() {
-                if let Output::Close(x) = o {
-                    closed.push(x);
+                match o {
+                    Output::Close(x) => closed.push(x),
+                    Output::Tap(t) => match t.what {
+                        Tapped::Up(u) => up.push(u.sock),
+                        w => panic!("{w:?}"),
+                    },
+                    _ => {}
                 }
             }
             assert_eq!(closed, [lose]);
+            assert_eq!(up, [Some(keep)], "报给监控站的是留下的那条");
         }
     }
 }

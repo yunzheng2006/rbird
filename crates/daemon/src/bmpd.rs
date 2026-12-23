@@ -41,6 +41,8 @@ const T_FEED: TimerId = TimerId(1);
 const T_STALL: TimerId = TimerId(2);
 /// 路由表有变化,或者手里还有没处理的。
 const F_AGAIN: u32 = 0;
+/// 有一条会话起落没投进来:站上的已经不对了,断开重报。
+const F_MISSED: u32 = 1;
 
 pub enum BmpMsg {
     Peer(Box<PeerEvent>),
@@ -77,12 +79,13 @@ pub struct Params {
 type Sinks = Vec<(ProtoId, Mailbox<BmpMsg>)>;
 static SINKS: RwLock<Sinks> = RwLock::new(Vec::new());
 
-/// 会话线程调:从不等待。个数以会话起落为限,队列满了说明线程卡死了。
+/// 会话线程调:从不等待。投不进去就让它断开站、重连后全部重报。
 pub fn peer(e: PeerEvent) {
     for (_, m) in SINKS.read().unwrap_or_else(PoisonError::into_inner).iter() {
-        let m = m.try_send(Lane::Control, BmpMsg::Peer(Box::new(e.clone())));
-        if m.is_err() {
-            log!(Bug, "BMP thread refused a session notice");
+        if m.try_send(Lane::Control, BmpMsg::Peer(Box::new(e.clone())))
+            .is_err()
+        {
+            m.set_flag(F_MISSED);
         }
     }
 }
@@ -146,7 +149,7 @@ pub fn spawn(
 ) -> io::Result<Mailbox<BmpMsg>> {
     let (r, mb) = Reactor::new(ReactorSize {
         queue: 64 * 1024,
-        flags: 1,
+        flags: 2,
         preallocate: false,
     })?;
     let id = x.proto;
@@ -220,6 +223,7 @@ impl Worker {
                     Event::Timer(T_CONNECT) if !self.started => self.connect(),
                     Event::Timer(T_FEED) => self.feed(),
                     Event::Timer(T_STALL) if !self.out.is_empty() => self.stalled(),
+                    Event::Flag(F_MISSED) => self.missed(),
                     Event::Timer(_) | Event::Flag(_) => {}
                 }
             }
@@ -338,6 +342,17 @@ impl Worker {
         }
         self.err = e;
         self.down();
+    }
+    fn missed(&mut self) {
+        if self.started {
+            log!(
+                Warn,
+                "{}: Missed a session change, reconnecting to report everything again",
+                self.x.name
+            );
+            self.err = None;
+            self.down();
+        }
     }
     fn stalled(&mut self) {
         log!(Err, "{}: Connection stalled", self.x.name);
@@ -692,5 +707,44 @@ impl Worker {
         v.into_iter()
             .map(|(k, x)| (1006, format!("  {k:<19} {x}")))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 队列满了投不进去:置标志,让线程知道漏了,不是悄悄丢掉。
+    #[test]
+    fn a_refused_notice_is_noticed() {
+        let (mut r, mb) = Reactor::<BmpMsg>::new(ReactorSize {
+            queue: 1,
+            flags: 2,
+            preallocate: false,
+        })
+        .unwrap();
+        let id = ProtoId(4_000_000);
+        SINKS.write().unwrap().push((id, mb));
+        let e = PeerEvent {
+            proto: ProtoId(1),
+            name: "a".into(),
+            what: Tapped::State { old: 1, new: 2 },
+            ports: (0, 0),
+            channels: vec![],
+        };
+        peer(e.clone());
+        peer(e);
+        detach(id);
+        let (mut ev, mut got) = (Vec::new(), (0, 0));
+        while got != (1, 1) {
+            r.poll(&mut ev).unwrap();
+            for e in ev.drain(..) {
+                match e {
+                    Event::Msg(BmpMsg::Peer(_)) => got.0 += 1,
+                    Event::Flag(F_MISSED) => got.1 += 1,
+                    _ => {}
+                }
+            }
+        }
     }
 }
