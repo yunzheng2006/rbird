@@ -22,4 +22,4 @@
 
 ## 运行框架(系统)
 
-用例目录格式由 `compat/cases/README.md` 约定,自带一个能跑的运行器 `compat/cases/run.py`(单文件、只用标准库),先保证用例能跑。`compat/` 的框架要接手的话,只需保留目录格式和 `results.json` 的写法。
+对照用例用系统负责人的 `compat/run.py`,放在 `compat/cases/**/*.case.py`,顶部写 `COVERS = [需求编号]`。覆盖率由 `compat/cases/coverage.py` 统计。
