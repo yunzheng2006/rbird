@@ -49,13 +49,17 @@ fn two_million_refused_prefixes() {
     let c = ChannelConfig::new(CH, ProtoId(1), "ipv6", T0);
     let mut i = rib.open_channel(c).unwrap().importer();
     let src = i.source(0);
-    let attrs = Arc::new(attrs(100, "2001:db8::1"));
+    // 一千份不同的属性,补回来之后逐条核对
+    let kinds: Vec<_> = (0..1000)
+        .map(|k| Arc::new(attrs(1 + k, &format!("2001:db8::{:x}", 1 + k))))
+        .collect();
+    let of = |k: u32| &kinds[(k.wrapping_mul(2_654_435_761) >> 7) as usize % kinds.len()];
     let send = |i: &mut Importer, r: std::ops::Range<u32>| {
         for k in r {
             i.update(RouteUpdate {
                 net: nth(k),
                 src,
-                attrs: Some(attrs.clone()),
+                attrs: Some(of(k).clone()),
             });
             if k % 128 == 0 {
                 i.flush_wait();
@@ -78,11 +82,12 @@ fn two_million_refused_prefixes() {
     let s = rib.channel_stats(CH).unwrap();
     let (now, peak) = (LIVE.load(Relaxed), PEAK.load(Relaxed));
     println!(
-        "记录前 {before},灌完 {now},最高 {peak};至少缺 {}",
-        s.missing_routes
+        "记录前 {before},灌完 {now},最高 {peak};约缺 {}",
+        s.missing_routes + s.missing_partial
     );
     assert!(s.missing_partial > 0 && s.imp_routes == 0);
-    assert!(s.missing_routes <= MANY && s.missing_routes > MANY / 10 * 8);
+    let about = s.missing_routes + s.missing_partial;
+    assert!(about <= MANY && about > MANY / 10 * 8);
     // 每个分片的记录不到 256 KB;留下来的收发缓冲另算半兆。逐条记的话这里是上百兆。
     // 途中的最高值另留 8 MB 给排队的更新(收件箱本身有上限)
     let records = SHARDS * (256 << 10);
@@ -98,8 +103,12 @@ fn two_million_refused_prefixes() {
     rib.settle();
     let s = rib.channel_stats(CH).unwrap();
     assert_eq!((s.missing_routes, s.missing_partial), (0, 0));
+    assert_eq!(s.missing_unsure, 0);
     assert_eq!(s.imp_routes, MANY);
     let have = dump(&rib, T0);
     assert_eq!(have.len(), MANY as usize);
-    assert!((0..MANY).all(|k| have.contains_key(&nth(k))));
+    for k in 0..MANY {
+        let r = &have[&nth(k)];
+        assert!(r.len() == 1 && r[0].attrs == *of(k), "{k}: {r:?}");
+    }
 }

@@ -684,13 +684,20 @@ impl Daemon {
         if self.overload.may_lose() {
             let v = self.missing();
             let n: u64 = v.iter().map(|x| u64::from(x.1)).sum();
-            let part = v
-                .iter()
-                .any(|x| self.missing_text(x.0, 0).starts_with("at least"));
+            let part = |c| {
+                self.rib
+                    .channel_stats(c)
+                    .is_some_and(|s| s.missing_partial > 0)
+            };
+            let part = v.iter().any(|x| part(x.0));
             let least = if part { "at least " } else { "" };
+            let unsure = self.all_unsure().len();
             o.more(
                 1011,
                 match n {
+                    0 if unsure > 0 => format!(
+                        "Routes were sent again in {unsure} channels, completeness is NOT CONFIRMED"
+                    ),
                     0 => crate::core::MAY_LOSE.to_string(),
                     n => format!(
                         "Routing tables are INCOMPLETE: {least}{n} routes missing in {} channels",
@@ -784,6 +791,14 @@ impl Daemon {
             if let Some((p, n)) = self.find_channel(c) {
                 let k = self.missing_text(c, k);
                 row("Incomplete:", format!("{}.{n}, {k} routes missing", p.name));
+            }
+        }
+        for c in self.all_unsure() {
+            if let Some((p, n)) = self.find_channel(c) {
+                row(
+                    "Not confirmed:",
+                    format!("{}.{n}, sent again without an end mark", p.name),
+                );
             }
         }
         o.end(0, "");
@@ -1402,6 +1417,12 @@ impl Daemon {
             o.more(
                 1006,
                 format!("    Missing routes: {lost} (refused or dropped under memory pressure)"),
+            );
+        }
+        if self.unsure(c.id) {
+            o.more(
+                1006,
+                "    Missing routes: 0 (sent again without an end mark, NOT CONFIRMED)",
             );
         }
         limit(o, "Receive limit:", &c.rx_limit, hit.0);
