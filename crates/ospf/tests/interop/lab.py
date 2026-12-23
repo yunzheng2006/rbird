@@ -6,6 +6,11 @@
 """
 import os, re, shutil, signal, socket, subprocess, sys, time
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../compat/harness"))
+import guard
+
+guard.isolate()  # 下面直接在当前命名空间里建网卡:先换进新的,不是专用实验机就退出
+
 IGPD = os.environ.get("IGPD", "igpd")
 BIRD = os.environ.get("BIRD", "bird")
 DIR = os.environ.get("LABDIR", "/tmp/lab")

@@ -9,7 +9,17 @@ use rbird_sys::sock::AddrFamily as Af;
 use std::process::Command;
 use std::sync::Arc;
 
+/// 不是专用实验机、或还在主网络命名空间里就停(与 `compat/harness/guard.py` 同一套规则)。
+fn guard() {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata("/etc/rbird-lab").expect("拒绝:这不是专用的实验机");
+    assert!(m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0);
+    let ns = |p: &str| std::fs::read_link(format!("/proc/{p}/ns/net")).unwrap();
+    assert_ne!(ns("self"), ns("1"), "拒绝:当前是主网络命名空间");
+}
+
 fn ip(args: &str) -> String {
+    guard();
     let o = Command::new("ip").args(args.split(' ')).output().unwrap();
     assert!(
         o.status.success(),

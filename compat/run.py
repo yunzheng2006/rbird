@@ -37,6 +37,7 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "harness"))
+import guard  # noqa: E402
 import lab  # noqa: E402
 import norm  # noqa: E402
 
@@ -122,23 +123,6 @@ def find(args):
     return r
 
 
-def busy():
-    """同机有不归本框架管的路由守护进程时返回它的命令行。
-
-    建拆命名空间、写内核路由要占整机共用的内核锁,命名空间隔离不了;在用着的机器上跑会拖断它的会话。"""
-    for p in glob.glob("/proc/[0-9]*"):
-        try:
-            with open(f"{p}/comm") as f:
-                comm = f.read().strip()
-            with open(f"{p}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
-        except OSError:
-            continue
-        if comm in ("bird", "rbird", "gobgpd", "zebra", "bgpd", "ospfd") and cmd.strip() and "/tmp/cl-" not in cmd:
-            return cmd.strip()
-    return None
-
-
 def case(job):
     """跑一个用例,返回 (名字, 结果, 输出)。没有结果(跳过)时第二项为 None。"""
     p, o = job
@@ -195,14 +179,16 @@ def main():
     ap.add_argument("-v", action="store_true")
     ap.add_argument("cases", nargs="*")
     o = ap.parse_args()
-    if who := busy():
-        sys.exit(f"拒绝:本机有正在使用的路由守护进程({who})。对拍要占整机共用的内核锁,请换到专用的机器或虚拟机")
+    try:
+        guard.need_lab()
+    except guard.Refused as e:
+        sys.exit(str(e))
     cases, result, times = find(o.cases), {}, {}
     if not cases:
         sys.exit("没有匹配的用例")
     if "rbird" in o.impl or o.impl == "both" and not (o.twice or o.mutate):
         lab.rbird_path()  # 找不到就在这里退出,不要等到子进程里
-    with multiprocessing.Pool(o.j, maxtasksperchild=1) as pool:
+    with multiprocessing.Pool(o.j, lab.die_with_parent, maxtasksperchild=1) as pool:
         for name, r, text in pool.imap_unordered(case, [(p, o) for p in cases], chunksize=1):
             print(text, end="", flush=True)
             if r:

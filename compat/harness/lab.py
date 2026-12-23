@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+import guard
+
 BIRD = os.environ.get("BIRD", "/usr/local/sbin/bird")
 BIRDC = os.environ.get("BIRDC", "/usr/local/sbin/birdc")
 BIRDCL = os.environ.get("BIRDCL", "/usr/local/sbin/birdcl")
@@ -27,6 +29,13 @@ def rbird_path():
     if have:
         return max(have, key=os.path.getmtime)
     raise SystemExit("找不到 rbird,先编译或设置 RBIRD=")
+
+
+def die_with_parent():
+    """进程池的子进程用:主进程被强杀时跟着退出,节点随之清场。"""
+    import ctypes
+
+    ctypes.CDLL(None, use_errno=True).prctl(1, sig.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
 
 
 class Fail(Exception):
@@ -122,9 +131,16 @@ class Node:
         helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "node.py")
         self.p = subprocess.Popen(
             ["unshare", "-n", "-m", "-u", "python3", "-B", helper, f"{self.dir}/node.sock"],
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,  # 关掉它(包括本进程意外退出)节点就自己清场
+            start_new_session=True,  # 超时按进程组发的信号不要先打死它,否则没有人清场
         )
-        wait_until(f"节点 {name}", lambda: os.path.exists(f"{self.dir}/node.sock"))
+
+        def up():
+            if self.p.poll() is not None:
+                raise Fail(f"节点 {name} 没起来")
+            return os.path.exists(f"{self.dir}/node.sock")
+
+        wait_until(f"节点 {name}", up)
         # 每个节点有自己的 /run 和主机名:默认控制口、syslog、PID 文件都能按真实路径测
         self.sh(["mount", "-t", "tmpfs", "tmpfs", "/run"])
         self.sh(["mkdir", "-p", "/run/bird", "/run/systemd/journal"])
@@ -336,6 +352,7 @@ class Daemon:
 
 class Lab:
     def __init__(self):
+        guard.need_lab()
         # 控制口路径最长 107 字节,目录要短
         self.dir = tempfile.mkdtemp(prefix="cl-", dir="/tmp")
         self.nodes = {}
@@ -368,7 +385,7 @@ class Lab:
         for n in self.nodes.values():
             for d in n.daemons:
                 d.kill()
-            n.p.kill()
+            n.p.stdin.close()
             n.p.wait()
         if keep:
             print(f"现场保留在 {self.dir}")

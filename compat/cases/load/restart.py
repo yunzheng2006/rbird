@@ -5,7 +5,6 @@
 """
 import argparse
 import multiprocessing
-import subprocess
 import os
 import re
 import sys
@@ -62,16 +61,13 @@ if __name__ == "__main__":
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--rtnl", action="store_true", help="旁边另一个命名空间反复批量增删 10 万条路由,占住整机共用的内核锁")
     o = ap.parse_args()
-    hog = None
-    if o.rtnl:
-        for op in ("add", "del"):
-            with open(f"/tmp/hog.{op}", "w") as f:
-                f.writelines(f"route {op} blackhole {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24\n" for i in range(100000))
-        hog = subprocess.Popen(["unshare", "-n", "sh", "-c", "while :; do ip -batch /tmp/hog.add; ip route flush table main; done"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    with multiprocessing.Pool(o.jobs) as p:
-        r = p.map(job, [(o.impl, o.rounds, k) for k in range(o.jobs)])
-    if hog:
-        os.killpg(hog.pid, 9)
+    with lab.Lab() as side:
+        if o.rtnl:
+            # 只用专用表号;节点启动时已核对过不在主命名空间
+            gen = "for i in range(100000): print(f'route add blackhole {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 table 3999')"
+            side.node("hog").ask(op="spawn", argv=["sh", "-c", f'while :; do python3 -c "{gen}" | ip -batch -; ip route flush table 3999; done'], cwd="/", output="/dev/null")
+        with multiprocessing.Pool(o.jobs, lab.die_with_parent) as p:
+            r = p.map(job, [(o.impl, o.rounds, k) for k in range(o.jobs)])
     lat = sorted(x for a, _ in r for x in a)
     bad = [x for _, b in r for x in b]
     print("\n".join(bad))
