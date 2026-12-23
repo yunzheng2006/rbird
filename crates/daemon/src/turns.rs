@@ -2,6 +2,7 @@
 //!
 //! 当场写省掉一次叫醒,但写多久会话就停多久。所以:
 //! - 单次占用超过上限,就分开一段时间;一分钟内再犯,时间翻倍,最长约一分钟。
+//!   分开期间写入线程也写得慢,说明内核锁还被别人占着,接着分开,不拿会话去试。
 //! - 一秒里写内核超过 [`BUSY`],就分开 [`APART`];之后要降到 [`CALM`] 以下才合回来,
 //!   免得在界线上来回切。
 
@@ -64,6 +65,9 @@ impl Turns {
 
     /// 不管谁写的,写内核用了 `us`。
     pub fn load(&mut self, now: BTime, us: i64) {
+        if now < self.apart && us > self.limit {
+            self.part(now, FIRST);
+        }
         let past = now.0 - self.from.0;
         if past >= SECOND {
             if now < self.apart && self.spent * 1000 / past > CALM {
@@ -112,6 +116,22 @@ mod tests {
         now += 200 * SECOND;
         t.took(BTime(now), 9000);
         assert!(t.may(BTime(now + SECOND)));
+    }
+
+    /// 分开期间写入线程写得慢,就一直分着,不翻倍。
+    #[test]
+    fn slow_writes_on_the_other_thread_keep_them_apart() {
+        let mut t = Turns::new(5000);
+        // 没分开时写入线程偶尔写得慢,不算会话的账
+        t.load(BTime(T0), 6000);
+        assert!(t.may(BTime(T0)));
+        t.took(BTime(T0), 6000);
+        for k in 1..=20 {
+            t.load(BTime(T0 + k * SECOND / 2), 6000);
+        }
+        let last = T0 + 10 * SECOND;
+        assert!(!t.may(BTime(last + SECOND - 1)));
+        assert!(t.may(BTime(last + SECOND)));
     }
 
     /// 每 10 毫秒写一次,占 `share`(千分之几),跑 `secs` 秒。返回当场写的次数和来回切了几次。
