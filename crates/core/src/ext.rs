@@ -589,6 +589,13 @@ impl ExtBuilder {
     }
     /// 取出结果并清空,缓冲区留着下次用。
     pub fn finish(&mut self) -> ExtAttrs {
+        // 本来就按编号放的整块抄走
+        if self.idx.is_sorted_by(|a, b| a.0 < b.0) {
+            let r = ExtAttrs::from_words(&self.buf);
+            self.buf.clear();
+            self.idx.clear();
+            return r;
+        }
         // 起点倒序:同编号里最后放的排在最前,去重时留下它
         self.idx
             .sort_unstable_by_key(|&(c, s, _)| (c, std::cmp::Reverse(s)));
@@ -682,6 +689,12 @@ mod tests {
             b.push(code, OT, v.as_ref());
         }
         assert_eq!(b.finish(), one_by_one);
+        // 按编号顺着放走的是另一条路,结果一样;空的也一样
+        for (i, v) in vals.iter().enumerate() {
+            b.push(AttrCode(i as u16), OT, v.as_ref());
+        }
+        assert_eq!(b.finish(), one_by_one);
+        assert_eq!(b.finish(), ExtAttrs::default());
         for (i, v) in vals.iter().enumerate() {
             let e = one_by_one.entry(AttrCode(i as u16)).unwrap();
             assert_eq!(&e.value.to_value(), v);
