@@ -143,7 +143,7 @@ class Conf:
         self.bfd = {}
         for _, b in blocks(text, r"^protocol bfd\s+\w+"):
             self.bfd.update({i[1]: o for i, o in blocks(b, r'interface "(\w+)"')})
-        self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)\s*;", text)}
+        self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)(?:%\w+)?(?: onlink)?\s*;", text)}
         self.at = {IP(a): i for a, i in re.findall(r'route (\S+)/(?:32|128) via "(\w+)"', text)}
         self.src = [IP(a) for a in dict.fromkeys(re.findall(r"krt_prefsrc = ([0-9a-f.:]+);", text))]
         self.bgp = {}
