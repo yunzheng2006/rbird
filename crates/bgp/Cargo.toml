@@ -9,4 +9,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rbird-bgp-types.workspace = true
 rbird-core.workspace = true

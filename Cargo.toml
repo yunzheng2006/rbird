@@ -15,6 +15,7 @@ rbird-conf = { path = "crates/conf" }
 rbird-filter = { path = "crates/filter" }
 rbird-rib = { path = "crates/rib" }
 rbird-bgp = { path = "crates/bgp" }
+rbird-bgp-types = { path = "crates/bgp-types" }
 rbird-rpki = { path = "crates/rpki" }
 rbird-ospf = { path = "crates/ospf" }
 rbird-bfd = { path = "crates/bfd" }
