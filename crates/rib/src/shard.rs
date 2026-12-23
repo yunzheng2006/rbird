@@ -476,7 +476,7 @@ struct Sub {
     news: HashMap<u32, News, ahash::RandomState>,
     /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
     gone: u32,
-    /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
+    /// 优先发的:前缀没了,最优的没了(哪怕有别的顶上),或下一跳变了。晚了会把流量送进黑洞。
     first: VecDeque<u32>,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
@@ -2516,9 +2516,12 @@ impl Shard {
             self.report_cover(t, net);
         }
         let gone = new == NONE && old != NONE;
-        let first = self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net));
         let every = self.tab(t).every > 0;
         let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        // 原来的最优(或并列的一条)被撤、被过滤掉、超了上限:有没有别的顶上都要紧,晚一刻流量
+        // 就多往没人收的地方送一刻。来了更好的、同一来源换了属性,旧的还走得通,不算
+        let lost = gone && (old == ob || near);
+        let first = self.in_nhu || lost || nb == NONE && !self.valid(self.tab(t).nets.head(net));
         // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
         let me = self.id;
         let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);

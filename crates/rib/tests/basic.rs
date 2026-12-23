@@ -1296,6 +1296,9 @@ fn urgent_changes_take_the_gathered_ones_along() {
     table(&rib, T0, "master4", NetType::Ip4);
     let mut i = chan(&rib, 1, T0, |_| {}).importer();
     let to = |g: u8| Some(attrs(200, &format!("198.51.100.{g}")));
+    // 这个前缀另有一条次优的:最优撤了它顶上
+    let mut spare = chan(&rib, 3, T0, |_| {}).importer();
+    send(&mut spare, "10.0.5.0/24", Some(attrs(100, "198.51.100.8")));
     for k in 0..20 {
         send(&mut i, &format!("10.0.{k}.0/24"), to(1));
     }
@@ -1308,7 +1311,11 @@ fn urgent_changes_take_the_gathered_ones_along() {
     e.gather();
     e.start();
     collect(&rib, &mut e);
-    for urgent in ["10.0.3.0/24", "0.0.0.0/0"] {
+    for (urgent, then) in [
+        ("10.0.3.0/24", None),
+        ("10.0.5.0/24", Some(8)),
+        ("0.0.0.0/0", Some(9)),
+    ] {
         assert!(e.rest());
         n.store(0, Relaxed);
         // 先攒着:每个前缀来回改,包括马上要撤的那个
@@ -1319,8 +1326,7 @@ fn urgent_changes_take_the_gathered_ones_along() {
             rib.settle();
         }
         assert_eq!(n.load(Relaxed), 0, "普通变化不该叫");
-        let last = if urgent == "0.0.0.0/0" { to(9) } else { None };
-        send(&mut i, urgent, last.clone());
+        send(&mut i, urgent, if then == Some(9) { to(9) } else { None });
         rib.settle();
         assert_eq!(n.load(Relaxed), 1);
         let mut now: BTreeMap<Net, Vec<Option<String>>> = BTreeMap::new();
@@ -1334,13 +1340,15 @@ fn urgent_changes_take_the_gathered_ones_along() {
         }
         let g = |g: u8| Some(format!("198.51.100.{g}"));
         let u = now.remove(&net(urgent)).unwrap();
-        assert_eq!(u.last(), Some(&last.map(|_| g(9).unwrap())));
+        assert_eq!(u.last(), Some(&then.and_then(g)));
         assert!(now.len() >= 19, "攒着的没有一起带走");
         for (k, v) in now {
             assert!(v.is_sorted() && v.last() == Some(&g(4)), "{k}: {v:?}");
         }
         // 前一轮撤掉的加回来,取干净再歇
-        send(&mut i, "10.0.3.0/24", to(1));
+        for back in ["10.0.3.0/24", "10.0.5.0/24"] {
+            send(&mut i, back, to(1));
+        }
         rib.settle();
         collect(&rib, &mut e);
     }
@@ -2386,5 +2394,68 @@ fn pipe_reports_when_fed() {
         rib.settle();
         assert_eq!(take(), []);
         assert_eq!(dump(&rib, T1).len(), 0);
+    }
+}
+
+/// 取的一方歇着时:原来的最优没了,哪怕有别的顶上,也要马上叫;来了更好的、同一来源换了属性,
+/// 旧的还走得通,攒着等它自己回来。
+#[test]
+fn losing_the_best_route_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    struct Low;
+    impl RouteFilter for Low {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            match r.attrs.preference < 1000 {
+                true => Verdict::Accept,
+                false => Verdict::Reject,
+            }
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "low"
+        }
+    }
+    let cases: [(&str, usize, Option<u16>, bool); 6] = [
+        ("最优撤了,次优顶上", 0, None, true),
+        ("最优被过滤掉,次优顶上", 0, Some(1000), true),
+        ("最优换了属性", 0, Some(210), false),
+        ("最优变差,让给次优", 0, Some(50), false),
+        ("来了更好的", 1, Some(300), false),
+        ("撤的是落选的", 1, None, false),
+    ];
+    for mode in [ExportMode::Optimal, ExportMode::Any] {
+        for (what, who, pref, urgent) in cases {
+            let (rib, _) = rib(2, Tuning::default());
+            table(&rib, T0, "master4", NetType::Ip4);
+            let mut im = [1, 2].map(|k| {
+                let c = chan(&rib, k, T0, |c| {
+                    c.in_filter = FilterSpec::Filter(Arc::new(Low));
+                });
+                c.importer()
+            });
+            let n = "10.0.0.0/24";
+            send(&mut im[0], n, Some(attrs(200, "198.51.100.1")));
+            send(&mut im[1], n, Some(attrs(100, "198.51.100.2")));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let mut e = chan(&rib, 9, T0, |c| c.mode = mode).exporter(Arc::new(move || {
+                c.fetch_add(1, SeqCst);
+            }));
+            e.gather();
+            e.start();
+            rib.settle();
+            let mut v = vec![];
+            while e.poll(100, &mut v) {}
+            assert!(e.rest());
+            let from = calls.load(SeqCst);
+            send(&mut im[who], n, pref.map(|p| attrs(p, "198.51.100.3")));
+            rib.settle();
+            assert_eq!(calls.load(SeqCst) > from, urgent, "{mode:?} {what}");
+        }
     }
 }
