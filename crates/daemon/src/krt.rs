@@ -703,7 +703,10 @@ impl<K: KernelIo> Worker<K> {
                         oldest: None,
                     };
                     if !p.gr_wait {
-                        p.exporter.gather();
+                        // 不攒时队列的上限也照原样
+                        if self.gather.time > 0 {
+                            p.exporter.gather();
+                        }
                         p.exporter.start();
                     }
                     self.protos.insert(s.proto, p);

@@ -37,7 +37,7 @@ pub struct Limits {
     pub kernel_share: u32,
     /// 每批写内核的目标耗时,微秒。
     pub kernel_batch: i64,
-    /// 变化接连不断时,内核写入最多攒多久(微秒);0 是不攒。
+    /// 变化接连不断时,内核写入最多攒多久(微秒);0 是不攒,默认如此。
     pub kernel_gather: i64,
     /// 内核写入落后这么久就告警,微秒;之后每翻一倍再告警一次。
     pub kernel_lag: i64,
@@ -71,7 +71,7 @@ impl Default for Limits {
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
             kernel_batch: 2000,
-            kernel_gather: 25_000,
+            kernel_gather: 0,
             kernel_lag: 10_000_000,
             strict: false,
             state_dir: None,
@@ -204,7 +204,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gathering_can_be_turned_off() {
+    fn gathering_is_off_unless_asked_for() {
+        assert_eq!(Limits::default().kernel_gather, 0);
         for (v, want) in [("0", 0), ("0ms", 0), ("5ms", 5000), ("25ms", 25_000)] {
             let l = parse(&format!("kernel-gather-time = {v}\n")).unwrap();
             assert_eq!(l.kernel_gather, want, "{v}");

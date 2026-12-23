@@ -69,7 +69,7 @@ def run(t):
     import lab
 
     res = {}
-    for name, extra in (("不攒", "kernel-gather-time = 0ms\n"), ("攒", "")):
+    for name, extra in (("不攒", "kernel-gather-time = 0ms\n"), ("攒", "kernel-gather-time = 25ms\n")):
         a, b = t.lab.node("a" + name[0].encode().hex()), t.lab.node("b" + name[0].encode().hex())
         link(a, b, "eth0", "eth0", ["192.0.2.1/24"], ["192.0.2.2/24"])
         d = t.dut(a, CONF, files={"rbird.limits": "kernel-share = 100%\n" + extra})

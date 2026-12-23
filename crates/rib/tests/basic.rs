@@ -1354,6 +1354,50 @@ fn urgent_changes_take_the_gathered_ones_along() {
     }
 }
 
+/// 取的一方歇着时:下一跳换了、失效了,靠它的路由都要马上叫,一条都不能等。
+#[test]
+fn a_changed_or_lost_next_hop_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp", NetType::Ip4);
+    let mut igp = chan(&rib, 1, T1, |_| {}).importer();
+    let mut i = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.1")));
+    let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+    a.recursive = Some(Arc::new(Recursive {
+        table: T1,
+        via: "203.0.113.7".parse().unwrap(),
+        ll: None,
+        labels: Default::default(),
+    }));
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), Some(a.clone()));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let wake: Waker = Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    });
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    rib.settle();
+    collect(&rib, &mut e);
+    for (what, to) in [
+        ("换了", Some(attrs(200, "198.51.100.2"))),
+        ("失效", None),
+        ("又有了", Some(attrs(200, "198.51.100.3"))),
+    ] {
+        assert!(e.rest());
+        calls.store(0, SeqCst);
+        send(&mut igp, "203.0.113.0/24", to);
+        rib.settle();
+        assert!(calls.load(SeqCst) > 0, "下一跳{what}没叫");
+        assert_eq!(collect(&rib, &mut e).len(), 20, "下一跳{what}");
+    }
+}
+
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
 #[test]
 fn ties_follow_declaration_order_while_starting() {
