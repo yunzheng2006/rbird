@@ -983,15 +983,15 @@ impl Ospf {
     fn log_bad_lsa(&mut self, id: NeighId, ty: u16, h: &LsaHdr, what: &str, why: &str, now: BTime) {
         let name = self.neigh_name(id);
         let h = *h;
-        if let Some(m) = self.log_lsa.limit(now, || {
+        let p = &self.cf.name;
+        let m = self.log_lsa.limit(now, || {
             format!(
-                "Bad LSA (Type: {ty:04x}, Id: {}, Rt: {}) in {what}",
+                "{p}: Bad LSA (Type: {ty:04x}, Id: {}, Rt: {}) in {what}",
                 RouterId(h.id),
                 RouterId(h.rt)
             )
-        }) {
-            self.log(Level::Remote, m);
-        }
+        });
+        self.log_raw(Level::Remote, m);
         if !self.log_lsa.dropping() {
             self.log(Level::Remote, format!("  received from nbr {name} - {why}"));
         }
@@ -1096,15 +1096,15 @@ impl Ospf {
             };
             let Some(e) = self.db.find(&k) else {
                 let name = self.neigh_name(id);
-                if let Some(m) = self.log_lsa.limit(now, || {
+                let p = &self.cf.name;
+                let m = self.log_lsa.limit(now, || {
                     format!(
-                        "Bad LSR (Type: {ty:04x}, Id: {}, Rt: {}) in LSREQ",
+                        "{p}: Bad LSR (Type: {ty:04x}, Id: {}, Rt: {}) in LSREQ",
                         RouterId(lsid),
                         RouterId(rt)
                     )
-                }) {
-                    self.log(Level::Remote, m);
-                }
+                });
+                self.log_raw(Level::Remote, m);
                 if !self.log_lsa.dropping() {
                     let m = format!("  received from nbr {name} - LSA is missing");
                     self.log(Level::Remote, m);

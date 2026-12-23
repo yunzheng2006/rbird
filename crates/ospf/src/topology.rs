@@ -887,15 +887,15 @@ impl Ospf {
         self.stats.lsa_refused += 1;
         let (n, b) = (self.db.len(), self.db.bytes);
         let k = *k;
-        if let Some(m) = self.log_lsa.limit(now, || {
+        let p = &self.cf.name;
+        let m = self.log_lsa.limit(now, || {
             format!(
-                "LSA database full ({n} LSAs, {b} bytes), refusing Type: {:04x}, Id: {}, Rt: {}",
+                "{p}: LSA database full ({n} LSAs, {b} bytes), refusing Type: {:04x}, Id: {}, Rt: {}",
                 k.ty,
                 RouterId(k.id),
                 RouterId(k.rt)
             )
-        }) {
-            self.log(Level::Error, m);
-        }
+        });
+        self.log_raw(Level::Error, m);
     }
 }

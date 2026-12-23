@@ -1247,6 +1247,32 @@ fn full_database_keeps_adjacency() {
 }
 
 /// 任意报文都不能 panic,也不能破坏内部计数。
+/// 坏报文的日志限速:先是若干条原文,开始丢弃时记一行光秃秃的 `...`,之后不记。
+#[test]
+fn bad_packet_log_is_limited_like_bird() {
+    let mut s = pair(true, IfaceKind::Ptp, |_| {});
+    s.run(20);
+    s.n[0].logs.clear();
+    let local = |s: &Sim, i: usize| s.n[i].socks.values().next().unwrap().local;
+    let (me, peer) = (local(&s, 0), local(&s, 1));
+    let iface = *s.n[0].socks.keys().next().unwrap();
+    for _ in 0..20 {
+        let r = Rx {
+            iface,
+            src: peer,
+            dst: me,
+            ttl: Some(1),
+            data: &[9, 9, 9],
+        };
+        s.n[0].p.rx(s.now, r);
+    }
+    s.drain(0);
+    let l: Vec<&str> = s.n[0].logs.iter().map(|x| x.1.as_str()).collect();
+    assert_eq!(l.len(), 6, "{l:?}");
+    assert!(l[..5].iter().all(|m| m.starts_with("ospf1: ")), "{l:?}");
+    assert_eq!(l[5], "...");
+}
+
 #[test]
 fn random_packets() {
     for v2 in [true, false] {

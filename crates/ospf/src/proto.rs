@@ -235,6 +235,10 @@ impl Ospf {
         let m = format!("{}: {m}", self.cf.name);
         self.out.push_back(Output::Log(l, m));
     }
+    /// 限速后的日志。原文自带实例名;开始丢弃时的 `...` 不带(与 `log_rl()` 相同)。
+    pub(crate) fn log_raw(&mut self, l: Level, m: Option<String>) {
+        self.out.extend(m.map(|m| Output::Log(l, m)));
+    }
     /// `debug { events }`
     pub(crate) fn trace(&mut self, f: impl FnOnce() -> String) {
         if self.cf.debug.events {
@@ -248,9 +252,9 @@ impl Ospf {
         }
     }
     pub(crate) fn warn_pkt(&mut self, now: BTime, l: Level, f: impl FnOnce() -> String) {
-        if let Some(m) = self.log_pkt.limit(now, f) {
-            self.log(l, m);
-        }
+        let name = &self.cf.name;
+        let m = self.log_pkt.limit(now, || format!("{name}: {}", f()));
+        self.log_raw(l, m);
     }
 
     // ---- 区 ----
