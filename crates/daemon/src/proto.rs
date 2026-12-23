@@ -98,6 +98,8 @@ pub enum Driver {
     Rpki,
     /// 正在写文件时是叫停的标志。
     Mrt(Option<Arc<std::sync::atomic::AtomicBool>>),
+    /// 起着时是它的线程。
+    Bmp(Option<rbird_sys::Mailbox<crate::bmpd::BmpMsg>>),
 }
 
 /// 为什么停(`down_code`)。
@@ -170,6 +172,7 @@ impl Proto {
             Driver::Bfd => ProtoClass::Bfd,
             Driver::Rpki => ProtoClass::Rpki,
             Driver::Mrt(_) => ProtoClass::Mrt,
+            Driver::Bmp(_) => ProtoClass::Bmp,
         }
     }
 }

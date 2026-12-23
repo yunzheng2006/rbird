@@ -7,6 +7,7 @@ mod bfdd;
 mod bfdd_alloc;
 mod bgp;
 mod bgpconf;
+mod bmpd;
 mod children;
 mod clients;
 mod commands;

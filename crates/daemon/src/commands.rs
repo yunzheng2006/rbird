@@ -1,6 +1,7 @@
 //! 控制口命令的执行,字样对照 `nest/cmds.c`、`nest/proto.c`、`nest/iface.c`、`sysdep/unix/main.c`。
 
 use crate::bgp::BgpMsg;
+use crate::bmpd::BmpMsg;
 use crate::clients::CLIENT_BASE;
 use crate::core::{
     filter, Daemon, Outcome, Reconf, T_ACCEPT, T_KERNEL, T_PLAN, T_QUERY, T_SETTLE, T_UNDO, T_WAIT,
@@ -1239,7 +1240,7 @@ impl Daemon {
                 (Driver::Pipe, rbird_conf::ProtoKind::Pipe(k)) => {
                     format!("{} <=> {}", table(p.conf.channels[0].table), table(k.peer))
                 }
-                (Driver::Bgp | Driver::Ospf | Driver::Rpki, _) => status
+                (Driver::Bgp | Driver::Ospf | Driver::Rpki | Driver::Bmp(_), _) => status
                     .iter()
                     .find(|s| s.0 == id)
                     .map_or(String::new(), |s| s.1.clone()),
@@ -1301,6 +1302,12 @@ impl Daemon {
             let m = crate::rpkid::RpkiMsg::Status(v, tx.clone());
             sent += usize::from(self.rpki.send_wait(rbird_sys::Lane::Control, m).is_ok());
         }
+        for p in self.protos.iter().filter(|p| ids.contains(&p.id)) {
+            if let Driver::Bmp(Some(m)) = &p.driver {
+                let m = m.send_wait(rbird_sys::Lane::Control, BmpMsg::Status(tx.clone()));
+                sent += usize::from(m.is_ok());
+            }
+        }
         let end = std::time::Instant::now() + Duration::from_secs(1);
         let mut out = Vec::new();
         for _ in 0..sent {
@@ -1340,6 +1347,13 @@ impl Daemon {
         if matches!(p.driver, Driver::Rpki) {
             self.show_rpki(p, table, o);
             return o.more(1006, "");
+        }
+        if let Driver::Bmp(Some(m)) = &p.driver {
+            let (tx, rx) = channel();
+            let _ = m.send_wait(rbird_sys::Lane::Control, BmpMsg::Show(tx));
+            for (c, l) in rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default() {
+                o.more(c, l);
+            }
         }
         if let (Driver::Pipe, rbird_conf::ProtoKind::Pipe(k)) = (&p.driver, &p.conf.kind) {
             self.show_pipe(p, k.peer, table, o);
@@ -1618,7 +1632,7 @@ impl Daemon {
         }
     }
 
-    /// 会话要不要旁听:没有 `mrtdump` 文件时听了也没处写。
+    /// 会话要不要旁听:没有 `mrtdump` 文件时听了也没处写;起落只有配了 BMP 才要。
     pub fn retap(&self, id: ProtoId) {
         let p = self.protos.iter().find(|p| p.id == id);
         if let Some(p) = p.filter(|p| matches!(p.driver, Driver::Bgp)) {
@@ -1626,10 +1640,17 @@ impl Daemon {
         }
     }
     pub fn tap_mask(&self, mask: u32) -> u32 {
-        if self.cfg.mrtdump_file.is_some() {
-            mask
+        let bmp = |p: &rbird_conf::ProtoConfig| matches!(p.kind, rbird_conf::ProtoKind::Bmp(_));
+        let peer = rbird_bgp::tap::PEER;
+        let bmp = if self.cfg.protos.iter().any(bmp) {
+            peer
         } else {
             0
+        };
+        if self.cfg.mrtdump_file.is_some() {
+            mask & !peer | bmp
+        } else {
+            bmp
         }
     }
 

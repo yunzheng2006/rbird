@@ -71,6 +71,8 @@ pub enum BgpMsg {
     Debug(ProtoId, u32),
     /// 旁听什么。
     Tap(ProtoId, u32),
+    /// 刚连上 BMP 站:建立着的会话报一遍。
+    TellPeer(ProtoId),
     /// 平滑重启恢复结束,放开推迟的导出。
     GrDone,
     /// 各会话手里攒着的都送进路由表之后答复。
@@ -499,8 +501,27 @@ impl Worker {
             }
             Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
             Output::Bfd(spec) => self.bfd(p, spec),
+            Output::Tap(t) if crate::bmpd::is_peer(&t) => self.tell_bmp(p, t.what),
             Output::Tap(t) => crate::mrt::tapped(&t),
         }
+    }
+
+    fn tell_bmp(&self, p: ProtoId, what: rbird_bgp::Tapped) {
+        let Some(x) = self.sess.get(&p) else { return };
+        let conn = x.conns.values().find(|c| !c.connecting);
+        let port = |r: io::Result<(std::net::IpAddr, u16, IfIndex)>| r.map_or(0, |a| a.1);
+        let ports = conn.map_or((0, 0), |c| (port(c.stream.local()), port(c.stream.peer())));
+        crate::bmpd::peer(crate::bmpd::PeerEvent {
+            proto: p,
+            name: self.name(p).into(),
+            what,
+            ports,
+            channels: x
+                .templates
+                .iter()
+                .map(|c| (c.name.clone(), c.table))
+                .collect(),
+        });
     }
 
     fn name(&self, p: ProtoId) -> String {
@@ -1187,6 +1208,7 @@ impl Worker {
                     x.s.set_tap(m);
                 }
             }
+            BgpMsg::TellPeer(p) => self.with(p, |s, _| s.tap_up(true)),
             BgpMsg::GrDone => {
                 let all: Vec<_> = self.sess.keys().copied().collect();
                 for p in all {

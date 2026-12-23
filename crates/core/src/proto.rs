@@ -45,6 +45,7 @@ pub enum ProtoClass {
     None = 0,
     Bfd = 3,
     Bgp = 4,
+    Bmp = 5,
     Device = 6,
     Direct = 7,
     Kernel = 8,
@@ -63,8 +64,8 @@ impl ProtoClass {
     /// 即链接次序;这里的次序取自官方 2.17.5 二进制的符号表。
     pub const fn rank(self) -> u8 {
         match self {
-            // MRT 不产生路由,比不到它
-            Self::None | Self::Mrt => 0,
+            // MRT、BMP 不产生路由,比不到它们
+            Self::None | Self::Mrt | Self::Bmp => 0,
             Self::Device => 1,
             Self::Pipe => 2,
             Self::Bgp => 3,
@@ -83,6 +84,7 @@ impl ProtoClass {
             Self::None => "",
             Self::Bfd => "BFD",
             Self::Bgp => "BGP",
+            Self::Bmp => "BMP",
             Self::Device => "Device",
             Self::Direct => "Direct",
             Self::Kernel => "Kernel",

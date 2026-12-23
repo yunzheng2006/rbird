@@ -4,6 +4,7 @@
 use crate::args::Args;
 use crate::bfdd::{BfdHub, BfdRequest, BfdSub, IgpNotice};
 use crate::bgp::{BgpMsg, Pool};
+use crate::bmpd::BmpMsg;
 use crate::children::Children;
 use crate::clients::Clients;
 use crate::direct::{Change, Direct};
@@ -109,6 +110,7 @@ pub struct Daemon {
     pub hub: Arc<BfdHub>,
     pub ospf: Mailbox<OspfMsg>,
     pub rpki: Mailbox<RpkiMsg>,
+    pub sched: rbird_sys::thread::SchedPolicy,
     pub listeners: Listeners,
     pub locks: crate::locks::Locks,
     /// 静态路由下一跳要的 BFD 会话。
@@ -262,8 +264,10 @@ pub fn check_protocols(c: &Config) -> Result<(), String> {
                     return bad(&e);
                 }
             }
-            // 守护进程里还没接上
-            ProtoKind::Bmp(_) => return bad("Protocol bmp is not supported yet"),
+            // 路由表还不能订阅 `import table`
+            ProtoKind::Bmp(k) if k.pre_policy => {
+                return bad("BMP pre-policy monitoring is not supported yet")
+            }
             _ => {}
         }
         if p.channels.iter().any(|c| c.mpls.is_some()) {
@@ -354,6 +358,7 @@ impl Daemon {
             hub: p.hub,
             ospf: p.ospf,
             rpki: p.rpki,
+            sched: p.limits.sched,
             static_bfd: HashMap::new(),
             listeners: Listeners::default(),
             locks: Default::default(),
@@ -853,6 +858,10 @@ impl Daemon {
                         let m = KrtMsg::Preference(id, v);
                         let _ = self.krt.send_wait(Lane::Control, m);
                     }
+                    (Driver::Bmp(Some(m)), ProtoKind::Bmp(k)) => {
+                        let _ = m.send_wait(Lane::Control, BmpMsg::Limit(k.tx_limit));
+                        let _ = m.send_wait(Lane::Control, BmpMsg::Debug(new.debug));
+                    }
                     (Driver::Mrt(_), ProtoKind::Mrt(k)) => {
                         let was = match &old.kind {
                             ProtoKind::Mrt(o) => o.period,
@@ -986,6 +995,9 @@ impl Daemon {
             Some(Driver::Bfd) => self.hub.debug(id, mask),
             Some(Driver::Rpki) => {
                 let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Debug(id, mask));
+            }
+            Some(Driver::Bmp(Some(m))) => {
+                let _ = m.send_wait(Lane::Control, BmpMsg::Debug(mask));
             }
             _ => {}
         }
@@ -1273,6 +1285,7 @@ impl Daemon {
             ProtoKind::Bfd(_) => Driver::Bfd,
             ProtoKind::Rpki(_) => Driver::Rpki,
             ProtoKind::Mrt(_) => Driver::Mrt(None),
+            ProtoKind::Bmp(_) => Driver::Bmp(None),
             // 其余类型在 `check_supported` 已经拒绝
             _ => Driver::Device,
         };
@@ -1571,8 +1584,27 @@ impl Daemon {
                     self.igp_notice(id, IgpNotice::State(ProtoState::Down));
                 }
             }
-            // `check_protocols` 已经拒绝
-            ProtoKind::Bmp(_) => {}
+            ProtoKind::Bmp(k) => {
+                self.set_state(id, ProtoState::Start);
+                let x = crate::bmpd::Params {
+                    proto: id,
+                    name: name.clone(),
+                    cfg: k.clone(),
+                    debug: conf.debug,
+                    vrf: self.vrf_index(&conf.vrf).unwrap_or_default(),
+                    ifaces: self.seen_ifaces.clone(),
+                    router_id: rid,
+                };
+                let main = self.r.mailbox();
+                match crate::bmpd::spawn(main, self.rib.clone(), self.sched, x) {
+                    Ok(m) => {
+                        if let Some(p) = self.proto(id) {
+                            p.driver = Driver::Bmp(Some(m));
+                        }
+                    }
+                    Err(e) => log!(Err, "{name}: Cannot start a thread: {e}"),
+                }
+            }
             ProtoKind::Mrt(k) => {
                 self.after(mrt_timer(id), i64::from(k.period) * 1_000_000);
                 self.set_state(id, ProtoState::Up);
@@ -1683,7 +1715,19 @@ impl Daemon {
                     self.warn_roa(id, |_| true);
                 }
             }
-            IgpNotice::State(s) => self.set_state(id, s),
+            IgpNotice::State(s) => {
+                let bmp = matches!(p.driver, Driver::Bmp(_));
+                if bmp && matches!(p.driver, Driver::Bmp(None)) {
+                    // 停之前发出的
+                    return;
+                }
+                self.set_state(id, s);
+                if bmp && s == ProtoState::Up {
+                    for b in self.ids(|p| matches!(p.driver, Driver::Bgp)) {
+                        self.bgp.send(b, BgpMsg::TellPeer(b));
+                    }
+                }
+            }
         }
     }
 
@@ -1885,6 +1929,12 @@ impl Daemon {
                 }
                 self.r.timers.cancel(mrt_timer(id));
             }
+            Driver::Bmp(t) => {
+                if let Some(m) = t.take() {
+                    crate::bmpd::detach(id);
+                    let _ = m.send_wait(Lane::Control, BmpMsg::Stop);
+                }
+            }
             Driver::Device => {
                 self.set_state(id, ProtoState::Down);
                 self.new_ifaces(Arc::default(), None);
@@ -2023,6 +2073,11 @@ impl Daemon {
         let _ = self
             .rpki
             .send_wait(Lane::Control, RpkiMsg::Ifaces(s.clone()));
+        for p in &self.protos {
+            if let Driver::Bmp(Some(m)) = &p.driver {
+                let _ = m.send_wait(Lane::Control, BmpMsg::Ifaces(s.clone()));
+            }
+        }
         // `vrf` 的设备出现了,或者删掉重建换了编号:这几种协议的套接字绑在旧编号上,只能重来
         let moved = self.ids(|p| {
             matches!(p.driver, Driver::Ospf | Driver::Bfd | Driver::Rpki)
