@@ -4,7 +4,9 @@
 //! 一份属性。属性事先建好,计时只含导入句柄和分片。内存是常驻内存的增量。
 use rbird_core::*;
 use rbird_rib::*;
-use std::net::{Ipv4Addr, Ipv6Addr};
+mod gen;
+use gen::*;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,11 +18,6 @@ impl RibHooks for Quiet {
     fn roa_changed(&self, _: TableId) {}
 }
 
-fn mix(x: u64) -> u64 {
-    let x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ x >> 31
-}
 fn rss() -> usize {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let p: usize = s
@@ -33,53 +30,6 @@ fn rss() -> usize {
 fn load() -> String {
     let s = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     s.split(' ').next().unwrap_or("?").into()
-}
-
-fn attrs(peer: u32, k: u64, v6: bool, via: Option<&Arc<Recursive>>) -> Arc<RouteAttrs> {
-    let h = mix(k ^ (peer as u64) << 40);
-    let gw = if v6 {
-        Ipv6Addr::from(0x2001_0db8_u128 << 96 | peer as u128).into()
-    } else {
-        Ipv4Addr::from(0xc633_6400 + peer).into()
-    };
-    let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::via(gw, IfIndex(1)), 100);
-    a.from = Some(gw);
-    if let Some(r) = via {
-        a.dest = Dest::None;
-        a.recursive = Some(r.clone());
-    }
-    let n = 2 + (h % 4) as u8;
-    let mut path = vec![2, n];
-    for i in 0..n {
-        path.extend((4_200_000_000 + (mix(h + i as u64) % 60000) as u32).to_be_bytes());
-    }
-    let comm: Vec<u32> = (0..h % 6).map(|i| mix(h ^ i) as u32).collect();
-    let mut b = ExtBuilder::new();
-    let t = AttrFlags(0x40);
-    b.push(AttrCode::BGP_ORIGIN, t, AttrRef::U32(0));
-    b.push(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&path));
-    b.push(AttrCode::BGP_NEXT_HOP, t, AttrRef::NextHop(gw, None));
-    b.push(AttrCode::BGP_LOCAL_PREF, t, AttrRef::U32(100 + peer));
-    if !comm.is_empty() {
-        b.push(
-            AttrCode::BGP_COMMUNITY,
-            AttrFlags(0xc0),
-            AttrRef::Clist(&comm),
-        );
-    }
-    a.ext = b.finish();
-    Arc::new(a)
-}
-
-/// 前缀各不相同,取自保留段(240/4、fd00::/8),不对应任何真实网络。
-fn prefix4(i: u64) -> Net {
-    let l = 24 + [0, 0, 0, 0, 0, 0, 1, 2][(mix(i) % 8) as usize];
-    let a = (0xf000_0000 | (i as u32) << 8).into();
-    Net::Ip4(Prefix4::masked(a, l).unwrap())
-}
-fn prefix6(i: u64) -> Net {
-    let a = 0xfd00_u128 << 112 | (i as u128) << 80;
-    Net::Ip6(Prefix6::masked(a.into(), 48).unwrap())
 }
 
 type Job = Vec<(Net, Arc<RouteAttrs>)>;
@@ -99,9 +49,9 @@ fn make(n4: u64, n6: u64, via: Option<&Arc<Recursive>>) -> Set {
             for (n, v6) in [(n4, false), (n6, true)] {
                 let mut last = (u64::MAX, None);
                 for i in 0..n {
-                    // 相邻五个共用一份属性;整组一起取舍
-                    let g = i / 5;
-                    if mix(g ^ 77) % 10 >= [10, 6, 4][p as usize] {
+                    // 相邻几个共用一份属性;整组一起取舍
+                    let g = i / GROUP;
+                    if !has(p, g) {
                         continue;
                     }
                     if last.0 != g {
@@ -200,12 +150,12 @@ fn memory(shards: usize, n4: u64, n6: u64) {
         for (n, v6) in [(n4, false), (n6, true)] {
             let mut im = c[v6 as usize].importer();
             let src = im.source(0);
-            for g in 0..n / 5 {
-                if mix(g ^ 77) % 10 >= [10, 6, 4][p] {
+            for g in 0..n / GROUP {
+                if !has(p as u32, g) {
                     continue;
                 }
                 sets += 1;
-                for i in g * 5..g * 5 + 5 {
+                for i in g * GROUP..(g + 1) * GROUP {
                     routes += 1;
                     // 同一组也各造一份:模拟出自不同报文,考验去重
                     let net = if v6 { prefix6(i) } else { prefix4(i) };
@@ -262,7 +212,7 @@ fn main() {
     }
     let set = make(n4, n6, None);
     println!("前缀 v4 {n4} v6 {n6},路由 {}", set.routes);
-    println!("分片 轮  负载 | 插入秒  万条/秒 | 撤主来源秒 万条/秒 | 首次下发秒 | 切换下一跳秒 | 常驻MB 每条字节");
+    println!("分片 轮  负载 | 插入秒  万条/秒 | 撤主来源秒 万条/秒 | 首次下发秒 | 切换下一跳秒(全部 一千条) | 常驻MB 每条字节");
     for &n in &shards {
         for round in 0..rounds {
             let base = rss();
@@ -304,10 +254,10 @@ fn main() {
                     .unwrap()
                     .importer();
                 let src = im.source(0);
-                let mut hop = |k: u8| {
+                let mut hop = |host: &str, k: u8| {
                     let gw = Ipv4Addr::new(192, 0, 2, k).into();
                     im.update(RouteUpdate {
-                        net: Net::host("203.0.113.1".parse().unwrap()),
+                        net: Net::host(host.parse().unwrap()),
                         src,
                         attrs: Some(Arc::new(RouteAttrs::new(
                             RtsSource::Static,
@@ -317,17 +267,38 @@ fn main() {
                     });
                     im.flush_wait();
                 };
-                hop(1);
+                hop("203.0.113.1", 1);
+                hop("203.0.113.2", 1);
                 feed(&rib, &ch[..1], &set.jobs[..1], false);
                 let t = Instant::now();
-                hop(2);
+                hop("203.0.113.1", 2);
                 rib.settle();
-                format!("{:.4}", t.elapsed().as_secs_f64())
+                let all = t.elapsed().as_secs_f64();
+                // 百万条里只有一千条用着另一个下一跳
+                let few = Arc::new(Recursive {
+                    via: "203.0.113.2".parse().unwrap(),
+                    ..(*igp).clone()
+                });
+                let mut one = ch[1][0].importer();
+                let src = one.source(0);
+                for i in 0..1000 {
+                    one.update(RouteUpdate {
+                        net: prefix4(i * 997),
+                        src,
+                        attrs: Some(attrs(1, i, false, Some(&few))),
+                    });
+                }
+                one.flush_wait();
+                rib.settle();
+                let t = Instant::now();
+                hop("203.0.113.2", 2);
+                rib.settle();
+                format!("{all:.4} {:.4}", t.elapsed().as_secs_f64())
             } else {
                 "-".into()
             };
             println!(
-                "{n:4} {round:2} {l:>5} | {ins:6.3} {:8.1} | {wd:9.3} {:8.1} | {first:9.3} | {nhu:>11} | {:6.0} {:8.1}",
+                "{n:4} {round:2} {l:>5} | {ins:6.3} {:8.1} | {wd:9.3} {:8.1} | {first:9.3} | {nhu:>13} | {:6.0} {:8.1}",
                 set.routes as f64 / ins / 1e4,
                 cnt as f64 / wd / 1e4,
                 mem as f64 / 1e6,
