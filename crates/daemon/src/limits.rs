@@ -29,7 +29,9 @@ pub struct Limits {
     pub direct: usize,
     /// 动态邻居最多生成多少个会话。官方不限;地址段里谁都能连进来,不限就能把内存占满。
     pub dynamic: usize,
-    /// 允许在危急时丢弃 eBGP 收到的路由。默认只限速。
+    /// 允许在内存危急时拒收 eBGP 的新前缀。缺省关:只放慢读取,一条不少。
+    pub refuse: bool,
+    /// 允许在内存危急时丢弃 eBGP 收到的路由;打开它就等于也打开 `refuse`,否则丢掉的马上又收回来。
     pub shed: bool,
     /// 写内核路由最多占多少时间(千分之几):这把锁全机共用。
     pub kernel_share: u32,
@@ -61,6 +63,7 @@ impl Default for Limits {
             shards: 1,
             bgp_threads: 1,
             direct: 64,
+            refuse: false,
             dynamic: 1000,
             shed: false,
             // 依据见 docs/DESIGN.md 5.7
@@ -90,6 +93,7 @@ pub fn parse(text: &str) -> Result<Limits, String> {
         };
         r.map_err(|e| format!("{}: {e}", i + 1))?;
     }
+    l.refuse |= l.shed;
     let m = l.thresholds.memory;
     if !(m[0] < m[1] && m[1] < m[2] && m[2] <= 1000) {
         return Err("memory-elevated < memory-high < memory-critical <= 100% required".into());
@@ -132,6 +136,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "state-dir" => return Err("expected an absolute path".into()),
         "config-history" => l.history = num(v, 2, 1000)? as usize,
         "plan-time" => l.plan_time = num(v, 1, 600_000)? as i64 * 1000,
+        "refuse-new-routes" => l.refuse = boolean(v)?,
         "shed-received-routes" => l.shed = boolean(v)?,
         "crash-window" => l.crash_window = (time(v)? / 1_000_000) as u32,
         "crash-count" => l.crash_count = num(v, 0, 1000)? as u32,
@@ -209,7 +214,11 @@ mod tests {
         assert_eq!(l.thresholds.memory, [700, 800, 950]);
         assert_eq!(l.thresholds.hold, 30_000_000);
         assert!(l.shed && l.lock_memory == LockMemory::All);
-        assert!(!parse("").unwrap().shed, "默认不丢路由");
+        assert!(l.refuse, "丢弃离不开拒收");
+        let d = parse("").unwrap();
+        assert!(!d.shed && !d.refuse, "缺省一条都不能少");
+        let r = parse("refuse-new-routes = yes").unwrap();
+        assert!(r.refuse && !r.shed);
         for (t, e) in [
             ("\nfoo = 1", "2: unknown setting `foo`"),
             ("memory-high", "1: expected `name = value`"),

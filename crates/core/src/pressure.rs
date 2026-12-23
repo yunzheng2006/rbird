@@ -14,7 +14,7 @@ pub enum PressureLevel {
     Elevated = 1,
     /// 约 85%:限速读取 eBGP;遍历再放慢。
     High = 2,
-    /// 约 95%:停止接受 eBGP 新前缀;必要时丢弃收到的路由。
+    /// 约 95%:读取 eBGP 放到最慢。缺省到此为止,不拒收、不丢弃;打开了才会。
     Critical = 3,
 }
 
@@ -41,6 +41,8 @@ impl PressureLevel {
 #[derive(Debug, Default)]
 pub struct Pressure {
     level: AtomicU8,
+    /// 最近一次采样的级别,没有降级延时。低四位是内存,高四位是 CPU。
+    now: AtomicU8,
     mem: AtomicU8,
     cpu: AtomicU8,
     /// 上次取走之后见过的最长排队时延,微秒。
@@ -58,6 +60,20 @@ impl Pressure {
     pub fn parts(&self) -> (PressureLevel, PressureLevel) {
         let g = |a: &AtomicU8| PressureLevel::from_u8(a.load(Relaxed));
         (g(&self.mem), g(&self.cpu))
+    }
+    /// 此刻内存和 CPU 各自的级别,压力一过马上就低下来。只给放慢读取用:反复快慢没有代价,
+    /// 而多慢一秒,压着没读的就晚补齐一秒。别的动作看 [`level`](Self::level)。
+    #[inline]
+    pub fn now(&self) -> (PressureLevel, PressureLevel) {
+        let v = self.now.load(Relaxed);
+        (
+            PressureLevel::from_u8(v & 15),
+            PressureLevel::from_u8(v >> 4),
+        )
+    }
+    /// 只由监视线程调用,每次采样都调。
+    pub fn set_now(&self, mem: PressureLevel, cpu: PressureLevel) {
+        self.now.store(mem as u8 | (cpu as u8) << 4, Relaxed);
     }
     /// 只由监视线程调用。总级别取两者中高的。
     pub fn set(&self, mem: PressureLevel, cpu: PressureLevel) {
@@ -126,6 +142,20 @@ impl MemAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn momentary_levels_are_kept_apart() {
+        use PressureLevel::*;
+        let p = Pressure::default();
+        assert_eq!(p.now(), (Normal, Normal));
+        for m in [Normal, Elevated, High, Critical] {
+            for c in [Normal, Elevated, High, Critical] {
+                p.set_now(m, c);
+                assert_eq!(p.now(), (m, c));
+            }
+        }
+        assert_eq!(p.level(), Normal, "两套互不影响");
+    }
 
     #[test]
     fn level_is_max_of_parts() {

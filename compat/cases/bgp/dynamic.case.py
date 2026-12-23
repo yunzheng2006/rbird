@@ -17,7 +17,7 @@ protocol static s4 {{ ipv4; route 203.0.113.0/24 unreachable; }}
 protocol bgp rs {{ description "range"; debug {{ states, events }}; local 192.0.2.1 as 64500; neighbor range 192.0.2.0/28 external; dynamic name "rs"; dynamic name digits 3; password "k1"; hold time 90; {T}
   ipv4 {{ import filter imp; export where source = RTS_STATIC; import limit 10 action block; }}; }}
 protocol bgp fixed {{ local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64504; passive; password "k1"; {T} ipv4 {{ import all; export none; }}; }}
-protocol bgp far {{ local 192.0.2.1 as 64500; neighbor 192.0.3.5 as 64505; direct; password "k1"; {T} ipv4 {{ import all; export none; }}; }}
+protocol bgp far {{ debug {{ events }}; local 192.0.2.1 as 64500; neighbor 192.0.3.5 as 64505; direct; password "k1"; {T} ipv4 {{ import all; export none; }}; }}
 protocol bgp wide {{ local 192.0.2.1 as 64500; neighbor range 192.0.3.0/24 external; multihop 2; passive; dynamic name "wide"; password "k1"; {T} ipv4 {{ import all; export none; }}; }}
 protocol bgp v6 {{ local 2001:db8::1 as 64500; neighbor range 2001:db8::/64 external; passive; {T} ipv6 {{ import all; export all; }}; }}
 """
@@ -109,6 +109,7 @@ def run(t):
     t.rec("等邻居的", "\n".join(" ".join(l.split()[:4]) for l in d("show protocols").text.split("\n")[1:] if l.startswith(("wide", "far"))))
     p("disable p5")
     p("disable p6")
+    t.rec("等邻居时拒绝的日志", str("far: Incoming connection from 192.0.3.5" in d.log() and "far: Incoming connection from 192.0.3.5" in "\n".join(l for l in d.log().splitlines() if l.endswith("rejected"))))
     # 停用原协议不影响已经生成的
     exits(t, d, ("disable", "rs"))
     t.rec("原协议停用", "\n".join(" ".join(l.split()[:4]) for l in d("show protocols").text.split("\n")[1:] if l.startswith("rs")))

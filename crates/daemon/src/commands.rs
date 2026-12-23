@@ -684,6 +684,25 @@ impl Daemon {
         if let Some(n) = self.txn.note(&self.cfg) {
             o.more(1011, n);
         }
+        // 手工打开了才会有;没打开时与 BIRD 一字不差
+        if self.overload.may_lose() {
+            let v = self.missing();
+            let n: u64 = v.iter().map(|x| u64::from(x.1)).sum();
+            let part = v
+                .iter()
+                .any(|x| self.missing_text(x.0, 0).starts_with("at least"));
+            let least = if part { "at least " } else { "" };
+            o.more(
+                1011,
+                match n {
+                    0 => crate::core::MAY_LOSE.to_string(),
+                    n => format!(
+                        "Routing tables are INCOMPLETE: {least}{n} routes missing in {} channels",
+                        v.len()
+                    ),
+                },
+            );
+        }
         let m = if self.shutting_down {
             "Shutdown in progress"
         } else if self.configuring {
@@ -765,11 +784,10 @@ impl Daemon {
                 }
             }
         }
-        for p in &self.protos {
-            for c in p.chans.iter().filter(|c| c.degraded) {
-                if let Some((_, n)) = self.find_channel(c.id) {
-                    row("Incomplete:", format!("{}.{n}", p.name));
-                }
+        for (c, k) in self.missing() {
+            if let Some((p, n)) = self.find_channel(c) {
+                let k = self.missing_text(c, k);
+                row("Incomplete:", format!("{}.{n}, {k} routes missing", p.name));
             }
         }
         o.end(0, "");
@@ -1382,6 +1400,14 @@ impl Daemon {
             Some(h) => h,
             None => st.map_or_else(Default::default, |x| (x.hit[0], x.hit[1], x.hit[2])),
         };
+        let lost = self.rib.channel_stats(c.id).map_or(0, |s| s.missing_routes);
+        if lost > 0 {
+            let lost = self.missing_text(c.id, lost);
+            o.more(
+                1006,
+                format!("    Missing routes: {lost} (refused or dropped under memory pressure)"),
+            );
+        }
         limit(o, "Receive limit:", &c.rx_limit, hit.0);
         limit(o, "Import limit:", &c.in_limit, hit.1);
         limit(o, "Export limit:", &c.out_limit, hit.2);

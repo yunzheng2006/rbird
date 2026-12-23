@@ -11,6 +11,7 @@ mod hash;
 mod host;
 mod import;
 mod mailbox;
+mod missing;
 mod nets;
 mod ops;
 mod query;
