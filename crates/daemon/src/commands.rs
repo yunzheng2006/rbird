@@ -160,10 +160,10 @@ impl Daemon {
                 .get_mut(&id)
                 .and_then(|c| c.s.next_command())
             {
-                let (from, what) = (BTime::now(), i.first_words());
-                self.execute(id, i);
+                let from = BTime::now();
+                let what = self.execute(id, i);
                 self.drain();
-                self.took(from, &what);
+                self.took(from, what);
                 if !self.clients.flush(&self.r, id) {
                     break;
                 }
@@ -184,16 +184,22 @@ impl Daemon {
         }
     }
 
-    fn execute(&mut self, id: u64, i: Input) {
+    /// 返回固定的命令名([`Command::name`]),收到的原文不往外传。
+    fn execute(&mut self, id: u64, i: Input) -> &'static str {
+        const INVALID: &str = "invalid command";
         let mut o = Out::default();
+        let mut what = INVALID;
         match i {
             Input::TooLong => o.end(9000, "Command too long"),
             Input::Line(l) => {
-                if self.cfg.cli_debug > 1 {
-                    log!(Trace, "CLI: {l}");
-                }
                 let cfg = self.cfg.clone();
-                match rbird_cli::parse(&l, &Syms(&cfg)) {
+                let c = rbird_cli::parse(&l, &Syms(&cfg));
+                what = c.as_ref().map_or(INVALID, Command::name);
+                // 日志能经 `echo` 转给别的客户端,只读的也行,所以也只写命令名
+                if self.cfg.cli_debug > 1 {
+                    log!(Trace, "CLI: {what}");
+                }
+                match c {
                     Err(e) => o.end(9001, e),
                     Ok(c) => {
                         let locked = self.clients.list.get(&id).is_some_and(|c| c.s.restricted);
@@ -207,6 +213,7 @@ impl Daemon {
             }
         }
         self.write(id, o);
+        what
     }
 
     /// BIRD 是同步的:`configure`、`disable` 答完,马上 `show route` 看到的就是新结果。

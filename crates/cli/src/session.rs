@@ -41,16 +41,6 @@ pub struct Session {
 /// 流水线发来的命令最多攒这么多,再多就先不读套接字。
 const MAX_PENDING: usize = 64;
 
-impl Input {
-    /// 前三个词,写日志、统计用;后面的参数可能很长。
-    pub fn first_words(&self) -> String {
-        match self {
-            Input::Line(l) => l.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
-            Input::TooLong => "overlong command".into(),
-        }
-    }
-}
-
 impl Session {
     /// `restricted` 是配置里 `cli … { restrict; }` 的监听口。
     pub fn new(restricted: bool) -> Self {

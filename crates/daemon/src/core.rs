@@ -136,7 +136,7 @@ pub struct Daemon {
     pub running: crate::route::Running,
     pub query: u64,
     /// 主线程最久的一次停顿(微秒)和当时在做什么;看过就清零。
-    pub stall: (i64, String),
+    pub stall: (i64, &'static str),
     gr: Gr,
     pressure: Arc<Pressure>,
     pub overload: Control,
@@ -1926,10 +1926,10 @@ impl Daemon {
     }
 
     /// 记下主线程最久的一次停顿:这期间谁的命令都不答。
-    pub fn took(&mut self, from: BTime, what: &str) {
+    pub fn took(&mut self, from: BTime, what: &'static str) {
         let us = BTime::now().0 - from.0;
         if us > self.stall.0 {
-            self.stall = (us, what.into());
+            self.stall = (us, what);
         }
     }
 

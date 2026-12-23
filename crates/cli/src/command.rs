@@ -209,6 +209,52 @@ pub enum Command {
 }
 
 impl Command {
+    /// 固定的命令名,记日志、统计用。别的客户端看得到,所以不带参数,更不能带收到的原文:
+    /// 原文里可能有终端控制字符,参数也可能是只有管理会话才该看到的。
+    pub fn name(&self) -> &'static str {
+        use Command::*;
+        match self {
+            ShowStatus => "show status",
+            ShowMemory => "show memory",
+            ShowLoad => "show status load",
+            ShowKernel { .. } => "show status kernel",
+            ShowProtocols { .. } => "show protocols",
+            ShowInterfaces { .. } => "show interfaces",
+            ShowRoute(_) => "show route",
+            ShowSymbols { .. } => "show symbols",
+            ShowStatic(_) => "show static",
+            ShowOspf(_) => "show ospf",
+            ShowOspfNeighbors(..) => "show ospf neighbors",
+            ShowOspfInterface(..) => "show ospf interface",
+            ShowOspfState { state: true, .. } => "show ospf state",
+            ShowOspfState { .. } => "show ospf topology",
+            ShowOspfLsadb(_) => "show ospf lsadb",
+            ShowBfd(_) => "show bfd sessions",
+            Configure { .. } => "configure",
+            ConfigureCheck(_) => "configure check",
+            ConfigurePlan { .. } => "configure plan",
+            ConfigureCommit { .. } => "configure commit",
+            ConfigureRollback(_) => "configure rollback",
+            ConfigureHistory => "configure history",
+            ConfigureConfirm(_) => "configure confirm",
+            ConfigureUndo => "configure undo",
+            ConfigureStatus => "configure status",
+            Down => "down",
+            GracefulRestart => "graceful restart",
+            Enable(..) => "enable",
+            Disable(..) => "disable",
+            Restart(..) => "restart",
+            Reload(..) => "reload",
+            Debug(..) | DebugChannel(..) => "debug",
+            Mrtdump(..) => "mrtdump",
+            Echo { .. } => "echo",
+            Restrict => "restrict",
+            TimeFormat(_) => "timeformat",
+            Eval(_) => "eval",
+            Unsupported(_) => "unsupported command",
+        }
+    }
+
     /// 受限模式(`birdc -r`)下拒绝的命令。
     pub fn is_restricted(&self) -> bool {
         use Command::*;
@@ -469,9 +515,10 @@ impl<'a> P<'a> {
         }
         Ok(None)
     }
-    /// 命令末尾可有可无的说明。
+    /// 命令末尾可有可无的说明。`show protocols` 会给所有人看,控制字符换成空格。
     fn reason(&mut self) -> R<Option<String>> {
-        let t = self.opt_text()?;
+        let clean = |s: String| s.replace(|c: char| c.is_control(), " ");
+        let t = self.opt_text()?.map(clean);
         if t.is_none() && !matches!(self.scan()?.0, Tok::End) {
             return self.unexpected(&["END", "TEXT"]);
         }
@@ -1350,6 +1397,24 @@ mod tests {
             Err(e) => e,
         }
     }
+    #[test]
+    fn names_never_carry_what_the_client_sent() {
+        for (s, want) in [
+            ("show route for 192.0.2.1 table t1 all", "show route"),
+            ("show status", "show status"),
+            ("configure \"/etc/private.conf\" timeout 5", "configure"),
+            ("disable s1 \"why\"", "disable"),
+            ("debug b1 all", "debug"),
+        ] {
+            assert_eq!(ok(s).name(), want, "{s}");
+        }
+        // 说明里的控制字符:终端转义不能原样进 `show protocols`
+        let Command::Disable(_, Some(m)) = ok("disable s1 \"a\x1b[31m\u{9b}b\x07\"") else {
+            panic!()
+        };
+        assert_eq!(m, "a [31m b ");
+    }
+
     fn route(s: &str) -> ShowRoute {
         match ok(s) {
             Command::ShowRoute(r) => *r,
