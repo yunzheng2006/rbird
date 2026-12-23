@@ -502,6 +502,29 @@ p kernel 9 ipv4; kernel table foo;	2:20 syntax error, unexpected CF_SYM_UNDEFINE
 p kernel twice	2:25 Kernel syncer (kernel1) already attached to table master4
 p kernel two tables	ok
 p kernel template	ok
+p mrt 0 	3:1 Table not specified
+p mrt 1 table master4;	3:1 File not specified
+p mrt 2 table master4; filename "/tmp/x";	3:1 Period not specified
+p mrt 3 table master4; filename "/tmp/x"; period 5;	ok
+p mrt 4 table "*"; filename "/tmp/%N"; period 5 ;	ok
+p mrt 5 filename "/tmp/x"; period 5;	3:1 Table not specified
+p mrt 6 table master4; period 5;	3:1 File not specified
+p mrt 7 table master4; filename "/tmp/x"; period 0;	3:1 Period not specified
+p mrt 8 table master4; filename "/tmp/x"; period 2+3; always add path;	2:43 syntax error, unexpected '+', expecting ';'
+p mrt 9 table master4; filename "/tmp/x"; period 5; always add path off;	ok
+p mrt 10 table master4; filename "/tmp/x"; period 5; always add paths;	2:56 syntax error, unexpected PATHS, expecting PATH
+p mrt 11 table foo; filename "/tmp/x"; period 5;	2:7 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT
+p mrt 12 table master4; filename "/tmp/x"; period 5; where net.len > 5;	ok
+p mrt 13 table master4; filename "/tmp/x"; period 5; filter { accept; };	ok
+p mrt 14 table master4; filename "/tmp/x"; period 5; filter foo;	2:52 syntax error, unexpected CF_SYM_UNDEFINED
+p mrt 15 table master4; filename "/tmp/x"; period 5; where 5;	2:52 Argument 1 of CONDITION must be of type bool, got type int
+p mrt 16 ipv4;	2:1 syntax error, unexpected IPV4
+p mrt 17 table master4; table "a*"; filename "/tmp/x"; period 5;	ok
+p mrt 18 table master4; filename /tmp/x; period 5;	2:25 syntax error, unexpected '/', expecting CF_SYM_KNOWN or TEXT
+p mrt 19 table master4; filename "/tmp/x"; period 5 s;	2:44 syntax error, unexpected S, expecting ';'
+p mrt 20 disabled; debug all; mrtdump all; table master4; filename "/tmp/x"; period 5;	ok
+p mrt template	ok
+p mrt template short	1:37 Table not specified
 p pipe	ok
 p pipe no peer	1:32 Secondary routing table not specified
 p pipe no table	2:31 Primary routing table not specified
