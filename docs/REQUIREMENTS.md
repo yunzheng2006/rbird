@@ -8,13 +8,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 225 | 213 | 3 | 216 | 2 |
 | 2 | 102 | 89 | 1 | 92 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 81 | 7 | 39 | 59 | 3 |
+| 4 | 81 | 7 | 41 | 59 | 3 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 413 | 309 (75%) | 47 | 371 | 8 |
-| 全部 | 839 | 310 (37%) | 48 | 373 | 8 |
+| **1–4 合计(替换前必须全绿)** | 413 | 309 (75%) | 49 | 371 | 8 |
+| 全部 | 839 | 310 (37%) | 50 | 373 | 8 |
 
-用例 79 个已在官方 bird 上跑通且两遍一致,1 个还没有:cases/interop/routeros。
+用例 79 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -370,7 +370,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 通过 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 通过 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states, daemon/chanlog<br>daemon/lifelog | 不一致 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states<br>daemon/lifelog | 不一致 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 通过 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
@@ -519,9 +519,9 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-024 | 4 | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 通过 |
 | OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 未测 |
 | OVL-026 | 4 | 小内存机器(总内存 2 GB,官方在跑时可用只剩约 150 MB)能完成替换与启动灌表:从启动到收敛的**峰值**内存 ≤ 官方同一时刻常驻 + 150 MB,目标不高于官方;不被 OOM 杀,会话不断,不靠换页 | 上层系统的小机器;实跑 | 整机基准放进限额 cgroup | 全部 | — | 未测 |
-| OVL-027 | 4 | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长 | 上层系统的大机器 | 用例:不同可用核数启动,数线程 | daemon, rib | — | 未测 |
+| OVL-027 | 4 | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长 | 上层系统的大机器 | 用例:不同可用核数启动,数线程 | daemon, rib | daemon/threads.only(专有) | 未测 |
 | OVL-028 | 4 | 只要有一条路由因保护动作没进表就看得见:按通道计数、日志、控制口都有,外部程序能据此告警;补齐后自动消失。没有缺时不得误报 | 协调方定 | 用例:打开拒收后告急再恢复,全程对照计数与实际缺的条数 | conf, cli | — | 未测 |
-| OVL-029 | 4 | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | 协调方定 | 用例:`load/stress.py --squeeze` 顶到上限,结局只能是逐前缀完整,或被杀后重启补齐 | daemon, rib | — | 未测 |
+| OVL-029 | 4 | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | 协调方定 | 用例:`load/stress.py --squeeze` 顶到上限,结局只能是逐前缀完整,或被杀后重启补齐 | daemon, rib | load/ceiling.only(专有) | 未测 |
 | OVL-030 | 4 | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | 协调方定 | 单元测试 `crates/bgp/tests/pair.rs` 的 `a_rate_that_keeps_changing_still_reads`(改回旧写法要失败);整机 `load/share.py`,20 个会话同时灌 | conf, bgp | — | 未测 |
 
 ## 14. 配置提交与回退(DESIGN 第 6 节)
