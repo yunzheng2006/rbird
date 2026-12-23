@@ -16,5 +16,6 @@ rbird-rib.workspace = true
 rbird-bgp.workspace = true
 rbird-ospf.workspace = true
 rbird-bfd.workspace = true
+rbird-rpki.workspace = true
 rbird-sys.workspace = true
 rbird-cli.workspace = true

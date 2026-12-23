@@ -54,6 +54,9 @@ pub enum Driver {
     Kernel(Option<u32>),
     Pipe,
     Bgp,
+    Ospf,
+    Bfd,
+    Rpki,
 }
 
 /// 为什么停(`down_code`)。
@@ -117,6 +120,9 @@ impl Proto {
             Driver::Kernel(_) => ProtoClass::Kernel,
             Driver::Pipe => ProtoClass::Pipe,
             Driver::Bgp => ProtoClass::Bgp,
+            Driver::Ospf => ProtoClass::Ospf,
+            Driver::Bfd => ProtoClass::Bfd,
+            Driver::Rpki => ProtoClass::Rpki,
         }
     }
 }

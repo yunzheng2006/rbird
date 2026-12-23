@@ -4,6 +4,7 @@ use crate::bgp::BgpMsg;
 use crate::clients::CLIENT_BASE;
 use crate::core::{filter, Daemon, Outcome, Reconf, T_CLI, T_PLAN, T_SETTLE, T_UNDO};
 use crate::listen::TOKEN_BASE;
+use crate::ospfd::OspfShow;
 use crate::proto::*;
 use crate::route::{pick, view, Line, RouteShow, Step, TableJob};
 use rbird_cli::command::{
@@ -255,12 +256,37 @@ impl Daemon {
                 o.end(0, "");
             }
             Command::ShowStatic(p) => self.show_static(p, o),
-            Command::ShowOspf(_)
-            | Command::ShowOspfNeighbors(..)
-            | Command::ShowOspfInterface(..)
-            | Command::ShowOspfState { .. }
-            | Command::ShowOspfLsadb(_) => o.end(9001, "There is no OSPF protocol running"),
-            Command::ShowBfd(_) => o.end(9001, "There is no BFD protocol running"),
+            Command::ShowOspf(p) => self.show_ospf(p, OspfShow::Summary, o),
+            Command::ShowOspfNeighbors(p, i) => self.show_ospf(p, OspfShow::Neighbors(i), o),
+            Command::ShowOspfInterface(p, i) => self.show_ospf(p, OspfShow::Interface(i), o),
+            Command::ShowOspfState { proto, state, all } => {
+                self.show_ospf(proto, OspfShow::State { state, all }, o)
+            }
+            Command::ShowOspfLsadb(q) => {
+                self.show_ospf(q.proto.clone(), OspfShow::Lsadb(q), o);
+            }
+            Command::ShowBfd(q) => {
+                let ids = match self.running(q.proto.as_deref(), "BFD", true) {
+                    Ok(v) => v,
+                    Err(e) => return o.end(9001, e),
+                };
+                let cfg = self.cfg.clone();
+                let f = self.tf(id, &cfg.timeformat.protocol).clone();
+                for (n, p) in ids.into_iter().enumerate() {
+                    if n > 0 {
+                        o.more(1020, "");
+                    }
+                    let name = self.protos.iter().find(|x| x.id == p);
+                    let name = name.map_or("?".into(), |x| x.name.clone());
+                    let v = self
+                        .hub
+                        .show(p, &name, &q, &self.ifaces, |t| show_time(&f, t));
+                    for (c, l) in v {
+                        o.more(c, l);
+                    }
+                }
+                o.end(0, "");
+            }
             Command::Configure {
                 soft,
                 file,
@@ -728,6 +754,46 @@ impl Daemon {
         o.end(0, "");
     }
 
+    /// 命令里写了名字就是它,没写就是这一类里在跑的。`many` 为假时只能有一个。
+    fn running(&self, name: Option<&str>, class: &str, many: bool) -> Result<Vec<ProtoId>, String> {
+        if let Some(n) = name {
+            let p = self.protos.iter().find(|p| *p.name == *n);
+            return match p {
+                Some(p) if p.conf.type_name() == class => Ok(vec![p.id]),
+                _ => Err(format!("{n}: Not a {class} protocol")),
+            };
+        }
+        let v = self.ids(|p| p.conf.type_name() == class && p.state != ProtoState::Down);
+        match v.len() {
+            0 => Err(format!("There is no {class} protocol running")),
+            1 => Ok(v),
+            _ if many => Ok(v),
+            _ => Err(format!("There are multiple {class} protocols running")),
+        }
+    }
+
+    fn show_ospf(&mut self, name: Option<String>, what: OspfShow, o: &mut Out) {
+        let many = matches!(
+            what,
+            OspfShow::Summary | OspfShow::Neighbors(_) | OspfShow::Interface(_)
+        );
+        let ids = match self.running(name.as_deref(), "OSPF", many) {
+            Ok(v) => v,
+            Err(e) => return o.end(9001, e),
+        };
+        for (n, p) in ids.into_iter().enumerate() {
+            if n > 0 {
+                o.more(what.code(), "");
+            }
+            let name = self.protos.iter().find(|x| x.id == p);
+            let name = name.map_or("?".into(), |x| x.name.clone());
+            for (c, l) in crate::ospfd::show(&self.ospf, p, &name, what.clone()) {
+                o.more(c, l);
+            }
+        }
+        o.end(0, "");
+    }
+
     fn select(&self, w: &Which) -> Vec<ProtoId> {
         self.ids(|p| match w {
             Which::Name(n) => *p.name == **n,
@@ -780,7 +846,7 @@ impl Daemon {
                     .map_or("?".into(), |t| t.name.to_string())
             };
             let main = match p.driver {
-                Driver::Static(_) | Driver::Kernel(_) => {
+                Driver::Static(_) | Driver::Kernel(_) | Driver::Ospf => {
                     p.conf.main_channel().map(|c| table(c.table))
                 }
                 _ => None,
@@ -789,7 +855,7 @@ impl Daemon {
                 (Driver::Pipe, rbird_conf::ProtoKind::Pipe(k)) => {
                     format!("{} <=> {}", table(p.conf.channels[0].table), table(k.peer))
                 }
-                (Driver::Bgp, _) => status
+                (Driver::Bgp | Driver::Ospf | Driver::Rpki, _) => status
                     .iter()
                     .find(|s| s.0 == id)
                     .map_or(String::new(), |s| s.1.clone()),
@@ -836,6 +902,19 @@ impl Daemon {
                 );
             }
         }
+        let of = |want: fn(&Driver) -> bool| -> Vec<ProtoId> {
+            self.ids(|p| want(&p.driver) && ids.contains(&p.id))
+        };
+        let v = of(|d| matches!(d, Driver::Ospf));
+        if !v.is_empty() {
+            let m = crate::ospfd::OspfMsg::Status(v, tx.clone());
+            sent += usize::from(self.ospf.send_wait(rbird_sys::Lane::Control, m).is_ok());
+        }
+        let v = of(|d| matches!(d, Driver::Rpki));
+        if !v.is_empty() {
+            let m = crate::rpkid::RpkiMsg::Status(v, tx.clone());
+            sent += usize::from(self.rpki.send_wait(rbird_sys::Lane::Control, m).is_ok());
+        }
         let end = std::time::Instant::now() + Duration::from_secs(1);
         let mut out = Vec::new();
         for _ in 0..sent {
@@ -872,6 +951,10 @@ impl Daemon {
                 rbird_bgp::show::show_proto(i, &mut |c, t| o.more(c, t));
             }
         }
+        if matches!(p.driver, Driver::Rpki) {
+            self.show_rpki(p, table, o);
+            return o.more(1006, "");
+        }
         if let (Driver::Pipe, rbird_conf::ProtoKind::Pipe(k)) = (&p.driver, &p.conf.kind) {
             self.show_pipe(p, k.peer, table, o);
         } else {
@@ -883,6 +966,27 @@ impl Daemon {
             }
         }
         o.more(1006, "");
+    }
+
+    fn show_rpki(&self, p: &Proto, table: &dyn Fn(TableId) -> String, o: &mut Out) {
+        let (tx, rx) = channel();
+        let m = crate::rpkid::RpkiMsg::Show(p.id, tx);
+        let _ = self.rpki.send_wait(rbird_sys::Lane::Control, m);
+        let v = rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+        // 协议停着时什么都不显示
+        if v.is_empty() {
+            return;
+        }
+        for (c, l) in v {
+            o.more(c, l);
+        }
+        for (t, name) in [(NetType::Roa4, "roa4"), (NetType::Roa6, "roa6")] {
+            match p.conf.channels.iter().find(|c| c.net_type == t) {
+                Some(c) => self.show_channel(p, c, table, o),
+                None => o.more(1006, format!("  No {name} channel")),
+            }
+        }
+        o.more(1006, "  No aspa channel");
     }
 
     /// `channel_show_info`
@@ -1117,7 +1221,7 @@ impl Daemon {
                 let m = crate::krt::KrtMsg::Debug(id, mask);
                 let _ = self.krt.send_wait(rbird_sys::Lane::Control, m);
             }
-            _ => {}
+            _ => self.debug_remote(id, mask),
         }
         let Some(p) = self.protos.iter().find(|p| p.id == id) else {
             return;

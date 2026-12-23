@@ -1,12 +1,15 @@
 //! BGP 会话线程:一个线程管若干会话,负责套接字、计时、把路由送进路由表、把变化发给对端。
 //! 会话本身是纯逻辑(`rbird_bgp::Session`),这里只搬运。
 
-use crate::listen::{device, may_claim, Arrival};
+use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
+use crate::dev::{device, ENODEV};
+use crate::listen::{may_claim, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
 use crate::overload::{read_rate, read_turn, Act};
+use rbird_bfd::RequestOptions;
 use rbird_bgp::{
-    Accept, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure, Session,
-    SessionParams, Shutdown, SockId, Transmit,
+    Accept, BfdSpec, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure,
+    Session, SessionParams, Shutdown, SockId, Transmit,
 };
 use rbird_core::pressure::PressureLevel;
 use rbird_core::*;
@@ -25,6 +28,7 @@ pub enum BgpMsg {
         proto: ProtoId,
         params: SessionParams,
         cfg: Arc<BgpConfig>,
+        bfd: RequestOptions,
     },
     /// 通道的过滤器等模板;会话建立时用它开通道。
     Start {
@@ -39,6 +43,7 @@ pub enum BgpMsg {
     Reconfigure {
         proto: ProtoId,
         cfg: Arc<BgpConfig>,
+        bfd: RequestOptions,
         router_id: RouterId,
         hostname: String,
         channels: Vec<ChannelConfig>,
@@ -104,6 +109,9 @@ struct Sess {
     internal: bool,
     /// 有 TCP 密码。
     secured: bool,
+    bfd: Option<BfdSub>,
+    vrf: Option<IfIndex>,
+    bfd_opts: RequestOptions,
 }
 
 /// 限速计时器:会话编号加上它。
@@ -121,6 +129,9 @@ struct Worker {
     next_token: u64,
     /// 唤醒标志位 → 会话与通道。
     slots: Vec<Option<(ProtoId, usize)>>,
+    /// BFD 标志位(减去 `SLOTS`)→ 会话。
+    bfd_slots: Vec<Option<ProtoId>>,
+    hub: Arc<BfdHub>,
     ifaces: rbird_bgp::neigh::Ifaces,
     pressure: Arc<Pressure>,
     buf: Vec<u8>,
@@ -140,13 +151,15 @@ impl Pool {
         main: Mailbox<Msg>,
         rib: &Arc<Rib>,
         pressure: &Arc<Pressure>,
+        hub: &Arc<BfdHub>,
         policy: rbird_sys::thread::SchedPolicy,
     ) -> io::Result<Self> {
         let mut rs = Vec::new();
         for _ in 0..n.max(1) {
             rs.push(Reactor::new(ReactorSize {
                 queue: 8192,
-                flags: SLOTS,
+                // 后一半给 BFD
+                flags: 2 * SLOTS,
                 preallocate: false,
             })?);
         }
@@ -162,6 +175,8 @@ impl Pool {
                 tokens: HashMap::new(),
                 next_token: 0,
                 slots: Vec::new(),
+                bfd_slots: Vec::new(),
+                hub: hub.clone(),
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
                 buf: vec![0; 64 * 1024],
@@ -366,8 +381,7 @@ impl Worker {
                 }
             }
             Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
-            // BFD 接入之前,配置阶段就拒绝带 bfd 的会话,这里不会出现
-            Output::Bfd(_) => {}
+            Output::Bfd(spec) => self.bfd(p, spec),
         }
     }
 
@@ -766,7 +780,55 @@ impl Worker {
         }
     }
 
+    /// 会话要(或不要)BFD。断线通知直接来自 BFD 线程,不经过主线程。
+    fn bfd(&mut self, p: ProtoId, spec: Option<BfdSpec>) {
+        let slot = match self.bfd_slots.iter().position(|s| *s == Some(p)) {
+            Some(i) => Some(i),
+            None => self.bfd_slots.iter().position(Option::is_none),
+        };
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let Some(s) = spec else {
+            x.bfd = None;
+            for s in self.bfd_slots.iter_mut().filter(|s| **s == Some(p)) {
+                *s = None;
+            }
+            return;
+        };
+        let i = slot.unwrap_or(self.bfd_slots.len());
+        if i >= SLOTS {
+            log!(Err, "Too many BFD sessions in one BGP thread");
+            return;
+        }
+        if i == self.bfd_slots.len() {
+            self.bfd_slots.push(None);
+        }
+        self.bfd_slots[i] = Some(p);
+        let (mb, flag) = (self.r.mailbox(), (SLOTS + i) as u32);
+        let q = BfdRequest {
+            remote: s.remote,
+            local: s.local,
+            iface: s.iface,
+            vrf: x.vrf,
+            opts: x.bfd_opts.clone(),
+        };
+        // 先放掉旧的再要新的
+        x.bfd = None;
+        x.bfd = Some(self.hub.request(q, Arc::new(move || mb.set_flag(flag))));
+    }
+
     fn woken(&mut self, slot: u32) {
+        if let Some(i) = (slot as usize).checked_sub(SLOTS) {
+            let Some(Some(p)) = self.bfd_slots.get(i).copied() else {
+                return;
+            };
+            let e = self.sess.get(&p).and_then(|x| x.bfd.as_ref()?.take());
+            if e.is_some_and(|e| e.down) {
+                self.with(p, |s, now| s.bfd_down(now));
+            }
+            return;
+        }
         let Some(Some((p, i))) = self.slots.get(slot as usize).copied() else {
             return;
         };
@@ -808,7 +870,13 @@ impl Worker {
 
     fn msg(&mut self, m: BgpMsg) {
         match m {
-            BgpMsg::Add { proto, params, cfg } => {
+            BgpMsg::Add {
+                proto,
+                params,
+                cfg,
+                bfd,
+            } => {
+                let vrf = params.vrf.map(Option::unwrap_or_default);
                 let internal = cfg.is_internal();
                 let secured = cfg.password.is_some();
                 let x = Sess {
@@ -821,6 +889,9 @@ impl Worker {
                     rate: None,
                     internal,
                     secured,
+                    bfd: None,
+                    vrf,
+                    bfd_opts: bfd,
                 };
                 self.sess.insert(proto, x);
             }
@@ -856,6 +927,7 @@ impl Worker {
             BgpMsg::Reconfigure {
                 proto,
                 cfg,
+                bfd,
                 router_id,
                 hostname,
                 channels,
@@ -871,6 +943,12 @@ impl Worker {
                         let _ = reply.send(None);
                     }
                     Reconfigure::Applied(needs) => {
+                        if x.bfd_opts != bfd {
+                            x.bfd_opts = bfd.clone();
+                            if let Some(b) = &x.bfd {
+                                b.update(bfd);
+                            }
+                        }
                         x.templates = channels;
                         for (i, t) in x.templates.iter().enumerate() {
                             if !matches!(x.chans.get(i), Some(Some(_))) {
@@ -1012,4 +1090,3 @@ impl Worker {
 fn libc_eio() -> i32 {
     5
 }
-const ENODEV: i32 = 19;

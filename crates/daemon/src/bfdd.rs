@@ -8,6 +8,7 @@
 //!
 //! 建立、删除会话和换配置时会分配,打开 `debug` 时每条日志也会。
 
+use crate::dev::{device, shown_name};
 use crate::msg::Msg;
 use rbird_bfd::auth::Password;
 use rbird_bfd::util::{Debug, Level as BLevel};
@@ -56,10 +57,6 @@ pub fn family(a: IpAddr) -> AddrFamily {
         IpAddr::V4(_) => AddrFamily::V4,
         IpAddr::V6(_) => AddrFamily::V6,
     }
-}
-
-pub fn iface_name(s: &Snapshot, i: IfIndex) -> Option<&str> {
-    s.iter().find(|x| x.index == i).map(|x| x.name.as_str())
 }
 
 /// 从旧快照到新快照要报的变化。
@@ -478,7 +475,7 @@ impl BfdHub {
             out.push(TABLE_HEADER.into());
         }
         for s in v {
-            let i = s.iface.and_then(|i| iface_name(ifs, i)).unwrap_or("---");
+            let i = shown_name(s.iface, ifs);
             let t = time(s.since);
             if q.all {
                 out.extend(s.detail(i, &t));
@@ -506,6 +503,9 @@ struct Inst {
     /// (套接字, 是不是多跳端口, `strict bind` 时属于哪个发送套接字)
     rx: Vec<(DgramSocket, bool, Option<SockId>)>,
     tx: HashMap<SockId, (DgramSocket, TxSocket)>,
+    /// 设备还不在、没开成的;接口有变化时再试。状态机只要一次,不会再来要。
+    want_rx: Vec<(AddrFamily, bool)>,
+    want_tx: Vec<TxSocket>,
     /// 上次报发送错误的时刻。
     err_at: Option<BTime>,
 }
@@ -644,6 +644,7 @@ impl Worker {
                 Output::Open(s) => open_tx(&self.r, &self.ifaces, x, s).err(),
                 Output::Close(s) => {
                     x.tx.remove(&s);
+                    x.want_tx.retain(|w| w.id != s);
                     x.rx.retain(|r| r.2 != Some(s));
                     None
                 }
@@ -788,6 +789,9 @@ impl Worker {
                         x.b.command(now, Command::Iface(e.clone()));
                     }
                 }
+                for i in 0..self.insts.len() {
+                    self.reopen(i);
+                }
             }
             BfdMsg::Show(p, q, mut v, tx) => {
                 let x = self.insts.iter().find(|x| x.proto == p);
@@ -813,6 +817,8 @@ impl Worker {
             b: Bfd::new(c.clone(), Limits::default(), seed, now),
             rx: Vec::with_capacity(4),
             tx: HashMap::new(),
+            want_rx: Vec::new(),
+            want_tx: Vec::new(),
             err_at: None,
         };
         x.b.set_wall_base(wall_base());
@@ -825,16 +831,7 @@ impl Worker {
                     if !(on && yes) {
                         continue;
                     }
-                    let vrf = c.vrf.filter(|v| v.0 != 0);
-                    let dev = vrf.and_then(|v| iface_name(&self.ifaces, v));
-                    match open_rx(&self.r, &c, af, None, dev, multihop) {
-                        Ok(s) => x.rx.push((s, multihop, None)),
-                        // 与 bird 相同:记日志,别的照常
-                        Err(e) => {
-                            let m = format!("{}: Socket error: {e}", c.name);
-                            self.back.give(Back::Log(BLevel::Error, m));
-                        }
-                    }
+                    x.want_rx.push((af, multihop));
                 }
             }
         }
@@ -842,6 +839,7 @@ impl Worker {
             x.b.command(now, Command::Iface(IfaceEvent::Update(i.clone())));
         }
         self.insts.push(x);
+        self.reopen(self.insts.len() - 1);
         // `bfd_take_requests()`:挂着的按先后来
         let wait: Vec<u64> = self
             .regs
@@ -854,6 +852,36 @@ impl Worker {
         }
         let n = IgpNotice::State(ProtoState::Up);
         self.back.give(Back::Notice(p, n));
+    }
+
+    /// 打开还没开成的套接字。设备仍不在的继续留着;别的错误记日志后放弃,与 bird 相同。
+    fn reopen(&mut self, i: usize) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let c = x.b.config().clone();
+        let mut errors = Vec::new();
+        let vrf = c.vrf.unwrap_or_default();
+        match device(vrf, &self.ifaces) {
+            Err(_) => {}
+            Ok(dev) => {
+                for (af, mh) in std::mem::take(&mut x.want_rx) {
+                    match open_rx(&self.r, &c, af, None, dev.as_deref(), mh) {
+                        Ok(s) => x.rx.push((s, mh, None)),
+                        Err(e) => errors.push(e),
+                    }
+                }
+            }
+        }
+        for s in std::mem::take(&mut x.want_tx) {
+            errors.extend(open_tx(&self.r, &self.ifaces, x, s).err());
+        }
+        for e in errors {
+            self.back.give(Back::Log(
+                BLevel::Error,
+                format!("{}: Socket error: {e}", c.name),
+            ));
+        }
     }
 
     fn stop(&mut self, p: ProtoId, now: BTime) {
@@ -912,10 +940,15 @@ fn open_rx(
     Ok(s)
 }
 
+/// 设备不在时不打开:不绑定的套接字会收发到别的 VRF 里去。记下来等它出现,不算错误。
 fn open_tx(r: &Reactor<BfdMsg>, ifs: &Snapshot, x: &mut Inst, s: TxSocket) -> io::Result<()> {
     let af = family(s.local);
-    let vrf = x.b.config().vrf.filter(|v| v.0 != 0);
-    let dev = s.iface.or(vrf).and_then(|i| iface_name(ifs, i));
+    let want = s.iface.or(x.b.config().vrf).unwrap_or_default();
+    let Ok(dev) = device(want, ifs) else {
+        x.want_tx.push(s);
+        return Ok(());
+    };
+    let dev = dev.as_deref();
     let o = DgramOpts {
         common: SockOpts {
             bind_dev: dev.map(str::to_string),
@@ -943,6 +976,49 @@ fn open_tx(r: &Reactor<BfdMsg>, ifs: &Snapshot, x: &mut Inst, s: TxSocket) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn worker() -> Worker {
+        let size = ReactorSize::default();
+        let (main, _) = Reactor::<Msg>::new(size)
+            .map(|(r, m)| (m, std::mem::forget(r)))
+            .unwrap();
+        let back = Relay::spawn("t", main, SchedPolicy::default(), || {}).unwrap();
+        Worker {
+            r: Reactor::new(size).unwrap().0,
+            hub: Arc::default(),
+            back,
+            insts: Vec::new(),
+            regs: BTreeMap::new(),
+            ifaces: Arc::default(),
+            ops: Vec::new(),
+            ops_due: false,
+        }
+    }
+
+    /// 配了 VRF 而设备不在:一个套接字都不开;设备出现后补开。
+    #[test]
+    fn a_missing_vrf_device_opens_nothing_until_it_appears() {
+        let mut w = worker();
+        let mut c = BfdConfig::new("b");
+        // 用 lo 冒充 VRF 设备:它一定存在,绑定得上
+        let lo = IfIndex(1);
+        c.vrf = Some(lo);
+        let now = BTime::now();
+        w.start(ProtoId(1), Arc::new(c), now);
+        assert!(w.insts[0].rx.is_empty(), "设备不在却开了接收套接字");
+        assert!(!w.insts[0].want_rx.is_empty());
+        let n = w.insts[0].want_rx.len();
+        w.msg(BfdMsg::Ifaces(Arc::default()));
+        assert_eq!(w.insts[0].want_rx.len(), n, "还是不在,接着等");
+        let i = Iface {
+            index: lo,
+            name: "lo".into(),
+            ..Iface::default()
+        };
+        w.msg(BfdMsg::Ifaces(Arc::new(vec![Arc::new(i)])));
+        // 不管端口有没有被占,都已经真的去开过
+        assert!(w.insts[0].want_rx.is_empty());
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[test]

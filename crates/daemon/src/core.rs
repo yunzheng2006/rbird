@@ -2,6 +2,7 @@
 //! 状态机对照 `conf/conf.c` 与 `nest/proto.c`,日志字样相同。
 
 use crate::args::Args;
+use crate::bfdd::{BfdHub, BfdRequest, BfdSub, IgpNotice};
 use crate::bgp::{BgpMsg, Pool};
 use crate::clients::Clients;
 use crate::direct::{Change, Direct};
@@ -10,8 +11,10 @@ use crate::krt::{KrtMsg, KrtPolicy, Start};
 use crate::limits::Limits;
 use crate::listen::Listeners;
 use crate::msg::{BgpNotice, Msg};
+use crate::ospfd::OspfMsg;
 use crate::overload::{Act, Control, Report};
 use crate::proto::*;
+use crate::rpkid::RpkiMsg;
 use crate::statics::{Announce, Static};
 use crate::txn::Txn;
 use rbird_bgp::{SessionParams, Shutdown};
@@ -24,7 +27,8 @@ use rbird_sys::krt::{KrtConfig, SyncStatus};
 use rbird_sys::signal::{Signal, Signals};
 use rbird_sys::sock::AddrFamily;
 use rbird_sys::{log, Event, Lane, Mailbox, Reactor, TimerId, Token};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 
@@ -73,6 +77,8 @@ pub const T_GR: TimerId = TimerId(3);
 pub const T_CLI: TimerId = TimerId(4);
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
+/// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
+const F_STATIC_BFD: u32 = 0;
 pub const T_SETTLE: TimerId = TimerId(7);
 pub const TOK_SIGNAL: Token = Token(0);
 
@@ -84,8 +90,13 @@ pub struct Daemon {
     pub ifmon: Mailbox<IfMsg>,
     pub krt: Mailbox<KrtMsg>,
     pub bgp: Pool,
+    pub hub: Arc<BfdHub>,
+    pub ospf: Mailbox<OspfMsg>,
+    pub rpki: Mailbox<RpkiMsg>,
     pub listeners: Listeners,
     pub locks: crate::locks::Locks,
+    /// 静态路由下一跳要的 BFD 会话。
+    static_bfd: HashMap<(ProtoId, IpAddr, IfIndex), BfdSub>,
     pub clients: Clients,
 
     pub cfg: Arc<Config>,
@@ -147,6 +158,9 @@ pub struct Parts {
     pub ifmon: Mailbox<IfMsg>,
     pub krt: Mailbox<KrtMsg>,
     pub bgp: Pool,
+    pub hub: Arc<BfdHub>,
+    pub ospf: Mailbox<OspfMsg>,
+    pub rpki: Mailbox<RpkiMsg>,
     pub clients: Clients,
     pub cfg: Config,
     pub ifaces: Snapshot,
@@ -159,25 +173,20 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
     for p in &c.protos {
         let bad = |what: &str| Err(format!("{}:{}:1 {what}", p.location.0, p.location.1));
         match &p.kind {
-            ProtoKind::Bfd(_) => return bad("Protocol BFD is not supported yet"),
-            ProtoKind::Ospf(_) => return bad("Protocol OSPF is not supported yet"),
-            ProtoKind::Rpki(_) => return bad("Protocol RPKI is not supported yet"),
+            ProtoKind::Ospf(_) => {
+                if let Err(e) = rbird_ospf::from_conf::config(p, RouterId(1), None) {
+                    return bad(&e);
+                }
+            }
+            ProtoKind::Rpki(k) => {
+                if let Err(e) = crate::rpkid::config(p, k).check() {
+                    return bad(&e);
+                }
+            }
             ProtoKind::Kernel(k) if k.learn != rbird_conf::KrtLearn::None => {
                 return bad("Learning of kernel routes is not supported yet")
             }
-            ProtoKind::Static(s) => {
-                let bfd = |r: &rbird_conf::StaticRoute| match &r.dest {
-                    rbird_conf::StaticDest::Nexthops(v) => v.iter().any(|n| n.bfd),
-                    _ => false,
-                };
-                if s.routes.iter().any(bfd) {
-                    return bad("BFD is not supported yet");
-                }
-            }
             ProtoKind::Bgp(b) => {
-                if b.bfd.is_some() {
-                    return bad("BFD is not supported yet");
-                }
                 if b.remote_range.is_some() {
                     return bad("Dynamic BGP neighbors are not supported yet");
                 }
@@ -270,6 +279,10 @@ impl Daemon {
             ifmon: p.ifmon,
             krt: p.krt,
             bgp: p.bgp,
+            hub: p.hub,
+            ospf: p.ospf,
+            rpki: p.rpki,
+            static_bfd: HashMap::new(),
             listeners: Listeners::default(),
             locks: Default::default(),
             clients: p.clients,
@@ -640,6 +653,7 @@ impl Daemon {
                     BgpMsg::Reconfigure {
                         proto: id,
                         cfg: Arc::new(cfg),
+                        bfd: bfd_options(b),
                         router_id: new.router_id.unwrap_or(rid),
                         hostname: new.hostname.clone().unwrap_or(self.hostname.clone()),
                         channels,
@@ -653,6 +667,17 @@ impl Daemon {
                 for (r, n) in reload.iter_mut().zip(needs) {
                     *r = (r.0 || n.0, r.1 || n.1);
                 }
+            }
+            (Driver::Ospf | Driver::Bfd | Driver::Rpki, _) => {
+                let debug = new.debug;
+                let ok = self.reconfigure_remote(id, new, rid);
+                if !ok {
+                    if let Some(p) = self.proto(id) {
+                        p.conf = old;
+                    }
+                    return false;
+                }
+                self.debug_remote(id, debug);
             }
             (Driver::Pipe, ProtoKind::Pipe(k)) => {
                 if self.rib.reconfigure_pipe(pipe_config(new, k, rid)).is_err() {
@@ -677,7 +702,8 @@ impl Daemon {
                     (Driver::Static(s), ProtoKind::Static(n)) => {
                         s.preference = new.main_channel().map_or(200, |c| c.preference);
                         let same = |a: &_, b: &_| route_same(&old.all, a, &new.all, b);
-                        out = s.reconfigure(n.clone(), same, &ifaces, &|_, _| None);
+                        let up = bfd_up(&self.static_bfd, id);
+                        out = s.reconfigure(n.clone(), same, &ifaces, &up);
                     }
                     (Driver::Direct(d), ProtoKind::Direct(_)) => {
                         let (a, b) = direct_prefs(new);
@@ -729,6 +755,64 @@ impl Daemon {
         true
     }
 
+    /// 在别的线程里跑的协议换配置。返回假:要重启,什么都没改。
+    fn reconfigure_remote(&mut self, id: ProtoId, new: &Conf, rid: RouterId) -> bool {
+        let (tx, rx) = channel();
+        match &new.kind {
+            ProtoKind::Ospf(_) => {
+                let Some((cfg, channel, preference)) = self.ospf_args(id, new) else {
+                    return false;
+                };
+                self.send_ospf(OspfMsg::Reconfigure {
+                    proto: id,
+                    cfg,
+                    channel,
+                    preference,
+                    reply: tx,
+                });
+                rx.recv().unwrap_or(false)
+            }
+            ProtoKind::Bfd(_) => {
+                match rbird_bfd::from_conf::config(new, self.vrf_index(&new.vrf)) {
+                    Some(c) => self.hub.reconfigure(id, c),
+                    None => false,
+                }
+            }
+            ProtoKind::Rpki(k) => {
+                let m = RpkiMsg::Reconfigure(id, Box::new(crate::rpkid::config(new, k)), tx);
+                let _ = self.rpki.send_wait(Lane::Control, m);
+                if !rx.recv().unwrap_or(false) {
+                    return false;
+                }
+                // 通道的过滤器、限额
+                for c in &new.channels {
+                    if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid)) {
+                        log!(
+                            Info,
+                            "Cannot reconfigure channel {}.{}: {e}",
+                            new.name,
+                            c.name
+                        );
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn debug_remote(&self, id: ProtoId, mask: u32) {
+        match self.protos.iter().find(|p| p.id == id).map(|p| &p.driver) {
+            Some(Driver::Ospf) => self.send_ospf(OspfMsg::Debug(id, mask)),
+            Some(Driver::Bfd) => self.hub.debug(id, mask),
+            Some(Driver::Rpki) => {
+                let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Debug(id, mask));
+            }
+            _ => {}
+        }
+    }
+
     /// 逐通道重新来一遍:(入方向,出方向)。
     pub fn reload(&mut self, id: ProtoId, what: &[(bool, bool)]) {
         let ifaces = self.ifaces.clone();
@@ -750,7 +834,18 @@ impl Daemon {
         match &mut p.driver {
             Driver::Bgp => self.bgp.send(id, BgpMsg::Reload(id, what.to_vec())),
             Driver::Pipe => self.rib.reload_pipe(id, any_in, any_out),
-            Driver::Static(s) if any_in => out = s.reload(&ifaces, &|_, _| None),
+            Driver::Ospf => {
+                let m = OspfMsg::Reload {
+                    proto: id,
+                    import: any_in,
+                    export: any_out,
+                };
+                self.send_ospf(m);
+            }
+            Driver::Static(s) if any_in => {
+                let up = bfd_up(&self.static_bfd, id);
+                out = s.reload(&ifaces, &up);
+            }
             Driver::Direct(d) if any_in => out = d.reload().into_iter().map(plain).collect(),
             Driver::Kernel(_) if any_out => {
                 let _ = self.krt.send_wait(Lane::Control, KrtMsg::Refeed(id));
@@ -901,6 +996,7 @@ impl Daemon {
                             proto: p.id,
                             params,
                             cfg,
+                            bfd: bfd_options(b),
                         },
                     );
                 }
@@ -921,6 +1017,9 @@ impl Daemon {
             ProtoKind::Kernel(_) => Driver::Kernel(None),
             ProtoKind::Pipe(_) => Driver::Pipe,
             ProtoKind::Bgp(_) => Driver::Bgp,
+            ProtoKind::Ospf(_) => Driver::Ospf,
+            ProtoKind::Bfd(_) => Driver::Bfd,
+            ProtoKind::Rpki(_) => Driver::Rpki,
             // 其余类型在 `check_supported` 已经拒绝
             _ => Driver::Device,
         };
@@ -941,7 +1040,11 @@ impl Daemon {
                     importer: None,
                     gr_lock: false,
                     open: false,
-                    reloadable: true,
+                    // 别的协议没有 `reload_routes`
+                    reloadable: matches!(
+                        driver,
+                        Driver::Static(_) | Driver::Pipe | Driver::Bgp | Driver::Ospf
+                    ),
                     degraded: false,
                     rate_only: false,
                     hit: [false; 3],
@@ -1146,7 +1249,115 @@ impl Daemon {
                     },
                 );
             }
-            _ => log!(Bug, "{name}: protocol type not supported"),
+            ProtoKind::Ospf(_) => {
+                self.waiting(id);
+                match self.ospf_args(id, &conf) {
+                    Some((cfg, channel, preference)) => self.send_ospf(OspfMsg::Start {
+                        proto: id,
+                        cfg,
+                        channel,
+                        preference,
+                    }),
+                    None => self.igp_notice(id, IgpNotice::State(ProtoState::Down)),
+                }
+            }
+            ProtoKind::Bfd(_) => {
+                self.waiting(id);
+                match rbird_bfd::from_conf::config(&conf, self.vrf_index(&conf.vrf)) {
+                    Some(c) => self.hub.start(id, c),
+                    None => self.igp_notice(id, IgpNotice::State(ProtoState::Down)),
+                }
+            }
+            ProtoKind::Rpki(k) => {
+                self.waiting(id);
+                let find = |t| conf.channels.iter().find(|c| c.net_type == t);
+                let of = [find(NetType::Roa4), find(NetType::Roa6)];
+                let m = RpkiMsg::Start {
+                    proto: id,
+                    name,
+                    cfg: Box::new(crate::rpkid::config(&conf, k)),
+                    channels: of.map(|c| c.map(|c| Box::new(rib_channel(&conf, c, rid)))),
+                    preference: of.map(|c| c.map_or(100, |c| c.preference)),
+                    debug: conf.debug,
+                    vrf: self.vrf_index(&conf.vrf).unwrap_or_default(),
+                };
+                let _ = self.rpki.send_wait(Lane::Control, m);
+            }
+        }
+    }
+
+    /// 起停由别的线程报告的协议:先算 start,并等它的答复。`vrf` 设备的编号在这时定下。
+    fn waiting(&mut self, id: ProtoId) {
+        self.set_state(id, ProtoState::Start);
+        let vrf = self.proto(id).map(|p| p.conf.vrf.clone());
+        let vrf = vrf.and_then(|v| self.vrf(&v));
+        if let Some(p) = self.proto(id) {
+            p.waiting = true;
+            p.vrf = vrf;
+        }
+    }
+
+    /// `None` 没设,`Some(0)` 默认 VRF。
+    fn vrf_index(&self, v: &Vrf) -> Option<IfIndex> {
+        self.vrf(v).map(Option::unwrap_or_default)
+    }
+
+    fn send_ospf(&self, m: OspfMsg) {
+        if self.ospf.send_wait(Lane::Control, m).is_err() {
+            log!(Bug, "OSPF thread is gone");
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ospf_args(
+        &self,
+        id: ProtoId,
+        c: &Conf,
+    ) -> Option<(
+        Box<rbird_ospf::OspfConfig>,
+        Box<rbird_rib::ChannelConfig>,
+        u16,
+    )> {
+        let rid = self.router_id;
+        let ch = c.main_channel()?;
+        match rbird_ospf::from_conf::config(c, c.router_id.unwrap_or(rid), self.vrf_index(&c.vrf)) {
+            Ok(o) => Some((
+                Box::new(o),
+                Box::new(rib_channel(c, ch, rid)),
+                ch.preference,
+            )),
+            Err(e) => {
+                // `check_supported` 已经换算过一次
+                log!(Bug, "{}: {e} ({})", c.name, id.0);
+                None
+            }
+        }
+    }
+
+    fn igp_notice(&mut self, id: ProtoId, n: IgpNotice) {
+        match n {
+            IgpNotice::Channel(s) => {
+                if let Some(p) = self.proto(id) {
+                    for c in &mut p.chans {
+                        c.state = s;
+                        c.open = s != ChannelState::Down;
+                    }
+                }
+            }
+            IgpNotice::State(s) => {
+                if s == ProtoState::Down {
+                    if let Some(p) = self.proto(id) {
+                        p.waiting = false;
+                        for c in &mut p.chans {
+                            c.state = match c.open {
+                                true => ChannelState::Flushing,
+                                false => ChannelState::Down,
+                            };
+                        }
+                    }
+                }
+                self.set_state(id, s);
+            }
         }
     }
 
@@ -1266,6 +1477,18 @@ impl Daemon {
                 self.bgp.send(id, BgpMsg::Stop(id, s));
                 return;
             }
+            Driver::Ospf => {
+                self.send_ospf(OspfMsg::Stop(id));
+                return;
+            }
+            Driver::Bfd => {
+                self.hub.stop(id);
+                return;
+            }
+            Driver::Rpki => {
+                let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
+                return;
+            }
             Driver::Kernel(slot) => {
                 if slot.is_some() {
                     let persist = matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.persist);
@@ -1292,7 +1515,10 @@ impl Daemon {
                     }
                 }
                 match &mut p.driver {
-                    Driver::Static(s) => s.stop(),
+                    Driver::Static(s) => {
+                        s.stop();
+                        self.static_bfd.retain(|k, _| k.0 != id);
+                    }
                     Driver::Direct(d) => {
                         d.update(&[]);
                     }
@@ -1313,11 +1539,32 @@ impl Daemon {
     /// static / direct 按现在的接口重算。
     fn refresh_local(&mut self, id: ProtoId) {
         let ifs = self.ifaces.clone();
-        let Some(p) = self.proto(id).filter(|p| p.state == ProtoState::Up) else {
+        let up = |p: &&mut Proto| p.id == id && p.state == ProtoState::Up;
+        let Some(p) = self.protos.iter_mut().find(up) else {
             return;
         };
         let out = match &mut p.driver {
-            Driver::Static(s) => s.update(&ifs, &|_, _| None),
+            Driver::Static(s) => {
+                let want = s.bfd_wants(&ifs);
+                let old = &mut self.static_bfd;
+                old.retain(|k, _| k.0 != id || want.contains(&(k.1, k.2)));
+                for (remote, iface) in want {
+                    old.entry((id, remote, iface)).or_insert_with(|| {
+                        let mb = self.r.mailbox();
+                        let q = BfdRequest {
+                            remote,
+                            local: None,
+                            iface: Some(iface),
+                            vrf: p.vrf.map(Option::unwrap_or_default),
+                            opts: Default::default(),
+                        };
+                        self.hub
+                            .request(q, Arc::new(move || mb.set_flag(F_STATIC_BFD)))
+                    });
+                }
+                let up = bfd_up(&self.static_bfd, id);
+                s.update(&ifs, &up)
+            }
             Driver::Direct(d) => d.update(&ifs).into_iter().map(plain).collect(),
             _ => return,
         };
@@ -1406,6 +1653,24 @@ impl Daemon {
             self.rib.iface_event(e);
         }
         self.bgp.broadcast(|| BgpMsg::Ifaces(s.clone()));
+        self.hub.ifaces(s.clone());
+        self.send_ospf(OspfMsg::Ifaces(s.clone()));
+        let _ = self
+            .rpki
+            .send_wait(Lane::Control, RpkiMsg::Ifaces(s.clone()));
+        // `vrf` 的设备出现了,或者删掉重建换了编号:这几种协议的套接字绑在旧编号上,只能重来
+        let moved = self.ids(|p| {
+            matches!(p.driver, Driver::Ospf | Driver::Bfd | Driver::Rpki)
+                && matches!(p.conf.vrf, Vrf::Iface(_))
+                && p.state != ProtoState::Down
+                && p.vrf != self.vrf(&p.conf.vrf)
+        });
+        for id in moved {
+            if let Some(p) = self.proto(id) {
+                log!(Info, "{}: VRF device changed, restarting", p.name);
+            }
+            self.restart(id, Down::CmdRestart);
+        }
         for p in self.ids(|p| matches!(p.driver, Driver::Static(_) | Driver::Direct(_))) {
             self.refresh_local(p);
         }
@@ -1430,7 +1695,18 @@ impl Daemon {
                         readable,
                         writable,
                     } => self.client_io(token, readable, writable),
-                    Event::Flag(_) => {}
+                    Event::Flag(_) => {
+                        // 只有一个标志:静态路由的 BFD 会话变了
+                        let changed: HashSet<ProtoId> = self
+                            .static_bfd
+                            .iter()
+                            .filter(|(_, s)| s.take().is_some())
+                            .map(|(k, _)| k.0)
+                            .collect();
+                        for p in changed {
+                            self.refresh_local(p);
+                        }
+                    }
                 }
                 self.drain();
             }
@@ -1632,7 +1908,7 @@ impl Daemon {
                 }
             }
             Msg::Echo(class, text) => self.clients.echo(class, &text),
-            Msg::Igp(..) => {}
+            Msg::Igp(id, n) => self.igp_notice(id, n),
             Msg::Bgp(id, n) => self.bgp_notice(id, n),
         }
     }
@@ -1877,12 +2153,30 @@ fn explain_restart(p: &Proto, new: &Conf, soft: bool) {
     }
 }
 
+/// 静态路由的 BFD 会话是不是通的。
+fn bfd_up(
+    m: &HashMap<(ProtoId, IpAddr, IfIndex), BfdSub>,
+    id: ProtoId,
+) -> impl Fn(IpAddr, IfIndex) -> Option<bool> + '_ {
+    move |ip, i| {
+        m.get(&(id, ip, i))
+            .map(|s| s.state() == rbird_bfd::State::Up)
+    }
+}
+
 /// 有没有开着的通道入方向要重来、却又重来不了(`channel_reconfigure` 返回 0 的那种情形)。
 pub fn needs_restart(chans: &[Chan], imports: &[bool]) -> bool {
     chans
         .iter()
         .zip(imports)
         .any(|(c, i)| *i && c.state == ChannelState::Up && !c.reloadable)
+}
+
+fn bfd_options(b: &rbird_conf::BgpConfig) -> rbird_bfd::RequestOptions {
+    b.bfd
+        .as_ref()
+        .map(rbird_bfd::from_conf::request_options)
+        .unwrap_or_default()
 }
 
 fn plain(change: Change) -> Announce {

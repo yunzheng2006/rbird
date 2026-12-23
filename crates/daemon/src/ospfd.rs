@@ -3,9 +3,9 @@
 //! 本线程不等主线程,也不等路由表:分片忙时变化留在实例里按前缀合并,有空位了再取。
 
 use crate::bfdd::{
-    family, iface_changes, iface_name, wall_base, Back, BfdHub, BfdRequest, BfdSub, IgpNotice,
-    Relay, STACK,
+    family, iface_changes, wall_base, Back, BfdHub, BfdRequest, BfdSub, IgpNotice, Relay, STACK,
 };
+use crate::dev::{device, ENODEV};
 use crate::msg::Msg;
 use rbird_bfd::util::Level as BLevel;
 use rbird_cli::command::{LsaRouter, LsaScope, ShowLsadb};
@@ -665,9 +665,13 @@ fn waker(r: &Reactor<OspfMsg>, flag: u32) -> Waker {
 }
 
 fn open(s: &SocketSpec, ifs: &Snapshot) -> io::Result<DgramSocket> {
+    // OSPF 套接字总是属于某个接口,编号 0 或者找不到都不能不绑定就打开
+    let Some(dev) = device(s.ifindex, ifs)? else {
+        return Err(io::Error::from_raw_os_error(ENODEV));
+    };
     let o = DgramOpts {
         common: SockOpts {
-            bind_dev: iface_name(ifs, s.ifindex).map(str::to_string),
+            bind_dev: Some(dev),
             ttl: Some(s.ttl),
             tos: Some(s.tos),
             priority: Some(s.priority),

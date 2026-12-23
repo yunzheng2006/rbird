@@ -2,7 +2,6 @@
 //! 控制口 → 降权 → 读配置 → 转后台 → 之后才起线程。
 
 mod args;
-#[allow(dead_code)] // 主线程接上之前没人用
 mod bfdd;
 mod bgp;
 mod bgpconf;
@@ -10,6 +9,7 @@ mod clients;
 mod commands;
 mod core;
 mod crash;
+mod dev;
 mod direct;
 mod ifmon;
 mod impact;
@@ -19,11 +19,11 @@ mod listen;
 mod locks;
 mod logging;
 mod msg;
-#[allow(dead_code)]
 mod ospfd;
 mod overload;
 mod proto;
 mod route;
+mod rpkid;
 mod statics;
 mod txn;
 mod versions;
@@ -84,6 +84,7 @@ fn main() {
 
     let (r, mb) = Reactor::new(ReactorSize {
         queue: 65536,
+        flags: 1,
         ..Default::default()
     })
     .unwrap_or_else(|e| die(format_args!("Cannot create event loop: {e}")));
@@ -269,7 +270,12 @@ fn assemble(
     let ifmon = ifmon::spawn(m, mb.clone(), policy)?;
     let krt = krt::spawn(mb.clone(), policy)?;
     let n = pick(limits.bgp_threads, cores.div_ceil(2).min(16));
-    let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, policy)?;
+    let lock = limits.lock_memory != limits::LockMemory::Off;
+    let hub = Arc::default();
+    bfdd::spawn(mb.clone(), policy, &hub, lock)?;
+    let ospf = ospfd::spawn(mb.clone(), rib.clone(), hub.clone(), policy, lock)?;
+    let rpki = rpkid::spawn(mb.clone(), rib.clone(), policy)?;
+    let bgp = bgp::Pool::new(n, mb.clone(), &rib, &pressure, &hub, policy)?;
     let mut gauges = vec![mb.gauge(), krt.gauge()];
     gauges.extend(bgp.workers.iter().map(|w| w.gauge()));
     overload::monitor(&limits, pressure.clone(), gauges, mb.clone())?;
@@ -282,6 +288,9 @@ fn assemble(
         ifmon,
         krt,
         bgp,
+        hub,
+        ospf,
+        rpki,
         clients,
         cfg,
         ifaces,

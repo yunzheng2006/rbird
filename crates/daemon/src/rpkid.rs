@@ -1,0 +1,470 @@
+//! RPKI-RTR 客户端线程:全部实例共用一个。协议本身在 `rbird_rpki`,这里管套接字、解析主机名、写 ROA 表。
+
+use crate::bfdd::IgpNotice;
+use crate::dev::device;
+use crate::msg::Msg;
+use rbird_core::*;
+use rbird_rib::{ChannelConfig, Importer, Rib};
+use rbird_rpki::{Chan as Which, LogClass, Output, Reconfigure, Rpki, RpkiConfig, SockId};
+use rbird_sys::iface::Snapshot;
+use rbird_sys::log::{write, Level};
+use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
+use rbird_sys::thread::{spawn as spawn_thread, Class, SchedPolicy};
+use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
+use std::io;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+pub enum RpkiMsg {
+    Start {
+        proto: ProtoId,
+        name: Arc<str>,
+        cfg: Box<RpkiConfig>,
+        /// ROA4、ROA6 通道。
+        channels: [Option<Box<ChannelConfig>>; 2],
+        preference: [u16; 2],
+        debug: u32,
+        vrf: IfIndex,
+    },
+    /// 停下、清空请求送出之后报 `State(Down)`。
+    Stop(ProtoId),
+    /// 假:要重启,什么都没改。
+    Reconfigure(ProtoId, Box<RpkiConfig>, Sender<bool>),
+    Debug(ProtoId, u32),
+    Ifaces(Snapshot),
+    Show(ProtoId, Sender<Vec<(u16, String)>>),
+    Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
+    /// 主机名解析完了。内部用。
+    Resolved(u32, SockId, Result<IpAddr, String>),
+}
+
+/// 换算配置。
+pub fn config(p: &rbird_conf::ProtoConfig, c: &rbird_conf::RpkiConfig) -> RpkiConfig {
+    let i = |secs, keep| rbird_rpki::Interval { secs, keep };
+    let has = |t| p.channels.iter().any(|c| c.net_type == t);
+    RpkiConfig {
+        host: c.hostname.clone(),
+        ip: c.ip,
+        port: c.port,
+        local_ip: c.local_ip,
+        password: c.password.as_ref().map(|p| Secret::new(p.0.clone())),
+        refresh: i(c.refresh, c.keep_refresh),
+        retry: i(c.retry, c.keep_retry),
+        expire: i(c.expire, c.keep_expire),
+        ignore_max_length: c.ignore_max_length,
+        min_version: c.min_version,
+        max_version: c.max_version,
+        roa4: has(NetType::Roa4),
+        roa6: has(NetType::Roa6),
+    }
+}
+
+struct Conn {
+    id: SockId,
+    stream: TcpStream,
+    token: u64,
+    connecting: bool,
+    out: Vec<u8>,
+    interest: Interest,
+}
+
+struct Inst {
+    proto: ProtoId,
+    /// 不复用:旧实例的解析结果认不到新实例头上。
+    serial: u32,
+    p: Rpki,
+    conn: Option<Conn>,
+    chans: [Option<Importer>; 2],
+    vrf: IfIndex,
+    /// 主线程要它停,不再自己重来。
+    stopping: bool,
+}
+
+struct Worker {
+    r: Reactor<RpkiMsg>,
+    main: Mailbox<Msg>,
+    rib: Arc<Rib>,
+    insts: Vec<Inst>,
+    ifaces: Snapshot,
+    next: u64,
+    serial: u32,
+}
+
+pub fn spawn(
+    main: Mailbox<Msg>,
+    rib: Arc<Rib>,
+    policy: SchedPolicy,
+) -> io::Result<Mailbox<RpkiMsg>> {
+    let (r, mb) = Reactor::new(ReactorSize {
+        queue: 1024,
+        flags: 1,
+        preallocate: false,
+    })?;
+    let w = Worker {
+        r,
+        main,
+        rib,
+        insts: Vec::new(),
+        ifaces: Arc::default(),
+        next: 0,
+        serial: 0,
+    };
+    let warn = |w: &str| log!(Warn, "{w}");
+    spawn_thread("rpki", Class::Worker, policy, warn, move || w.run())?;
+    Ok(mb)
+}
+
+fn index(w: Which) -> usize {
+    match w {
+        Which::Roa4 => 0,
+        Which::Roa6 => 1,
+    }
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut ev = Vec::new();
+        loop {
+            match self.insts.iter().filter_map(|x| x.p.next_timeout()).min() {
+                Some(t) => self.r.timers.set(TimerId(0), t),
+                None => self.r.timers.cancel(TimerId(0)),
+            }
+            if let Err(e) = self.r.poll(&mut ev) {
+                log!(Err, "RPKI: {e}");
+                return;
+            }
+            for e in ev.drain(..) {
+                match e {
+                    Event::Io {
+                        token,
+                        readable,
+                        writable,
+                    } => self.io(token.0, readable, writable),
+                    Event::Msg(m) => self.msg(m),
+                    Event::Timer(_) | Event::Flag(_) => {}
+                }
+            }
+            let now = BTime::now();
+            for i in 0..self.insts.len() {
+                if let Some(x) = self.insts.get_mut(i) {
+                    if x.p.next_timeout().is_some_and(|t| t <= now) {
+                        let rx = x.conn.as_ref().is_some_and(|c| c.stream.readable());
+                        x.p.timeout(now, rx);
+                    }
+                }
+                self.settle(i);
+            }
+        }
+    }
+
+    fn at(&self, p: ProtoId) -> Option<usize> {
+        self.insts.iter().position(|x| x.proto == p)
+    }
+
+    fn notify(&self, p: ProtoId, n: IgpNotice) {
+        // 主线程可能正等着本线程答复,不能反过来等它
+        if self.main.try_send(Lane::Control, Msg::Igp(p, n)).is_err() {
+            log!(Bug, "main queue refused an RPKI notice");
+        }
+    }
+
+    fn settle(&mut self, i: usize) {
+        while let Some(o) = self.insts.get_mut(i).and_then(|x| x.p.poll()) {
+            let Some(x) = self.insts.get_mut(i) else {
+                return;
+            };
+            match o {
+                Output::Log(c, m) => write(
+                    match c {
+                        LogClass::Trace => Level::Trace,
+                        LogClass::Warn => Level::Warn,
+                    },
+                    format_args!("{m}"),
+                ),
+                Output::State(s) => {
+                    let p = x.proto;
+                    if s == ProtoState::Down && !x.stopping {
+                        // 出错停下:清掉路由,马上再来
+                        for c in x.chans.iter_mut().flatten() {
+                            c.op(ChannelOp::RefreshBegin);
+                            c.op(ChannelOp::RefreshEnd);
+                        }
+                        x.p.start(BTime::now());
+                    }
+                    if s != ProtoState::Down {
+                        self.notify(p, IgpNotice::State(s));
+                    }
+                }
+                Output::Connect(id) => self.connect(i, id),
+                Output::Close(id) => {
+                    if x.conn.as_ref().is_some_and(|c| c.id == id) {
+                        if let Some(mut c) = x.conn.take() {
+                            // 里面可能是 Error 报文,尽力写一次
+                            let _ = c.stream.write(&c.out);
+                            c.out.clear();
+                        }
+                    }
+                }
+                Output::Send(id, d) => {
+                    if let Some(c) = x.conn.as_mut().filter(|c| c.id == id) {
+                        c.out.extend(d);
+                    }
+                }
+                Output::Route(w, net, attrs) => {
+                    if let Some(c) = x.chans.get_mut(index(w)).and_then(Option::as_mut) {
+                        let src = c.source(0);
+                        c.update(RouteUpdate { net, src, attrs });
+                    }
+                }
+                Output::Channel(w, op) => {
+                    if let Some(c) = x.chans.get_mut(index(w)).and_then(Option::as_mut) {
+                        c.op(op);
+                    }
+                }
+            }
+        }
+        if let Some(x) = self.insts.get_mut(i) {
+            for c in x.chans.iter_mut().flatten() {
+                // ROA 表不大,分片忙就等一等;本线程没有别的线程在等它
+                c.flush_wait();
+            }
+        }
+        self.write(i);
+    }
+
+    fn write(&mut self, i: usize) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let Some(c) = x.conn.as_mut() else { return };
+        while !c.connecting && !c.out.is_empty() {
+            match c.stream.write(&c.out) {
+                Ok(n) => drop(c.out.drain(..n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // 真断了读的时候会知道
+                Err(_) => break,
+            }
+        }
+        let want = Interest {
+            read: !c.connecting,
+            write: c.connecting || !c.out.is_empty(),
+        };
+        if want != c.interest && self.r.modify(&c.stream, Token(c.token), want).is_ok() {
+            c.interest = want;
+        }
+    }
+
+    fn connect(&mut self, i: usize, id: SockId) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let cfg = x.p.config().clone();
+        if let Some(ip) = cfg.ip {
+            return self.connect_to(i, id, ip);
+        }
+        // 解析可能卡很久,放到临时线程里
+        let (mb, serial) = (self.r.mailbox(), x.serial);
+        let r = std::thread::Builder::new()
+            .name("rpki-dns".into())
+            .spawn(move || {
+                let r = match (cfg.host.as_str(), cfg.port).to_socket_addrs() {
+                    Ok(mut l) => l
+                        .next()
+                        .map(|a| a.ip())
+                        .ok_or_else(|| "Name or service not known".to_string()),
+                    Err(e) => Err(rbird_sys::process::strerror(&e)),
+                };
+                let _ = mb.send_wait(Lane::Control, RpkiMsg::Resolved(serial, id, r));
+            });
+        if let Err(e) = r {
+            x.p.closed(BTime::now(), id, &e.to_string());
+        }
+    }
+
+    fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let cfg = x.p.config().clone();
+        self.next += 1;
+        let token = self.next;
+        let r = device(x.vrf, &self.ifaces).and_then(|dev| {
+            let stream = TcpStream::connect(&ConnectOpts {
+                remote: ip,
+                port: cfg.port,
+                local: cfg.local_ip,
+                local_port: 0,
+                md5: cfg.password.clone(),
+                opts: SockOpts {
+                    bind_dev: dev,
+                    tos: Some(0xc0),
+                    ..Default::default()
+                },
+            })?;
+            self.r.register(&stream, Token(token), Interest::WRITE)?;
+            Ok(stream)
+        });
+        match r {
+            Ok(stream) => {
+                x.conn = Some(Conn {
+                    id,
+                    stream,
+                    token,
+                    connecting: true,
+                    out: Vec::new(),
+                    interest: Interest::WRITE,
+                });
+            }
+            Err(e) => {
+                let e = rbird_sys::process::strerror(&e);
+                x.p.closed(BTime::now(), id, &e);
+            }
+        }
+    }
+
+    fn io(&mut self, token: u64, readable: bool, writable: bool) {
+        let hit = |x: &Inst| x.conn.as_ref().is_some_and(|c| c.token == token);
+        let Some(i) = self.insts.iter().position(hit) else {
+            return;
+        };
+        let now = BTime::now();
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let Some(c) = x.conn.as_mut() else { return };
+        let id = c.id;
+        if c.connecting {
+            let err = match c.stream.take_error() {
+                Ok(None) if writable => None,
+                Ok(None) => return,
+                Ok(Some(e)) | Err(e) => Some(rbird_sys::process::strerror(&e)),
+            };
+            match err {
+                None => {
+                    c.connecting = false;
+                    x.p.connected(now, id);
+                }
+                Some(e) => {
+                    x.conn = None;
+                    x.p.closed(now, id, &e);
+                }
+            }
+            return;
+        }
+        if !readable {
+            return;
+        }
+        let mut buf = [0; 16384];
+        // 一轮不多读,让别的实例也轮得到
+        for _ in 0..16 {
+            let Some(c) = x.conn.as_ref().filter(|c| c.id == id) else {
+                return;
+            };
+            match c.stream.read(&mut buf) {
+                Ok(0) => {
+                    x.conn = None;
+                    return x.p.closed(now, id, "");
+                }
+                Ok(n) => x.p.recv(now, id, buf.get(..n).unwrap_or(&[])),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    x.conn = None;
+                    return x.p.closed(now, id, &rbird_sys::process::strerror(&e));
+                }
+            }
+        }
+    }
+
+    fn msg(&mut self, m: RpkiMsg) {
+        let now = BTime::now();
+        match m {
+            RpkiMsg::Start {
+                proto,
+                name,
+                cfg,
+                channels,
+                preference,
+                debug,
+                vrf,
+            } => {
+                let mut chans = [None, None];
+                for (c, to) in channels.into_iter().zip(&mut chans) {
+                    let Some(c) = c else { continue };
+                    match self.rib.open_channel(*c) {
+                        Ok(h) => *to = Some(h.importer()),
+                        Err(e) => log!(Err, "{name}: Cannot open channel: {e}"),
+                    }
+                }
+                self.serial = self.serial.wrapping_add(1);
+                let mut p = Rpki::new(&name, Arc::new(*cfg), preference, debug);
+                p.start(now);
+                self.insts.push(Inst {
+                    proto,
+                    serial: self.serial,
+                    p,
+                    conn: None,
+                    chans,
+                    vrf,
+                    stopping: false,
+                });
+                self.notify(proto, IgpNotice::Channel(ChannelState::Up));
+            }
+            RpkiMsg::Stop(proto) => {
+                if let Some(i) = self.at(proto) {
+                    if let Some(x) = self.insts.get_mut(i) {
+                        x.stopping = true;
+                        x.p.shutdown(now);
+                    }
+                    self.settle(i);
+                    let x = self.insts.remove(i);
+                    for mut c in x.chans.into_iter().flatten() {
+                        c.op(ChannelOp::Flush);
+                        c.flush_wait();
+                    }
+                }
+                self.notify(proto, IgpNotice::State(ProtoState::Down));
+            }
+            RpkiMsg::Reconfigure(proto, cfg, reply) => {
+                let x = self.at(proto).and_then(|i| self.insts.get_mut(i));
+                let ok =
+                    x.is_some_and(|x| x.p.reconfigure(now, Arc::new(*cfg)) == Reconfigure::Applied);
+                let _ = reply.send(ok);
+            }
+            RpkiMsg::Debug(proto, d) => {
+                if let Some(x) = self.at(proto).and_then(|i| self.insts.get_mut(i)) {
+                    x.p.set_debug(d);
+                }
+            }
+            RpkiMsg::Ifaces(s) => self.ifaces = s,
+            RpkiMsg::Show(proto, reply) => {
+                let mut v = Vec::new();
+                if let Some(x) = self.at(proto).and_then(|i| self.insts.get(i)) {
+                    x.p.show(now, &mut |c, t| v.push((c, t.to_string())));
+                }
+                let _ = reply.send(v);
+            }
+            RpkiMsg::Status(v, reply) => {
+                let one = |p: ProtoId| {
+                    let x = self.at(p).and_then(|i| self.insts.get(i))?;
+                    Some((p, x.p.status().to_string()))
+                };
+                let _ = reply.send(v.into_iter().filter_map(one).collect());
+            }
+            RpkiMsg::Resolved(serial, id, r) => {
+                let Some(i) = self.insts.iter().position(|x| x.serial == serial) else {
+                    return;
+                };
+                match r {
+                    Ok(ip) => self.connect_to(i, id, ip),
+                    Err(e) => {
+                        if let Some(x) = self.insts.get_mut(i) {
+                            x.p.closed(now, id, &e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
