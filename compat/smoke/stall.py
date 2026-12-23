@@ -1,5 +1,6 @@
 """别的程序反复占住全机共用的内核锁时,会话停多久:一个会话每 10 毫秒来一条更新(要写内核),
-量它转发到另一个会话用了多久、保活报文隔多久来一个。只出数,不判快慢;会话不能断。
+量它转发到另一个会话用了多久、保活报文隔多久来一个(保持时间 9 秒),断没断;另有一个带 BFD 的邻居看断不断。
+占锁分三种长短,外加一个反复批量改规则、整表重建的程序。只出数,不判。
 三种:官方(`--impl bird`)、会话线程当场写、都交给写入线程。"""
 import json
 import os
@@ -13,6 +14,8 @@ from common import head, link  # noqa: E402
 SECS = int(os.environ.get("SECS", "60"))
 CONF = head() + """protocol bgp in1 { local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64502; passive; hold time 9; ipv4 { import all; export none; }; }
 protocol bgp out1 { local 192.0.2.1 as 64500; neighbor 192.0.2.3 as 64503; passive; hold time 9; ipv4 { import none; export where source = RTS_BGP; }; }
+protocol bfd { interface "*" { min rx interval 300 ms; min tx interval 300 ms; multiplier 5; }; }
+protocol bgp near { local 192.0.2.1 as 64500; neighbor 192.0.2.9 as 64509; connect delay time 1; connect retry time 1; hold time 90; bfd on; ipv4 { import none; export none; }; }
 protocol kernel k4 { kernel table 3100; metric 640; scan time 600; ipv4 { export where source = RTS_BGP; }; }
 """
 FEED = r'''
@@ -51,10 +54,10 @@ while (now := time.monotonic()) < t0 + SECS + 5:
         d = s.recv(65536)
         # 官方不关 Nagle:这边晚确认,它就晚发,会盖过要量的东西
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
-        if not d: print(json.dumps({"断了": s is o})); sys.exit()
+        if not d: print(json.dumps({"会话断了": True, "第几秒": round(now - t0, 1)}, ensure_ascii=False)); sys.exit()
         now = time.monotonic(); buf[s] += d
         for t, b in take(buf[s]):
-            if t == 3: print(json.dumps({"断了": list(b[:2])})); sys.exit()
+            if t == 3: print(json.dumps({"会话断了": list(b[:2]), "第几秒": round(now - t0, 1)}, ensure_ascii=False)); sys.exit()
             if t == 4:
                 if s in alive and now > t0: gaps.append(now - alive[s])
                 alive[s] = now
@@ -64,34 +67,83 @@ lat.sort(); q = lambda p: round(lat[int(len(lat) * p)] * 1000, 1)
 print(json.dumps({"发": k - 1, "到": len(lat), "转发毫秒 [中位,95%,99%,最大]": [q(.5), q(.95), q(.99), round(lat[-1] * 1000)], "保活最长间隔(秒)": round(max(gaps), 2),
     "最慢的 [第几秒,毫秒]": [[round(sent[c] - t0, 1), round(v * 1000)] for c, v in sorted(at.items(), key=lambda x: -x[1])[:6]]}, ensure_ascii=False))
 '''
-# 三个接口各带五十万条路由,删接口时整个过程占着锁。先灌好,量的时候隔一阵删一个:平时没人占,突然来一下
-HOGS = 3
-HOG = "".join(f"print('link add hog{h} type dummy'); print('link set hog{h} up'); "
-              f"[print(f'route add {{{40 + 10 * h} + (i >> 16)}}.{{i >> 8 & 255}}.{{i & 255}}.0/24 dev hog{h} table {3990 + h}') for i in range(500000)]\n" for h in range(HOGS))
+# 一个命名空间里:一张大路由表,外加许多接口。一条命令删掉一组接口,整个过程占着锁,
+# 每删一个都要把整张表走一遍,所以占多久可以按接口数来定。
+ROUTES = 200000
+BIG = f"print('link add big type dummy'); print('link set big up'); [print(f'route add {{40 + (i >> 16)}}.{{i >> 8 & 255}}.{{i & 255}}.0/24 dev big table 3990') for i in range({ROUTES})]"
+HOLDS = [float(x) for x in os.environ.get("HOLDS", "1,3,10").split(",")]
+# 节点上的管理程序那样:一批规则删了重加,一张几千条的表清掉重建,一直重复
+ADMIN = ("[print(f'rule add from 10.{i >> 8}.{i & 255}.0/24 lookup {5000 + i % 9} pref 900') for i in range(300)]; "
+         "[print(f'route add 100.{64 + (i >> 16)}.{i >> 8 & 255}.{i & 255}/32 dev big table 5000') for i in range(3000)]; "
+         "[print(f'rule del from 10.{i >> 8}.{i & 255}.0/24 lookup {5000 + i % 9} pref 900') for i in range(300)]; "
+         "print('route flush table 5000'); print('route flush cache')")
+# 真实的邻居,BFD 1.5 秒判超时(300 毫秒 × 5)
+NEAR = head(9) + """debug protocols { states };
+protocol bfd { interface "*" { min rx interval 300 ms; min tx interval 300 ms; multiplier 5; }; }
+protocol bgp a { local 192.0.2.9 as 64509; neighbor 192.0.2.1 as 64500; connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 90; bfd on; ipv4 { import all; export none; }; }
+"""
+
+
+def hold(ns, secs):
+    """让内核锁被连续占住约 `secs` 秒,返回实际占了多久。先拿一小组量出删一个接口要多久。"""
+    def go(n):
+        cmds = "".join(f"link add x{i} group 7 type dummy\naddr add 10.9.{i >> 8}.{i & 255}/32 dev x{i}\nlink set x{i} up\n" for i in range(n))
+        subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
+        time.sleep(1.5)
+        t0 = time.monotonic()
+        yield t0
+        subprocess.run([*ns, "ip", "link", "del", "group", "7"], check=True)
+        yield time.monotonic() - t0
+
+    if not hold.each:
+        # 开头那几个摊到的固定开销大,样本太小会算少
+        g = go(150)
+        next(g)
+        hold.each = next(g) / 150 / 1.3
+    g = go(max(1, min(4000, round(secs / hold.each))))
+    t0 = next(g)
+    return t0, next(g)
+
+
+hold.each = 0
 
 
 def run(t):
     kinds = [("官方", None)] if t.impl == "bird" else [("当场写", ""), ("交给写入线程", "kernel-direct-time = 0ms\n")]
     for k, (name, extra) in enumerate(kinds):
-        for hog in (False, True):
-            a, b, h = (t.lab.node(f"{x}{k}{int(hog)}") for x in "abh")
-            link(a, b, "eth0", "eth0", ["192.0.2.1/24"], ["192.0.2.2/24", "192.0.2.3/24"])
+        for j, what in enumerate(["平静", *HOLDS, "管理程序"]):
+            a, b, g, h = (t.lab.node(f"{x}{k}{j}") for x in "abgh")
+            link(a, b, "eth0", "eth0", ["192.0.2.1/29"], ["192.0.2.2/29", "192.0.2.3/29"])
+            link(a, g, "eth1", "eth0", ["192.0.2.1/32 peer 192.0.2.9"], ["192.0.2.9/32 peer 192.0.2.1"])
             d = t.dut(a, CONF, **({} if extra is None else {"files": {"rbird.limits": "bgp-threads = 1\nshards = 1\n" + extra}}))
-            if hog:
-                ns = ["nsenter", "-t", str(h.p.pid), "-n"]
-                cmds = subprocess.run(["python3", "-c", HOG], capture_output=True, text=True, check=True).stdout
+            q = t.peer(g, NEAR)
+            q.wait_proto("a")
+            ns = ["nsenter", "-t", str(h.p.pid), "-n"]
+            if what != "平静":
+                cmds = subprocess.run(["python3", "-c", BIG], capture_output=True, text=True, check=True).stdout
                 subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
-                time.sleep(2)
-            f = subprocess.Popen(["nsenter", "-t", str(b.p.pid), "-n", "python3", "-c", FEED, str(SECS)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            held, begin = [], time.monotonic() + 3
-            for x in range(HOGS if hog else 0):
-                time.sleep(SECS / (HOGS + 1))
-                t0 = time.monotonic()
-                subprocess.run([*ns, "ip", "link", "del", f"hog{x}"], check=True)
-                held.append([round(t0 - begin, 1), round(time.monotonic() - t0, 2)])
+            hold.each = 0
+            if isinstance(what, float):
+                hold(ns, 0.1)
+            time.sleep(2)
+            down = lambda: q.log().count("a: State changed to stop") + q.log().count("a: State changed to down")
+            n0 = down()
+            secs = SECS if what in ("平静", "管理程序") else 20 + what
+            begin = time.monotonic() + 3
+            f = subprocess.Popen(["nsenter", "-t", str(b.p.pid), "-n", "python3", "-c", FEED, str(secs)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            note, loops = "", 0
+            if isinstance(what, float):
+                time.sleep(9)
+                t0, us = hold(ns, what)
+                note = f"占锁 {us:.2f} 秒(第 {t0 - begin:.1f} 秒起)"
+                assert us > what * 0.5, us
+            elif what == "管理程序":
+                cmds = subprocess.run(["python3", "-c", ADMIN], capture_output=True, text=True, check=True).stdout
+                while time.monotonic() < begin + secs:
+                    subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
+                    loops += 1
+                note = f"重复 {loops} 遍"
             so, se = f.communicate()
             out = json.loads(so or json.dumps({"出错": se[-600:]}))
-            print(name, f"占锁 [第几秒,多久] {held}" if hog else "平静", json.dumps(out, ensure_ascii=False), flush=True)
-            assert "到" in out and out["到"] == out["发"], out
+            print(name, what if note == "" else f"{what}: {note}", json.dumps(out, ensure_ascii=False), "带 BFD 的邻居断了" if down() > n0 else "带 BFD 的邻居没断", flush=True)
             d.stop()
-            assert not hog or max(x[1] for x in held) > 0.2, held
