@@ -6,6 +6,7 @@ pub mod ext;
 pub mod filter;
 pub mod ids;
 pub mod iface;
+pub mod mpls;
 pub mod net;
 pub mod nexthop;
 pub mod pressure;
