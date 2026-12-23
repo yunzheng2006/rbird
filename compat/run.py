@@ -23,15 +23,15 @@
   t.cmd(d, "show …")     执行并记录原始应答(编号 + 文字)
 """
 import argparse
-import contextlib
+import concurrent.futures
 import difflib
 import glob
 import importlib.util
-import io
 import json
-import multiprocessing
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -123,14 +123,25 @@ def find(args):
     return r
 
 
-def case(job):
-    """跑一个用例,返回 (名字, 结果, 输出)。没有结果(跳过)时第二项为 None。"""
-    p, o = job
-    name = os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        r = judge(p, name, o)
-    return name, r, out.getvalue()
+def title(p):
+    return os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
+
+
+def child(p, argv):
+    """另起一个进程只跑这一个用例,返回 (结果, 输出)。"""
+    fd, out = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        r = subprocess.run([sys.executable, "-B", os.path.abspath(__file__), *argv, "--json", out, p], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env={**os.environ, "COMPAT_CHILD": "1"})
+        text = "".join(x for x in r.stdout.splitlines(True) if not x.startswith("共 1 个"))
+        with open(out) as f:
+            got = f.read()
+        if not got:
+            return "error", f"出错 {p}:子进程退出 {r.returncode},没有结果\n{text}"
+        return next(iter(json.loads(got).values()), None), text
+    finally:
+        os.unlink(out)
 
 
 def judge(p, name, o):
@@ -188,14 +199,29 @@ def main():
         sys.exit("没有匹配的用例")
     if "rbird" in o.impl or o.impl == "both" and not (o.twice or o.mutate):
         lab.rbird_path()  # 找不到就在这里退出,不要等到子进程里
-    with multiprocessing.Pool(o.j, lab.die_with_parent, maxtasksperchild=1) as pool:
-        for name, r, text in pool.imap_unordered(case, [(p, o) for p in cases], chunksize=1):
-            print(text, end="", flush=True)
-            if r:
-                # 同一个用例可以写多遍(查偶发);有一次不过就算不过
-                times[r] = times.get(r, 0) + 1
-                if result.get(name, "pass") == "pass":
-                    result[name] = r
+
+    def note(p, r):
+        if r:
+            # 同一个用例可以写多遍(查偶发);有一次不过就算不过
+            name = title(p)
+            times[r] = times.get(r, 0) + 1
+            if result.get(name, "pass") == "pass":
+                result[name] = r
+
+    if os.environ.get("COMPAT_CHILD"):
+        lab.die_with_parent()
+    if o.j > 1 and len(cases) > 1:
+        argv = ["--impl", o.impl] + [f"--{k}" for k in ("twice", "mutate") if getattr(o, k)] + ["-v"] * o.v
+        with concurrent.futures.ThreadPoolExecutor(o.j) as ex:
+            todo = {ex.submit(child, p, argv): p for p in cases}
+            for f in concurrent.futures.as_completed(todo):
+                r, text = f.result()
+                print(text, end="", flush=True)
+                note(todo[f], r)
+    else:
+        for p in cases:
+            note(p, judge(p, title(p), o))
+            sys.stdout.flush()
     bad = sum(v != "pass" for v in result.values())
     print(f"共 {len(cases)} 个,{bad} 个有问题" + (f";逐次:{times}" if len(set(cases)) < len(cases) else ""))
     if o.json:
