@@ -265,8 +265,6 @@ pub(crate) struct HostSlot {
     pub prev: Option<Arc<crate::host::HostState>>,
     /// 用着它的属性份数。
     pub attrs: u32,
-    /// 上次因为它重算路由的时刻。
-    pub moved: BTime,
     /// 结果变了,还没轮到重算。
     pub dirty: bool,
     /// 正在重算的这一轮包含它。

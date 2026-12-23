@@ -1409,6 +1409,114 @@ fn add_path_counters_follow_events() {
     assert_eq!([a, b, c], [9, 4, 5]);
 }
 
+/// 一个对端用三十万个不同的路径编号,多得来源编号在路由条目里放不下:照样一条不少,也不影响
+/// 别的对端;撤掉之后一点不剩。
+#[test]
+fn too_many_sources_still_kept() {
+    const N: u32 = 300_000;
+    let (rib, log) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut bad = chan(&rib, 1, T0, |_| {}).importer();
+    let mut good = chan(&rib, 2, T0, |_| {}).importer();
+    let a = Arc::new(attrs(100, "198.51.100.1"));
+    let put = |i: &mut Importer, net, id, up: bool| {
+        let src = i.source(id);
+        i.update(RouteUpdate {
+            net,
+            src,
+            attrs: up.then(|| a.clone()),
+        });
+    };
+    let net = |k: u32| Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap());
+    for k in 0..N {
+        put(&mut bad, net(k % 30_000), k + 1, true);
+    }
+    bad.flush_wait();
+    for k in 0..1000 {
+        put(&mut good, net(k), 0, true);
+    }
+    good.flush_wait();
+    rib.settle();
+    let count = |p: Option<u32>| {
+        let q = Query {
+            proto: p.map(ProtoId),
+            ..Query::all(T0)
+        };
+        rib.query_count(q).shown
+    };
+    assert_eq!((count(Some(1)), count(Some(2))), (N as u64, 1000));
+    // 编号超出的那些也认得出是谁的:原样再来一遍算没变,改一条只多不出一条
+    for k in N - 100..N {
+        put(&mut bad, net(k % 30_000), k + 1, true);
+    }
+    bad.flush_wait();
+    rib.settle();
+    let s = rib.channel_stats(ChannelId(1)).unwrap();
+    assert_eq!((s.imp_updates_ignored, s.imp_routes), (100, N));
+    for k in 0..N {
+        put(&mut bad, net(k % 30_000), k + 1, false);
+    }
+    bad.flush_wait();
+    rib.settle();
+    assert_eq!((count(Some(1)), count(Some(2))), (0, 1000));
+    assert!(log.warns.lock().unwrap().is_empty());
+}
+
+/// 对端对同一个前缀把路径编号换个不停(撤了再发),而另一头的 add-path 会话一直不来取:占用不涨,
+/// 每条的处理时间也不升,别的对端照常。
+#[test]
+fn changing_path_ids_do_not_pile_up() {
+    let p = Arc::new(Pressure::default());
+    let rib = Rib::new(RibConfig {
+        shards: 1,
+        pressure: p.clone(),
+        ..RibConfig::new(Arc::new(Log::default()))
+    });
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut bad = chan(&rib, 1, T0, |_| {}).importer();
+    let mut good = chan(&rib, 2, T0, |_| {}).importer();
+    let mut e = chan(&rib, 9, T0, |c| {
+        c.mode = ExportMode::Any;
+        c.out_filter = FilterSpec::Accept;
+    })
+    .exporter(no_waker());
+    send(&mut good, "10.0.0.0/24", Some(attrs(5, "198.51.100.2")));
+    e.start();
+    let mut peer = Peer::default();
+    peer.apply(collect(&rib, &mut e));
+    let a = Arc::new(attrs(100, "198.51.100.1"));
+    let round = |i: &mut Importer, from: u32, keep: bool| {
+        let t = Instant::now();
+        for id in from..from + 50_000 {
+            let src = i.source(id);
+            for up in [true, false] {
+                i.update(RouteUpdate {
+                    net: net("10.0.0.0/24"),
+                    src,
+                    attrs: (up || keep && id < from + 100).then(|| a.clone()),
+                });
+            }
+        }
+        i.flush_wait();
+        rib.settle();
+        let used = p.accounts().iter().map(|x| x.1).sum::<usize>();
+        (t.elapsed(), used)
+    };
+    let (t0, m0) = round(&mut bad, 1, false);
+    let (t1, m1) = round(&mut bad, 50_001, false);
+    assert!(m1 < m0 + 64 * 1024, "{m0} {m1}");
+    assert!(t1 < t0 * 5, "{t0:?} {t1:?}");
+    // 留下一百条,超过逐个记的上限:一条不少
+    round(&mut bad, 100_001, true);
+    peer.apply(collect(&rib, &mut e));
+    assert_eq!(peer.have.len(), 101);
+    send(&mut good, "10.0.0.0/24", Some(attrs(6, "198.51.100.2")));
+    peer.apply(collect(&rib, &mut e));
+    let src = good.source(0).global;
+    let got = peer.have.iter().find(|r| r.0 .1 == src).unwrap().1;
+    assert_eq!(got.attrs.preference, 6);
+}
+
 /// 必定被协议检查挡下的不往外送,但计数、撤销、查询都和送过去再挡一样。
 #[test]
 fn early_rejects_look_the_same() {

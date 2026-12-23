@@ -11,40 +11,83 @@ pub(crate) trait Key: Copy + Eq + Default {
     fn of(n: &Net) -> Option<Self>;
     fn net(&self) -> Net;
     fn hash(&self, s: &Seeds) -> u64;
+    /// 前缀以外借放的计数,在键的空位里;不参与比较和哈希。
+    fn tag(&self) -> u32;
+    fn set_tag(&mut self, v: u32);
+}
+
+/// 一个字节的长度,和借放在另外三个字节里的计数。
+#[derive(Clone, Copy, Default)]
+struct Len(u32);
+impl Len {
+    fn new(l: u8) -> Self {
+        Self(l as u32)
+    }
+    #[inline(always)]
+    fn get(self) -> u8 {
+        self.0 as u8
+    }
+}
+impl PartialEq for Len {
+    #[inline(always)]
+    fn eq(&self, o: &Self) -> bool {
+        self.get() == o.get()
+    }
+}
+impl Eq for Len {}
+macro_rules! tagged {
+    ($t:tt) => {
+        #[inline(always)]
+        fn tag(&self) -> u32 {
+            self.$t.0 >> 8
+        }
+        #[inline(always)]
+        fn set_tag(&mut self, v: u32) {
+            self.$t.0 = v << 8 | self.$t.0 & 0xff
+        }
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct K4 {
     a: u32,
-    l: u8,
+    l: Len,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct K6 {
     a: [u32; 4],
-    l: u8,
+    l: Len,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct KRoa4 {
     a: u32,
     asn: u32,
-    l: u8,
+    l: Len,
     max: u8,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct KRoa6 {
     a: [u32; 4],
     asn: u32,
-    l: u8,
+    l: Len,
     max: u8,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KAny(Net);
-impl Default for KAny {
-    fn default() -> Self {
-        Self(Net::Mpls(0))
-    }
+/// RD 拆成两个字,免得为 8 字节对齐多占。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KVpn4 {
+    rd: [u32; 2],
+    p: K4,
 }
-
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KVpn6 {
+    rd: [u32; 2],
+    p: K6,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KMpls {
+    label: u32,
+    l: Len,
+}
 fn split6(p: &Prefix6) -> [u32; 4] {
     let v = p.bits();
     [
@@ -73,42 +116,45 @@ fn h6(s: &Seeds, a: &[u32; 4], x: u64) -> u64 {
 }
 
 impl Key for K4 {
+    tagged!(l);
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Ip4(p) => Some(Self {
                 a: p.bits(),
-                l: p.plen(),
+                l: Len::new(p.plen()),
             }),
             _ => None,
         }
     }
     fn net(&self) -> Net {
-        Net::Ip4(p4(self.a, self.l))
+        Net::Ip4(p4(self.a, self.l.get()))
     }
     #[inline]
     fn hash(&self, s: &Seeds) -> u64 {
-        s.h1((self.a as u64) << 8 | self.l as u64)
+        s.h1((self.a as u64) << 8 | self.l.get() as u64)
     }
 }
 impl Key for K6 {
+    tagged!(l);
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Ip6(p) => Some(Self {
                 a: split6(p),
-                l: p.plen(),
+                l: Len::new(p.plen()),
             }),
             _ => None,
         }
     }
     fn net(&self) -> Net {
-        Net::Ip6(p6(&self.a, self.l))
+        Net::Ip6(p6(&self.a, self.l.get()))
     }
     #[inline]
     fn hash(&self, s: &Seeds) -> u64 {
-        h6(s, &self.a, self.l as u64)
+        h6(s, &self.a, self.l.get() as u64)
     }
 }
 impl Key for KRoa4 {
+    tagged!(l);
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Roa4 {
@@ -118,7 +164,7 @@ impl Key for KRoa4 {
             } => Some(Self {
                 a: prefix.bits(),
                 asn: *asn,
-                l: prefix.plen(),
+                l: Len::new(prefix.plen()),
                 max: *max_len,
             }),
             _ => None,
@@ -126,19 +172,20 @@ impl Key for KRoa4 {
     }
     fn net(&self) -> Net {
         Net::Roa4 {
-            prefix: p4(self.a, self.l),
+            prefix: p4(self.a, self.l.get()),
             max_len: self.max,
             asn: self.asn,
         }
     }
     fn hash(&self, s: &Seeds) -> u64 {
         s.h2(
-            (self.a as u64) << 16 | (self.l as u64) << 8 | self.max as u64,
+            (self.a as u64) << 16 | (self.l.get() as u64) << 8 | self.max as u64,
             self.asn as u64,
         )
     }
 }
 impl Key for KRoa6 {
+    tagged!(l);
     fn of(n: &Net) -> Option<Self> {
         match n {
             Net::Roa6 {
@@ -148,7 +195,7 @@ impl Key for KRoa6 {
             } => Some(Self {
                 a: split6(prefix),
                 asn: *asn,
-                l: prefix.plen(),
+                l: Len::new(prefix.plen()),
                 max: *max_len,
             }),
             _ => None,
@@ -156,7 +203,7 @@ impl Key for KRoa6 {
     }
     fn net(&self) -> Net {
         Net::Roa6 {
-            prefix: p6(&self.a, self.l),
+            prefix: p6(&self.a, self.l.get()),
             max_len: self.max,
             asn: self.asn,
         }
@@ -165,27 +212,66 @@ impl Key for KRoa6 {
         h6(
             s,
             &self.a,
-            (self.asn as u64) << 16 | (self.l as u64) << 8 | self.max as u64,
+            (self.asn as u64) << 16 | (self.l.get() as u64) << 8 | self.max as u64,
         )
     }
 }
-impl Key for KAny {
+fn rd2(rd: &Rd) -> [u32; 2] {
+    [(rd.0 >> 32) as u32, rd.0 as u32]
+}
+fn rd1(rd: &[u32; 2]) -> Rd {
+    Rd((rd[0] as u64) << 32 | rd[1] as u64)
+}
+macro_rules! vpn {
+    ($k:ident, $p:ident, $vpn:ident, $ip:ident) => {
+        impl Key for $k {
+            fn tag(&self) -> u32 {
+                self.p.tag()
+            }
+            fn set_tag(&mut self, v: u32) {
+                self.p.set_tag(v)
+            }
+            fn of(n: &Net) -> Option<Self> {
+                match n {
+                    Net::$vpn(rd, p) => Some(Self {
+                        rd: rd2(rd),
+                        p: $p::of(&Net::$ip(*p))?,
+                    }),
+                    _ => None,
+                }
+            }
+            fn net(&self) -> Net {
+                match self.p.net() {
+                    Net::$ip(p) => Net::$vpn(rd1(&self.rd), p),
+                    n => n,
+                }
+            }
+            fn hash(&self, s: &Seeds) -> u64 {
+                s.h2(rd1(&self.rd).0, self.p.hash(s))
+            }
+        }
+    };
+}
+vpn!(KVpn4, K4, Vpn4, Ip4);
+vpn!(KVpn6, K6, Vpn6, Ip6);
+impl Key for KMpls {
+    tagged!(l);
     fn of(n: &Net) -> Option<Self> {
-        Some(Self(*n))
-    }
-    fn net(&self) -> Net {
-        self.0
-    }
-    fn hash(&self, s: &Seeds) -> u64 {
-        match &self.0 {
-            Net::Vpn4(rd, p) => s.h2(rd.0, (p.bits() as u64) << 8 | p.plen() as u64),
-            Net::Vpn6(rd, p) => h6(s, &split6(p), rd.0.rotate_left(8) ^ p.plen() as u64),
-            Net::Mpls(l) => s.h1(*l as u64),
-            n => hash_net(s, n),
+        match n {
+            Net::Mpls(label) => Some(Self {
+                label: *label,
+                l: Len(0),
+            }),
+            _ => None,
         }
     }
+    fn net(&self) -> Net {
+        Net::Mpls(self.label)
+    }
+    fn hash(&self, s: &Seeds) -> u64 {
+        s.h1(self.label as u64)
+    }
 }
-
 pub(crate) fn hash_net(s: &Seeds, n: &Net) -> u64 {
     fn go<K: Key>(s: &Seeds, n: &Net) -> u64 {
         K::of(n).unwrap_or_default().hash(s)
@@ -195,27 +281,28 @@ pub(crate) fn hash_net(s: &Seeds, n: &Net) -> u64 {
         Net::Ip6(_) => go::<K6>(s, n),
         Net::Roa4 { .. } => go::<KRoa4>(s, n),
         Net::Roa6 { .. } => go::<KRoa6>(s, n),
-        _ => go::<KAny>(s, n),
+        Net::Vpn4(..) => go::<KVpn4>(s, n),
+        Net::Vpn6(..) => go::<KVpn6>(s, n),
+        Net::Mpls(_) => go::<KMpls>(s, n),
     }
 }
 
-const DEAD: u32 = u32::MAX;
+/// 三个字节放得下的最大值。
+const DEAD: u32 = 0xff_ffff;
 
 #[derive(Clone, Copy)]
 struct Ent<K> {
+    /// 键里借放着:有几个导出通道的待发集合里有它。不为 0 时编号不能回收,空闲时为 `DEAD`。
+    /// 订阅远没有一千六百万个,放得下。
     key: K,
     /// 最优路由;空前缀为 `NONE`。空闲时是空闲链。
     head: u32,
-    /// 有几个导出通道的待发集合里有它:不为 0 时编号不能回收。空闲时为 `DEAD`。
-    refs: u32,
 }
 impl<K: Key> Default for Ent<K> {
     fn default() -> Self {
-        Self {
-            key: K::default(),
-            head: NONE,
-            refs: DEAD,
-        }
+        let mut key = K::default();
+        key.set_tag(DEAD);
+        Self { key, head: NONE }
     }
 }
 impl<K: Key> Slot for Ent<K> {
@@ -226,7 +313,7 @@ impl<K: Key> Slot for Ent<K> {
         self.head = v
     }
     fn dead(&self) -> bool {
-        self.refs == DEAD
+        self.key.tag() == DEAD
     }
 }
 
@@ -250,20 +337,14 @@ impl<K: Key> Nets<K> {
         self.idx.find(h, |&i| self.ents.get(i).key == k).copied()
     }
     fn is(&self, i: u32, n: &Net) -> bool {
-        self.ents.present(i)
-            && self.ents.get(i).refs != DEAD
-            && K::of(n) == Some(self.ents.get(i).key)
+        self.ents.present(i) && !self.ents.get(i).dead() && K::of(n) == Some(self.ents.get(i).key)
     }
     fn get_or_insert(&mut self, n: &Net, h: u64) -> Option<u32> {
         let k = K::of(n)?;
         if let Some(&i) = self.idx.find(h, |&i| self.ents.get(i).key == k) {
             return Some(i);
         }
-        let i = self.ents.insert(Ent {
-            key: k,
-            head: NONE,
-            refs: 0,
-        });
+        let i = self.ents.insert(Ent { key: k, head: NONE });
         let (ents, seeds) = (&self.ents, &self.seeds);
         self.idx
             .insert_unique(h, i, |&j| ents.get(j).key.hash(seeds));
@@ -289,7 +370,9 @@ pub(crate) enum NetTab {
     V6(Nets<K6>),
     Roa4(Nets<KRoa4>),
     Roa6(Nets<KRoa6>),
-    Any(Nets<KAny>),
+    Vpn4(Nets<KVpn4>),
+    Vpn6(Nets<KVpn6>),
+    Mpls(Nets<KMpls>),
 }
 
 macro_rules! each {
@@ -299,7 +382,9 @@ macro_rules! each {
             NetTab::V6($n) => $e,
             NetTab::Roa4($n) => $e,
             NetTab::Roa6($n) => $e,
-            NetTab::Any($n) => $e,
+            NetTab::Vpn4($n) => $e,
+            NetTab::Vpn6($n) => $e,
+            NetTab::Mpls($n) => $e,
         }
     };
 }
@@ -311,7 +396,9 @@ impl NetTab {
             NetType::Ip6 => Self::V6(Nets::new(s)),
             NetType::Roa4 => Self::Roa4(Nets::new(s)),
             NetType::Roa6 => Self::Roa6(Nets::new(s)),
-            _ => Self::Any(Nets::new(s)),
+            NetType::Vpn4 => Self::Vpn4(Nets::new(s)),
+            NetType::Vpn6 => Self::Vpn6(Nets::new(s)),
+            NetType::Mpls => Self::Mpls(Nets::new(s)),
         }
     }
     #[inline]
@@ -350,18 +437,24 @@ impl NetTab {
     }
     #[inline]
     pub fn live(&self, i: u32) -> bool {
-        each!(self, t => t.ents.present(i) && t.ents.get(i).refs != DEAD)
+        each!(self, t => t.ents.present(i) && !t.ents.get(i).dead())
     }
     pub fn refs(&self, i: u32) -> u32 {
-        each!(self, t => t.ents.get(i).refs)
+        each!(self, t => t.ents.get(i).key.tag())
     }
     #[inline]
     pub fn add_ref(&mut self, i: u32) {
-        each!(self, t => t.ents.get_mut(i).refs += 1)
+        each!(self, t => {
+            let k = &mut t.ents.get_mut(i).key;
+            k.set_tag(k.tag() + 1)
+        })
     }
     #[inline]
     pub fn drop_ref(&mut self, i: u32) {
-        each!(self, t => t.ents.get_mut(i).refs -= 1)
+        each!(self, t => {
+            let k = &mut t.ents.get_mut(i).key;
+            k.set_tag(k.tag() - 1)
+        })
     }
     pub fn top(&self) -> u32 {
         each!(self, t => t.ents.top())
@@ -393,10 +486,13 @@ mod tests {
     #[test]
     fn entry_sizes() {
         use std::mem::size_of;
-        assert_eq!(size_of::<Ent<K4>>(), 16);
-        assert_eq!(size_of::<Ent<K6>>(), 28);
+        assert_eq!(size_of::<Ent<K4>>(), 12);
+        assert_eq!(size_of::<Ent<K6>>(), 24);
         assert_eq!(size_of::<Ent<KRoa4>>(), 20);
         assert_eq!(size_of::<Ent<KRoa6>>(), 32);
+        assert_eq!(size_of::<Ent<KVpn4>>(), 20);
+        assert_eq!(size_of::<Ent<KVpn6>>(), 32);
+        assert_eq!(size_of::<Ent<KMpls>>(), 12);
     }
 
     #[test]
