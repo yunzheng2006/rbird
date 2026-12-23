@@ -361,6 +361,8 @@ struct Params {
 
 /// 一个线程记多少份改好的属性。一轮最多取几百条,同组的会话轮流取,都要还在。
 const SHARED: usize = 1024;
+/// 太大的不记:份数封了顶,每份的大小由对端说了算(扩展报文里能到 64 KB)。正常的只有一两百字节。
+const SHARED_BYTES: usize = 2048;
 
 struct Done {
     group: Group,
@@ -463,6 +465,9 @@ pub fn shared(
         return Ok(a);
     }
     let out = update_attrs(x, cf, cc, ch, r, r.bgp.as_deref(), build)?;
+    if out.heap_bytes().max(r.ext.heap_bytes()) > SHARED_BYTES {
+        return Ok(out);
+    }
     let d = Done {
         group: g,
         input: r.clone(),
@@ -846,6 +851,42 @@ mod tests {
             }
         }
         assert!(good > 1000 && bad > 1000, "{good} {bad}");
+    }
+
+    /// 特大的属性不留在共用表里:谁都可以发来一千多份各不相同的。
+    #[test]
+    fn huge_attributes_are_not_kept() {
+        let mut cf = base(64496, 65001);
+        cf.finalize(&T).unwrap();
+        let x = ExportCtx {
+            proto: ProtoId(1),
+            is_interior: false,
+            public_as: 64496,
+            rr_cluster_id: 0,
+            remote_ip: "198.51.100.1".parse().unwrap(),
+            iface: None,
+            as4: true,
+            peer_llgr_aware: true,
+        };
+        let ch = ExportChan {
+            af: Af::IPV4,
+            ext_next_hop: false,
+            next_hop: Nh {
+                addr: "192.0.2.1".parse().unwrap(),
+                ll: None,
+            },
+        };
+        let g = group(&x, &cf, &cf.channels[0], &ch);
+        let mut b = ExtBuilder::new();
+        for (n, kept) in [(10, true), (4000, false)] {
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+            let l: Vec<u32> = (0..n).collect();
+            a.ext.put_bgp(COMMUNITY, AttrRef::Clist(&l));
+            let a = Arc::new(a);
+            let mut get = || shared(g, &x, &cf, &cf.channels[0], &ch, &a, &mut b).unwrap();
+            assert_eq!(get().ptr_eq(&get()), kept);
+            assert_eq!(Arc::strong_count(&a), 1 + kept as usize);
+        }
     }
 
     /// 只有对端地址、对端 AS 不同的外部会话要归到同一组,第二个会话拿到的就是第一个算好的那份。
