@@ -31,7 +31,7 @@ pub struct SockOpts {
     /// 本地链路地址用的接口编号。
     pub scope: IfIndex,
     pub ttl: Option<u8>,
-    /// 收包的最小 TTL(GTSM)。
+    /// 收包的最小 TTL(GTSM)。TCP 由内核丢弃;数据报由 `DgramSocket::recv` 丢弃。
     pub min_ttl: Option<u8>,
     /// TOS / traffic class,含低两位。
     pub tos: Option<u8>,
@@ -42,15 +42,18 @@ pub struct SockOpts {
 }
 
 impl SockOpts {
+    fn apply_tcp(&self, fd: RawFd, af: Af) -> io::Result<()> {
+        self.apply(fd, af)?;
+        self.min_ttl.map_or(Ok(()), |t| set_min_ttl(fd, af, t))
+    }
+
+    /// 不含 `min_ttl`:内核只对 TCP 执行它,对 UDP 和 raw 设了也返回成功,但不拦包。
     fn apply(&self, fd: RawFd, af: Af) -> io::Result<()> {
         if let Some(dev) = &self.bind_dev {
             bind_device(fd, dev)?;
         }
         if let Some(t) = self.ttl {
             set_ttl(fd, af, t)?;
-        }
-        if let Some(t) = self.min_ttl {
-            set_min_ttl(fd, af, t)?;
         }
         if let Some(t) = self.tos {
             match af {
@@ -103,22 +106,45 @@ fn set_min_ttl(fd: RawFd, af: Af, ttl: u8) -> io::Result<()> {
     }
 }
 
+/// 口令。`Debug` / `Display` 只说有没有,内容只能用 `expose` 明确取出来。
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn new(v: impl Into<Vec<u8>>) -> Self {
+        Self(v.into())
+    }
+    /// 交给内核时才用。不要拿去格式化。
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() {
+            "(unset)"
+        } else {
+            "(set)"
+        })
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// 一条 TCP MD5 密钥,按对端地址(段)匹配。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Md5Key {
     pub remote: IpAddr,
     /// `None` 表示单个地址。
     pub plen: Option<u8>,
     /// 对端是本地链路地址时的接口。
     pub scope: IfIndex,
-    pub password: Vec<u8>,
-}
-
-/// 密码不进日志。
-impl std::fmt::Debug for Md5Key {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Md5Key({}/{:?})", self.remote, self.plen)
-    }
+    pub password: Secret,
 }
 
 #[repr(C)]
@@ -133,7 +159,7 @@ struct TcpMd5Sig {
 
 /// `password` 为空表示删除。
 fn set_md5(fd: RawFd, k: &Md5Key, remove: bool) -> io::Result<()> {
-    let pw: &[u8] = if remove { &[] } else { &k.password };
+    let pw: &[u8] = if remove { &[] } else { k.password.expose() };
     if pw.len() > MD5_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -214,7 +240,7 @@ impl TcpListener {
     pub fn bind(ip: IpAddr, port: u16, o: &SockOpts) -> io::Result<Self> {
         let af = Af::of(ip);
         let fd = new_socket(af, libc::SOCK_STREAM, libc::IPPROTO_TCP)?;
-        o.apply(fd.as_raw_fd(), af)?;
+        o.apply_tcp(fd.as_raw_fd(), af)?;
         if af == Af::V6 {
             set_int(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
         }
@@ -264,7 +290,7 @@ pub struct ConnectOpts {
     /// 源地址;`None` 由内核选。
     pub local: Option<IpAddr>,
     pub local_port: u16,
-    pub md5: Option<Vec<u8>>,
+    pub md5: Option<Secret>,
     pub opts: SockOpts,
 }
 
@@ -288,7 +314,7 @@ impl TcpStream {
         let af = Af::of(c.remote);
         let fd = new_socket(af, libc::SOCK_STREAM, libc::IPPROTO_TCP)?;
         let raw = fd.as_raw_fd();
-        c.opts.apply(raw, af)?;
+        c.opts.apply_tcp(raw, af)?;
         set_int(raw, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)?;
         if c.local.is_some() || c.local_port != 0 {
             if c.local_port != 0 {
@@ -390,6 +416,7 @@ pub struct DgramSocket {
     fd: OwnedFd,
     af: Af,
     raw: bool,
+    min_ttl: Option<u8>,
 }
 
 /// 数据报套接字的参数。
@@ -406,6 +433,9 @@ pub struct DgramOpts {
     pub rcvbuf: usize,
     /// 接受校验和为 0 的 IPv6 UDP。
     pub no_csum6: bool,
+    /// 允许别的套接字绑同一个 UDP 端口。默认不许:两边都开时,别的进程也能绑上来截走报文。
+    /// BIRD 只要指定了端口就开;UDP 没有 TIME_WAIT,重启用不着它。
+    pub reuse_addr: bool,
 }
 
 impl DgramSocket {
@@ -419,7 +449,7 @@ impl DgramSocket {
                 set_int(fd, libc::IPPROTO_UDP, UDP_NO_CHECK6_RX, 1)?;
             }
         }
-        if port != 0 {
+        if o.reuse_addr {
             set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
         }
         bind(fd, o.bind.unwrap_or(af.unspecified()), port, o.common.scope)?;
@@ -466,12 +496,13 @@ impl DgramSocket {
         let fd = new_socket(af, ty, proto)?;
         let raw = fd.as_raw_fd();
         o.common.apply(raw, af)?;
+        let want_ttl = o.want_ttl || o.common.min_ttl.is_some();
         match af {
             Af::V4 => {
                 if o.want_dst {
                     set_int(raw, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)?;
                 }
-                if o.want_ttl {
+                if want_ttl {
                     set_int(raw, libc::IPPROTO_IP, libc::IP_RECVTTL, 1)?;
                 }
                 set_int(
@@ -485,7 +516,7 @@ impl DgramSocket {
                 if o.want_dst {
                     set_int(raw, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
                 }
-                if o.want_ttl {
+                if want_ttl {
                     set_int(raw, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT, 1)?;
                 }
                 set_int(
@@ -509,6 +540,7 @@ impl DgramSocket {
             fd,
             af,
             raw: ty == libc::SOCK_RAW,
+            min_ttl: o.common.min_ttl,
         })
     }
 
@@ -645,6 +677,8 @@ impl DgramSocket {
         cvt_len(unsafe { libc::sendmsg(self.fd.as_raw_fd(), &m, libc::MSG_NOSIGNAL) })
     }
 
+    /// 收一个数据报。`InvalidData` 表示这一个被丢弃(TTL 不足或取不到、IP 头不对),
+    /// 套接字没有出错,应当接着收。
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<RecvInfo> {
         let mut ss = zeroed_storage();
         let mut iov = libc::iovec {
@@ -699,6 +733,13 @@ impl DgramSocket {
                 }
                 c = libc::CMSG_NXTHDR(&m, c);
             }
+        }
+        // 取不到 TTL 也算不合格:不能证明对方在合法距离内。
+        if self
+            .min_ttl
+            .is_some_and(|min| r.ttl.is_none_or(|t| t < min))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         if self.raw && self.af == Af::V4 {
             r.start = ip4_header_len(buf.get(..n).unwrap_or(&[]))
@@ -939,6 +980,82 @@ mod tests {
             wait(&r, libc::POLLIN);
             assert!(r.recv(&mut b[..3]).unwrap().truncated);
         }
+    }
+
+    #[test]
+    fn secrets_never_show_up_in_debug_output() {
+        let password = Secret::new("hunter2");
+        let ip: IpAddr = [192, 0, 2, 1].into();
+        let c = ConnectOpts {
+            remote: ip,
+            port: 179,
+            local: None,
+            local_port: 0,
+            md5: Some(password.clone()),
+            opts: SockOpts::default(),
+        };
+        let k = Md5Key {
+            remote: ip,
+            plen: None,
+            scope: IfIndex(0),
+            password: password.clone(),
+        };
+        let raw = format!("{:?}", password.expose());
+        for t in [format!("{c:?} {k:?} {password}"), format!("{c:#?} {k:#?}")] {
+            assert!(t.contains("(set)"), "{t}");
+            assert!(!t.contains("hunter2") && !t.contains(&raw), "{t}");
+        }
+        assert_eq!(Secret::default().to_string(), "(unset)");
+    }
+
+    #[test]
+    fn datagrams_below_min_ttl_are_dropped() {
+        for ip in ["127.0.0.1", "::1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let af = Af::of(ip);
+            let with = |ttl, min_ttl| DgramOpts {
+                common: SockOpts {
+                    ttl,
+                    min_ttl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // 没有另外要求 want_ttl,也必须生效
+            let r = DgramSocket::udp(af, 0, &with(None, Some(255))).unwrap();
+            let port = sock_name(r.as_raw_fd(), libc::getsockname).unwrap().1;
+            let mut b = [0; 16];
+            for (ttl, ok) in [(254, false), (1, false), (255, true)] {
+                let s = DgramSocket::udp(af, 0, &with(Some(ttl), None)).unwrap();
+                s.send_to(b"x", ip, port, None, IfIndex(0)).unwrap();
+                wait(&r, libc::POLLIN);
+                match r.recv(&mut b) {
+                    Ok(i) => assert!(ok && i.ttl == Some(255), "TTL {ttl} 被放进来了"),
+                    Err(e) => assert!(!ok && e.kind() == io::ErrorKind::InvalidData, "{e}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn udp_port_is_exclusive_unless_asked() {
+        let any = DgramSocket::udp(Af::V4, 0, &DgramOpts::default()).unwrap();
+        let port = sock_name(any.as_raw_fd(), libc::getsockname).unwrap().1;
+        // 对方就算开了重用也抢不走
+        let thief = DgramOpts {
+            bind: Some([127, 0, 0, 1].into()),
+            reuse_addr: true,
+            ..Default::default()
+        };
+        let e = DgramSocket::udp(Af::V4, port, &thief).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        drop(any);
+        let _a = DgramSocket::udp(Af::V4, port, &thief).unwrap();
+        let shared = DgramOpts {
+            reuse_addr: true,
+            ..Default::default()
+        };
+        assert!(DgramSocket::udp(Af::V4, port, &shared).is_ok());
     }
 
     #[test]

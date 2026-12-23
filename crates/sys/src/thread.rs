@@ -59,10 +59,10 @@ fn apply(class: Class, p: SchedPolicy) -> io::Result<()> {
     match class {
         Class::Normal => Ok(()),
         Class::Critical => {
-            if p.realtime && set_realtime(10).is_ok() {
+            if p.realtime && set_realtime(50).is_ok() {
                 return Ok(());
             }
-            set_nice(-10)
+            set_nice(-20)
         }
         Class::Worker => {
             reserve(p.reserve_cores)?;
@@ -77,7 +77,7 @@ fn set_realtime(prio: i32) -> io::Result<()> {
         sched_priority: prio,
     };
     // SAFETY: `p` 在调用期间有效;0 表示当前线程。
-    cvt(unsafe { libc::sched_setscheduler(0, libc::SCHED_RR, &p) }).map(drop)
+    cvt(unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &p) }).map(drop)
 }
 
 /// Linux 上 nice 是逐线程的,`who = 0` 指当前线程。

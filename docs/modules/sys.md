@@ -35,6 +35,10 @@ loop {
 
 `SockOpts::bind_dev` 绑定接口或 VRF。发数据报时 `src` 指定源地址,`ifindex` 指定出接口。
 
+- 口令一律用 `Secret`:`Debug` / `Display` 只显示 `(set)` / `(unset)`,内容要用 `expose()` 取。
+- `min_ttl`:TCP 由内核执行;UDP 和 raw 套接字上内核接受这个选项但不拦包(已在构建机实测),所以由 `recv` 检查,TTL 不足或取不到就返回 `InvalidData`(丢这一个,接着收)。**BFD 和 OSPF 不设它**:它们像 BIRD 一样在协议里检查并记 `wrong TTL`,只查一处。
+- UDP 端口默认独占。BIRD 只要绑了端口就开 `SO_REUSEADDR`,那样别的进程也能绑同一端口截走报文;UDP 没有 TIME_WAIT,重启不需要它。确实要共用时写 `reuse_addr`。TCP 监听仍开着(否则重启要等 TIME_WAIT);Linux 上它不允许两个监听并存。
+
 ## 接口 `iface`
 
 - `Monitor`(接口线程独占)收 netlink、定期 `rescan`;`table.flush()` 给出 `IfaceNotice`;`snapshot()` 是只读快照,次序与 `show interfaces` 一致。
