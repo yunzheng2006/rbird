@@ -2596,7 +2596,8 @@ impl Session {
         let floor = self.rx_floor() as i64;
         self.conns[c].limit = rate.map(|r| {
             let rate = (r as i64).max(floor);
-            let tokens = self.conns[c].limit.map_or(rate, |l| l.tokens.min(rate));
+            // 刚开始限时只先给八分之一秒的量:会话多时,各给一整秒的合起来又是一大口
+            let tokens = self.conns[c].limit.map_or(rate / 8, |l| l.tokens.min(rate));
             RxLimit {
                 rate,
                 tokens,
@@ -2612,7 +2613,7 @@ impl Session {
             (self.conns[c].max_len(), self.conns[c].hold_time)
         });
         let need = (6 * max as u32).checked_div(hold).unwrap_or(0);
-        need.max(8192)
+        need.max(1024)
     }
     /// 现在可以读多少字节。为 0 时到第二个返回值的时刻再来问,这期间不要读这个套接字。
     pub fn read_budget(&mut self, now: BTime, s: SockId) -> (usize, Option<BTime>) {

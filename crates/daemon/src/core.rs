@@ -146,6 +146,7 @@ pub struct Daemon {
     pressure: Arc<Pressure>,
     pub overload: Control,
     pub losses: crate::overload::Losses,
+    warned_unlimited: Vec<Arc<str>>,
     pub txn: Txn,
     /// 等试算结果的 `configure plan`。
     pub planning: Vec<crate::impact::Waiting>,
@@ -319,6 +320,7 @@ impl Daemon {
             args: p.args,
             overload: Control::new(p.limits.refuse, p.limits.shed),
             losses: Default::default(),
+            warned_unlimited: Vec::new(),
             report: None,
             txn: p.txn,
             planning: Vec::new(),
@@ -406,6 +408,7 @@ impl Daemon {
         self.drain();
         self.end_starting();
         warn_ties(&cfg, true);
+        self.warn_unlimited();
         if self.overload.may_lose() {
             log!(Warn, "{MAY_LOSE}");
         }
@@ -618,6 +621,7 @@ impl Daemon {
         self.commit_protos(&c, how);
         self.drain();
         warn_ties(&c, false);
+        self.warn_unlimited();
         self.maybe_done();
         if self.configuring {
             Outcome::Progress
@@ -979,6 +983,44 @@ impl Daemon {
             (n > 0).then_some((c, n))
         })
         .collect()
+    }
+
+    /// 没设 `receive limit`、`import limit` 的 eBGP 会话(收路由的通道里有一个没设就算):
+    /// 对端灌多少就收多少。途中生成的动态会话照原协议,不另列。
+    pub fn unlimited(&self) -> Vec<Arc<str>> {
+        let open = |c: &rbird_conf::ChannelConfig| {
+            let none = |l: &rbird_conf::Limit| l.action == rbird_conf::LimitAction::None;
+            c.in_filter != rbird_conf::FILTER_REJECT && none(&c.rx_limit) && none(&c.in_limit)
+        };
+        let of = |p: &&rbird_conf::ProtoConfig| match &p.kind {
+            ProtoKind::Bgp(b) => b.local_as != b.remote_as && p.channels.iter().any(open),
+            _ => false,
+        };
+        let all = self.cfg.protos.iter().filter(of);
+        all.map(|p| p.name.clone()).collect()
+    }
+    /// 提示一次,汇总成一行;名单没变就不再说。官方没有这一条,只进日志,不影响命令的应答。
+    fn warn_unlimited(&mut self) {
+        const MOST: usize = 8;
+        let v = self.unlimited();
+        if v == self.warned_unlimited {
+            return;
+        }
+        if !v.is_empty() {
+            let more = v.len().saturating_sub(MOST);
+            let tail = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let list = v.iter().take(MOST).map(|n| &**n).collect::<Vec<_>>();
+            log!(
+                Info,
+                "External BGP sessions without receive or import limit: {}{tail}",
+                list.join(", ")
+            );
+        }
+        self.warned_unlimited = v;
     }
 
     /// 缺着的条数怎么说:明细不全时只知道至少几条、大约几条。

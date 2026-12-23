@@ -5,7 +5,7 @@ use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
 use crate::dev::{device, ENODEV};
 use crate::listen::{may_claim, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
-use crate::overload::{reading, Act};
+use crate::overload::{reading, Act, Hungry, Seat};
 use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
@@ -117,6 +117,8 @@ struct Sess {
     /// 过载时读满一份就歇到这时(计时器编号加 `THROTTLE`)。
     throttled: bool,
     rate: Option<u32>,
+    /// 被限速、还有数据等着:在分合计的速率。
+    seat: Option<Seat>,
     internal: bool,
     /// 有 TCP 密码。
     secured: bool,
@@ -149,6 +151,7 @@ struct Worker {
     hub: Arc<BfdHub>,
     ifaces: rbird_bgp::neigh::Ifaces,
     pressure: Arc<Pressure>,
+    hungry: Hungry,
     /// 内存危急时可以拒收新前缀(手工打开的)。
     refuse: bool,
     buf: Vec<u8>,
@@ -199,6 +202,7 @@ impl Pool {
         policy: rbird_sys::thread::SchedPolicy,
         refuse: bool,
     ) -> io::Result<Self> {
+        let hungry = Hungry::default();
         let mut rs = Vec::new();
         for _ in 0..n.max(1) {
             rs.push(Reactor::new(ReactorSize {
@@ -224,6 +228,7 @@ impl Pool {
                 hub: hub.clone(),
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
+                hungry: hungry.clone(),
                 refuse,
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
@@ -436,8 +441,13 @@ impl Worker {
             Output::GrUnlock(c) => self.notify(p, BgpNotice::GrUnlock(c)),
             Output::Connect(id, c) => self.connect(p, id, &c),
             Output::Close(id) => {
-                if let Some(c) = self.sess.get_mut(&p).and_then(|x| x.conns.remove(&id)) {
-                    self.tokens.remove(&c.token);
+                if let Some(x) = self.sess.get_mut(&p) {
+                    if let Some(c) = x.conns.remove(&id) {
+                        self.tokens.remove(&c.token);
+                    }
+                    if x.conns.is_empty() {
+                        x.seat = None;
+                    }
                 }
             }
             Output::WantWrite(id) => {
@@ -605,7 +615,11 @@ impl Worker {
         let mut buf = std::mem::take(&mut self.buf);
         let mut total = 0;
         while let Some(x) = self.sess.get_mut(&p) {
-            let (turn, rate) = reading(&self.pressure, x.internal);
+            let others = self.hungry.count() - u32::from(x.seat.is_some());
+            let (turn, rate) = reading(&self.pressure, x.internal, others + 1);
+            if rate.is_none() {
+                x.seat = None;
+            }
             if total >= turn {
                 break;
             }
@@ -616,6 +630,7 @@ impl Worker {
             let room = match x.s.read_budget(self.now, id) {
                 (0, Some(until)) => {
                     x.throttled = true;
+                    x.seat.get_or_insert_with(|| self.hungry.seat());
                     let t = TimerId(THROTTLE + u64::from(p.0));
                     self.r.timers.set(t, until);
                     self.rearm(p);
@@ -641,10 +656,14 @@ impl Worker {
                     let data = buf.get(..n).unwrap_or(&[]);
                     self.with(p, |s, now| s.recv(now, id, data));
                     if n < room {
+                        self.drained(p);
                         break;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.drained(p);
+                    break;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     let errno = e.raw_os_error().unwrap_or(0);
@@ -654,6 +673,13 @@ impl Worker {
             }
         }
         self.buf = buf;
+    }
+
+    /// 对端发来的都读完了,不再占合计速率的份额。
+    fn drained(&mut self, p: ProtoId) {
+        if let Some(x) = self.sess.get_mut(&p) {
+            x.seat = None;
+        }
     }
 
     fn transmit(&mut self, p: ProtoId, id: SockId) {
@@ -1037,6 +1063,7 @@ impl Worker {
                     chans: Vec::new(),
                     blocked: false,
                     throttled: false,
+                    seat: None,
                     rate: None,
                     internal,
                     secured,

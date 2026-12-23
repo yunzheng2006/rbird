@@ -274,7 +274,11 @@ class Daemon:
 
     def log(self):
         with open(self.log_path) as f:
-            return f.read()
+            text = f.read()
+        if self.impl == "rbird":
+            # 官方没有的一条提示,不参加比较;要查它的用例自己读文件
+            text = re.sub(r"^.*External BGP sessions without receive or import limit: .*\n", "", text, flags=re.M)
+        return text
 
     def __call__(self, cmd):
         """在一个新的控制口连接里执行一条命令。"""

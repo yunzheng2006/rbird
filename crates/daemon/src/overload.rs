@@ -9,6 +9,7 @@ use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler};
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -329,26 +330,51 @@ fn read_turn(level: Level) -> usize {
     }
 }
 
-/// 现在该怎么读一个会话:一轮读多少;每秒最多读多少(`None` 不限)。
-/// 限速只看内存:CPU 紧张时每轮少读一点,早些换别的会话,但不限速。
-pub fn reading(p: &Pressure, internal: bool) -> (usize, Option<u32>) {
-    let (mem, cpu) = p.now();
-    (read_turn(mem.max(cpu)), read_rate(mem, internal))
+/// 有数据等着、正被限速的 eBGP 会话,全部会话线程合计。限速是合计的,由它们平分。
+#[derive(Clone, Default)]
+pub struct Hungry(Arc<AtomicU32>);
+/// 一个这样的会话;丢掉就不算了。
+pub struct Seat(Arc<AtomicU32>);
+
+impl Hungry {
+    pub fn seat(&self) -> Seat {
+        self.0.fetch_add(1, Relaxed);
+        Seat(self.0.clone())
+    }
+    pub fn count(&self) -> u32 {
+        self.0.load(Relaxed)
+    }
+}
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
-/// 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存:CPU 紧张时少读一点就换别的会话,不限速。
+/// 现在该怎么读一个会话:一轮读多少;每秒最多读多少(`None` 不限)。`sharers`:连它在内,几个会话在分。
+/// 限速只看内存:CPU 紧张时每轮少读一点,早些换别的会话,但不限速。
+pub fn reading(p: &Pressure, internal: bool, sharers: u32) -> (usize, Option<u32>) {
+    let (mem, cpu) = p.now();
+    (read_turn(mem.max(cpu)), read_rate(mem, internal, sharers))
+}
+
+/// 会话的读取速率(字节每秒),`None` 不限。会话再多,合计也不超过一个数:各限各的话,上百个会话一起灌,
+/// 读得和没限一样快。由正有数据等着的会话平分;没什么可收的不占份额。
+///`level` 只看内存:CPU 紧张时少读一点就换别的会话,不限速。
 /// 累计由会话的令牌桶做,低于它的保底速率时按保底算。
 /// iBGP 不减速:骨干路由最后才让。
 ///
 /// 同机别的程序占着内存时可能长时间停在危急,所以危急时也要跟得上平常的变化:一条更新约 100 字节,
 /// 256 KB 是每秒两千多条。全是新路由时每秒多占几百 KB,有时间腾。
-fn read_rate(level: Level, internal: bool) -> Option<u32> {
-    match level {
-        _ if internal => None,
-        Level::Normal | Level::Elevated => None,
-        Level::High => Some(1 << 20),
-        Level::Critical => Some(256 << 10),
-    }
+fn read_rate(level: Level, internal: bool, sharers: u32) -> Option<u32> {
+    // (一个会话最多, 合计最多)
+    let (one, all) = match level {
+        _ if internal => return None,
+        Level::Normal | Level::Elevated => return None,
+        Level::High => (1 << 20, 8 << 20),
+        Level::Critical => (256 << 10, 1 << 20),
+    };
+    Some(one.min(all / sharers.max(1)))
 }
 
 #[cfg(test)]
@@ -540,27 +566,49 @@ mod tests {
     #[test]
     fn a_busy_cpu_does_not_slow_reading() {
         let p = Pressure::default();
-        let calm = reading(&p, false);
+        let calm = reading(&p, false, 1);
         assert_eq!(calm.1, None);
         for cpu in [Level::Elevated, Level::High, Level::Critical] {
             p.set_now(Level::Normal, cpu);
-            let r = reading(&p, false);
+            let r = reading(&p, false, 1);
             assert_eq!(r.1, None, "CPU {cpu:?}、内存正常时不限速");
             assert!(r.0 < calm.0, "只是每轮少读一点");
         }
         p.set_now(Level::High, Level::Normal);
-        assert!(reading(&p, false).1.is_some());
+        assert!(reading(&p, false, 1).1.is_some());
         // 压力一过马上恢复
         p.set_now(Level::Normal, Level::Normal);
-        assert_eq!(reading(&p, false), calm);
+        assert_eq!(reading(&p, false, 1), calm);
     }
 
     #[test]
     fn only_external_sessions_are_slowed() {
         for l in [Level::Elevated, Level::High, Level::Critical] {
-            assert_eq!(read_rate(l, true), None);
+            assert_eq!(read_rate(l, true, 1), None);
         }
-        assert_eq!(read_rate(Level::Elevated, false), None);
-        assert!(read_rate(Level::High, false) > read_rate(Level::Critical, false));
+        assert_eq!(read_rate(Level::Elevated, false, 1), None);
+        assert!(read_rate(Level::High, false, 1) > read_rate(Level::Critical, false, 1));
+    }
+
+    /// 不管几个会话在分,合计都不超过一个数,而且一样多;走一个,别的马上多分。
+    #[test]
+    fn the_limit_is_shared() {
+        for l in [Level::High, Level::Critical] {
+            let one = read_rate(l, false, 1).unwrap();
+            for n in [2, 20, 300] {
+                let each = read_rate(l, false, n).unwrap();
+                assert!(each > 0 && each <= one);
+                assert!(u64::from(each) * u64::from(n) <= 8 << 20);
+            }
+        }
+        assert!(read_rate(Level::Critical, false, 20).unwrap() * 20 <= 1 << 20);
+        let h = Hungry::default();
+        let a: Vec<_> = (0..20).map(|_| h.seat()).collect();
+        let more = h.clone().seat();
+        assert_eq!(h.count(), 21);
+        drop(a);
+        assert_eq!(h.count(), 1);
+        drop(more);
+        assert_eq!(h.count(), 0);
     }
 }

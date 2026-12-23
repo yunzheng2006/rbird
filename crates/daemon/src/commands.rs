@@ -784,6 +784,9 @@ impl Daemon {
                 row("Incomplete:", format!("{}.{n}, {k} routes missing", p.name));
             }
         }
+        for n in self.unlimited() {
+            row("No route limit:", n.to_string());
+        }
         for c in self.all_unsure() {
             if let Some((p, n)) = self.find_channel(c) {
                 row(
