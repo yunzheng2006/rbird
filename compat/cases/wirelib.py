@@ -104,6 +104,23 @@ OPENS = {
 }
 
 
+V4, V6 = "ipv4 { import none; export none; %s };", "ipv6 { import none; export none; %s };"
+# 会话选项 → 我方 OPEN 里的能力(哪些、什么内容、什么次序)
+SAYS = {
+    "默认,v6 写在前": V6 % "" + V4 % "", "不带能力": "capabilities off;" + V4 % "", "扩展报文": "enable extended messages on;" + V4 % "",
+    "不要路由刷新": "enable route refresh off;" + V4 % "", "不要增强刷新": "enable enhanced route refresh off;" + V4 % "", "不要 4 字节 AS": "enable as4 off;" + V4 % "",
+    "重启完整": "graceful restart yes; graceful restart time 55;" + V4 % "" + V6 % "", "不参与重启": "graceful restart no; long lived graceful restart no;" + V4 % "",
+    "只有 v6 重启": "graceful restart no;" + V4 % "" + V6 % "graceful restart yes;", "长期保留": "graceful restart yes; long lived graceful restart yes; long lived stale time 77;" + V4 % "" + V6 % "long lived stale time 99999;",
+    "只有 v4 长期保留": "graceful restart yes; long lived graceful restart aware;" + V4 % "long lived graceful restart yes;" + V6 % "",
+    "角色": "local role customer;" + V4 % "", "主机名": "advertise hostname on;" + V4 % "", "多路径收发": V4 % "add paths on;" + V6 % "add paths tx;", "多路径只收": V4 % "add paths rx;" + V6 % "",
+    "扩展下一跳": V4 % "extended next hop on;" + V6 % "", "多种地址族": "ipv6 multicast { table m6; import none; export none; }; ipv4 multicast { table m4; import none; export none; };" + V6 % "" + V4 % "",
+    "保持时间 0": "hold time 0;" + V4 % "",
+    "全都要": "enable extended messages on; local role peer; advertise hostname on; graceful restart yes; long lived graceful restart yes;" + V6 % "add paths on;" + V4 % "add paths on; extended next hop on;",
+}
+MANY = "ipv4 table m4; ipv6 table m6;\n" + "".join(
+    f"protocol bgp say{i} {{ local 198.51.100.1 as {4200000007 if i % 2 else 64500}; neighbor 198.51.100.{10 + i} as 64501; passive; {T} {x} }}\n" for i, x in enumerate(SAYS.values()))
+
+
 def check(t, part):
     """part:open = 能力与首轮下发;0、1、2 = 出错报文的三分之一。"""
     import lab
@@ -111,17 +128,19 @@ def check(t, part):
     a, b, c = t.lab.node("a"), t.lab.node("b"), t.lab.node("c")
     link(a, b, "eth0", "eth0", ["192.0.2.1/30", "2001:db8::1/64"], ["192.0.2.2/30", "2001:db8::2/64"], 1)
     link(a, c, "eth1", "eth0", ["192.0.2.5/30"], ["192.0.2.6/30"], 2)
-    d = t.dut(a, CONF)
+    if part == "open":
+        link(a, b, "eth2", "eth1", ["198.51.100.1/24"], [f"198.51.100.{10 + i}/24" for i in range(len(SAYS))], 3)
+    d = t.dut(a, CONF + (MANY if part == "open" else ""))
     o = t.peer(c, head(3) + f"protocol bgp x {{ local 192.0.2.6 as 64502; neighbor 192.0.2.5 as 64500; {T} ipv4 {{ import all; export none; }}; }}\n")
     d.wait_proto("obs")
 
-    def play(steps, **h):
+    def play(steps, ends=("192.0.2.2", "192.0.2.1"), **h):
         f = f"{b.dir}/play"
         with open(f, "w") as fh:
             json.dump([{"as": 64501, "id": "192.0.2.2", "hold": 90, **h}, *steps], fh)
         if os.path.exists(f + ".out"):
             os.unlink(f + ".out")
-        r = b.run(["python3", "-B", os.path.join(HERE, "rawbgp.py"), "192.0.2.2", "192.0.2.1", f, f + ".out"], timeout=40)
+        r = b.run(["python3", "-B", os.path.join(HERE, "rawbgp.py"), *ends, f, f + ".out"], timeout=40)
         with open(f + ".out") as fh:
             return tidy(fh.read()) + r["err"]
 
@@ -132,6 +151,8 @@ def check(t, part):
         ready()
         x = play([["connect"], ["recv", 1], ["open", CAPS], ["recv", 1], ["ka"], ["recv", 2]])
         t.rec("我方的 OPEN 与首轮下发", x)
+        for i, name in enumerate(SAYS):
+            t.rec("我方的 OPEN:" + name, play([["connect"], ["recv", 0.5], ["close"]], (f"198.51.100.{10 + i}", "198.51.100.1")))
         ready()
         for name, (caps, h) in OPENS.items():
             x = play([["connect"], ["open", caps], ["recv", 1.2], ["ka"], ["recv", 1]], **h)
