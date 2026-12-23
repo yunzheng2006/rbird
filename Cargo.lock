@@ -372,6 +372,7 @@ dependencies = [
 name = "rbird-sys"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "libc",
  "rbird-core",
  "smallvec",
