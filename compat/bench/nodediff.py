@@ -11,7 +11,7 @@
      空档多长、各对端何时断开与重新建立。--how gr:给内核协议加上 graceful restart,用 `graceful restart` 停、带 -R 起,看能不能认领旧程序留下的路由;
      另报每个对端从断开到收回换之前全部前缀、收到 End-of-RIB 各多久。--want 覆盖某个会话喂的内容(写法同 shape.json 的一项)。
      --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
-     --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值、换页、有没有被杀;--back 换回来之后同样来一遍。
+     --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值与出现时刻、换页、有没有被杀,停手后再等同样久看回落多少;--churn-rate 可给几档,逗号分开;--back 换回来之后同样来一遍。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
 `run` 的选项:
@@ -176,7 +176,7 @@ def swap(a):
     os.makedirs(a.out)
     tmp = tempfile.mkdtemp(prefix="nd-")
     feeds, dut, stop, seen = {}, None, threading.Event(), {}
-    had, told, top = {}, {}, {}
+    had, told, top, trace = {}, {}, {}, []
     cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
     if a.cpus or a.avail:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
@@ -261,13 +261,15 @@ def swap(a):
                 with open("/proc/meminfo") as f:
                     mem = int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) // 1024
                 size.append((round(time.monotonic() - t0, 2), sum(n.values()), mem))
-                if top:
+                if "起" in top:
                     try:
                         cur = {"常驻": shape.rss(dut.pid)["VmRSS"], "换出": use("memory.swap.current"), "用量": use("memory.current") - stat("file") / (1 << 20)}
                         cur["常驻加换出"] = cur["常驻"] + cur["换出"]
                         for x, y in cur.items():
-                            top[x] = max(top.get(x, 0), y)
-                    except (OSError, TypeError):  # 进程没了
+                            if y > top.get(x, (0, 0))[0]:
+                                top[x] = y, round(time.monotonic() - top["起"])
+                        trace.append((size[-1][0], *cur.values()))
+                    except (OSError, TypeError, KeyError):  # 进程没了,或刚好收尾
                         pass
 
         threading.Thread(target=watch, daemon=True).start()
@@ -331,16 +333,17 @@ def swap(a):
             d.wait()
             note(f"{tag} 进程已退出")
 
-        def churn(tag):
+        def churn(tag, rate):
             """真机上灌完不等于停下:上游一直在改。新旧两份属性会同时在,峰值可能高过灌表。"""
             who = [k for k in feeds if want.get(k, {}).get("file")]
             ev = lambda: dict(zip(mem("memory.events")[::2], map(int, mem("memory.events")[1::2])))
-            e0, o0, i0, r0 = ev(), paged("pswpout"), paged("pswpin"), shape.rss(dut.pid)["VmRSS"]
+            now = lambda: f"常驻 {shape.rss(dut.pid)['VmRSS']:.0f}、换出 {use('memory.swap.current'):.0f} MB"
+            e0, o0, i0, was = ev(), paged("pswpout"), paged("pswpin"), now()
             told.clear()
-            top["常驻"] = r0
-            note(f"{tag} 开始改动")
+            top["起"] = time.monotonic()
+            note(f"{tag} 开始改动,每秒 {rate} 条")
             for k in who:
-                feeds[k].cmd(f"churn {a.churn_rate // len(who)}")
+                feeds[k].cmd(f"churn {max(1, rate // len(who))}")
             end = time.monotonic() + a.churn
             while time.monotonic() < end and dut.poll() is None:
                 time.sleep(0.5)
@@ -348,13 +351,15 @@ def swap(a):
             for k in who:
                 feeds[k].cmd("churn 0")
             shape.until("改动停下", lambda: len(told) == len(who), 60)
-            if dut.poll() is None:
-                time.sleep(2)
-                shape.quiet(dut.pid, 5)
-            e1, best = ev(), {x: round(y) for x, y in top.items()}
+            end = time.monotonic() + a.churn
+            while time.monotonic() < end and dut.poll() is None:
+                time.sleep(0.5)
+            top.pop("起")
+            best = "、".join(f"{x} {y[0]:.0f}(第 {y[1]} 秒)" for x, y in list(top.items()))
             top.clear()
-            note(f"{tag} 改动结束")
-            say(f"{tag}:改动 {took:.0f} 秒,{len(who)} 个对端共改 {sum(told.values())} 条;" + ("进程还在" if dut.poll() is None else f"进程没了,退出码 {dut.returncode}") + f";改之前常驻 {r0} MB,期间最高(MB){best};换出 {paged('pswpout') - o0} 页、换入 {paged('pswpin') - i0} 页;限额事件 { {k: v - e0[k] for k, v in e1.items() if v != e0[k]} }")
+            e1, dead = ev(), dut.poll() is not None
+            note(f"{tag} 改动后又等了 {a.churn} 秒")
+            say(f"{tag}:每秒 {rate} 条,改动 {took:.0f} 秒,{len(who)} 个对端实际共改 {sum(told.values())} 条;" + (f"进程没了,退出码 {dut.returncode}" if dead else "进程还在") + f";改之前 {was};最高 {best} MB;" + ("" if dead else f"再等 {a.churn} 秒后 {now()};") + f"整机换出 {paged('pswpout') - o0} 页、换入 {paged('pswpin') - i0} 页;限额事件", {k: v - e0[k] for k, v in e1.items() if v != e0[k]})
 
         p0 = paged("pswpout"), paged("pswpin")
         dut = up(a.dut, "1-旧")
@@ -402,16 +407,20 @@ def swap(a):
             w = [x for x in size if x[0] >= at]
             low = [x for x in w if x[1] < base * 0.99]
             say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次、涉及 {len(gone)} 条", shape.rss(dut.pid))
-            if a.churn:
-                churn(tag)
+            for rate in map(int, a.churn_rate.split(",") if a.churn else []):
+                if dut.poll() is None:
+                    churn(tag, rate)
         d = f"{a.out}/steady"
         os.makedirs(d)
-        query_raw(sock, "show route table all all", d + "/routes")
-        with open(d + "/kernel", "wb") as f:
-            for v in "46":
-                subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
+        if dut.poll() is None:
+            query_raw(sock, "show route table all all", d + "/routes")
+            with open(d + "/kernel", "wb") as f:
+                for v in "46":
+                    subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
         for x in log:
             print(f"    {x[0]:8.2f} {x[1]}")
+        with open(a.out + "/churn.tsv", "w") as f:
+            f.writelines("\t".join(f"{y:.1f}" for y in x) + "\n" for x in trace)
         with open(a.out + "/size.tsv", "w") as f:
             f.writelines(f"{x[0]}\t{x[1]}\t{x[2]}\n" for x in size)
     finally:
@@ -799,7 +808,7 @@ q.add_argument("--cpus")
 q.add_argument("--avail", type=int, default=0)
 q.add_argument("--swap", type=int, default=0)
 q.add_argument("--churn", type=int, default=0)
-q.add_argument("--churn-rate", type=int, default=20000)
+q.add_argument("--churn-rate", default="20000,500")
 q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
 q.add_argument("one")

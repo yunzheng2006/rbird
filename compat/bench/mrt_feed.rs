@@ -384,7 +384,7 @@ fn wall() -> f64 {
 /// 命令(做完各回一行):
 /// - `announce` / `withdraw`:整表。
 /// - `rate N`:每秒改 N 条前缀,用这个对端的真实更新循环放,每圈属性都不同;0 停。不等做完。
-/// - `churn N`:每秒改 N 条,把整张表从头到尾循环地改属性,每圈都不同;五分之一的条目先撤、隔一阵再宣告。0 停,回 `churn 0 <共改了几条>`。
+/// - `churn N`:每秒改 N 条,把整张表从头到尾循环地改属性,每次改出来的都是以前没出现过的;五分之一的条目先撤、约一秒后再宣告。0 停,回 `churn 0 <共改了几条>`。
 /// - `probe <v4 网段>`:轮流宣告、撤销这个 /24,回 `probe <1 宣告|0 撤销> <发出的墙上时间>`。
 /// - `count`:回 `count <收到的 UPDATE> <其中的前缀> <已按 rate 发出的前缀>`。
 /// - `dump <文件>`:此刻被测向它宣告着的全部路由,一行一条:前缀、下一跳、按编号排好的属性(都是十六进制)。
@@ -531,6 +531,7 @@ fn peer(a: &[String]) {
     println!("ready {total}");
     let mut probe = false;
     let (churn, churned): (Arc<AtomicU64>, Arc<AtomicU64>) = Default::default();
+    let mut first = 1 << 20; // 每次 churn 的圈号从没用过的开始
     for l in std::io::stdin().lock().lines() {
         let l = l.unwrap();
         let w: Vec<&str> = l.split_whitespace().collect();
@@ -561,11 +562,13 @@ fn peer(a: &[String]) {
                         table.push((v6, a, l));
                     }
                 }
+                first += 1 << 10;
+                let first = first;
                 let (send, opt, churn, churned) = (send.clone(), opt.clone(), churn.clone(), churned.clone());
                 std::thread::spawn(move || {
                     let (t0, len, mut i, mut n) = (Instant::now(), table.len(), 0, 0);
                     // 先撤的那些提前这么多个报文撤
-                    let ahead = 2000.min(len / 2);
+                    let ahead = (churn.load(Relaxed) as usize / 4).clamp(1, 2000).min(len / 2);
                     while len > 0 && churn.load(Relaxed) > 0 {
                         if n as f64 > t0.elapsed().as_secs_f64() * churn.load(Relaxed) as f64 {
                             std::thread::sleep(Duration::from_millis(5));
@@ -576,7 +579,7 @@ fn peer(a: &[String]) {
                             b.extend(opt.update(table[soon].0, &[], &table[soon].2, 0));
                         }
                         let (v6, a, l) = &table[i % len];
-                        b.extend(opt.update(*v6, a, l, (i / len) as u32 + 1));
+                        b.extend(opt.update(*v6, a, l, (i / len) as u32 + first));
                         if !send(&b) {
                             return;
                         }
@@ -588,7 +591,7 @@ fn peer(a: &[String]) {
                     for k in i..i + ahead {
                         let (v6, a, l) = &table[k % len];
                         if len > 0 && k % len % 5 == 0 {
-                            send(&opt.update(*v6, a, l, (k / len) as u32 + 1));
+                            send(&opt.update(*v6, a, l, (k / len) as u32 + first));
                         }
                     }
                 });
