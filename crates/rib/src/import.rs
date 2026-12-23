@@ -7,7 +7,7 @@ use crate::host::{Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
-use crate::shard::{Item, ItemKind, Msg, RawPart};
+use crate::shard::{Given, Item, ItemKind, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
@@ -57,6 +57,8 @@ pub struct Importer {
     /// 不会每个分片各存一份。
     cache: Vec<Option<(u32, Arc<RouteAttrs>)>>,
     batch: Vec<Vec<Item>>,
+    /// 各批用到的属性,与 `batch` 对应。
+    given: Vec<Vec<Given>>,
     /// 各批第一条提交时是哪一代。
     waves: Vec<Waves>,
     /// 按分片排着还没送出去的。
@@ -64,6 +66,23 @@ pub struct Importer {
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
+}
+
+/// 在这一批里排第几;刚用过的不再放一份(开了 `import table` 时过滤前后的两份交替出现,
+/// 所以看最后两份)。
+fn put(v: &mut Vec<Given>, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host>>) -> u32 {
+    let same = |g: &Given| {
+        Arc::ptr_eq(&g.attrs, attrs) && g.host.as_ref().map(Arc::as_ptr) == host.map(Arc::as_ptr)
+    };
+    if let Some(k) = v.iter().rev().take(2).position(same) {
+        return (v.len() - 1 - k) as u32;
+    }
+    v.push(Given {
+        attrs: attrs.clone(),
+        hash,
+        host: host.cloned(),
+    });
+    v.len() as u32 - 1
 }
 
 impl Importer {
@@ -81,6 +100,7 @@ impl Importer {
             last: None,
             cache: Vec::new(),
             batch: (0..n).map(|_| Vec::new()).collect(),
+            given: (0..n).map(|_| Vec::new()).collect(),
             waves: vec![Waves::default(); n],
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
@@ -131,6 +151,7 @@ impl Importer {
     /// `replay` 是从 `import table` 取出来的那份属性。
     fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>) {
         let st = self.ch.imp();
+        let s = self.rib.shard_of(&u.net);
         let (mut rejected, mut raw) = (false, RawPart::None);
         let kind = match u.attrs {
             None => {
@@ -139,14 +160,13 @@ impl Importer {
             }
             Some(a) => {
                 st.imp_updates_received.fetch_add(1, Relaxed);
-                let k = self.route(u.net, u.src, a, &mut rejected);
+                let k = self.route(s, u.net, u.src, a, &mut rejected);
                 raw = match (replay, &self.last) {
                     (Some(a), _) => RawPart::Replay(a),
-                    (None, Some(p)) if self.cfg.import_table => RawPart::New {
-                        attrs: p.base.clone(),
-                        hash: p.hash,
-                        host: p.host.as_ref().map(|h| h.0.clone()),
-                    },
+                    (None, Some(p)) if self.cfg.import_table => {
+                        let host = p.host.as_ref().map(|h| &h.0);
+                        RawPart::New(put(&mut self.given[s], &p.base, p.hash, host))
+                    }
                     _ => RawPart::None,
                 };
                 k
@@ -159,7 +179,6 @@ impl Importer {
                 .proto(u.src.proto)
                 .map_or(self.ch.class, |p| p.class)
         };
-        let s = self.rib.shard_of(&u.net);
         if self.batch[s].is_empty() {
             self.waves[s] = self.rib.clock.now();
         }
@@ -240,8 +259,10 @@ impl Importer {
         self.replay.is_some()
     }
 
+    /// `shard`:这个前缀归哪个分片。
     fn route(
         &mut self,
+        shard: usize,
         net: Net,
         src: RouteSrc,
         given: Arc<RouteAttrs>,
@@ -302,19 +323,16 @@ impl Importer {
             }
         }
         if Arc::ptr_eq(&full, &p.full) {
+            let host = p.host.as_ref().map(|h| &h.0);
             return ItemKind::Route {
-                attrs: p.base.clone(),
-                hash: p.hash,
+                at: put(&mut self.given[shard], &p.base, p.hash, host),
                 filtered: !ok,
-                host: p.host.as_ref().map(|h| h.0.clone()),
             };
         }
         if let Some(d) = p.done.as_ref().filter(|d| Arc::ptr_eq(&d.full, &full)) {
             return ItemKind::Route {
-                attrs: d.attrs.clone(),
-                hash: d.hash,
+                at: put(&mut self.given[shard], &d.attrs, d.hash, d.host.as_ref()),
                 filtered: !ok,
-                host: d.host.clone(),
             };
         }
         let host = full
@@ -332,20 +350,16 @@ impl Importer {
         a.ext.normalize();
         let hash = self.rib.attr_hash(&attrs);
         let attrs = self.dedup(attrs, hash);
+        let at = put(&mut self.given[shard], &attrs, hash, host.as_ref());
         if let Some(p) = &mut self.last {
             p.done = Some(Done {
                 full,
-                attrs: attrs.clone(),
+                attrs,
                 hash,
-                host: host.clone(),
+                host,
             });
         }
-        ItemKind::Route {
-            attrs,
-            hash,
-            filtered: !ok,
-            host,
-        }
+        ItemKind::Route { at, filtered: !ok }
     }
 
     fn dedup(&mut self, a: Arc<RouteAttrs>, hash: u32) -> Arc<RouteAttrs> {
@@ -455,6 +469,7 @@ impl Importer {
                 m: Msg::Updates {
                     ch: self.ch.id,
                     items,
+                    attrs: std::mem::take(&mut self.given[s]),
                     at: BTime::now(),
                 },
                 waves: std::mem::take(&mut self.waves[s]),

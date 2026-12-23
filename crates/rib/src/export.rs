@@ -119,8 +119,12 @@ pub(crate) struct SubQueue {
     pub id: u32,
     q: Queue<Batch>,
     /// 各分片待发集合里有多少条;最后一格是已经发出、还没取走的。只供显示。
-    waiting: Box<[AtomicUsize]>,
+    waiting: Box<[Padded]>,
 }
+/// 各线程各写各的,别挤在一个缓存行里。
+#[derive(Default)]
+#[repr(align(128))]
+struct Padded(AtomicUsize);
 impl std::ops::Deref for SubQueue {
     type Target = Queue<Batch>;
     fn deref(&self) -> &Queue<Batch> {
@@ -132,20 +136,20 @@ impl SubQueue {
         Self {
             id,
             q: Queue::new(shards, window),
-            waiting: (0..=shards).map(|_| AtomicUsize::new(0)).collect(),
+            waiting: (0..=shards).map(|_| Padded::default()).collect(),
         }
     }
     pub fn set_waiting(&self, shard: usize, n: usize) {
-        self.waiting[shard].store(n, Relaxed);
+        self.waiting[shard].0.store(n, Relaxed);
     }
     pub fn sent(&self, n: usize) {
-        self.waiting[self.waiting.len() - 1].fetch_add(n, Relaxed);
+        self.waiting[self.waiting.len() - 1].0.fetch_add(n, Relaxed);
     }
     pub fn taken(&self, n: usize) {
-        self.waiting[self.waiting.len() - 1].fetch_sub(n, Relaxed);
+        self.waiting[self.waiting.len() - 1].0.fetch_sub(n, Relaxed);
     }
     pub fn waiting(&self) -> usize {
-        self.waiting.iter().map(|x| x.load(Relaxed)).sum()
+        self.waiting.iter().map(|x| x.0.load(Relaxed)).sum()
     }
 }
 

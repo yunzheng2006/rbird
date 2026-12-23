@@ -49,11 +49,18 @@ pub(crate) enum ItemKind {
     /// 导入方已经判了无效或过滤掉:相当于撤销,但统计不同。
     Drop,
     Route {
-        attrs: Arc<RouteAttrs>,
-        hash: u32,
+        /// 属性在这一批的 [`Given`] 里排第几。
+        at: u32,
         filtered: bool,
-        host: Option<Arc<Host>>,
     },
+}
+
+/// 一份属性,以及它的哈希和所用的下一跳。一批里相同的只带一份:引用计数由提交的线程和分片
+/// 共用,逐条加减就要来回争同一个缓存行(下一跳的尤其厉害,往往整张表只有几个)。
+pub(crate) struct Given {
+    pub attrs: Arc<RouteAttrs>,
+    pub hash: u32,
+    pub host: Option<Arc<Host>>,
 }
 
 pub(crate) struct Item {
@@ -71,11 +78,7 @@ pub(crate) enum RawPart {
     /// 通道没开,或者是撤销。
     None,
     /// 过滤前的样子。
-    New {
-        attrs: Arc<RouteAttrs>,
-        hash: u32,
-        host: Option<Arc<Host>>,
-    },
+    New(u32),
     /// 从 `import table` 重放出来的,出自这一份属性。表里已经换了就作废:
     /// 取出来到送回来之间,对端可能又更新过。
     Replay(Arc<RouteAttrs>),
@@ -85,6 +88,7 @@ pub(crate) enum Msg {
     Updates {
         ch: ChannelId,
         items: Vec<Item>,
+        attrs: Vec<Given>,
         at: BTime,
     },
     Op {
@@ -373,6 +377,8 @@ pub(crate) struct Shard {
     in_nhu: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<Mat>>,
+    /// 正在处理的这一批更新的属性:还没查过属性表的,和查过之后的编号。
+    given: Vec<(Option<Given>, u32)>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     next_bulk: Option<Instant>,
@@ -428,6 +434,7 @@ impl Shard {
             cause: Waves::default(),
             in_nhu: false,
             mats: Vec::new(),
+            given: Vec::new(),
             last_out: NONE,
             next_bulk: None,
             mem,
@@ -541,12 +548,24 @@ impl Shard {
 
     fn message(&mut self, m: Msg) {
         match m {
-            Msg::Updates { ch, items, at } => {
+            Msg::Updates {
+                ch,
+                items,
+                attrs,
+                at,
+            } => {
                 self.rib
                     .pressure
                     .report_delay((self.now.0 - at.0).clamp(0, u32::MAX as i64) as u32);
+                self.given = attrs.into_iter().map(|g| (Some(g), NONE)).collect();
                 for it in items {
                     self.update(ch, it);
+                }
+                // 这一批自己占着的引用
+                for (_, h) in std::mem::take(&mut self.given) {
+                    if h != NONE {
+                        self.free_attr(h);
+                    }
                 }
             }
             Msg::Op { ch, op } => self.op(ch, op),
@@ -1134,7 +1153,7 @@ impl Shard {
             self.stat(ch, |s| inc(&s.imp_updates_filtered));
         }
         let found = self.tab(t).nets.find(&it.net);
-        let (attrs, hash, filtered, host) = match it.kind {
+        let (at, filtered) = match it.kind {
             ItemKind::Withdraw => {
                 match found {
                     Some(n) => {
@@ -1153,12 +1172,7 @@ impl Shard {
                 }
                 return;
             }
-            ItemKind::Route {
-                attrs,
-                hash,
-                filtered,
-                host,
-            } => (attrs, hash, filtered, host),
+            ItemKind::Route { at, filtered } => (at, filtered),
         };
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return;
@@ -1187,7 +1201,7 @@ impl Shard {
             class: it.class,
             refs: 0,
         };
-        let new = self.new_rte(ch, attrs, hash, host, src, filtered);
+        let new = self.given_rte(ch, at, src, filtered);
         self.recalc(ch, t, net, new, it.src);
         self.reap(t, net);
     }
@@ -1228,7 +1242,7 @@ impl Shard {
                 }
                 NONE
             }
-            RawPart::New { attrs, hash, host } => {
+            RawPart::New(at) => {
                 if old == NONE && l.sh.intake.get() == Intake::KnownOnly {
                     inc(&st.shed_routes);
                     return false;
@@ -1240,7 +1254,7 @@ impl Shard {
                     class: it.class,
                     refs: 0,
                 };
-                self.new_rte(ch, attrs.clone(), *hash, host.clone(), src, false)
+                self.given_rte(ch, *at, src, false)
             }
         };
         if new != NONE && old != NONE && self.rtes.get(old).attr == self.rtes.get(new).attr {
@@ -1385,15 +1399,23 @@ impl Shard {
         });
     }
 
-    fn new_rte(
-        &mut self,
-        ch: ChannelId,
-        attrs: Arc<RouteAttrs>,
-        hash: u32,
-        host: Option<Arc<Host>>,
-        src: SrcEnt,
-        filtered: bool,
-    ) -> u32 {
+    /// 这一批里第 `at` 份属性的路由。同一份只查一次属性表。
+    fn given_rte(&mut self, ch: ChannelId, at: u32, src: SrcEnt, filtered: bool) -> u32 {
+        let Some((g, attr)) = self.given.get_mut(at as usize) else {
+            return NONE;
+        };
+        let mut attr = *attr;
+        if let Some(g) = g.take() {
+            attr = self.keep(ch, g);
+            self.given[at as usize].1 = attr;
+        }
+        self.attrs.add_ref(attr);
+        self.add_rte(ch, attr, src, filtered)
+    }
+
+    /// 放进属性表,引用数加一。
+    fn keep(&mut self, ch: ChannelId, g: Given) -> u32 {
+        let Given { attrs, hash, host } = g;
         let h = host.as_ref().map_or(NONE, |h| h.id);
         let (attr, fresh) = self.attrs.intern(attrs, hash, h, ch.0);
         if fresh {
@@ -1414,7 +1436,7 @@ impl Shard {
                 }
             }
         }
-        self.add_rte(ch, attr, src, filtered)
+        attr
     }
 
     /// `attr` 的引用数已经加过。
@@ -2778,7 +2800,9 @@ impl Shard {
                         .then(|| self.hosts[h as usize].host.clone())
                         .flatten();
                     let hash = self.rib.attr_hash(&a);
-                    let new = self.new_rte(ch, Arc::new(a), hash, host, src, false);
+                    let attrs = Arc::new(a);
+                    let attr = self.keep(ch, Given { attrs, hash, host });
+                    let new = self.add_rte(ch, attr, src, false);
                     // 仍然是陈旧的
                     self.rtes.get_mut(new).epoch = e.epoch;
                     self.recalc(ch, t, net, new, src.src);
@@ -3014,6 +3038,16 @@ mod tests {
         ))));
         s
     }
+    /// 有属性就是宣告第一份,没有就是撤销。
+    fn route_or_not(attrs: &[Given]) -> ItemKind {
+        match attrs {
+            [] => ItemKind::Withdraw,
+            _ => ItemKind::Route {
+                at: 0,
+                filtered: false,
+            },
+        }
+    }
     fn put(s: &mut Shard, k: u32) {
         let a = Arc::new(RouteAttrs::new(RtsSource::Static, Dest::Blackhole, 100));
         let items = vec![Item {
@@ -3025,10 +3059,8 @@ mod tests {
             },
             class: ProtoClass::Static,
             kind: ItemKind::Route {
-                attrs: a,
-                hash: 1,
+                at: 0,
                 filtered: false,
-                host: None,
             },
             rejected: false,
             raw: RawPart::None,
@@ -3036,6 +3068,11 @@ mod tests {
         s.message(Msg::Updates {
             ch: CH,
             items,
+            attrs: vec![Given {
+                attrs: a,
+                hash: 1,
+                host: None,
+            }],
             at: BTime::now(),
         });
     }
@@ -3044,12 +3081,15 @@ mod tests {
         let mut a = RouteAttrs::new(RtsSource::Static, Dest::None, 100);
         a.recursive = h.map(|h| h.key.clone());
         let id = h.map_or(0, |h| h.id + 1);
-        let kind = h.map_or(ItemKind::Withdraw, |h| ItemKind::Route {
-            attrs: Arc::new(a),
-            hash: id,
-            filtered: false,
-            host: Some(h.clone()),
-        });
+        let attrs: Vec<_> = h
+            .map(|h| Given {
+                attrs: Arc::new(a),
+                hash: id,
+                host: Some(h.clone()),
+            })
+            .into_iter()
+            .collect();
+        let kind = route_or_not(&attrs);
         let items = vec![Item {
             net: Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap()),
             src: RouteSrc {
@@ -3063,7 +3103,12 @@ mod tests {
             raw: RawPart::None,
         }];
         let at = BTime::now();
-        s.message(Msg::Updates { ch: CH, items, at });
+        s.message(Msg::Updates {
+            ch: CH,
+            items,
+            attrs,
+            at,
+        });
     }
 
     /// 下一跳变了,只重算用着它的前缀;反复换来换去,索引不漏也不无限长。
@@ -3257,7 +3302,7 @@ mod tests {
     }
     /// 来源 `id` 对第 `k` 个前缀的更新:走哪个下一跳、邻居 AS、MED;`None` 是撤销。
     fn bgp(s: &mut Shard, k: u32, p: &PeerRef, r: Option<(&Arc<Host>, u32, u32)>) {
-        let kind = r.map_or(ItemKind::Withdraw, |(h, asn, med)| {
+        let given = r.map(|(h, asn, med)| {
             let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
             a.bgp = Some(p.clone());
             a.recursive = Some(h.key.clone());
@@ -3266,13 +3311,14 @@ mod tests {
             let t = AttrFlags(0x40);
             a.put(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&path));
             a.put(AttrCode::BGP_MED, AttrFlags(0x80), AttrRef::U32(med));
-            ItemKind::Route {
+            Given {
                 hash: s.rib.attr_hash(&a),
                 attrs: Arc::new(a),
-                filtered: false,
                 host: Some(h.clone()),
             }
         });
+        let attrs: Vec<_> = given.into_iter().collect();
+        let kind = route_or_not(&attrs);
         let items = vec![Item {
             net: nth(k),
             src: RouteSrc {
@@ -3286,7 +3332,12 @@ mod tests {
             raw: RawPart::None,
         }];
         let at = BTime::now();
-        s.message(Msg::Updates { ch: CH, items, at });
+        s.message(Msg::Updates {
+            ch: CH,
+            items,
+            attrs,
+            at,
+        });
     }
     fn nth(k: u32) -> Net {
         Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap())
