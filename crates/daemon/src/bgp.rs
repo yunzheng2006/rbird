@@ -1024,8 +1024,10 @@ impl Worker {
                 self.r.mailbox().set_flag(c.slot);
             }
         }
-        // 会话真收下了结尾才算灌完,留在 `held` 里的不算。只用来写日志,丢了不要紧
-        for _ in 0..ended {
+        // 会话真收下了结尾才算灌完,留在 `held` 里的不算;正在重灌时,上一轮晚到的结尾也不算。
+        // 只用来写日志,丢了不要紧
+        let later = |e: &ExportEvent| matches!(e, ExportEvent::FeedEnd { .. });
+        if ended > 0 && !c.exporter.is_feeding() && !c.held.iter().any(later) {
             let fed = Msg::Fed(c.exporter.channel());
             let _ = self.main.try_send(Lane::Control, fed);
         }
