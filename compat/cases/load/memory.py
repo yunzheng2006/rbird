@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -167,6 +168,12 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             now = time.monotonic() - t0
             if loaded is None and inj().get("phase") == "churn":
                 loaded = now
+            if limit and o.freeze and loaded and now > loaded + 2:
+                # 反证:把进程停住几秒,OSPF、BFD 那条必须判得出来
+                os.kill(d.pid(), signal.SIGSTOP)
+                time.sleep(o.freeze)
+                os.kill(d.pid(), signal.SIGCONT)
+                o.freeze = 0
             if loaded and back is None and now > loaded + min(20, o.secs / 3):
                 back = rollback(d) if limit else {}
             if loaded is None and limit and int(now) % 10 == 0:
@@ -251,6 +258,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=1000000)
     ap.add_argument("--room", type=int, default=8)
+    ap.add_argument("--freeze", type=int, default=0, help="反证用:限内存那遍灌完后把进程停住这么多秒")
     ap.add_argument("--cpus", type=int, default=0)
     ap.add_argument("--secs", type=int, default=120)
     ap.add_argument("--json")
