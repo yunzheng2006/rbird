@@ -69,7 +69,7 @@ class Boxed(lab.Daemon):
     def inside(self, g):
         self.wrap = f"{self.dir}/start.sh"
         with open(self.wrap, "w") as f:
-            f.write(f'#!/bin/sh\necho $$ > {g.path}/cgroup.procs\nexec {os.path.abspath(lab.rbird_path())} "$@"\n')
+            f.write(f'#!/bin/sh\necho $$ > {g.path}/cgroup.procs\nexec {os.path.abspath(lab.BIRD if self.impl == "bird" else lab.rbird_path())} "$@"\n')
         os.chmod(self.wrap, 0o755)
 
     bin = property(lambda self: self.wrap)
@@ -81,6 +81,7 @@ class Group:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
             f.write("+memory +cpu")
         os.mkdir(self.path)
+        self.since = time.time()
 
     def set(self, k, v):
         with open(f"{self.path}/{k}", "w") as f:
@@ -89,6 +90,9 @@ class Group:
     def get(self, k):
         with open(f"{self.path}/{k}") as f:
             return f.read()
+
+    def report(self):
+        return lab.oom_report(self.path, self.since)
 
     def events(self):
         return {k: int(v) for k, v in (x.split() for x in self.get("memory.events").splitlines())}
@@ -212,6 +216,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         info["条数"], info["摘要"] = n, sig
         if d.pid():
             d.stop(timeout=120)
+        info["收尾"] = g.report()
     os.rmdir(g.path)
     return info, ok
 
