@@ -88,6 +88,7 @@ impl Parser<'_> {
         self.finish_program();
         self.cfg.sources = std::mem::take(&mut self.lex.files.got);
         self.cfg.warnings = self.warnings.take();
+        self.cfg.warnings.extend(crate::fresh::check(&self.cfg));
         self.cfg.messages =
             std::mem::take(&mut *self.msgs.0.lock().unwrap_or_else(|e| e.into_inner()));
         self.cfg.symbols = Arc::new(std::mem::take(&mut self.scopes[0].names));

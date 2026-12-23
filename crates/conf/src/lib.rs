@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod config;
 pub mod diff;
+mod fresh;
 pub mod iface;
 pub mod lang;
 pub(crate) mod parser;
