@@ -10,12 +10,17 @@
 - flap:每 3 秒弄坏一样再恢复:断一个 OSPF 口的线、断一个 BGP 会话,轮着来
 - 复原:全部会话断开重连、重新灌一遍,停稳。这时的状态应当与第一轮完全一样
 
-每 30 秒输出一行采样。每轮复原后存一份路由表、内核、各对端手里的路由,与第一轮逐条比;不同就记下来。
+到 --hours 之后,最近 5 轮的峰值都没创新高才停,最多跑到 --most 小时。
+每 30 秒输出一行采样,每轮给一次本轮峰值(轮初把 VmHWM 清零)。每轮复原后存一份路由表、内核、各对端手里的路由,与第一轮逐条比;不同就记下来。
 `--limit` 限每个对端的条数:要的是跑得久、断得多,不是表大。
 `--live` 给一个预加载库(写 MEMLIVE 指定的文件),直接数没释放的字节,不受分配器缓存影响。
 
-判断看每轮 calm 末尾的值:去掉前两轮(各种缓冲长到够用),对其余的做直线拟合,给出每小时涨多少。
-返回 1:进程没了、有会话恢复不了、句柄或线程数变了、复原后与第一轮不同。内存只报数,由人对照官方来判。
+内存按每轮 calm 末尾的值和每轮峰值判,从第 1 轮起按轮做直线拟合,三条都要过:
+1. 斜率不到误差的 2 倍;到了就外推一个月,涨幅不超过稳定占用的 5%。折算:每轮更新 rate×phase 条,真机平均每秒约 30 条,
+   一个月 7776 万条,除一下就是多少轮;断线真机少得多,不用它折(每轮断几十次,只会高估)。
+2. 按大小分的各档没有一直只涨不跌的;有就列出来,由人查清是什么、到哪里为止。
+3. 峰值最近 5 轮没有创新高。
+返回 1:进程没了、有会话恢复不了、句柄或线程数变了、复原后与第一轮不同,或上面三条有没过的。
 """
 import argparse
 import collections
@@ -43,7 +48,7 @@ def sample(r, live):
         x = open(live).read().strip().split("\n")[-1].split("|")
         if len(x) == 2 and len(x[0].split()) == 4:
             d["calls"], d["live"], d["blocks"] = map(int, x[0].split()[1:])
-            d["grew"] = x[1].split()[:12]
+            d["grew"] = x[1].split()[:60]
     return d, fds
 
 
@@ -80,6 +85,36 @@ def feed(r, say, only=None):
             raise SystemExit(f"{k}:表送不出去")
 
 
+def verdict(calm, peaks, per_round):
+    """三条判据。calm:每轮静止末尾的采样;peaks:每轮峰值(KiB);per_round:每轮重放多少条更新。返回 (各项数字, 没过的)。"""
+    month = 30 * 86400 * 30 / per_round
+    bad, out = [], {"month_rounds": round(month)}
+    n = min(len(calm), len(peaks))
+    series = {k: [s[k] for s in calm[1:n]] for k in ("rss", "live") if k in calm[0]} | {"peak": peaks[1:n]}
+    if n < 7:
+        return out, [f"只有 {n} 轮,判不了"]
+    for k, y in series.items():
+        x = list(range(1, n))
+        f = statistics.linear_regression(x, y)
+        mx = statistics.mean(x)
+        err = (sum((b - f.slope * a - f.intercept) ** 2 for a, b in zip(x, y)) / (len(x) - 2) / sum((a - mx) ** 2 for a in x)) ** 0.5
+        t = f.slope / err if err else 0.0 if not f.slope else 99.0
+        grow = 100 * f.slope * month / statistics.mean(y)
+        out[k] = {"slope": round(f.slope, 1), "err": round(err, 1), "t": round(t, 2), "month%": round(grow, 1), "swing": round(max(y) - min(y))}
+        if t >= 2 and grow > 5:
+            bad.append(f"{k}:斜率是误差的 {t:.1f} 倍,外推一个月涨 {grow:.0f}%")
+    rows = [dict(v.split(":") for v in s.get("grew") or []) for s in calm[2:n]]
+    for k in sorted({k for r in rows for k in r}, key=int):
+        v = [int(r.get(k, 0)) for r in rows]
+        if v[-1] > v[0] and all(b >= a for a, b in zip(v, v[1:])):
+            bad.append(f"{k} 字节一档只涨不跌:{v}")
+    late = max(peaks[-5:]) > max(peaks[:-5])
+    out["peaks"] = [round(p / 1024, 1) for p in peaks]
+    if late:
+        bad.append("峰值最近 5 轮还在创新高")
+    return out, bad
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("conf")
@@ -87,6 +122,7 @@ def main():
     p.add_argument("data")
     p.add_argument("dut")
     p.add_argument("--hours", type=float, default=4)
+    p.add_argument("--most", type=float, default=0, help="最多跑几小时,缺省是 --hours 的 1.5 倍")
     p.add_argument("--phase", type=float, default=300)
     p.add_argument("--limit", type=int, default=100000)
     p.add_argument("--rate", type=int, default=500)
@@ -112,7 +148,11 @@ def main():
         base_fd = None
         cycle = 0
         ports = sorted(r.c.ospf)
-        while hours() < a.hours:
+        peaks = []
+        climbing = lambda: len(peaks) < 7 or max(peaks[-5:]) > max(peaks[:-5])
+        while hours() < a.hours or climbing() and hours() < (a.most or 1.5 * a.hours):
+            with open(f"/proc/{r.pid}/clear_refs", "w") as f:
+                f.write("5")
             for phase in ("calm", "churn", "flap"):
                 r.rate(a.rate if phase == "churn" else 0)
                 end, shown, n, gone = time.monotonic() + a.phase, 0, 0, set()
@@ -177,13 +217,12 @@ def main():
                     bad.append(f"第 {cycle} 轮复原后与第一轮不同:{x.stdout[:1500]} {diff} {same}")
                     if not all(same.values()):
                         say(first=first, now=c)
+            peaks.append(sample(r, live)[0]["hwm"])
+            say(h=hours(), cycle=cycle, peak=peaks[-1])
             cycle += 1
-        rest = calm[2:]
-        if len(rest) > 2:
-            t = [h for h, _ in rest]
-            slope = lambda k: round(statistics.linear_regression(t, [s[k] for _, s in rest]).slope, 1)
-            keys = [k for k in ("rss", "anon", "live", "blocks") if k in rest[0][1]]
-            say(per_hour={k: slope(k) for k in keys}, first={k: rest[0][1][k] for k in keys}, last={k: rest[-1][1][k] for k in keys}, unit="rss、anon 是 KiB,live 是字节", grew=calm[-1][1].get("grew"))
+        num, no = verdict([s for _, s in calm], peaks, a.rate * a.phase)
+        say(verdict=num, unit="rss、peak 是 KiB,live 是字节,斜率按轮", failed=no)
+        bad += no
         log = open(r.log).read()
         say(cycles=cycle, bug=len(re.findall("<(?:BUG|FATAL)>", log)), log_bytes=len(log), bad=bad)
     finally:
