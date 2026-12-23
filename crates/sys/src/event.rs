@@ -254,6 +254,7 @@ pub struct Reactor<M> {
     /// 上一轮队列正被发送方占着,没取成。
     retry: bool,
     pub timers: Timers,
+    stall: i64,
 }
 
 const WAKE: u64 = u64::MAX;
@@ -311,6 +312,7 @@ impl<M> Reactor<M> {
             shared: shared.clone(),
             retry: false,
             timers: Timers::default(),
+            stall: 0,
         };
         r.ctl(
             libc::EPOLL_CTL_ADD,
@@ -352,6 +354,13 @@ impl<M> Reactor<M> {
         self.ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), 0, Interest::READ)
     }
 
+    /// 最近一次 `poll` 醒得比最早一个计时器的到点时刻晚了多少(微秒);没晚或没有计时器是 0。
+    /// 进程被停、整机被抢占、本线程自己处理太久都算,分不出是哪种。每次 `poll` 重算,不累加。
+    /// 计时器设得远时会少算,最多少算到那个计时器的到点时刻为止。
+    pub fn stall(&self) -> i64 {
+        self.stall
+    }
+
     /// 等到至少有一件事发生(或被信号打断),把事件追加到 `out`。
     /// 顺序:到点的计时器、描述符、标志位、消息(`Control` 在前)。
     pub fn poll(&mut self, out: &mut Vec<Event<M>>) -> io::Result<()> {
@@ -374,6 +383,7 @@ impl<M> Reactor<M> {
         };
 
         let now = BTime::now();
+        self.stall = self.timers.next().map_or(0, |t| (now.0 - t.0).max(0));
         while let Some(id) = self.timers.pop_expired(now) {
             out.push(Event::Timer(id));
         }
@@ -602,5 +612,36 @@ mod tests {
             [Event::Flag(69), Event::Msg(7), Event::Msg(0), Event::Msg(1)]
         ));
         assert!(mb.has_room(Lane::Data) && mb.gauge().is_empty());
+    }
+
+    #[test]
+    fn stall_is_how_late_the_first_timer_is() {
+        let (mut r, mb) = Reactor::<()>::new(ReactorSize {
+            flags: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ev = Vec::new();
+        let ms = |n: i64| BTime(BTime::now().0 + n * 1000);
+        // 没有计时器,晚多久都不算
+        mb.set_flag(0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        r.poll(&mut ev).unwrap();
+        assert_eq!(r.stall(), 0);
+        // 别的事叫醒的,还没到点
+        r.timers.set(TimerId(1), ms(60_000));
+        mb.set_flag(0);
+        r.poll(&mut ev).unwrap();
+        assert_eq!(r.stall(), 0);
+        // 处理事件时耽误了:按最早的一个算,不管它还在不在取走的事件里
+        r.timers.set(TimerId(2), ms(0));
+        r.timers.set(TimerId(3), ms(20));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        r.poll(&mut ev).unwrap();
+        assert!(r.stall() >= 50_000, "{}", r.stall());
+        // 不累加
+        mb.set_flag(0);
+        r.poll(&mut ev).unwrap();
+        assert_eq!(r.stall(), 0);
     }
 }
