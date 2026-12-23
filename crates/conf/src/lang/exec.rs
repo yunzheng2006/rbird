@@ -12,9 +12,8 @@ use super::program::{build_mask, Op, Program, Unit};
 use super::value::{FType, Value, R};
 use rbird_bgp_types::{aspath, attr};
 use rbird_core::{
-    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, ExtBuilder, FilterEnv, FilterId, IfIndex, Label,
-    Net, NetType, NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope,
-    TableId, Verdict,
+    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, FilterEnv, FilterId, IfIndex, Label, Net, NetType,
+    NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope, TableId, Verdict,
 };
 use smallvec::{smallvec, SmallVec};
 use std::cell::Cell;
@@ -105,7 +104,6 @@ pub fn run(host: Host<'_>, id: FilterId, route: &mut Route) -> Verdict {
         return v;
     }
     let (verdict, out, trace) = run_once(host, id, route);
-    let out = out.map(Arc::new);
     if let Some(t) = trace {
         memo::keep(host.prog, id, route, t, verdict, out.clone());
     }
@@ -120,7 +118,7 @@ pub(super) fn run_once(
     host: Host<'_>,
     id: FilterId,
     route: &Route,
-) -> (Verdict, Option<RouteAttrs>, Option<Trace>) {
+) -> (Verdict, Option<Arc<RouteAttrs>>, Option<Trace>) {
     let Some((f, unit)) = host.prog.filter(id) else {
         return (Verdict::Error, None, None);
     };
@@ -166,7 +164,6 @@ pub(super) fn run_once(
 }
 
 thread_local! {
-    static BUILD: Cell<ExtBuilder> = Cell::default();
     /// 值栈在同一线程里反复用,省掉每条路由一次分配。
     static STACK: Cell<Vec<Value<'static>>> = const { Cell::new(Vec::new()) };
 }
@@ -1115,7 +1112,7 @@ impl<'a> State<'a> {
     }
 
     /// 把记下的改动拼成新的属性。没改就返回 `None`,路由继续共用原来那份。
-    fn changes(&mut self, route: &Route) -> Option<RouteAttrs> {
+    fn changes(&mut self, route: &Route) -> Option<Arc<RouteAttrs>> {
         let touched = !self.eas.is_empty()
             || self.from.is_some()
             || self.dest.is_some()
@@ -1124,7 +1121,9 @@ impl<'a> State<'a> {
         if !touched {
             return None;
         }
-        let mut a = RouteAttrs::clone(&route.attrs);
+        // 路由自己还拿着一份,所以这里一定是复制;直接复制到堆上,不经过栈
+        let mut new = route.attrs.clone();
+        let a = Arc::make_mut(&mut new);
         if let Some(ip) = self.from {
             a.from = opt_ip(ip);
         }
@@ -1148,64 +1147,21 @@ impl<'a> State<'a> {
             a.scope = s;
         }
         if self.eas.is_empty() {
-            return Some(a);
+            return Some(new);
         }
-        // 一次写成,不用每改一个属性就把整块重建一遍。
-        // 原来那块里要是有"已删除"的记号(BGP 解码、静态路由自己的语句会留),`iter` 看不见它,
-        // 而它影响标志;这时长度对不上,老老实实逐个改
-        let ext = &route.attrs.ext;
-        let seen: usize = ext.iter().map(|x| 2 + words(&x.value)).sum();
-        let whole = seen * 4 + 16 == ext.heap_bytes() || seen == 0 && ext.heap_bytes() == 0;
-        let mut b = whole.then(|| BUILD.take());
-        if let Some(b) = &mut b {
-            for x in ext.iter() {
-                b.push(x.code, x.flags, x.value);
-            }
-        }
-        for (e, v) in &self.eas {
-            let code = AttrCode(e.code);
-            let v = v.view();
-            let Some(v) = v.as_ref().and_then(|v| to_attr(e, v)) else {
-                continue;
-            };
-            match &mut b {
-                Some(b) => {
-                    // 标志规则见 `ExtAttrs::set`
-                    let old = ext.entry(code).map(|x| x.flags);
-                    let mut f = wire_flags(code).with(AttrFlags::FRESH);
-                    if old.is_none_or(|f| f.contains(AttrFlags::ORIGINATED)) {
-                        f = f.with(AttrFlags::ORIGINATED);
-                    }
-                    b.push(code, f, v);
-                }
-                None => a.ext.set(code, wire_flags(code), v),
-            }
-        }
-        if let Some(mut b) = b {
-            a.ext = b.finish();
-            BUILD.set(b);
-        }
-        for (e, v) in &self.eas {
-            if v.view().as_ref().and_then(|v| to_attr(e, v)).is_none() {
-                a.unset(AttrCode(e.code));
-            }
-        }
-        Some(a)
-    }
-}
-
-/// 属性值在 [`rbird_core::ExtAttrs`] 里占几个字(不含两个字的头)。
-fn words(v: &AttrRef<'_>) -> usize {
-    let ip = |a: &IpAddr| if a.is_ipv4() { 1 } else { 4 };
-    match v {
-        AttrRef::U32(_) | AttrRef::Bitfield(_) | AttrRef::RouterId(_) => 1,
-        AttrRef::Ip(a) | AttrRef::NextHop(a, None) => ip(a),
-        AttrRef::NextHop(_, Some(_)) => 8,
-        AttrRef::AsPath(b) | AttrRef::Opaque(b) => b.len().div_ceil(4),
-        AttrRef::Str(s) => s.len().div_ceil(4),
-        AttrRef::Clist(l) => l.len(),
-        AttrRef::Eclist(l) => l.len() * 2,
-        AttrRef::Lclist(l) => l.len() * 3,
+        let now: SmallVec<[Option<Value<'_>>; 4]> = self.eas.iter().map(|x| x.1.view()).collect();
+        let edits: SmallVec<[_; 4]> = self
+            .eas
+            .iter()
+            .zip(&now)
+            .map(|((e, _), v)| {
+                let code = AttrCode(e.code);
+                let v = v.as_ref().and_then(|v| to_attr(e, v));
+                (code, wire_flags(code), v)
+            })
+            .collect();
+        a.ext = route.attrs.ext.edit(&edits);
+        Some(new)
     }
 }
 
