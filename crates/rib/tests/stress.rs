@@ -55,7 +55,11 @@ fn recursive_random() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(40);
-    for seed in 1..=seeds {
+    let from: u64 = std::env::var("MODEL_FROM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    for seed in from..=seeds {
         let g = &mut Rng(seed * 7_919);
         let tuning = Tuning {
             quantum: 1 + g.below(32) as usize,
@@ -180,7 +184,23 @@ fn recursive_random() {
                     .unwrap();
                 let what = format!("种子 {seed} 第 {step} 步 {n}");
                 let r = &t0[n][0];
-                assert_eq!(r.src.proto.0 as usize, best.2 + 2, "{what}");
+                let all: Vec<_> = t0[n]
+                    .iter()
+                    .map(|r| {
+                        let via = r.attrs.recursive.as_ref().map(|x| x.via);
+                        (
+                            r.src.proto.0,
+                            via,
+                            r.attrs.igp_metric,
+                            r.attrs.dest.as_str(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    r.src.proto.0 as usize,
+                    best.2 + 2,
+                    "{what}\n表里 {all:?}\n模型 {m:?}\nIGP {model_igp:?}"
+                );
                 assert_eq!(
                     (&r.attrs.dest, r.attrs.igp_metric),
                     (&best.3, best.1),

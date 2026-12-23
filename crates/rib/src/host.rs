@@ -49,10 +49,14 @@ pub(crate) struct Host {
 impl Host {
     #[cfg(test)]
     pub fn set_for_test(&self, version: u32) -> Arc<HostState> {
+        self.set_metric(version, version)
+    }
+    #[cfg(test)]
+    pub fn set_metric(&self, version: u32, igp_metric: u32) -> Arc<HostState> {
         let s = Arc::new(HostState {
             version,
             dest: Dest::Blackhole,
-            igp_metric: version,
+            igp_metric,
         });
         *lock(&self.cur) = Some(s.clone());
         s

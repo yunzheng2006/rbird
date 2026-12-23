@@ -56,6 +56,9 @@ pub struct ProtoInfo {
 #[derive(Clone)]
 pub(crate) struct OpsTable([Option<Arc<dyn RouteOps>>; 18]);
 impl OpsTable {
+    pub fn set(&mut self, c: ProtoClass, o: Arc<dyn RouteOps>) {
+        self.0[c as usize] = Some(o);
+    }
     #[inline]
     pub fn get(&self, c: ProtoClass) -> Option<&dyn RouteOps> {
         self.0.get(c as usize)?.as_deref()
@@ -350,7 +353,7 @@ impl Rib {
     pub fn register_ops(&self, class: ProtoClass, ops: Arc<dyn RouteOps>) {
         let mut g = write(&self.inner.ops);
         let mut t = (**g).clone();
-        t.0[class as usize] = Some(ops);
+        t.set(class, ops);
         *g = Arc::new(t);
         let t = g.clone();
         drop(g);

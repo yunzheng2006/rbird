@@ -266,6 +266,12 @@ pub(crate) struct Shard {
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
     nhu_again: bool,
+    /// 有下一跳的解析结果已经换掉,而用着它的前缀还没全部重算完。
+    ///
+    /// 解析结果是几条路由共用的,换掉的一刻各前缀的度量就都变了,表头那条可能已经不是
+    /// 最优。BIRD 的度量存在每条路由里,到重算时才一起换,没有这个窗口。所以窗口里
+    /// "表头就是最优"不成立,凡是要靠它的捷径都不能走。
+    unsettled: bool,
     /// 解析结果填好的属性,免得每发一条都复制一份。
     mats: Vec<Option<(u32, u32, Arc<RouteAttrs>)>>,
     next_bulk: Option<Instant>,
@@ -305,6 +311,7 @@ impl Shard {
             jobs: VecDeque::new(),
             nhu: None,
             nhu_again: false,
+            unsettled: false,
             mats: Vec::new(),
             next_bulk: None,
             mem,
@@ -553,6 +560,7 @@ impl Shard {
                     }
                     h.dirty = true;
                     self.nhu_again = true;
+                    self.unsettled = true;
                 }
                 self.nhu_start();
             }
@@ -841,6 +849,11 @@ impl Shard {
         let mut views: SmallVec<[RouteView<'_>; 16]> = ids.iter().map(|&r| self.view(r)).collect();
         let mut nv = (new != NONE).then(|| self.view(new));
         let mut ov = (old != NONE).then(|| self.view_at(old, prev));
+        if let (true, Some(v)) = (self.unsettled, &mut ov) {
+            // "旧的在组里落选,新的又不比它强,就不用重选"也靠旧度量,窗口里不成立:
+            // 清掉落选标记,让协议整组重选
+            v.pflags = 0;
+        }
         let bv = (old_best != NONE).then(|| self.view(old_best));
         let force = f.recalculate(&mut views, nv.as_mut(), ov.as_mut(), bv.as_ref());
         let mut out: SmallVec<[(u32, u8); 16]> = ids
@@ -1234,7 +1247,7 @@ impl Shard {
                 }
                 self.link_after(t, net, prev, new);
             }
-        } else if self.pre_recalculate(t, net, new, old, old_best, false) {
+        } else if self.pre_recalculate(t, net, new, old, old_best, false) || self.unsettled {
             if new != NONE {
                 self.link_after(t, net, pos, new);
             }
@@ -1933,6 +1946,8 @@ impl Shard {
             self.tidy_users(h, t);
         }
         self.nhu_start();
+        // 没有接着开始下一轮,才算都重算完了
+        self.unsettled = self.nhu.is_some();
     }
 
     /// 去掉索引里作废和重复的;正在走的那一段不动。
@@ -2529,6 +2544,179 @@ mod tests {
                     assert_eq!(v.attrs.recursive.as_ref(), Some(&hosts[h].key));
                     assert_eq!(v.igp_metric, [5, 1][h]);
                 }
+            }
+        }
+    }
+
+    // ---- 下一跳变化与更新交错:单线程固定调度,每次都一样 ----
+
+    fn bgp_shard(quantum: usize) -> Shard {
+        let mut s = single(quantum);
+        let mut o = (*s.rib.ops()).clone();
+        o.set(ProtoClass::Bgp, Arc::new(rbird_bgp_types::select::BgpOps));
+        s.message(Msg::Ops(Arc::new(o)));
+        s
+    }
+    fn track(s: &Shard, k: u8, metric: u32) -> Arc<Host> {
+        let key = Arc::new(Recursive {
+            table: TableId(9),
+            via: std::net::Ipv4Addr::new(203, 0, 113, k).into(),
+            ll: None,
+            labels: Default::default(),
+        });
+        let h = s.rib.hosts.get(&key, &s.rib.aux);
+        h.set_metric(1, metric);
+        h
+    }
+    fn peer(id: u32, det: bool) -> PeerRef {
+        PeerRef(Arc::new(BgpPeer {
+            proto: ProtoId(0),
+            remote_ip: std::net::Ipv4Addr::from(0xc000_0200 + id).into(),
+            iface: IfIndex(0),
+            local_as: 64496,
+            remote_as: 64496,
+            confederation: 0,
+            remote_id: RouterId(id),
+            rr_cluster_id: 0,
+            is_internal: true,
+            is_interior: true,
+            rr_client: false,
+            rs_client: false,
+            default_local_pref: 100,
+            default_med: 0,
+            compare_path_lengths: true,
+            med_metric: false,
+            igp_metric: true,
+            prefer_older: false,
+            deterministic_med: det,
+        }))
+    }
+    /// 来源 `id` 对第 `k` 个前缀的更新:走哪个下一跳、邻居 AS、MED;`None` 是撤销。
+    fn bgp(s: &mut Shard, k: u32, p: &PeerRef, r: Option<(&Arc<Host>, u32, u32)>) {
+        let kind = r.map_or(ItemKind::Withdraw, |(h, asn, med)| {
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+            a.bgp = Some(p.clone());
+            a.recursive = Some(h.key.clone());
+            let mut path = vec![2, 1];
+            path.extend(asn.to_be_bytes());
+            let t = AttrFlags(0x40);
+            a.put(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&path));
+            a.put(AttrCode::BGP_MED, AttrFlags(0x80), AttrRef::U32(med));
+            ItemKind::Route {
+                hash: s.rib.attr_hash(&a),
+                attrs: Arc::new(a),
+                filtered: false,
+                host: Some(h.clone()),
+            }
+        });
+        let items = vec![Item {
+            net: nth(k),
+            src: RouteSrc {
+                proto: ProtoId(0),
+                private: p.remote_id.0,
+                global: p.remote_id.0,
+            },
+            class: ProtoClass::Bgp,
+            kind,
+        }];
+        let at = BTime::now();
+        s.message(Msg::Updates { ch: CH, items, at });
+    }
+    fn nth(k: u32) -> Net {
+        Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap())
+    }
+    /// 最优路由的来源。
+    fn best(s: &Shard, k: u32) -> Option<u32> {
+        let n = s.tab(T).nets.find(&nth(k))?;
+        let r = s.tab(T).nets.head(n);
+        (r != NONE).then(|| s.src(r).src.global)
+    }
+    fn idle(s: &mut Shard) {
+        while s.step(&mut Taken::default()) != Next::Idle {}
+    }
+
+    /// 原最优的下一跳变差、还没轮到重算时,它换成了走别的下一跳的路由:比旧的好,却不如
+    /// 另一条。只和旧最优比就会选错,而且重算时这个前缀已没有受影响的路由,不会再纠正。
+    #[test]
+    fn best_replaced_before_recompute() {
+        let mut s = bgp_shard(1);
+        let (a, b, c) = (track(&s, 1, 1), track(&s, 2, 2), track(&s, 3, 3));
+        let (p1, p2) = (peer(1, false), peer(2, false));
+        bgp(&mut s, 0, &p1, Some((&a, 1, 0)));
+        bgp(&mut s, 0, &p2, Some((&b, 2, 0)));
+        idle(&mut s);
+        assert_eq!(best(&s, 0), Some(1));
+        let st = a.set_metric(2, 5);
+        s.urgent(Urgent::Hosts([(a.id, st)].into()));
+        assert!(s.nhu.is_some());
+        bgp(&mut s, 0, &p1, Some((&c, 1, 0)));
+        idle(&mut s);
+        assert_eq!(best(&s, 0), Some(2));
+    }
+
+    /// 随机交错更新、撤销、下一跳变化和重算的每一小步;每次停下来都与从头算的比。
+    ///
+    /// 不开 `deterministic med` 又有几个邻居 AS 时,BIRD 的结果本来就与先后有关,没有唯一答案,
+    /// 所以那一半种子只用一个邻居 AS(与先后有关的部分由 `tests/model.rs` 对照)。
+    #[test]
+    fn interleaved_updates_and_next_hop_changes() {
+        for seed in 1..=120u64 {
+            let det = seed % 2 == 0;
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) % n
+            };
+            let mut s = bgp_shard(1);
+            let hosts: Vec<_> = (0..5).map(|k| track(&s, k, k as u32)).collect();
+            let mut metric: Vec<u32> = (0..5).collect();
+            let peers: Vec<_> = (1..5).map(|i| peer(i, det)).collect();
+            let mut want = vec![[None::<(usize, u32, u32)>; 4]; 12];
+            let mut ver = 1;
+            for step in 0..600 {
+                match rnd(10) {
+                    0 => {
+                        let h = rnd(5) as usize;
+                        (metric[h], ver) = (rnd(4) as u32, ver + 1);
+                        let st = hosts[h].set_metric(ver, metric[h]);
+                        s.urgent(Urgent::Hosts([(hosts[h].id, st)].into()));
+                    }
+                    1..=3 => {
+                        s.step(&mut Taken::default());
+                    }
+                    n => {
+                        let (k, p) = (rnd(12) as usize, rnd(4) as usize);
+                        let r = (n < 9)
+                            .then(|| (rnd(5) as usize, rnd(1 + det as u64) as u32, rnd(3) as u32));
+                        want[k][p] = r;
+                        let r = r.map(|(h, asn, med)| (&hosts[h], asn, med));
+                        bgp(&mut s, k as u32, &peers[p], r);
+                    }
+                }
+                if step % 20 != 19 {
+                    continue;
+                }
+                idle(&mut s);
+                for (k, w) in want.iter().enumerate() {
+                    // 度量、(同邻居 AS 时)MED、路由器号;MED 在度量之前比
+                    let all: Vec<_> = (0..4)
+                        .filter_map(|p| w[p].map(|(h, asn, med)| (asn, med, metric[h], p)))
+                        .collect();
+                    let first = |v: Vec<(u32, u32, u32, usize)>| {
+                        v.into_iter().min_by_key(|r| (r.1, r.2, r.3))
+                    };
+                    let group = |asn| first(all.iter().copied().filter(|r| r.0 == asn).collect());
+                    let sel = [group(0), group(1)]
+                        .into_iter()
+                        .flatten()
+                        .min_by_key(|r| (r.2, r.3));
+                    let got = best(&s, k as u32);
+                    let at = format!("种子 {seed} 第 {step} 步 前缀 {k}");
+                    assert_eq!(got, sel.map(|r| r.3 as u32 + 1), "{at} {all:?}");
+                }
+                check_index(&s);
             }
         }
     }
