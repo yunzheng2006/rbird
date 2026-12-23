@@ -179,6 +179,35 @@ fn learns(p: &Proto) -> bool {
     matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.learn != KrtLearn::None)
 }
 
+/// 同优先级、又分不出好坏的静态路由:用哪条只看声明或到达的先后,配置的人多半没想到。
+fn warn_ties(c: &Config, starting: bool) {
+    const MOST: usize = 100;
+    let ties = rbird_conf::static_ties(c);
+    for t in ties.iter().take(MOST) {
+        let first = t.protos.first().map_or("", |p| p);
+        let rule = match (starting, t.certain) {
+            (true, true) => format!("using {first}, declared first"),
+            (true, false) => format!("if still equal after filters, using {first}, declared first"),
+            (false, _) => format!("the one already in use stays, a restart would use {first}"),
+        };
+        log!(
+            Warn,
+            "Static routes for {} in table {} have equal preference {} in {}: {rule}",
+            t.net,
+            t.table,
+            t.preference,
+            t.protos.join(", ")
+        );
+    }
+    if ties.len() > MOST {
+        log!(
+            Warn,
+            "{} more prefixes have static routes with equal preference",
+            ties.len() - MOST
+        );
+    }
+}
+
 pub fn check_supported(c: &Config) -> Result<(), String> {
     for p in &c.protos {
         let bad = |what: &str| Err(format!("{}:{}:1 {what}", p.location.0, p.location.1));
@@ -351,6 +380,7 @@ impl Daemon {
         }
         self.drain();
         self.end_starting();
+        warn_ties(&cfg, true);
         self.configuring = false;
         if self.gr.init {
             log!(Info, "Graceful restart started");
@@ -559,6 +589,7 @@ impl Daemon {
         self.commit_tables(&c);
         self.commit_protos(&c, how);
         self.drain();
+        warn_ties(&c, false);
         self.maybe_done();
         if self.configuring {
             Outcome::Progress
