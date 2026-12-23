@@ -204,7 +204,9 @@ dependencies = [
 name = "rbird-sys"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rbird-core",
+ "smallvec",
 ]
 
 [[package]]
