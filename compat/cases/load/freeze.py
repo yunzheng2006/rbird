@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
+import routemon  # noqa: E402
 from common import head, link  # noqa: E402
 
 BFD = 'protocol bfd { interface "*" { min rx interval 250 ms; min tx interval 250 ms; multiplier 4; }; }\n'
@@ -91,9 +92,7 @@ def one(impl, stall, mode, rep, out):
             raise lab.Timeout("没有全部建立:\n" + d("show protocols").text + "\n" + d("show ospf neighbors").text + f"\n内核路由 {len(k)} 条,应有 {whole};不是 198.18 的:{[x for x in k if '198.18.' not in x]}") from None
         time.sleep(12)
         before = kern()
-        mon = f"{r.dir}/mon"
-        w = r.ask(op="spawn", argv=["ip", "-ts", "monitor", "route"], cwd="/", output=mon)["pid"]
-        time.sleep(0.5)
+        mon = routemon.Mon(r)
         at, at_p = len(d.log()), {n: len(x.log()) for n, x in ds.items()}
         if mode == "host":
             r.sh(["nft", "add table inet z; add chain inet z i { type filter hook input priority 0; policy drop; }; add chain inet z o { type filter hook output priority 0; policy drop; }"])
@@ -107,14 +106,13 @@ def one(impl, stall, mode, rep, out):
             r.sh(["nft", "delete table inet z"])
         if stall:
             d.signal(signal.SIGCONT)
-        t0, back, low = time.monotonic(), None, whole
+        t0, back = time.monotonic(), None
         wall = time.time()
         # 每条会话三段:最后一次不在 Established、路由没收全、内核没补齐,各是恢复后第几秒
         last, recv, inst, out_at = {}, {}, {}, {}
         while time.monotonic() - t0 < 240:
             now = time.monotonic() - t0
             k = kern()
-            low = min(low, len(k.splitlines()))
             s = d("show protocols all").text
             for i, n in enumerate(KIND, 1):
                 on = est(n, s)
@@ -139,8 +137,11 @@ def one(impl, stall, mode, rep, out):
             else:
                 back = None
             time.sleep(0.2)
-        os.kill(w, 9)
-        gone = re.findall(r"Deleted (?:\S+ )?(198\.1[89]\.\d+\.\d+)", open(mon).read())
+        heard = mon.stop()  # 听漏了就抛错,这次不算
+        gone = list(heard.gone(table=3100).elements())
+        # 最少剩几条按通知逐条推,不靠每 0.2 秒看一眼
+        want = {n for af, tb, n, _ in heard.before if tb == 3100 and af == 4 and not any(n.startswith(y) for y in lost)}
+        low = len(want) - heard.short(want, 3100)[0]
         # 恢复后 BFD 重新到 Up 用了几秒(最后一次);没掉过的不列
         bfd = {}
         for i, n in enumerate(ALL, 1):
@@ -161,7 +162,7 @@ def one(impl, stall, mode, rep, out):
         with open(base + ".json", "w") as f:
             json.dump(res, f)
         with open(base + ".mon", "w") as f:
-            f.write(open(mon).read())
+            f.writelines(f"{e.at:.3f} {e.op} {e.table} {e.net} {sorted(e.hops)}\n" for e in heard.events)
 
 
 def many(impl, stall, mode, count, out):
