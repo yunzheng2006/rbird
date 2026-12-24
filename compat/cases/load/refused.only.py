@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["OVL-011", "OVL-028"]
+COVERS = ["OVL-011", "OVL-012", "OVL-028"]
 MIB, EAT = 400, 270
 BROKEN = os.environ.get("REFUSE") == "no"
 LIMITS = "memory-elevated = 40%\nmemory-high = 50%\nmemory-critical = 60%\nrecover-hold = 1s\n"
@@ -170,6 +170,10 @@ def phase(t, oom, tag, refuse):
         marks = re.findall(r"Load level (\w+): memory (\w+)", log)
         print(f"{tag} 级别日志 {marks}", flush=True)
         assert any("critical" in m for m in marks) and marks[-1][1] == "normal", marks
+        # 到危急是控制组顶上去的,日志里的用量要写控制组那一份,而且真够得上危急那条线(60%)
+        used = re.findall(r"memory critical \(memory usage\), (\d+) of (\d+) MB used by the control group;", log)
+        print(f"{tag} 危急时日志写的用量 {used}", flush=True)
+        assert used and all(int(b) == MIB and int(a) * 100 >= 59 * MIB for a, b in used), re.findall(r"Load level.*", log)
         lost = re.findall(r"(\w+)\.ipv4: Table is INCOMPLETE, (.*) routes refused", log)
         back = re.findall(r"(\w+)\.ipv4: Table is complete again", log)
         unsure = re.findall(r"(\w+)\.ipv4: Routes were sent again, but .*NOT CONFIRMED", log)
