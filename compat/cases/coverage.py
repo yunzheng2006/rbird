@@ -116,6 +116,8 @@ def main():
         m = ROW.match(l)
         if m:
             c = split(l)
+            if len(c) != 8:
+                sys.exit(f"{m[1]}: 这一行有 {len(c)} 列,应为 8 列;正文里的 | 要写成 \\|")
             st = state(m[1])
             c[6], c[7] = "<br>".join(x + ("(专有)" if x.endswith(".only") else "") for x in cover.get(m[1], [])) or "—", st
             l = "| " + " | ".join(c) + " |"

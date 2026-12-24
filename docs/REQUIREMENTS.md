@@ -191,7 +191,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-016 | 2 | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,与官方同机对比 | 上层系统(推送常会同时改两边) | `compat/cases/load/refilter.py` | rib, bgp, conf, daemon | — | 未测 |
 | RIB-017 | 2 | 开了 `import table` 时改导入过滤器,本地重放完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,与官方同机对比 | 配置语法支持;上层系统目前不用 | `compat/cases/load/refilter.py --import-table` | rib, bgp, conf, daemon | — | 未测 |
 | RIB-018 | 1 | 表内**总条数(含落选的)与每条路由的全部属性**,和官方逐条一致:来源协议与对端、优先级、下一跳、属性、哪条最优。对所有存储格式都适用,任何改存储格式的提交进主干前都要过:小表随机增改撤之后,以及现网形状的全量表灌完停稳后;**压缩存储另加一项:** 按句柄查属性的近邻缓存过期(句柄释放后被复用)时,属性、下一跳不得取错,多分片跑,并有故意改坏的一轮 | 协调方定 | `bgp/pick`(含同一前缀内的先后);全量表:`compat/bench/alldiff.py` 自己灌数据,`compat/allroutes.py` 接在现成的守护进程上 | rib | bgp/pick | 通过 |
-| RIB-019 | 1 | 另开一张表经管道只收 OSPF 的主机路由:`peer table X; import none; export where net.len = 32 && ( source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] );`(v6 为 128),过滤器可再加 ` |  | proto = "…"`;改这个过滤器不重置任何会话,结果与官方同 | 上层系统 | bgp/igptable | 通过 | — | 未测 |
+| RIB-019 | 1 | 另开一张表经管道只收 OSPF 的主机路由:`peer table X; import none; export where net.len = 32 && ( source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] );`(v6 为 128),过滤器可再加 `\|\| proto = "…"`;改这个过滤器不重置任何会话,结果与官方同 | 上层系统 | 用例:单独的表里只有主机路由,改过滤器前后会话起来的次数不变 | rib, ospf | bgp/igptable | 通过 |
 | RIB-020 | 1 | X 里没有那条主机路由时,BGP 路由留在表里变不可达、不撤;OSPF 路由回来后恢复解析;对端失联时切到另一条;过程中没有一条丢失或停在旧下一跳 | 上层系统 | 用例:对端失联、OSPF 重启、来回切,逐条比 | rib, ospf | kernel/backup | 通过 |
 
 ## 4. BGP
