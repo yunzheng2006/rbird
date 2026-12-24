@@ -202,6 +202,12 @@ def threads(pid):
     return out
 
 
+def steal():
+    """宿主把虚拟核拿走的时间,全部核合计(秒)。宿主不上报时一直是 0,不能当没有。"""
+    with open("/proc/stat") as f:
+        return int(f.readline().split()[8]) / os.sysconf("SC_CLK_TCK")
+
+
 def switches(pid):
     """各线程主动让出过几次。两个线程轮流等时会比并行时多得多。"""
     out = {}
@@ -346,14 +352,14 @@ def once(o, impl, prog):
             time.sleep(1)
             ups = [load(i)["ups"] for i in range(o.peers)]
             perf = Perf(o, os.path.basename(prog), pid, f"load{k + 1}")
-            w2, c2, t2 = switches(pid), threads(pid), time.monotonic()
+            w2, c2, l2, t2 = switches(pid), threads(pid), steal(), time.monotonic()
             d('enable "s*"')
             t4 = wait("进表", lambda: all(load(i)["ups"] > ups[i] and f"up{load(i)['ups']}" in load(i)["sent"] for i in range(o.peers)) and seen(o.swaps))
             t3 = max(load(i)["at"] for i in range(o.peers))
-            c3, w3 = threads(pid), switches(pid)
+            c3, w3, l3 = threads(pid), switches(pid), steal()
             perf.stop()
             cost = lambda x, y: {n: round(v - x.get(n, 0), 2) for n, v in sorted(y.items()) if v - x.get(n, 0) >= 0.05}
-            info["重连"].append({"清空": round(t1 - t0, 2), "建立": round(t3 - t2, 2), "灌表": round(t4 - t3, 2), "CPU 秒": [cost(c0, c1), cost(c2, c3)], "主动让出": {n: v - w2.get(n, 0) for n, v in w3.items() if v - w2.get(n, 0) > 200}})
+            info["重连"].append({"清空": round(t1 - t0, 2), "建立": round(t3 - t2, 2), "灌表": round(t4 - t3, 2), "CPU 秒": [cost(c0, c1), cost(c2, c3)], "被宿主拿走 秒": round(l3 - l2, 2), "主动让出": {n: v - w2.get(n, 0) for n, v in w3.items() if v - w2.get(n, 0) > 200}})
             rest(o.swaps)
         for k in range(0 if o.split else o.drops):
             ups = [load(i)["ups"] for i in range(o.peers)]
