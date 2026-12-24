@@ -60,10 +60,11 @@ def sample(r, live):
     pid = r.pid
     st = open(f"/proc/{pid}/status").read()
     g = lambda k: int(re.search(rf"{k}:\s+(\d+)", st)[1])
+    ran = open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()[11:13]  # 用户态、内核态,时钟滴答
     fds = collections.Counter(re.sub(r"\d+", "N", os.readlink(p)) for p in glob.glob(f"/proc/{pid}/fd/*") if os.path.islink(p))
     text = shape.ctl(r.sock, "show memory")
     d = {k: re.search(rf"{n}:\s+(\S+ +\S+)", text)[1] for k, n in (("tables", "Routing tables"), ("attrs", "Route attributes"))}
-    d |= {"rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
+    d |= {"at": round(time.time(), 1), "cpu": sum(map(int, ran)) / os.sysconf("SC_CLK_TCK"), "rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
     # 透明大页(KiB):内核合成大页时会把已经还给系统的零头一起占上,常驻自己涨,与没释放的对不上时先看它
     d["huge"] = int(re.search(r"AnonHugePages:\s+(\d+)", open(f"/proc/{pid}/smaps_rollup").read())[1])
     # 控制组账上的占用(字节):大页还掉一部分后,整块要等内核拆开才销账,进程的常驻里看不出来
@@ -248,6 +249,9 @@ def main():
                         f.lines.clear()
                 if phase == "calm":
                     s, fds = sample(r, live)
+                    # 主动归还内存的程序才有这一行:还过几次、多少、最久一次多久
+                    back = re.search(r"Memory returned:\s*(.*)", shape.ctl(r.sock, "show status load")) if not bird else None
+                    say(h=hours(), cycle=cycle, calm={k: s.get(k) for k in ("at", "cpu", "rss", "anon", "live", "idle", "huge", "cg_anon")}, returned=back and back[1])
                     # 空着的在哪里:每轮静止末尾存一份 malloc_info 和 smaps
                     if live:
                         open(live + ".info", "w").close()
@@ -291,7 +295,7 @@ def main():
                     if not all(same.values()):
                         say(first=first, now=c)
             peaks.append(sample(r, live)[0]["hwm"])
-            say(h=hours(), cycle=cycle, peak=peaks[-1])
+            say(h=hours(), cycle=cycle, peak=peaks[-1], done={k: v for k, v in sample(r, live)[0].items() if k in ("at", "cpu", "rss", "anon", "idle")})
             cycle += 1
         num, no = verdict([s for _, s in calm], peaks, a.rate * a.phase)
         say(verdict=num, unit="rss、peak 是 KiB,live、idle(常驻着却没分配出去的)是字节,斜率按轮", failed=no)
