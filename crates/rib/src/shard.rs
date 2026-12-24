@@ -1508,7 +1508,9 @@ impl Shard {
             return v;
         }
         let (n, o) = (self.view(new.r), self.view(old.r));
-        if f.settle(&n, &o, bn, bo) {
+        let win = f.settle(&n, &o, bn, bo);
+        debug_assert_eq!(win, f.better(&n, &o));
+        if win {
             return true;
         }
         // 平局本来是先到先得。启动时谁先到要看线程快慢,改按协议的声明次序,每次都一样;

@@ -61,7 +61,7 @@ pub trait RouteOps: Send + Sync {
         None
     }
 
-    /// [`quick`](Self::quick) 分不出时接着比,答案与 [`better`](Self::better) 相同。压好的数打平
+    /// **只许在** [`quick`](Self::quick) **答不出之后**,拿同样的两份依据接着比,答案与 [`better`](Self::better) 相同。压好的数打平
     /// 说明前几步都相等,可以从后面接着来。
     fn settle(
         &self,
