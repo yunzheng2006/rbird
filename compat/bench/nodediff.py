@@ -278,7 +278,7 @@ def swap(a):
     tmp = tempfile.mkdtemp(prefix="nd-")
     feeds, dut, stop, seen = {}, None, threading.Event(), {}
     had, told, top, trace, lost, level = {}, {}, {}, [], [], []
-    perf = None
+    perf = calls = None
     cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
     if a.cpus or a.avail:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
@@ -413,8 +413,10 @@ def swap(a):
             d = shape.spawn([*box, *net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
             ask = lambda q: shape.ctl(sock, q)
             if a.why:
-                nonlocal perf
+                nonlocal perf, calls
                 perf = shape.spawn(["perf", "record", "-q", "-e", "cpu-clock", "-F", "99", "-g", "-p", str(d.pid), "-o", f"{a.out}/{tag}.perf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # 每秒往内核写了几次。旁听看不全:v4 写一条完全相同的,内核不发通知
+                calls = shape.spawn(["perf", "stat", "-x", ",", "-I", "1000", "-e", "syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg", "-p", str(d.pid), "-o", f"{a.out}/{tag}.calls"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             def ready():
                 if d.poll() is not None:
@@ -572,8 +574,16 @@ def swap(a):
             if a.why:
                 cap_.terminate()
                 cap_.wait()
-                perf.send_signal(2)
-                perf.wait()
+                for x in (perf, calls):
+                    x.send_signal(2)
+                    x.wait()
+                n = collections.Counter()
+                with open(f"{a.out}/{tag}.calls") as f:
+                    for ln in f:
+                        x = ln.strip().split(",")
+                        if len(x) > 3 and x[1].isdigit():
+                            n[x[3].split("_")[-1]] += int(x[1])
+                say(f"{tag}:系统调用次数 {dict(n)}")
                 pace(tag, wall)
                 new = fib()
                 far_ = collections.Counter()
@@ -653,8 +663,9 @@ def swap(a):
         if dut:
             dut.kill()
             dut.wait()
-        if perf and perf.poll() is None:
-            perf.kill()
+        for x in (perf, calls):
+            if x and x.poll() is None:
+                x.kill()
         for x in __import__("glob").glob(tmp + "/wg*.log"):  # 邻居自己的日志:掉线的原因写在里面
             __import__("shutil").copy(x, a.out)
         for f in feeds.values():
