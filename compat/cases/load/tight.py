@@ -19,6 +19,9 @@ import argparse
 import json
 import os
 import re
+import select
+import socket
+import struct
 import sys
 import time
 
@@ -28,7 +31,7 @@ import lab  # noqa: E402
 from common import head, link  # noqa: E402
 from memory import Boxed, Group  # noqa: E402
 from share import digest  # noqa: E402
-from swap import nets  # noqa: E402
+from swap import msg, nets, save  # noqa: E402
 
 PEERS, MB = 5, 1e6
 # 从第一次换表到最后一次重连,虚拟核在忙的时间里被宿主拿走的超过这么多,那遍的用时作废重跑。
@@ -48,15 +51,60 @@ def cpu():
     return v[7], v[0] + v[1] + v[2] + v[5] + v[6] + v[7]
 
 
+def watch(local, asn, peer, state):
+    """只收最后一条前缀,每一路各收一条(add-path):记下每一路最近一次是第几版、何时收到。
+
+    不用 `show route` 判:会话重开后它要等分片闲下来才答,最多等 2 秒,会当成收得慢。
+    """
+    s = socket.socket()
+    while True:
+        try:
+            s = socket.socket()
+            s.bind((local, 0))
+            s.connect((peer, 179))
+            caps = b"\x01\x04\x00\x01\x00\x01\x41\x04" + struct.pack("!I", asn) + b"\x45\x04\x00\x01\x01\x01"
+            s.sendall(msg(1, struct.pack("!BHH", 4, 23456, 240) + socket.inet_aton(local) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
+            buf, got, ka = b"", {}, time.monotonic()
+            while True:
+                if select.select([s], [], [], 1)[0]:
+                    d = s.recv(1 << 16)
+                    if not d:
+                        raise OSError("closed")
+                    buf += d
+                if time.monotonic() - ka > 40:
+                    s.sendall(msg(4))
+                    ka = time.monotonic()
+                while len(buf) >= 19 and len(buf) >= (ln := struct.unpack_from("!H", buf, 16)[0]):
+                    m, t, buf = buf[19:ln], buf[18], buf[ln:]
+                    if t != 2:
+                        continue
+                    p = 2 + struct.unpack_from("!H", m)[0]
+                    e = p + 2 + struct.unpack_from("!H", m, p)[0]
+                    p += 2
+                    if e >= len(m):
+                        continue
+                    while p < e:
+                        n, h = (struct.unpack_from("!H", m, p + 2)[0], 4) if m[p] & 16 else (m[p + 2], 3)
+                        if m[p + 1] == 2:
+                            path = struct.unpack_from(f"!{m[p + h + 1]}I", m, p + h + 2)
+                            got[str(path[1])] = [path[-1] - 70000, time.monotonic()]
+                            save(state, got)
+                        p += h + n
+        except OSError:
+            time.sleep(0.05)
+
+
 def once(o, impl, prog, cap, calm):
     os.environ["RBIRD"] = prog
-    info = {"上限 MB": cap and round(cap / MB, 1), "换表": [], "重连": []}
+    info = {"上限 MB": cap and round(cap / MB, 1), "换表": [], "重连": [], "其中建立": []}
     with lab.Lab() as l:
         a, p, f = (l.node(x) for x in "apf")
-        ips = [f"192.0.2.{i + 10}" for i in range(PEERS)]
+        ips = [f"192.0.2.{i + 10}" for i in range(PEERS + 1)]
         link(a, p, "o0", "o0", ["198.18.8.1/30"], ["198.18.8.2/30"], 1)
         link(a, f, "f0", "f0", ["192.0.2.1/24"], [x + "/24" for x in ips], 2)
         conf = head(1) + BFD + ospf(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(PEERS))
+        x = nets(o.routes)[-1]
+        conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[-1]} as 64600; hold time 240; ipv4 {{ import none; add paths tx; export where net = {x[1]}.{x[2]}.{x[3]}.0/24; }}; }}\n"
         d = a.daemon(impl, conf, start=False)
         d.__class__ = Boxed
         g = Group("tight")
@@ -72,12 +120,14 @@ def once(o, impl, prog, cap, calm):
         load = lambda i: json.load(open(states[i])) if os.path.exists(states[i]) else {"sent": {}, "ups": 0, "drops": 0}
         for i, s in enumerate(states):
             f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "swap.py"), "sender", ips[i], str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
-        x = nets(o.routes)[-1]
-        net = f"{x[1]}.{x[2]}.{x[3]}.0/24"
+        f.ask(op="spawn", argv=["python3", "-B", os.path.abspath(__file__), "watch", ips[-1], "64600", "192.0.2.1", f"{f.dir}/watch"], cwd="/", output=f"{f.dir}/errw")
         dead = lambda: d.pid() != pid
 
-        def seen(v):
-            return len(re.findall(rf"BGP\.as_path: .*\b{70000 + v}$", d(f"show route {net} all").text, re.M)) == PEERS
+        def seen(v, who=range(PEERS), since=0):
+            """这几路最后一条前缀都收到了第 v 版:最晚那路的时刻;没齐是 None。"""
+            x = json.load(open(f"{f.dir}/watch")) if os.path.exists(f"{f.dir}/watch") else {}
+            y = [x.get(str(64510 + i), [None, 0]) for i in who]
+            return max(t for _, t in y) if all(k == v and t > since for k, t in y) else None
 
         def wait(what, fn, most=240):
             t = time.monotonic()
@@ -115,7 +165,8 @@ def once(o, impl, prog, cap, calm):
                     with open(s + ".cmd.new", "w") as fh:
                         fh.write(str(v))
                     os.rename(s + ".cmd.new", s + ".cmd")
-                info["换表"].append(round(wait("进表", lambda: seen(v)) - t0, 2))
+                wait("进表", lambda: seen(v))
+                info["换表"].append(round(seen(v) - t0, 2))
                 rest(v)
             info["换表后 MB"] = now()
             for k in range(PEERS + 1):
@@ -124,8 +175,10 @@ def once(o, impl, prog, cap, calm):
                 t0 = time.monotonic()
                 for i in who:
                     d(f"restart s{i}")
-                t = wait("重连收齐", lambda: all(f"up{ups[i] + 1}" in load(i)["sent"] for i in who) and seen(2))
+                wait("重连收齐", lambda: all(f"up{ups[i] + 1}" in load(i)["sent"] for i in who) and seen(2, who, t0))
+                t = seen(2, who, t0)
                 info["重连"].append(round(t - t0, 2))
+                info["其中建立"].append(round(max(load(i)["at"] for i in who) - t0, 2))
                 if k == PEERS:
                     info["全部重连刚收齐 MB"] = now()
                 else:
@@ -211,6 +264,8 @@ def main():
             json.dump(got, open(o.keep, "w"), ensure_ascii=False)
     mid = lambda v: sorted(v)[len(v) // 2]
     times = lambda v, key: [t for i in clean(v) for t in i[key]]
+    # 建立会话要等多久由计时器定,和限不限内存无关,却能占去重连的一大半;五路同断只占六次里的一次,看总的中位看不见它。两样都单列
+    parts = {"建立之后": lambda i: [round(x - y, 2) for x, y in zip(i["重连"], i["其中建立"])], "五路同断": lambda i: i["重连"][PEERS:], "五路同断建立之后": lambda i: [round(x - y, 2) for x, y in zip(i["重连"][PEERS:], i["其中建立"][PEERS:])]}
     bad = 0
     for key, v in got.items():
         spec, _, how = key.rpartition("@")
@@ -232,6 +287,10 @@ def main():
         rows["3 换表、重连不比不限内存慢 10% 以上"] = len(slow) == 2 and all(s[3] <= 1.1 for s in slow)
         enough = len(clean(v)) >= o.times and len(clean(ref)) >= o.times
         print(f"== {name}@{how},{len(v)} 遍,用时有效 {len(clean(v))} 遍;用时(秒,限内存、不限、倍数)", slow, "" if enough else ",有效遍数不够,第 3、4 条判不清")
+        for what, fn in parts.items():
+            x, y = ([t for i in clean(w) for t in fn(i)] for w in (v, ref))
+            if x and y:
+                print(f"  另记 重连{what}:限内存 {mid(x)}({min(x)}–{max(x)}),不限 {mid(y)}({min(y)}–{max(y)})")
         for k in sorted(rows):
             print("  判不清" if k[0] in "34" and not enough else "  达标" if rows[k] else "  不达标", k)
             bad += not rows[k]
@@ -239,4 +298,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["watch"]:
+        watch(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])
+    else:
+        main()

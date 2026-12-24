@@ -10,6 +10,8 @@
   收齐    (--out)另有一个只收的对端,全部前缀都收到了新属性
   内核    (--kernel)内核里全部前缀都是新的下一跳,一条不多一条不少。每换一版下一跳也换,不然内核没有东西要改
 转绿(RIB-021)看"收齐"和"内核"两个里晚的那个。
+会话重开后 `show route` 要等分片闲下来才答,最多等 2 秒,拿它当终点会多算最多 2 秒。所以重连、灌表要量准就带 --out,以对端
+收齐为准,内核在那之后才看;"进表""查得到"只作旁注。换表时没有会话开关,查询不等,不受影响。
 重连从下 restart 算起,包括重新建立会话。--split 把它拆开:停掉全部会话到表清空、再打开到全部重新建立、之后到进表。
 对端每 10 毫秒拨一次号,被测这边不等随机的重连计时,所以"建立"里没有碰运气的部分。同时记被测各线程用的 CPU、限速触发过几次、内存级别到过哪一级。
 """
@@ -22,6 +24,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -265,7 +268,7 @@ def once(o, impl, prog):
         a, f = l.node("a"), l.node("f")
         ips = [f"192.0.2.{i + 10}" for i in range(o.peers + 1)]
         link(a, f, "f0", "f0", ["192.0.2.1/24"], [x + "/24" for x in ips], 1)
-        conf = head(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(o.peers))
+        conf = head(1) + "debug protocols { states, events };\n" * o.states + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(o.peers))
         if o.out:
             conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[-1]} as 64600; hold time 240; ipv4 {{ import none; export all; }}; }}\n"
         if o.kernel:
@@ -312,6 +315,26 @@ def once(o, impl, prog):
             wait("备好下一版", lambda: all(load(i).get("ready") == v + 1 for i in range(o.peers)))
             time.sleep(2)
 
+        # 负载级别哪一刻变成什么、为什么:日志的时间只到秒,自己盯着记
+        moves, over = [], threading.Event()
+
+        def tail():
+            n = 0
+            while not over.wait(0.03):
+                try:
+                    x = [y for y in d.log().split("\n")[:-1] if "Load level" in y]
+                except OSError:
+                    continue  # 刚启动,日志还没建
+                moves.extend((time.monotonic(), re.sub(r".*Load level ", "", y)) for y in x[n:])
+                n = max(n, len(x))
+
+        def during(t0, t1):
+            """这段时间开头是什么级别,中间怎么变的(秒数从这段开头算)。"""
+            was = [x for t, x in moves if t <= t0]
+            return {"开头": was[-1].split(":")[0] if was else "normal", "变动": [(round(t - t0, 2), x[:110]) for t, x in moves if t0 < t <= t1]}
+
+        if impl == "rbird":
+            threading.Thread(target=tail, daemon=True).start()
         level = lambda: next((x.split()[2] for x in d("show status load").text.split("\n")[:1]), "?") if impl == "rbird" else "-"
         wait("进表", lambda: seen(0))
         if o.out:
@@ -340,6 +363,7 @@ def once(o, impl, prog):
             r["被宿主拿走 秒"] = round(steal() - l0, 2)
             if t3:
                 r["内核"] = round(t3 - t0, 2)
+            r["级别"] = during(t0, max(x for x in (t1, t2, t3) if x))
             if "收齐" in r and "内核" in r:
                 r["都收齐"] = max(r["收齐"], r["内核"])
             info["换表"].append(r)
@@ -357,32 +381,48 @@ def once(o, impl, prog):
             perf = Perf(o, os.path.basename(prog), pid, f"load{k + 1}")
             w2, c2, l2, t2 = switches(pid), threads(pid), steal(), time.monotonic()
             d('enable "s*"')
-            t4 = wait("进表", lambda: all(load(i)["ups"] > ups[i] and f"up{load(i)['ups']}" in load(i)["sent"] for i in range(o.peers)) and seen(o.swaps))
+            sent = lambda: all(load(i)["ups"] > ups[i] and f"up{load(i)['ups']}" in load(i)["sent"] for i in range(o.peers))
+            if o.out:
+                wait("收齐", lambda: sent() and (out(o.swaps) or 0) > t2)
+                t4 = out(o.swaps)
+            else:
+                t4 = wait("进表", lambda: sent() and seen(o.swaps))
             t3 = max(load(i)["at"] for i in range(o.peers))
             c3, w3, l3 = threads(pid), switches(pid), steal()
             perf.stop()
+            late = wait("查得到", lambda: seen(o.swaps))
             cost = lambda x, y: {n: round(v - x.get(n, 0), 2) for n, v in sorted(y.items()) if v - x.get(n, 0) >= 0.05}
-            info["重连"].append({"清空": round(t1 - t0, 2), "建立": round(t3 - t2, 2), "灌表": round(t4 - t3, 2), "CPU 秒": [cost(c0, c1), cost(c2, c3)], "被宿主拿走 秒": round(l3 - l2, 2), "主动让出": {n: v - w2.get(n, 0) for n, v in w3.items() if v - w2.get(n, 0) > 200}})
+            info["重连"].append({"清空": round(t1 - t0, 2), "建立": round(t3 - t2, 2), "灌表": round(t4 - t3, 2), "查得到": round(late - t3, 2), "级别": during(t2, t4), "CPU 秒": [cost(c0, c1), cost(c2, c3)], "被宿主拿走 秒": round(l3 - l2, 2), "主动让出": {n: v - w2.get(n, 0) for n, v in w3.items() if v - w2.get(n, 0) > 200}})
             rest(o.swaps)
         for k in range(0 if o.split else o.drops):
             ups = [load(i)["ups"] for i in range(o.peers)]
             perf = Perf(o, os.path.basename(prog), pid, "up")
             l0, c0, t0 = steal(), threads(pid), time.monotonic()
+            at = len(d.log()) if o.states else 0
             for i in range(o.peers):
                 d(f"restart s{i}")
+                if o.states:
+                    print(f"  敲完 restart s{i} {time.monotonic() - t0:.2f} 秒", flush=True)
             up = wait("重新建立", lambda: all(load(i)["ups"] > ups[i] for i in range(o.peers)))
-            t1 = wait("进表", lambda: all(f"up{ups[i] + 1}" in load(i)["sent"] for i in range(o.peers)) and seen(o.swaps))
+            back = lambda: all(f"up{ups[i] + 1}" in load(i)["sent"] for i in range(o.peers))
+            t1 = None if o.out else wait("进表", lambda: back() and seen(o.swaps))
             levels.add(level())
-            sent = max(load(i)["sent"][f"up{ups[i] + 1}"] for i in range(o.peers))
             # 重连期间表会先空掉再长回来:等它停下来,全部是这一版才算
-            t2 = wait("收齐", lambda: (out(o.swaps) or 0) > t0) and out(o.swaps) if o.out else None
+            t2 = wait("收齐", lambda: back() and (out(o.swaps) or 0) > t0) and out(o.swaps) if o.out else None
             t3 = wait("写进内核", lambda: fib(o.swaps)) if o.kernel else None
             c1 = threads(pid)
             perf.stop()
+            sent = max(load(i)["sent"][f"up{ups[i] + 1}"] for i in range(o.peers))
+            # 有收的对端时最后才查:查得到的时刻可能比真的进表晚,见文件开头
+            t1 = t1 or wait("进表", lambda: seen(o.swaps))
+            if o.states:
+                print(*[x for x in d.log()[at:].split("\n") if re.search(r"State changed|Restarting|established|delayed|closed", x)], sep="\n    ", flush=True)
             more = {"被宿主拿走 秒": round(steal() - l0, 2), **({"收齐": round(t2 - t0, 2)} if t2 else {}), **({"内核": round(t3 - t0, 2)} if t3 else {}), **({"都收齐": round(max(t2, t3) - t0, 2)} if t2 and t3 else {})}
-            info["重连"].append({"建立": round(up - t0, 2), "发完": round(sent - t0, 2), "进表": round(t1 - t0, 2), **more, "CPU 秒": {k: round(x - c0.get(k, 0), 2) for k, x in sorted(c1.items()) if x - c0.get(k, 0) >= 0.05}})
+            info["重连"].append({"建立": round(up - t0, 2), "发完": round(sent - t0, 2), "进表": round(t1 - t0, 2), "级别": during(t0, max(x for x in (t2, t3, t1 if not o.out else 0) if x)), **more, "CPU 秒": {k: round(x - c0.get(k, 0), 2) for k, x in sorted(c1.items()) if x - c0.get(k, 0) >= 0.05}})
             rest(o.swaps)
+        over.set()
         log = d.log()
+        info["级别变动"] = [x for _, x in moves]
         info["限速"] = {"内存级别": sorted(levels), "级别变动日志": len(re.findall("Load level", log)), "低内存提示": log.count("Low memory"), "状态": next((x.strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "没有这一行") if impl == "rbird" else "-"}
         info["常驻 MB"] = round(d.rss_kb() / 1024)
         info["会话多断了"] = sum(load(i)["drops"] for i in range(o.peers)) - o.drops * o.peers
@@ -405,6 +445,7 @@ def main():
     ap.add_argument("--set", default="")
     ap.add_argument("--callers", action="store_true", help="采样连同调用关系,列出含下级的占比")
     ap.add_argument("--perf", default="", help="采样哪几步:v1、v2……是第几次换表,up 是重连。采样会拖慢一点,那次的用时不算数")
+    ap.add_argument("--states", action="store_true", help="重连时打出各会话的状态变化,看建立之前在等什么")
     ap.add_argument("progs", nargs="+")
     o = ap.parse_args()
     all_ = {}
@@ -419,7 +460,7 @@ def main():
     for name, v in all_.items():
         row = []
         for part in ("换表", "重连"):
-            for key in ("清空", "建立", "灌表", "发完", "进表", "收齐", "内核", "都收齐", "被宿主拿走 秒"):
+            for key in ("清空", "建立", "灌表", "发完", "进表", "收齐", "内核", "都收齐", "查得到", "被宿主拿走 秒"):
                 y = [r[key] for i in v for r in i[part] if key in r]
                 if y:
                     row.append(f"{part}{key} {mid(y)}({min(y)}–{max(y)})")
