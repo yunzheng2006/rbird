@@ -323,7 +323,13 @@ fn cost_bulk(rib: &Rib, s: &mut Shard, buf: &mut Taken<Urgent, Msg>) {
 }
 
 /// 几路对端各送一张大表,只进表不往外发:装入、整表换一遍属性、断开清空、重新送来,各段里
+#[inline(never)]
+fn cost_bulk_cool(s: &mut Shard) {
+    s.cool_all();
+}
+
 /// 分片线程每条路由花多少。`NETS`、`PEERS` 改规模;`PHASE` 只让这一段走 `cost_bulk`,给数指令用。
+/// `COOL=1`:每段之前先把属性都压了(平常是放够时候、闲下来才压),`PHASE=9` 数的就是压这一步。
 #[test]
 #[ignore = "测速"]
 fn whole_tables() {
@@ -366,6 +372,7 @@ fn whole_tables() {
         a.put(AttrCode::BGP_MED, AttrFlags(0x80), AttrRef::U32(med));
         Arc::new(a)
     };
+    let cool = var("COOL", 0) > 0;
     let mut out = String::new();
     let mut step = |rib: &Rib, s: &mut Shard, phase: u32, sum: &mut Duration| {
         let t = Instant::now();
@@ -378,6 +385,16 @@ fn whole_tables() {
     let steps = ["装入", "换属性", "再换一次", "清空", "重新装入"];
     for (phase, name) in (0..).zip(steps) {
         let mut sum = Duration::ZERO;
+        if cool && phase > 0 {
+            // 上一段的属性都放够了时候:先压掉,单独计时
+            let t = Instant::now();
+            match only == 9 {
+                true => cost_bulk_cool(&mut s),
+                false => s.cool_all(),
+            }
+            let each = t.elapsed().as_nanos() as u64 / (n * peers) as u64;
+            out += &format!("(压 {each}) ");
+        }
         if name == "清空" {
             for i in &mut im {
                 i.op(ChannelOp::Flush);

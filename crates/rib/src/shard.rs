@@ -4180,7 +4180,7 @@ impl Shard {
 #[cfg(test)]
 impl Shard {
     /// 不等时候,把属性全压了。
-    fn cool_all(&mut self) {
+    pub(crate) fn cool_all(&mut self) {
         self.cooling = Some((0, 0));
         while self.cooling.is_some() {
             self.cool(self.now);
