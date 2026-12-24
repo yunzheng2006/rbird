@@ -2,11 +2,12 @@
 """边缘节点的形状:一家上游两族全表,两路 iBGP 各送来一大片落选的,每条会话只往外发十几条,还有几条会话一直连不上。
 改过滤器后全表重算完要多久:只改导入、只改导出、两边一起改,从 configure 到对端收齐新属性。
 
-  python3 -B compat/cases/load/edge.py [--main 1000000:220000] [--lose 200000:70000] [--dead 4] [--cpus 1] [--side 10] [--rounds 3] [--json 文件] bird 名字=程序 …
+  python3 -B compat/cases/load/edge.py [--main 1000000:220000] [--lose 200000:70000] [--plain 2] [--dead 4] [--cpus 1] [--side 10] [--rounds 3] [--json 文件] bird 名字=程序 …
 每个 v4:v6 是条数。落选的那两路前缀与上游的重复、本地优先级更低,只有各自最后一条是独有的。
-往外发的只有:上游每族头、中、尾各几条(看反射器那两路收到没有),和落选两路各自最后那条(看上游收到没有)。都换成新属性,说明两族、三路都换完了
+--plain 几条 iBGP 建立着、每族只送来一条。一条会话带两族,往外发要按族各扫一遍表。
+往外发的只有:上游每族头、中、尾各几条(看反射器那两路收到没有),和各条 iBGP 自己独有的那条(看上游收到没有)。都换成新属性,说明两族、各路都换完了
 (同一族里按次序处理;换完之后再数一遍还有没有旧的,有就算这次没换完)。
-改导入要请各路重发(路由刷新);重发用时另列,不从总数里扣。整张表也写进内核。各份程序轮着跑。
+改导入要请各路重发(路由刷新);重发用时另列,不从总数里扣。整张表也写进内核。各份程序轮着跑,--times 几遍就轮几遍,每遍换一个打头。
 """
 import argparse
 import json
@@ -158,11 +159,34 @@ def once(o, name, prog):
     if prog != "bird":
         os.environ["RBIRD"] = prog
     (n4, n6), (l4, l6) = o.main, o.lose
-    out = [text(x) for x in marks(n4, n6)] + [text(y) for k in (1, 2) for y in own(k)]
+    ibgp = range(1, 3 + o.plain)
+    out = [text(x) for x in marks(n4, n6)] + [text(y) for k in ibgp for y in own(k)]
     six = lambda want: ", ".join(x for x in out if (":" in x) == want)
 
     def conf(i, e):
-        t = head(1) + f"""filter imp {{
+        t = head(1)
+        if o.tags:
+            # 与真实节点同一种写法:进来时按来源打标签,出去时先看几样要放行的标签,再看是不是上游来的
+            t += f"""function tagged(int a; int b) {{ return (64500, a, b) ~ bgp_large_community; }}
+function service() {{ return source = RTS_STATIC || (net.type = NET_IP4 && net ~ [ 100.64.0.0/10+ ]) || (net.type = NET_IP6 && net ~ [ fd00::/8+ ]); }}
+filter imp {{
+  if bgp_path ~ [= * 64500 * =] then reject;
+  bgp_large_community.delete([(64500, *, *)]);
+  bgp_large_community.add((64500, 101, {i}));
+  if (net.type = NET_IP4 && net ~ [ {six(False)} ]) || (net.type = NET_IP6 && net ~ [ {six(True)} ]) then bgp_large_community.add((64500, 2, 7)); else bgp_large_community.add((64500, 2, 5));
+  accept;
+}}
+""" + "".join(f"""filter exp{x} {{
+  if service() || tagged(9, 1) then {{ if source != RTS_BGP then reject; accept; }}
+  if source = RTS_BGP && tagged(2, 5) then reject;
+  if tagged(8, 1) then accept;
+  if net.len < 8 then reject;
+  if tagged(2, 7) then {{ bgp_large_community.add((64500, 102, {e})); accept; }}
+  reject;
+}}
+""" for x in (4, 6))
+        else:
+            t += f"""filter imp {{
   if bgp_path ~ [= * 64500 * =] then reject;
   bgp_large_community.delete([(64500, *, *)]);
   bgp_large_community.add((64500, 101, {i}));
@@ -170,17 +194,18 @@ def once(o, name, prog):
 }}
 filter exp4 {{ if net !~ [ {six(False)} ] then reject; bgp_large_community.add((64500, 102, {e})); accept; }}
 filter exp6 {{ if net !~ [ {six(True)} ] then reject; bgp_large_community.add((64500, 102, {e})); accept; }}
-protocol kernel k4 {{ kernel table 3100; graceful restart yes; ipv4 {{ import none; export where source = RTS_BGP; }}; }}
+"""
+        t += f"""protocol kernel k4 {{ kernel table 3100; graceful restart yes; ipv4 {{ import none; export where source = RTS_BGP; }}; }}
 protocol kernel k6 {{ kernel table 3100; graceful restart yes; ipv6 {{ import none; export where source = RTS_BGP; }}; }}
 """
-        for p, addr, asn in [("up", 10, 64510), ("r1", 11, 64500), ("r2", 12, 64500)] + [(f"off{k}", 200 + k, 64500) for k in range(o.dead)]:
+        for p, addr, asn in [("up", 10, 64510)] + [(f"r{k}", 10 + k, 64500) for k in ibgp] + [(f"off{k}", 200 + k, 64500) for k in range(o.dead)]:
             t += f"protocol bgp {p} {{ local 192.0.2.1 as 64500; neighbor 192.0.2.{addr} as {asn}; direct; hold time 240; " + " ".join(f"ipv{f} {{ {'next hop self; gateway direct; ' if asn == 64500 else ''}import filter imp; export filter exp{f}; }};" for f in (4, 6)) + " }\n"
         return t
 
     info, cg, hogs = {"遍": []}, f"/sys/fs/cgroup/compat-edge-{os.getpid()}", []
     with lab.Lab() as l:
         a, f = l.node("a"), l.node("f")
-        link(a, f, "f0", "f0", ["192.0.2.1/24", "2001:db8::1/64"], [y for k in (10, 11, 12) for y in (f"192.0.2.{k}/24", f"2001:db8::{k}/64")], 1)
+        link(a, f, "f0", "f0", ["192.0.2.1/24", "2001:db8::1/64"], [y for k in (10, *(10 + i for i in ibgp)) for y in (f"192.0.2.{k}/24", f"2001:db8::{k}/64")], 1)
         os.mkdir(cg)
         with open(f"/proc/{a.p.pid}/cgroup") as fh:
             home = "/sys/fs/cgroup" + fh.read().strip().split("::", 1)[1]
@@ -196,15 +221,15 @@ protocol kernel k6 {{ kernel table 3100; graceful restart yes; ipv6 {{ import no
         pid = d.pid()
         # 对端避开被测那几个核
         rest = ",".join(str(c) for c in sorted(whole) if c not in cpus)
-        states = {p: f"{f.dir}/{p}" for p in ("up", "r1", "r2")}
-        for p, k, asn, x4, x6, lose in (("up", 10, 64510, n4, n6, 0), ("r1", 11, 64500, l4, l6, 1), ("r2", 12, 64500, l4, l6, 2)):
+        states = {p: f"{f.dir}/{p}" for p in ("up", *(f"r{k}" for k in ibgp))}
+        for p, k, asn, x4, x6, lose in [("up", 10, 64510, n4, n6, 0)] + [(f"r{k}", 10 + k, 64500, *((l4, l6) if k < 3 else (0, 0)), k) for k in ibgp]:
             f.ask(op="spawn", argv=["taskset", "-c", rest, "python3", "-B", os.path.abspath(__file__), "feeder", f"192.0.2.{k}", str(asn), str(x4), str(x6), str(lose), states[p]], cwd="/", output=f"{f.dir}/err{p}")
         load = lambda p: json.load(open(states[p])) if os.path.exists(states[p]) else {}
 
-        mine = [text(y) for k in (1, 2) for y in own(k)]
+        mine = [text(y) for k in ibgp for y in own(k)]
 
         def full(i, e):
-            """路由不会发回给送来它的那一路:上游的看反射器那两路收到没有,反射器独有的看上游收到没有。"""
+            """路由不会发回给送来它的那一路:上游的看 iBGP 各条收到没有,iBGP 自己独有的看上游收到没有。"""
             for p in states:
                 got = load(p).get("收到", {})
                 if any(got.get(x) != [i, e] for x in (mine if p == "up" else out[:-len(mine)])):
@@ -215,7 +240,7 @@ protocol kernel k6 {{ kernel table 3100; graceful restart yes; ipv6 {{ import no
         lab.wait_until("灌完", lambda: full(1, 1), 30 + (n4 + n6 + 2 * (l4 + l6)) / 5000, 0.2)
         info["灌表到对端收齐"] = round(time.monotonic() - t0, 1)
         count = lambda: [len(a.sh(["ip", f"-{x}", "route", "show", "table", "3100"], timeout=120).split("\n")) - 1 for x in (4, 6)]
-        lab.wait_until("内核写齐", lambda: count() == [n4 + 2, n6 + 2], 300, 3)
+        lab.wait_until("内核写齐", lambda: count() == [n4 + len(ibgp), n6 + len(ibgp)], 300, 3)
         info["内核条数"] = count()
         if o.side:
             code = f"import time\nwhile 1:\n e=time.monotonic()+{o.side / 100}\n while time.monotonic()<e: pass\n time.sleep({1 - o.side / 100})\n"
@@ -228,7 +253,7 @@ protocol kernel k6 {{ kernel table 3100; graceful restart yes; ipv6 {{ import no
 
         i = e = 1
         for r in range(o.rounds):
-            for kind in KINDS:
+            for kind in o.only:
                 i, e = i + (kind != "导出"), e + (kind != "导入")
                 d.write(conf(i, e))
                 c0, t0 = cpu(), time.monotonic()
@@ -239,7 +264,7 @@ protocol kernel k6 {{ kernel table 3100; graceful restart yes; ipv6 {{ import no
                 sent = max(load(p)["发完于"] for p in states) - t0 if kind != "导出" else None
                 # 对端收齐了,表里就不该还有旧的
                 old = [int(d(f"show route table master{x} where (64500, 101, {i}) !~ bgp_large_community && source = RTS_BGP count").text.split()[0]) for x in (4, 6)]
-                info["遍"].append({"改": kind, "秒": round(wall, 2) if done else None, "CPU 秒": round(used, 2), "重发完": sent and round(sent, 2), "收齐时还剩旧的": old})
+                info["遍"].append({"改": kind, "第几秒开始": round(t0, 2), "秒": round(wall, 2) if done else None, "CPU 秒": round(used, 2), "重发完": sent and round(sent, 2), "收齐时还剩旧的": old})
                 time.sleep(o.rest)
         info["连不上的"] = [sum(x in d("show protocols").text for x in (f"off{k}",)) for k in range(o.dead)]
         info["会话多断了"] = sum(load(p)["ups"] - 1 for p in states)
@@ -257,20 +282,30 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--main", type=pair, default=(1000000, 220000))
     ap.add_argument("--lose", type=pair, default=(200000, 70000))
+    ap.add_argument("--plain", type=int, default=2)
+    ap.add_argument("--times", type=int, default=1)
     ap.add_argument("--dead", type=int, default=4)
     ap.add_argument("--cpus", type=int, default=1)
     ap.add_argument("--side", type=int, default=0, help="旁边另有一个程序,每秒忙百分之几")
     ap.add_argument("--mem", default="2G")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--rest", type=float, default=8, help="两次之间歇几秒,等级别回到平时")
+    ap.add_argument("--tags", action="store_true", help="导出按大团体标签放行、拒绝,与真实节点的写法一样;缺省只按前缀")
+    ap.add_argument("--only", type=lambda x: x.split(","), default=KINDS, help="只改哪几种")
     ap.add_argument("--json")
     ap.add_argument("progs", nargs="+")
     o = ap.parse_args()
     got = {}
-    for x in o.progs:
-        name, _, prog = x.partition("=")
-        got[name] = once(o, name, prog or "bird")
-        print(name, json.dumps(got[name], ensure_ascii=False), flush=True)
+    for t in range(o.times):
+        for x in o.progs[t % len(o.progs):] + o.progs[:t % len(o.progs)]:
+            name, _, prog = x.partition("=")
+            i = once(o, name, prog or "bird")
+            print(name, f"第 {t + 1} 遍", json.dumps(i, ensure_ascii=False), flush=True)
+            if name in got:
+                got[name]["遍"] += i["遍"]
+                got[name]["会话多断了"] += i["会话多断了"]
+            else:
+                got[name] = i
     if o.json:
         json.dump(got, open(o.json, "w"), ensure_ascii=False)
     bad, mid = 0, lambda n, k: statistics.median(x["秒"] or 999 for x in got[n]["遍"] if x["改"] == k)
@@ -279,7 +314,7 @@ def main():
         ok = not lost and not got[n]["会话多断了"]
         bad += not ok
         print("达标" if ok else "不达标", n, "每次都全部换完、会话没断", lost[:2] or "")
-        for k in KINDS if "bird" in got and n != "bird" else ():
+        for k in o.only if "bird" in got and n != "bird" else ():
             x = mid(n, k) / mid("bird", k)
             bad += x > 1.2
             print("达标" if x <= 1.2 else "不达标", f"{n} 改{k}:{mid(n, k):.2f} 秒,官方 {mid('bird', k):.2f} 秒,{x:.2f} 倍(线 1.2)")
