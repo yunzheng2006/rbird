@@ -274,7 +274,7 @@ def fibwatch(state):
     """旁听这个网络命名空间的路由变更通知,每个下一跳最近一次写进内核是什么时候、一共几条。
 
     整表倒一遍会和写的抢锁(v6 尤其:表在变时每段都从头走),紧着倒能把写内核拖慢好几倍,所以不能拿它盯着。
-    被测自己也在听同样的通知,多一个听的只多一次引用。
+    被测自己也在听同样的通知,多一个听的只多一次引用。只认主表里 proto bird 的写入;丢过通知(内核会说)的那遍作废重跑。
     """
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     s.setsockopt(socket.SOL_SOCKET, 33, 1 << 30)  # SO_RCVBUFFORCE
@@ -292,7 +292,7 @@ def fibwatch(state):
             lost += 1
             continue
         t = time.monotonic()
-        if len(b) > 32 and b[4] == 24:
+        if len(b) > 32 and b[4] == 24 and b[20] == 254 and b[21] == 12:
             pat, k = pats[6 if b[16] == socket.AF_INET6 else 4]
             # 属性从 28 字节处起,四字节对齐;前面是前缀,别把它的内容认成下一跳
             at = 28
@@ -382,6 +382,11 @@ def once(o, impl, prog):
             conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[-1]} as 64600; hold time 240; ipv4 {{ import none; export all; }}; {six("import none; export all;")} }}\n"
         if o.kernel:
             conf += "protocol kernel k { ipv4 { import none; export all; }; }\n" + "protocol kernel k6 { ipv6 { import none; export all; }; }\n" * (o.v6 > 0)
+        whole = os.sched_getaffinity(0)
+        if o.kernel:
+            # 旁听的单独占最后一个核,被测和灌表的都不用它
+            for n in (a, f):
+                os.sched_setaffinity(n.p.pid, whole - {max(whole)})
         d = a.daemon(impl, conf, start=False)
         if impl == "rbird" and o.set:
             with open(f"{d.dir}/rbird.limits", "a") as fh:
@@ -390,7 +395,7 @@ def once(o, impl, prog):
         states = [f"{f.dir}/s{i}" for i in range(o.peers)]
         load = lambda i: json.load(open(states[i])) if os.path.exists(states[i]) else {"sent": {}, "ups": 0, "drops": 0}
         if o.kernel:
-            a.ask(op="spawn", argv=["python3", "-B", me, "fibwatch", f"{a.dir}/fib"], cwd="/", output=f"{a.dir}/errfib")
+            ear = a.ask(op="spawn", argv=["taskset", "-c", str(max(whole)), "python3", "-B", me, "fibwatch", f"{a.dir}/fib"], cwd="/", output=f"{a.dir}/errfib")["pid"]
         d.start()
         pid = d.pid()
         if o.out:
@@ -551,7 +556,7 @@ def once(o, impl, prog):
         info["限速"] = {"内存级别": sorted(levels), "级别变动日志": len(re.findall("Load level", log)), "低内存提示": log.count("Low memory"), "状态": next((x.strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "没有这一行") if impl == "rbird" else "-"}
         info["常驻 MB"] = round(d.rss_kb() / 1024)
         if o.kernel:
-            info["旁听丢了几次"] = json.load(open(f"{a.dir}/fib"))["丢"]
+            info["旁听"] = {"丢了几次": json.load(open(f"{a.dir}/fib"))["丢"], "CPU 秒": round(sum(threads(ear).values()), 2)}
         info["会话多断了"] = sum(load(i)["drops"] for i in range(o.peers)) - o.drops * o.peers
         d.stop(timeout=60)
     return info
@@ -580,7 +585,13 @@ def main():
     for k in range(o.times):
         for x in o.progs[k % len(o.progs):] + o.progs[:k % len(o.progs)]:
             name, _, prog = x.partition("=")
-            i = once(o, "bird" if name == "bird" else "rbird", prog)
+            for _ in range(3):
+                i = once(o, "bird" if name == "bird" else "rbird", prog)
+                if not i.get("旁听", {}).get("丢了几次"):
+                    break
+                print(f"  {name} 第 {k + 1} 遍 旁听丢过通知,作废重跑", json.dumps(i, ensure_ascii=False), flush=True)
+            else:
+                sys.exit("旁听三次都丢通知")
             all_.setdefault(name, []).append(i)
             print(f"  {name} 第 {k + 1} 遍", json.dumps(i, ensure_ascii=False), flush=True)
     mid = lambda v: sorted(v)[len(v) // 2]
