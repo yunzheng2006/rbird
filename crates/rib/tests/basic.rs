@@ -399,6 +399,7 @@ fn pipe_both_ways_no_loop() {
     let went = |table, from| {
         let q = Query {
             export: Some((ChannelId(from), ExportView::Exported)),
+            bird_order: true,
             ..Query::all(table)
         };
         let mut v: Vec<_> = rib.query(q).unwrap().map(|n| n.net.to_string()).collect();
@@ -438,6 +439,14 @@ fn pipe_both_ways_no_loop() {
     rib.settle();
     assert_eq!(dump(&rib, T1).len(), 1);
     assert_eq!(dump(&rib, T0).len(), 3);
+    // 被过滤器拒掉的没有送过去,哪怕之前送过
+    let none: Vec<String> = Vec::new();
+    assert_eq!(went(T0, 10), none);
+    send(&mut a, "10.0.3.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    assert_eq!(went(T0, 10), none);
+    assert_eq!(went(T1, 11), ["10.0.1.0/24"]);
+    send(&mut a, "10.0.3.0/24", None);
     rib.close_pipe(ProtoId(9)).unwrap();
     until("pipe1 清空", || log.flushed.lock().unwrap().len() == 4);
     assert_eq!((dump(&rib, T0).len(), dump(&rib, T1).len()), (2, 1));
