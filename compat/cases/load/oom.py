@@ -11,6 +11,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
+import routemon  # noqa: E402
 from common import head  # noqa: E402
 
 
@@ -65,16 +66,14 @@ def main():
         time.sleep(1)
         if kern() != before:
             bad.append("被杀之后内核路由变了")
-        mon = f"{a.dir}/mon"
-        w = a.ask(op="spawn", argv=["ip", "monitor", "route"], cwd="/", output=mon)["pid"]
-        time.sleep(0.5)
+        m = routemon.Mon(a)
         t0 = time.monotonic()
         d.start()
         lab.wait_until("重启后收齐", lambda: d("show route count").text.startswith(f"{o.routes} of"), 60)
         time.sleep(15)  # 过一次扫描
-        os.kill(w, 9)
-        gone = [x for x in open(mon) if x.startswith("Deleted") and "198." in x]
-        moved = sum("198." in x for x in open(mon))
+        r = m.stop()  # 听漏了就抛错,这次不算
+        gone = list(r.gone(table=3100).elements())
+        moved = len(r.pick(table=3100))
         if gone:
             bad.append(f"重启对账时删过 {len(gone)} 条:{gone[:3]}")
         if kern() != before:

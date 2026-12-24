@@ -4,7 +4,7 @@
 # 用例 | 看谁的日志、哪一行 | 结论
 bgp/graceful            | 对端:撤路由 | 假通过:对端没开 debug。已开 routes,最后真撤一次
 daemon/clock            | 两头:保持超时、会话断、邻居掉、BFD 掉 | 假通过:两头都没开 debug。已开 states、events,最后真断一次
-ospf/garbage            | 对端:邻居与 BFD 掉 | 假通过:对端只开了 states。已改 events,最后真断一次
+ospf/garbage            | 对端:邻居与 BFD 掉 | 假通过:对端只开了 states。改成 events 后看到:坏报文会让邻接从 Full 退回 ExStart,官方与被测次数相同,原先"没看到断开"的说法不对。最后真断一次
 commit/rollback.only    | 对端:会话建立次数不变 | 半假:对端只开了 states,次数一直是 0;同一判据另有会话起始时刻作证。已改 events,并要求次数不为 0
 smoke/queryflood.only   | 被测:8009;对端:BFD 掉 | 假:8009 是应答编号,从不进日志(应答本身已逐条看过),删掉;BFD 那半大小写不对,已改,最后真停一次
 bfd/ospf                | 被测:BFD session down | 可靠:两边都写,同一用例前半段真出现过

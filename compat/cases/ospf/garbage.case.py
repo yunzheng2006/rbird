@@ -75,8 +75,9 @@ def run(t):
     t.rec("限速:没有记满 40 条", len(got) < 20)
     time.sleep(2)
     t.rec("进程没换、都还在", (d.pid() == pid, up(d), up(p)))
-    cut = lambda m, k: re.findall(rf".*changed state from {k}.*", p.log()[m:])
-    t.rec("对端没看到断开", (cut(mark, "Full"), cut(mark, "Up")))
+    cut = lambda m, k: re.findall(rf"\w+: \S+ .*changed state from {k}.*", p.log()[m:])
+    # 冒充邻居发的坏 DBD、坏请求、坏确认会让邻接退回 ExStart 重来,官方也这样;BFD 不许掉
+    t.rec("对端看到邻接重来几次、BFD 掉过没有", (cut(mark, "Full"), cut(mark, "Up")))
     t.routes("路由", d("show route where source ~ [ RTS_OSPF, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ]").raw)
     # 靠"日志里没有"来判:真断一次,两种都必须看得到,否则上面不算数
     mark = len(p.log())
