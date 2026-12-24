@@ -91,10 +91,24 @@ def run(t):
     count = lambda: int(a.sh(["sh", "-c", "ip -4 route show table 3100 | wc -l"]))
     lab.wait_until("灌完", lambda: count() >= N + 2, 200, 1)
     time.sleep(3)
+    bad = []
+
+    def heard(mon):
+        """旁听落后超过 0.05 秒,或者丢过通知:这遍作废,返回 None。"""
+        try:
+            r = mon.stop()
+        except routemon.Invalid as e:
+            bad.append(str(e))
+            print(f"  {WHO} 作废一遍,重跑:{e}", flush=True)
+            assert len(bad) <= 8, "作废的太多,这台机器现在量不准"
+            return None
+        print(f"  {WHO} 旁听最多落后 {r.late():.3f} 秒", flush=True)
+        return r
+
     if PART == "1":
         lag, ask, took, slow, lv = {"撤的时候": [], "灌的时候": []}, [], [], [], Levels(d)
         while sum(map(len, lag.values())) < WANT and len(took) < 8:
-            mon, sent = routemon.Mon(a), []
+            mon, sent = routemon.Mon(a, tight=0.05), []
             big("restart d")
             t0 = time.monotonic()
             for i in range(M):
@@ -106,19 +120,19 @@ def run(t):
                 if i % 4 == 3 and time.monotonic() - t0 > 5 and count() >= N + 2:
                     break
             lab.wait_until("又灌完", lambda: count() >= N + 2 + len(sent), 120, 0.5)
-            r = mon.stop()
-            print(f"  {WHO} 旁听最多落后 {r.late():.2f} 秒", flush=True)
-            at_ = {e.net: e.at for e in reversed(r.events) if e.op != "del" and e.table == 3100}
-            gone, back = ([e.at for e in r.events if e.net.startswith("20.") and (e.op == "del") == x] for x in (True, False))
-            took.append((round(gone[-1] - gone[0], 1), round(back[-1] - back[0], 1)))
-            for at, net in sent:
-                if gone[0] <= at <= gone[-1] and at < back[0]:
-                    lag["撤的时候"].append(at_[net] - at)
-                elif back[0] <= at <= back[-1]:
-                    lag["灌的时候"].append(at_[net] - at)
-            z = time.time() - (time.monotonic() - t0)
-            slow += [(at_[net] - at, f"第 {len(took)} 遍,断开后 {at - z:.2f} 秒放出、{at_[net] - z:.2f} 写进;内核里撤 {gone[0] - z:.2f} 到 {gone[-1] - z:.2f},灌 {back[0] - z:.2f} 到 {back[-1] - z:.2f}") for at, net in sent]
-            print(f"  {WHO} 第 {len(took)} 遍负载级别 {lv.since(z, time.time())}", flush=True)
+            r = heard(mon)
+            if r:
+                at_ = {e.net: e.at for e in reversed(r.events) if e.op != "del" and e.table == 3100}
+                gone, back = ([e.at for e in r.events if e.net.startswith("20.") and (e.op == "del") == x] for x in (True, False))
+                took.append((round(gone[-1] - gone[0], 1), round(back[-1] - back[0], 1)))
+                for at, net in sent:
+                    if gone[0] <= at <= gone[-1] and at < back[0]:
+                        lag["撤的时候"].append(at_[net] - at)
+                    elif back[0] <= at <= back[-1]:
+                        lag["灌的时候"].append(at_[net] - at)
+                z = time.time() - (time.monotonic() - t0)
+                slow += [(at_[net] - at, f"第 {len(took)} 遍,断开后 {at - z:.2f} 秒放出、{at_[net] - z:.2f} 写进;内核里撤 {gone[0] - z:.2f} 到 {gone[-1] - z:.2f},灌 {back[0] - z:.2f} 到 {back[-1] - z:.2f}") for at, net in sent]
+                print(f"  {WHO} 第 {len(took)} 遍负载级别 {lv.since(z, time.time())}", flush=True)
             for i in range(len(sent)):
                 d(f"disable h{i}")
             time.sleep(2)
@@ -128,6 +142,7 @@ def run(t):
         for x, text in sorted(slow, reverse=True)[:5]:
             print(f"  {WHO} 最慢的:{x:.3f} 秒,{text}", flush=True)
         lv.over = True
+        print(f"{WHO} 作废 {len(bad)} 遍", flush=True)
         print(f"{WHO} 重灌 {N} 条 {len(took)} 遍,内核里撤、灌各用(秒) {took};enable 命令本身最长 {max(ask):.3f} 秒", flush=True)
         d.stop()
         return
@@ -137,8 +152,10 @@ def run(t):
         lv = Levels(d)
         out = {"只撤": [], "撤的同时放几万条静态": [], "放出一条": [], "放出几千条,最后一条": []}
         for k in range(ROUNDS):
-            for kind in ("只撤", "几万", "零散"):
-                mon = routemon.Mon(a)
+            todo = ["只撤", "几万", "零散"]
+            while todo:
+                kind = todo[0]
+                mon = routemon.Mon(a, tight=0.05)
                 t0 = time.time()
                 big("disable d")
                 if kind == "几万":
@@ -153,27 +170,29 @@ def run(t):
                 lab.wait_until("撤完", lambda: abs(count() - rest - extra) <= 1, 200, 0.5)
                 time.sleep(1)
                 print(f"  {WHO} 第 {k} 遍 {kind}:负载级别 {lv.since(t0, time.time())}", flush=True)
-                r = mon.stop()
-                print(f"  {WHO} 旁听最多落后 {r.late():.2f} 秒", flush=True)
-                gone = [e.at for e in r.events if e.op == "del" and e.net.startswith("20.")]
-                add = {e.net: e.at for e in reversed(r.events) if e.op != "del"}
-                assert len(gone) == N, f"撤了 {len(gone)} 条,应是 {N}"
-                if kind == "只撤":
-                    out["只撤"].append(gone[-1] - t0)
-                elif kind == "几万":
-                    out["撤的同时放几万条静态"].append(gone[-1] - t0)
-                else:
-                    one, last = add[f"198.51.100.{k}/32"], max(v for x, v in add.items() if x.startswith("10.3."))
-                    late = [x for x, v in (("一条", one), ("几千条", last)) if v > gone[-1]]
-                    print(f"  {WHO} 第 {k} 遍:撤销从 {gone[0] - t0:.2f} 到 {gone[-1] - t0:.2f} 秒;一条 {one - at:.3f} 秒,几千条 {last - at2:.3f} 秒" + (f";{late}在撤完之后才写" if late else ""), flush=True)
-                    out["放出一条"].append(one - at)
-                    out["放出几千条,最后一条"].append(last - at2)
+                r = heard(mon)
+                if r:
+                    todo.pop(0)
+                    gone = [e.at for e in r.events if e.op == "del" and e.net.startswith("20.")]
+                    add = {e.net: e.at for e in reversed(r.events) if e.op != "del"}
+                    assert len(gone) == N, f"撤了 {len(gone)} 条,应是 {N}"
+                    if kind == "只撤":
+                        out["只撤"].append(gone[-1] - t0)
+                    elif kind == "几万":
+                        out["撤的同时放几万条静态"].append(gone[-1] - t0)
+                    else:
+                        one, last = add[f"198.51.100.{k}/32"], max(v for x, v in add.items() if x.startswith("10.3."))
+                        late = [x for x, v in (("一条", one), ("几千条", last)) if v > gone[-1]]
+                        print(f"  {WHO} 第 {k} 遍:撤销从 {gone[0] - t0:.2f} 到 {gone[-1] - t0:.2f} 秒;一条 {one - at:.3f} 秒,几千条 {last - at2:.3f} 秒" + (f";{late}在撤完之后才写" if late else ""), flush=True)
+                        out["放出一条"].append(one - at)
+                        out["放出几千条,最后一条"].append(last - at2)
                 for x in ("many", "few", f"h{k}"):
                     d(f"disable {x}")
                 big("enable d")
                 lab.wait_until("又灌完", lambda: abs(count() - N - rest) <= 1, 200, 0.5)
                 time.sleep(2)
         lv.over = True
+        print(f"{WHO} 作废 {len(bad)} 遍", flush=True)
         for name, v in out.items():
             print("原始 " + repr((WHO, "撤表", name, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {name}:中位 {statistics.median(v):.3f} 秒,各遍 {[round(x, 3) for x in v]}", flush=True)
