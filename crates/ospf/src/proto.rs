@@ -503,9 +503,7 @@ impl Ospf {
                 }
             }
             Timer::Disp => {
-                // 落在整拍上:v2、v3 各一个实例时一起醒
-                let every = (self.cf.tick as i64 * SEC).max(1);
-                self.disp_at = Some(BTime((now.0 / every + 1) * every));
+                self.disp_at = Self::again(at, now, self.cf.tick as i64 * SEC);
                 self.dispatch(now);
             }
             Timer::Fast => {
