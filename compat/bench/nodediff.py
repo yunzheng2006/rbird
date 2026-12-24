@@ -188,7 +188,7 @@ class Flow:
         homes6 = [str(a) for a, n in net.home.items() if n is net.near[port][0] and a.version == 6 and not a.is_link_local]
         near = net.near[port][0]
         # 骨干口和上联口进来的都查平台那张表,与真机的策略路由一样
-        d.sh("sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1" + "".join(f"; ip -{v} rule add iif {i} lookup 1000 pref 91" for i in (port, uplink) for v in "46"))
+        d.sh("true" + "".join(f"; ip -{v} rule add iif {i} lookup 1000 pref 91" for i in (port, uplink) for v in "46"))
         ways = []
         for v in "46":
             by = {}  # 按下一跳分,一个上游一组
@@ -548,7 +548,11 @@ def swap(a):
         if a.hog:  # 真机上同一个核上还有别的进程
             box_ = f"import time\nwhile 1:\n t=time.monotonic()+{a.hog / 1000}\n while time.monotonic()<t: pass\n time.sleep({(100 - a.hog) / 1000})"
             shape.spawn([*(["taskset", "-c", a.cpus] if a.cpus else []), sys.executable, "-c", box_])
+        if a.flow and not a.late_forward:  # 真机一直开着转发;中途才开会多出一个变量
+            net.d.sh("sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1")
         dut = up(a.dut, "1-旧")
+        if a.flow:
+            net.d.sh("sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1")
         if a.only:
             return
         flow = Flow(shape, net, os.environ["UPLINK"]) if a.flow else None
@@ -557,7 +561,7 @@ def swap(a):
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
             base, at = size[-1][1], time.monotonic() - t0
             mon = open(f"{a.out}/{tag}.mon", "wb")
-            m = shape.spawn([*net.d.pre, "ip", "-ts", "-o", "monitor", "route"], stdout=mon, stderr=open(f"{a.out}/{tag}.mon.err", "w"))
+            m = shape.spawn([*net.d.pre, "ip", "-rcvbuf", "268435456", "-ts", "-o", "monitor", "route"], stdout=mon, stderr=open(f"{a.out}/{tag}.mon.err", "w"))
             probe = lambda k: [net.d.sh(f"ip route {x} blackhole 192.0.2.{k}/32 table 4242") for x in ("add", "del")]
             if a.why:
                 old = fib()
@@ -1061,6 +1065,7 @@ q.add_argument("--flow", action="store_true")
 q.add_argument("--only", action="store_true")
 q.add_argument("--hog", type=int, default=0)
 q.add_argument("--why", action="store_true")
+q.add_argument("--late-forward", action="store_true", help="跑稳之后才开转发,查它影响什么")
 q.add_argument("--churn-rate", default="500,20000,reset,cease")
 q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
