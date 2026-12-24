@@ -9,6 +9,7 @@ use crate::rib::Inner;
 use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
 use crate::sync::{lock, Mutex};
+use crate::told::{Srcs, ToldSrcs};
 use crate::wave::Tagged;
 use rbird_core::*;
 use smallvec::SmallVec;
@@ -157,14 +158,17 @@ impl SubQueue {
     }
 }
 
-/// `Any` / `Accepted` 模式下宣告过的一条:来源,以及过滤前的属性(判断变没变)。
-type Sent = SmallVec<[(RouteSrc, Arc<RouteAttrs>); 2]>;
+/// `Accepted` 模式下宣告过的一条:来源,以及过滤前的属性(判断变没变)。
+type Sent = (RouteSrc, Arc<RouteAttrs>);
 
 /// 宣告过什么。`Optimal` / `Merged` 每个前缀只要 1 位。
 #[derive(Default)]
 pub(crate) struct Exported {
     bits: Vec<PagedBits>,
-    many: HashMap<(u16, u32), Sent>,
+    /// `Any`:每个前缀宣告着哪几条。
+    any: ToldSrcs,
+    /// `Accepted`:每个前缀至多一条。
+    accepted: HashMap<(u16, u32), Sent>,
     table: OutTable,
     /// 正在导出的那个 [`Exporter`] 的代号;停着时为空。与通道参数一起在这把锁里改,
     /// 这样"停着才许换导出方式"和"开始时取最新参数"之间没有空隙。
@@ -242,17 +246,19 @@ impl Exported {
     /// `show route exported`
     pub fn has(&self, mode: ExportMode, shard: u16, id: u32, src: RouteSrc, best: bool) -> bool {
         match mode {
-            ExportMode::Any | ExportMode::Accepted => self
-                .many
-                .get(&(shard, id))
-                .is_some_and(|v| v.iter().any(|x| x.0 == src)),
+            ExportMode::Any | ExportMode::Accepted => self.sources(mode, shard, id).contains(&src),
             _ => best && self.bits.get(shard as usize).is_some_and(|b| b.test(id)),
         }
     }
     /// `Any` / `Accepted` 模式下这个前缀宣告着哪几条的来源。
-    pub fn sources(&self, shard: u16, id: u32) -> SmallVec<[RouteSrc; 2]> {
-        let v = self.many.get(&(shard, id));
-        v.into_iter().flatten().map(|x| x.0).collect()
+    pub fn sources(&self, mode: ExportMode, shard: u16, id: u32) -> Srcs {
+        match mode {
+            ExportMode::Any => self.any.get((shard, id)),
+            _ => {
+                let v = self.accepted.get(&(shard, id));
+                v.into_iter().map(|x| x.0).collect()
+            }
+        }
     }
     /// `Optimal` / `Merged` 模式下这个前缀宣告着没有。
     pub fn single(&self, shard: u16, id: u32) -> bool {
@@ -297,7 +303,9 @@ impl Exported {
             .collect()
     }
     fn any(&self) -> bool {
-        !self.many.is_empty() || self.bits.iter().any(|b| b.iter().next().is_some())
+        !self.any.is_empty()
+            || !self.accepted.is_empty()
+            || self.bits.iter().any(|b| b.iter().next().is_some())
     }
 }
 
@@ -531,7 +539,8 @@ impl Exporter {
         if g.running == Some(old) {
             g.running = None;
         }
-        g.many.clear();
+        g.any = ToldSrcs::default();
+        g.accepted = HashMap::new();
         g.table.nets.clear();
         for b in &mut g.bits {
             *b = PagedBits::default();
@@ -688,7 +697,7 @@ impl Exporter {
                 } else {
                     &st.exp_updates_received
                 });
-                let old = g.many.get(&key).and_then(|v| v.first()).cloned();
+                let old = g.accepted.get(&key).cloned();
                 let mut new = None;
                 for r in &n.routes {
                     if !n.feed && old.as_ref().is_some_and(|o| unchanged(o, r.src, &of(r).0)) {
@@ -707,25 +716,25 @@ impl Exporter {
                 let had = old.is_some();
                 match self.notify(&mut g.table, (key, n.feed), n.net, None, new, had, nh, out) {
                     Some(true) => {
-                        g.many.insert(key, mark.into_iter().collect());
+                        g.accepted.extend(mark.map(|m| (key, m)));
                     }
                     Some(false) => {
-                        g.many.remove(&key);
+                        g.accepted.remove(&key);
                     }
                     None => {}
                 }
             }
             ExportMode::Any => {
-                let mut olds = g.many.remove(&key).unwrap_or_default();
-                let mut now = Sent::new();
+                let was = g.any.get(key);
+                let mut olds = was.clone();
+                let mut now = Srcs::new();
                 for r in &n.routes {
-                    let i = olds.iter().position(|o| o.0 == r.src);
-                    let old = i.map(|i| olds.swap_remove(i));
-                    if let Some(o) = &old {
-                        if !n.feed && unchanged(o, r.src, &of(r).0) {
-                            now.extend(old);
-                            continue;
-                        }
+                    let i = olds.iter().position(|o| *o == r.src);
+                    let had = i.map(|i| olds.swap_remove(i)).is_some();
+                    // 分片说没变过,就仍是原来宣告的那条
+                    if had && !n.feed && !r.fresh {
+                        now.push(r.src);
+                        continue;
                     }
                     if r.fresh {
                         inc(&st.exp_updates_received);
@@ -733,21 +742,18 @@ impl Exporter {
                     let mut x = route(r);
                     let new = self.filter(&mut x, r.fresh).then_some(x);
                     let nh = new.as_ref().and_then(|p| same_hops(of(r), p));
-                    let had = old.is_some();
                     let (at, src) = ((key, n.feed), Some(r.src));
                     let up = self.notify(&mut g.table, at, n.net, src, new, had, nh, out);
                     // 没有变化而原来宣告着的,仍然宣告着
                     if up.unwrap_or(had) {
-                        now.push((r.src, of(r).0.clone()));
+                        now.push(r.src);
                     }
                 }
                 for o in olds {
                     let at = (key, n.feed);
-                    self.notify(&mut g.table, at, n.net, Some(o.0), None, true, None, out);
+                    self.notify(&mut g.table, at, n.net, Some(o), None, true, None, out);
                 }
-                if !now.is_empty() {
-                    g.many.insert(key, now);
-                }
+                g.any.replace(key, &was, &now);
             }
         }
     }
@@ -865,7 +871,7 @@ impl Drop for Exporter {
     }
 }
 
-fn unchanged(o: &(RouteSrc, Arc<RouteAttrs>), src: RouteSrc, a: &Arc<RouteAttrs>) -> bool {
+fn unchanged(o: &Sent, src: RouteSrc, a: &Arc<RouteAttrs>) -> bool {
     o.0 == src && (Arc::ptr_eq(&o.1, a) || *o.1 == **a)
 }
 

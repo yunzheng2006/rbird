@@ -131,8 +131,16 @@ fn one_net(
     let had: Vec<u32> = {
         let g = lock(&ch.sent);
         match old.mode {
-            ExportMode::Any => g.sources(n.shard, n.id).iter().map(|s| s.global).collect(),
-            ExportMode::Accepted => g.sources(n.shard, n.id).iter().map(|_| 0).collect(),
+            ExportMode::Any => g
+                .sources(old.mode, n.shard, n.id)
+                .iter()
+                .map(|s| s.global)
+                .collect(),
+            ExportMode::Accepted => g
+                .sources(old.mode, n.shard, n.id)
+                .iter()
+                .map(|_| 0)
+                .collect(),
             _ if g.single(n.shard, n.id) => vec![0],
             _ => Vec::new(),
         }
