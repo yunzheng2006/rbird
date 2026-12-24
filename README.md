@@ -11,17 +11,13 @@
 
 ## 编译正式版
 
-在干净的检出里执行,工具链版本由 `rust-toolchain.toml` 定死:
-
 ```sh
-export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET
-RUSTFLAGS="--remap-path-prefix=$PWD=/rbird --remap-path-prefix=$CARGO_HOME=/cargo" \
-  cargo build --locked --release --bin rbird --bin birdc
-sha256sum target/release/rbird target/release/birdc
+tools/release.sh
 ```
 
-两个 `--remap-path-prefix` 不能省。不加的话,源码目录和依赖缓存的绝对路径会写进程序:同一个提交换个目录编,sha256 就不一样,还会把编译机的目录名带出去。
+正式程序只用这个脚本编,不要手敲 cargo 命令。工作区有没提交的改动、工具链版本不对、有额外的 cargo 配置时,它会拒绝编译。编完打印提交号、工具链版本、rbird 和 birdc 的 sha256,程序在 `target/formal/release/` 下。
+
+脚本用 `--remap-path-prefix` 改写了源码目录和依赖缓存的路径,所以同一个提交换个目录编,sha256 不变。验证过的:不同的源码目录、不同的并行度、重新下载依赖的空缓存目录。没验证过的:换一台机器。编译会用到系统的链接器和 C 库,脚本会打印它们的版本,换机器后对不上时先比这一行。
 
 ## 许可证
 
