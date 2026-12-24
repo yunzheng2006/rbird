@@ -647,9 +647,10 @@ impl<'a> State<'a> {
                     self.trace = None;
                     let ok = matches!(pop!(s), Value::Bool(true));
                     let line = u.lines[*pc - 1];
-                    self.host
-                        .sink
-                        .assertion(ok, line, &u.consts[i as usize].format());
+                    let text = u.consts[i as usize].format();
+                    if !self.host.sink.assertion(ok, line, &text) {
+                        return Err("No bt_assert hook registered, can't assert".into());
+                    }
                 }
             }
         }

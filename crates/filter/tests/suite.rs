@@ -23,11 +23,12 @@ impl Sink for World<'_> {
             self.failed.lock().unwrap().push((0, msg.into()));
         }
     }
-    fn assertion(&self, ok: bool, line: u32, text: &str) {
+    fn assertion(&self, ok: bool, line: u32, text: &str) -> bool {
         *self.count.lock().unwrap() += 1;
         if !ok {
             self.failed.lock().unwrap().push((line, text.into()));
         }
+        true
     }
     fn aspa_providers(&self, table: TableId, asn: u32) -> Option<Vec<u32>> {
         let nets = &self.cfg.tests.nets;
