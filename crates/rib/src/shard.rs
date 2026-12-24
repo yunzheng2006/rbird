@@ -669,12 +669,17 @@ enum JobKind {
 ///
 /// 编号的先后就是对端当初发来的先后,很可能是地址从小到大;照着删,内核删 IPv4 路由时每条都要
 /// 扫过前面已经空出来的一大段(设计文档 5.7)。跳着走,任何时候剩下的都均匀铺开。
-/// 块内仍然连着,不多费缓存。
-fn scatter(at: u32, span: u32) -> u32 {
+/// 块内仍然连着,不多费缓存。`step` 是 [`stride`] 的值,走之前算一次就够。
+fn scatter(at: u32, span: u32, step: u32) -> u32 {
     let (blocks, block) = (span >> 10, at >> 10);
     if block >= blocks {
         return at; // 末尾不满一块的
     }
+    ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
+}
+/// 一次跳过几块。
+fn stride(span: u32) -> u32 {
+    let blocks = span >> 10;
     let gcd = |mut a: u32, mut b: u32| {
         while b != 0 {
             (a, b) = (b, a % b);
@@ -686,7 +691,7 @@ fn scatter(at: u32, span: u32) -> u32 {
     while gcd(step, blocks) != 1 {
         step -= 1;
     }
-    ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
+    step
 }
 
 /// 走一份"下一跳 → 前缀"的列表,只走到开始时的长度。
@@ -3387,13 +3392,14 @@ impl Shard {
                 (j.span, j.left) = (top, top);
             }
             let mut look = quantum;
+            let step = stride(j.span);
             while j.left > 0 && look > 0 {
                 if j.at >= j.span {
                     j.at = 0;
                 }
                 let n = match j.kind {
                     JobKind::ModifyStale | JobKind::PipeFeed { .. } => j.at,
-                    _ => scatter(j.at, j.span),
+                    _ => scatter(j.at, j.span, step),
                 };
                 j.at += 1;
                 j.left -= 1;
@@ -3885,7 +3891,7 @@ mod tests {
     fn bulk_delete_order_is_scattered() {
         for blocks in [0, 1, 2, 3, 7, 64, 100, 997, 1000] {
             let span = blocks * 1024 + 5;
-            let v: Vec<u32> = (0..span).map(|i| scatter(i, span)).collect();
+            let v: Vec<u32> = (0..span).map(|i| scatter(i, span, stride(span))).collect();
             let mut s = v.clone();
             s.sort_unstable();
             assert!(s.into_iter().eq(0..span), "{blocks}");
