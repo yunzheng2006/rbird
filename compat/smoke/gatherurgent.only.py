@@ -19,9 +19,8 @@ CONF = head().replace("timeformat log iso long;", "timeformat log iso long us;")
 protocol bfd { interface "eth1" { min rx interval 50 ms; min tx interval 50 ms; multiplier 3; }; }
 protocol bgp busy { local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; passive; ipv4 { import all; export none; }; }
 protocol bgp cut { local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64502; passive; error wait time 1, 1; ipv4 { import filter { if bgp_med = 7 then preference = 20; accept; }; export none; }; }
-protocol bgp good { local 192.0.2.1 as 64500; neighbor 192.0.2.5 as 64504; passive; ipv4 { preference 200; import all; export none; }; }
+protocol bgp good { local 192.0.2.1 as 64500; neighbor 192.0.2.5 as 64504; passive; ipv4 { preference 200; import filter { if bgp_med = 9 then preference = 50; accept; }; export none; }; }
 protocol bgp live { local 198.51.100.1 as 64500; neighbor 198.51.100.2 as 64503; bfd on; connect delay time 1; connect retry time 1; error wait time 1, 1; ipv4 { import all; export none; }; }
-protocol static alt { ipv4 { preference 50; }; """ + " ".join(f"route {n}.0.{i}.0/24 via 192.0.2.9;" for n, k in ((81, ROUNDS * 3), (84, ROUNDS * 3), (71, GROUP)) for i in range(k)) + """ }
 protocol kernel k4 { kernel table 3100; metric 640; scan time 600; ipv4 { export all; }; }
 """
 LIVE = head(2) + """protocol bfd { interface "eth1" { min rx interval 50 ms; min tx interval 50 ms; multiplier 3; }; }
@@ -67,6 +66,9 @@ for l in sys.stdin:
     w = l.split()
     if w[0] == "open":
         c = up("192.0.2.4", 64502); c.sendall(ann(b"".join(net(n, i) for n in (70, 71) for i in range(int(w[1]))), 64502, 1))
+    # 备用从 BGP 对端学来:本机自产的(静态)一动就算急件,拿它当备用等于没测
+    if w[0] == "alt":
+        for n, k in ((81, int(w[1])), (84, int(w[1])), (71, int(w[2]))): g.sendall(ann(b"".join(net(n, i) for i in range(k)), 64504, 9, 9))
     if w[0] == "base": c.sendall(ann(b"".join(net(n, i) for n in (82, 83, 84) for i in range(int(w[1]))), 64502, 1, 21))
     # 头一步不急,隔 3 毫秒(比窗口短)再来第二步,从第二步算起
     if w[0] == "better": g.sendall(ann(net(83, int(w[1])), 64504, 1, 33)); time.sleep(0.003)
@@ -75,7 +77,8 @@ for l in sys.stdin:
     if w[0] == "hop": c.sendall(ann(net(82, int(w[1])), 64502, 1, 22))
     if w[0] == "better": c.sendall(wd(net(83, int(w[1]))))
     if w[0] == "worse": c.sendall(wd(net(84, int(w[1]))))
-    if w[0] == "add": c.sendall(ann(net(80, int(w[1])) + net(81, int(w[1])), 64502, 1))
+    if w[0] == "add": c.sendall(ann(net(80, int(w[1])), 64502, 1))
+    if w[0] == "add2": c.sendall(ann(net(81, int(w[1])), 64502, 1))
     if w[0] == "del": c.sendall(wd(net(80, int(w[1])) + net(81, int(w[1]))))
     if w[0] == "cut": c.close()
     print(t, flush=True)
@@ -108,9 +111,13 @@ def run(t):
         kernel = lambda net8: sum(x.split()[0].startswith(net8) for x in a.sh(["ip", "route", "show", "table", "3100"], check=False).split("\n") if x)
         lab.wait_until("更新流转起来", lambda: kernel("50.") == 2000, 30)
         marks = []
+        tell(f"alt {ROUNDS * 3} {GROUP}")
+        lab.wait_until("备用的收齐", lambda: a.sh(["ip", "route", "show", "table", "3100"]).count("via 192.0.2.9 ") == ROUNDS * 6 + GROUP, 30)
         tell(f"open {GROUP}")
         for i in range(ROUNDS * 3):  # 撤一条,和普通的宣告轮着来
             marks.append(("宣告", tell(f"add {i}"), f"80.0.{i}.0/24", 1))
+            nap(0.1)
+            tell(f"add2 {i}")
             nap(0.1)
             at = tell(f"del {i}")
             marks += [("撤一条", at, f"80.0.{i}.0/24", 1), ("撤一条,有备用", at, f"81.0.{i}.0/24", 1)]
