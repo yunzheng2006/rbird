@@ -262,23 +262,6 @@ impl Slot for Rte {
     }
 }
 
-/// 几条路由共用的一份:来源、属性、时刻、轮次、标志都相同,而且都在链尾(`next` 为 `NONE`)。
-#[derive(Default)]
-struct Twin {
-    e: Rte,
-    refs: u32,
-}
-impl Slot for Twin {
-    fn dead(&self) -> bool {
-        self.refs == 0
-    }
-    fn link(&self) -> u32 {
-        self.e.next
-    }
-    fn set_link(&mut self, v: u32) {
-        self.e.next = v
-    }
-}
 /// 编号带这一位的是共用的。
 const TWIN: u32 = 1 << 31;
 
@@ -287,20 +270,24 @@ const TWIN: u32 = 1 << 31;
 /// 一条 UPDATE 带来的前缀、一次收齐的 ROA,条目里的内容完全一样。全表里多数前缀只有一两条路由,
 /// 所以每个前缀链尾的那条尽量共用一份:没人改它时只占前缀条目里的一个编号。
 ///
-/// 改动只认自己独有的。处理一个前缀之前先 [`Shard::open`],把链尾换成独有的一份;处理完
-/// [`Shard::close`] 再合回去。中间的全部逻辑看到的都是普通条目,编号也不变。
+/// 共用的与普通的放在一起,一样地读;它总在链尾,用不着 `next`,那一栏记的是共用了几份。所以
+/// 顺着链走要用 [`next`](Self::next),不能直接取那一栏。
+///
+/// 改动只认自己独有的:要改链尾,先用 [`Shard::own_tail`] 或 [`Shard::unshare`] 换成独有的一份,
+/// 事后 [`Shard::reshare`] 再合回去。
 struct Rtes {
-    own: Slab<Rte>,
-    twins: Slab<Twin>,
-    /// 最近合过的,按属性编号取模:同样内容的多半接连到来,不必为找它另建索引。
+    all: Slab<Rte>,
+    /// 其中有几份是共用的。
+    twins: usize,
+    /// 最近合过的,按属性编号取模:同样内容的多半接连到来,不必为找它另建索引。里面的都还在用。
     recent: Box<[u32; RECENT]>,
 }
 const RECENT: usize = 256;
 impl Default for Rtes {
     fn default() -> Self {
         Self {
-            own: Slab::default(),
-            twins: Slab::default(),
+            all: Slab::default(),
+            twins: 0,
             recent: Box::new([NONE; RECENT]),
         }
     }
@@ -308,75 +295,97 @@ impl Default for Rtes {
 impl Rtes {
     #[inline(always)]
     fn get(&self, r: u32) -> &Rte {
-        if r & TWIN == 0 {
-            self.own.get(r)
-        } else {
-            &self.twins.get(r & !TWIN).e
+        self.all.get(r & !TWIN)
+    }
+    /// 链上的下一条。
+    #[inline(always)]
+    fn next(&self, r: u32) -> u32 {
+        match r & TWIN {
+            0 => self.all.get(r).next,
+            _ => NONE,
         }
     }
     /// 只能改独有的。
     #[inline(always)]
     fn get_mut(&mut self, r: u32) -> &mut Rte {
         debug_assert!(r & TWIN == 0, "共用的条目不能直接改");
-        self.own.get_mut(r)
+        self.all.get_mut(r)
     }
     fn insert(&mut self, e: Rte) -> u32 {
-        self.own.insert(e)
+        self.all.insert(e)
     }
     fn remove(&mut self, r: u32) -> Rte {
+        let i = r & !TWIN;
         if r & TWIN == 0 {
-            return self.own.remove(r);
+            return self.all.remove(i);
         }
-        let t = self.twins.get_mut(r & !TWIN);
-        let e = t.e;
-        if t.refs == 1 {
-            self.twins.remove(r & !TWIN);
+        let e = *self.all.get(i);
+        if e.next == 1 {
+            self.forget(r, e.attr);
+            self.all.remove(i);
         } else {
-            t.refs -= 1;
+            self.all.get_mut(i).next -= 1;
         }
-        e
+        Rte { next: NONE, ..e }
+    }
+    /// 共用的没人用了,或者只剩一个要改成独有的。
+    fn forget(&mut self, r: u32, attr: u32) {
+        self.twins -= 1;
+        let k = &mut self.recent[attr as usize % RECENT];
+        if *k == r {
+            *k = NONE;
+        }
     }
     /// 换成共用的一份,返回新编号。
     fn share(&mut self, r: u32) -> u32 {
-        let e = self.own.remove(r);
+        let e = *self.all.get(r);
         let k = &mut self.recent[e.attr as usize % RECENT];
-        let i = *k & !TWIN;
-        if *k != NONE && self.twins.present(i) {
-            let t = self.twins.get_mut(i);
-            if t.refs > 0 && t.refs < u32::MAX && t.e.attr == e.attr && t.e.bits == e.bits {
-                t.refs += 1;
-                return *k;
+        if *k != NONE {
+            let t = self.all.get_mut(*k & !TWIN);
+            if t.next < NONE - 1 && t.attr == e.attr && t.bits == e.bits {
+                t.next += 1;
+                let k = *k;
+                self.all.remove(r);
+                return k;
             }
         }
-        *k = self.twins.insert(Twin { e, refs: 1 }) | TWIN;
-        *k
+        *k = r | TWIN;
+        self.twins += 1;
+        self.all.get_mut(r).next = 1;
+        r | TWIN
     }
     /// 换成独有的一份,返回新编号。
     fn unshare(&mut self, r: u32) -> u32 {
-        let e = self.remove(r);
-        self.own.insert(Rte { next: NONE, ..e })
+        let i = r & !TWIN;
+        let e = *self.all.get(i);
+        if e.next == 1 {
+            self.forget(r, e.attr);
+            self.all.get_mut(i).next = NONE;
+            return i;
+        }
+        self.all.get_mut(i).next -= 1;
+        self.all.insert(Rte { next: NONE, ..e })
     }
     /// 从 `at` 起走 `n` 个编号,把太久没变的钉住;返回下次从哪里接着走。
     fn pin(&mut self, at: u32, n: u32, now: BTime) -> Option<u32> {
-        let (a, b) = (self.own.top(), self.twins.top());
-        let end = at.saturating_add(n).min(a + b);
+        let top = self.all.top();
+        let end = at.saturating_add(n).min(top);
         for r in at..end {
-            if r < a {
-                if self.own.present(r) && !self.own.get(r).dead() {
-                    self.own.get_mut(r).pin(now);
-                }
-            } else if self.twins.present(r - a) && !self.twins.get(r - a).dead() {
-                self.twins.get_mut(r - a).e.pin(now);
+            if self.all.present(r) && !self.all.get(r).dead() {
+                self.all.get_mut(r).pin(now);
             }
         }
-        (end < a + b).then_some(end)
+        (end < top).then_some(end)
     }
     fn compact(&mut self) {
-        self.own.compact();
-        self.twins.compact();
+        self.all.compact();
     }
     fn bytes(&self) -> usize {
-        self.own.bytes() + self.twins.bytes()
+        self.all.bytes()
+    }
+    /// (独有的, 共用的)各几份。
+    fn len(&self) -> (usize, usize) {
+        (self.all.len() - self.twins, self.twins)
     }
 }
 
@@ -432,6 +441,21 @@ struct Raw {
 const ROOMY: usize = 16 * 1024;
 /// 看它用了多少,一次看这么久(微秒)。
 const TIDY: i64 = 10_000_000;
+
+/// 补合链尾:一次走这么多个前缀,走一次歇这么久(微秒)。
+const REGROUP: u32 = 2048;
+const REGROUP_GAP: u64 = 1000;
+
+/// 一次选路做了什么。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// 路由没变。
+    Same,
+    /// 多了一条。
+    Added,
+    /// 换了一条或少了一条。
+    Moved,
+}
 
 struct Sub {
     q: Arc<SubQueue>,
@@ -728,6 +752,13 @@ pub(crate) struct Shard {
     accounted: BTime,
     /// 什么时候该看看待发队列能不能缩([`rest`](Self::rest));没有撑大的就是空。
     tidy_at: Option<i64>,
+    /// 链尾拆开了还没合回去的前缀,大约几个。
+    loose: usize,
+    /// 这次选路里:共用的链尾拆开过,或者换掉了;新路由成了链尾。
+    split: bool,
+    at_tail: bool,
+    /// 正在补合,走到(哪张表, 哪个前缀)。
+    regroup: Option<(usize, u32)>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     next_bulk: Option<Instant>,
@@ -797,6 +828,10 @@ impl Shard {
             again: false,
             accounted: BTime(0),
             tidy_at: None,
+            loose: 0,
+            split: false,
+            at_tail: false,
+            regroup: None,
             last_out: NONE,
             next_bulk: None,
             mem,
@@ -1506,7 +1541,7 @@ impl Shard {
             if moving(r) {
                 return true;
             }
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         false
     }
@@ -1543,7 +1578,7 @@ impl Shard {
             if r != new {
                 ids.push(r);
             }
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         let mut views: SmallVec<[RouteView<'_>; 16]> = ids.iter().map(|&r| self.view(r)).collect();
         let mut nv = (new != NONE).then(|| self.view(new));
@@ -1686,7 +1721,7 @@ impl Shard {
         let mut r = net.map_or(NONE, |n| raw.nets.head(n));
         while r != NONE && self.src(r).src != it.src {
             prev = r;
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         if r != NONE {
             old = r;
@@ -1772,7 +1807,7 @@ impl Shard {
         // 新的顶在旧的位置上
         let after = match old {
             NONE => NONE,
-            o => self.rtes.get(o).next,
+            o => self.rtes.next(o),
         };
         let next = if new == NONE {
             after
@@ -2076,7 +2111,7 @@ impl Shard {
                 return Some((prev, r));
             }
             prev = r;
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         None
     }
@@ -2087,13 +2122,13 @@ impl Shard {
             self.rtes.get_mut(r).next = h;
             self.tab_mut(t).nets.set_head(net, r);
         } else {
-            let n = self.rtes.get(prev).next;
+            let n = self.rtes.next(prev);
             self.rtes.get_mut(r).next = n;
             self.rtes.get_mut(prev).next = r;
         }
     }
     fn unlink_after(&mut self, t: TableId, net: u32, prev: u32, r: u32) {
-        let n = self.rtes.get(r).next;
+        let n = self.rtes.next(r);
         if prev == NONE {
             self.tab_mut(t).nets.set_head(net, n);
         } else {
@@ -2108,35 +2143,38 @@ impl Shard {
             return;
         }
         let (mut best, mut best_prev) = (head, NONE);
-        let (mut prev, mut r) = (head, self.rtes.get(head).next);
+        let (mut prev, mut r) = (head, self.rtes.next(head));
         while r != NONE {
             if self.better(r, best) {
                 (best, best_prev) = (r, prev);
             }
             prev = r;
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         if best_prev != NONE {
+            let best = self.own_tail(t, net, best);
             self.unlink_after(t, net, best_prev, best);
             self.link_after(t, net, NONE, best);
         }
     }
 
     /// 要动这个前缀的路由了:链尾如果是共用的,换成独有的一份。见 [`Rtes`]。
-    fn open(&mut self, t: TableId, net: u32) {
+    /// 返回真:原来是共用的。
+    fn unshare(&mut self, t: TableId, net: u32) -> bool {
         let (mut prev, mut r) = (NONE, self.tab(t).nets.head(net));
         while r != NONE {
             if r & TWIN != 0 {
                 let own = self.rtes.unshare(r);
                 self.relink(t, net, prev, own);
-                return;
+                return true;
             }
             prev = r;
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
+        false
     }
     /// 动完了,链尾能共用就共用。之前拿到的编号从此作废。
-    fn close(&mut self, t: TableId, net: u32) {
+    fn reshare(&mut self, t: TableId, net: u32) {
         let nets = &self.tab(t).nets;
         if !nets.live(net) {
             return;
@@ -2145,8 +2183,8 @@ impl Shard {
         if r == NONE {
             return;
         }
-        while self.rtes.get(r).next != NONE {
-            (prev, r) = (r, self.rtes.get(r).next);
+        while self.rtes.next(r) != NONE {
+            (prev, r) = (r, self.rtes.next(r));
         }
         let e = self.rtes.get(r);
         // 属性只有它一条在用的,不会有第二条一样的
@@ -2165,22 +2203,56 @@ impl Shard {
     }
 
     /// `rte_recalculate()`。`new` 是还没挂上链的路由,`NONE` 表示删除。
+    ///
+    /// 共用的链尾平时不拆:多数更新碰不到它。要接在它后面、把它挪到最前、改它的轮次记号时才当场
+    /// 换成独有的([`own_tail`](Self::own_tail))。
+    ///
+    /// 换了一条或少了一条的,拆开了也不马上合:改过的前缀多半接着还要改,反复拆合是白做。攒多了,
+    /// 闲下来再补([`rest`](Self::rest))。
     fn recalc(&mut self, ch: ChannelId, t: TableId, net: u32, new: u32, src: RouteSrc) {
-        self.open(t, net);
-        self.recalc_open(ch, t, net, new, src);
-        self.close(t, net);
+        // 整组预处理要逐条写标志
+        self.split = self.grouped && self.unshare(t, net);
+        self.at_tail = false;
+        match self.recalc_open(ch, t, net, new, src) {
+            Done::Added if self.split || self.at_tail => self.reshare(t, net),
+            Done::Same if self.split => self.reshare(t, net),
+            Done::Moved if self.split => self.loose = self.loose.saturating_add(1),
+            _ => {}
+        }
     }
-    /// 同上,前缀已经 [`open`](Self::open) 过,调用者手里的编号一直有效。
-    fn recalc_open(&mut self, ch: ChannelId, t: TableId, net: u32, new: u32, src: RouteSrc) {
+    /// 链尾是共用的就换成独有的,返回新编号。
+    fn own_tail(&mut self, t: TableId, net: u32, r: u32) -> u32 {
+        if r == NONE || r & TWIN == 0 {
+            return r;
+        }
+        self.split = true;
+        let (mut prev, mut x) = (NONE, self.tab(t).nets.head(net));
+        while x != r {
+            prev = x;
+            x = self.rtes.next(x);
+        }
+        let own = self.rtes.unshare(r);
+        self.relink(t, net, prev, own);
+        own
+    }
+    /// 同上。前缀已经 [`unshare`](Self::unshare) 过的话,调用者手里的编号一直有效。
+    fn recalc_open(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        net: u32,
+        new: u32,
+        src: RouteSrc,
+    ) -> Done {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
-            return;
+            return Done::Same;
         };
         let l = c.l.clone();
         let (sh, cfg) = (&l.sh, &l.cfg);
         // 开了 `import table` 时,接收上限在那边数
         let (count_imp, count_rx) = (c.count_imp, c.count_rx && c.raw.is_none());
         let st = &sh.stats[self.id];
-        let old_best = self.tab(t).nets.head(net);
+        let mut old_best = self.tab(t).nets.head(net);
         let mut new = new;
 
         let (mut pos, mut old) = (NONE, NONE);
@@ -2195,7 +2267,7 @@ impl Shard {
                     ));
                     self.free_rte(new);
                 }
-                return;
+                return Done::Same;
             }
             if new != NONE {
                 let (a, b) = (*self.rtes.get(o), *self.rtes.get(new));
@@ -2204,28 +2276,32 @@ impl Shard {
                     && a.filtered() == b.filtered()
                 {
                     // 没变:只记下"这一轮又出现过"
-                    self.rtes.get_mut(o).set_epoch(b.epoch());
+                    if a.epoch() != b.epoch() {
+                        let o = self.own_tail(t, net, o);
+                        self.rtes.get_mut(o).set_epoch(b.epoch());
+                    }
                     if !b.filtered() {
                         inc(&st.imp_updates_ignored);
                         self.trace(cfg, new, net, t, "ignored");
                     }
                     self.free_rte(new);
-                    return;
+                    return Done::Same;
                 }
             }
             self.unlink_after(t, net, prev, o);
             (pos, old) = (prev, o);
+            self.split |= o & TWIN != 0;
         } else {
             // BIRD 的 `pos` 停在链尾
             let mut r = old_best;
             while r != NONE {
                 pos = r;
-                r = self.rtes.get(r).next;
+                r = self.rtes.next(r);
             }
         }
         if old == NONE && new == NONE {
             inc(&st.imp_withdraws_ignored);
-            return;
+            return Done::Same;
         }
 
         let old_ok = self.valid(old);
@@ -2244,7 +2320,7 @@ impl Shard {
                             self.trace_always(cfg, new, net, t, "ignored [limit]");
                         }
                         self.free_rte(new);
-                        return;
+                        return Done::Same;
                     }
                 }
             } else if new == NONE {
@@ -2273,7 +2349,7 @@ impl Shard {
                             new = NONE;
                         }
                         if old == NONE && new == NONE {
-                            return;
+                            return Done::Same;
                         }
                         new_ok = false;
                         limited = true;
@@ -2316,36 +2392,44 @@ impl Shard {
         }
         let tidy = oh != NONE && self.hosts[oh as usize].unlink(t);
 
+        // 接在谁后面。编号可能要换,`old_best` 跟着换
+        let attach = |s: &mut Self, prev: u32, old_best: &mut u32| {
+            if new == NONE {
+                return;
+            }
+            let p = s.own_tail(t, net, prev);
+            if *old_best == prev {
+                *old_best = p;
+            }
+            s.link_after(t, net, p, new);
+            s.at_tail = s.rtes.next(new) == NONE;
+        };
         if self.tab(t).cfg.sorted {
             if new != NONE {
                 // 前面的都不比它差:从原来的位置往后找
                 let (mut prev, mut r) = if old != NONE && pos != NONE && !self.better(new, pos) {
-                    (pos, self.rtes.get(pos).next)
+                    (pos, self.rtes.next(pos))
                 } else {
                     (NONE, self.tab(t).nets.head(net))
                 };
                 while r != NONE && !self.better(new, r) {
                     prev = r;
-                    r = self.rtes.get(r).next;
+                    r = self.rtes.next(r);
                 }
-                self.link_after(t, net, prev, new);
+                attach(self, prev, &mut old_best);
             }
         } else if self.pre_recalculate(t, net, new, old, old_best, false)
             || self.unsettled(t, net, new, old)
         {
-            if new != NONE {
-                self.link_after(t, net, pos, new);
-            }
+            attach(self, pos, &mut old_best);
             self.elect(t, net);
         } else if new != NONE && self.better(new, old_best) {
-            self.link_after(t, net, NONE, new);
+            attach(self, NONE, &mut old_best);
         } else if old == old_best {
-            if new != NONE {
-                self.link_after(t, net, pos, new);
-            }
+            attach(self, pos, &mut old_best);
             self.elect(t, net);
-        } else if new != NONE {
-            self.link_after(t, net, pos, new);
+        } else {
+            attach(self, pos, &mut old_best);
         }
 
         let best = self.tab(t).nets.head(net);
@@ -2374,6 +2458,10 @@ impl Shard {
         // 要等新路由挂上链、旧的摘掉之后:整理时看的是链
         if tidy {
             self.tidy_users(oh, t);
+        }
+        match old {
+            NONE => Done::Added,
+            _ => Done::Moved,
         }
     }
 
@@ -2526,7 +2614,7 @@ impl Shard {
         while r != NONE {
             let e = self.attrs.ents.get(self.rtes.get(r).attr);
             recursive |= e.host != NONE && self.view(r).attrs.preference >= v.attrs.preference;
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         let igp_metric = match v.attrs.get_u32(AttrCode::IGP_METRIC) {
             Some(m) => m,
@@ -2551,7 +2639,7 @@ impl Shard {
             if self.valid(r) && self.view(r).dest.is_reachable() {
                 v.push(self.src(r).sender);
             }
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         self.rib.set_default_senders(t, v);
     }
@@ -3076,7 +3164,7 @@ impl Shard {
                 o.fresh = feed || news.has(&o.src);
                 routes.push(o);
             }
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         if s.mode == ExportMode::Optimal {
             if routes.is_empty() {
@@ -3224,7 +3312,7 @@ impl Shard {
                 if self.attrs.ents.get(e.attr).host == h {
                     return true;
                 }
-                r = e.next;
+                r = self.rtes.next(r);
             }
             false
         });
@@ -3234,9 +3322,9 @@ impl Shard {
 
     /// `rt_next_hop_update_net()`。路由条目不换,变的是共用的解析结果。
     fn nhu_net(&mut self, t: TableId, net: u32) {
-        self.open(t, net);
+        self.unshare(t, net);
         self.nhu_open(t, net);
-        self.close(t, net);
+        self.reshare(t, net);
     }
     fn nhu_open(&mut self, t: TableId, net: u32) {
         let old_best = self.tab(t).nets.head(net);
@@ -3247,7 +3335,7 @@ impl Shard {
             if h != NONE && self.hosts[h as usize].active {
                 hit.push(r);
             }
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         if hit.is_empty() {
             return;
@@ -3363,7 +3451,7 @@ impl Shard {
                     if self.valid(r) {
                         ids.push(r);
                     }
-                    r = self.rtes.get(r).next;
+                    r = self.rtes.next(r);
                 }
                 for r in ids {
                     self.pipe_notify(j.ch, *to, t, n, r, r);
@@ -3413,7 +3501,7 @@ impl Shard {
             if self.src(r).sender == ch && want(e) {
                 v.push(r);
             }
-            r = e.next;
+            r = self.rtes.next(r);
         }
         v
     }
@@ -3430,12 +3518,12 @@ impl Shard {
             return;
         }
         // 下面拿着编号,中途不能换
-        self.open(t, net);
+        self.unshare(t, net);
         for r in self.of_channel(ch, t, net, old) {
             let src = self.src(r).src;
             self.recalc_open(ch, t, net, NONE, src);
         }
-        self.close(t, net);
+        self.reshare(t, net);
         self.reap(t, net);
     }
 
@@ -3449,7 +3537,7 @@ impl Shard {
             return;
         };
         // 下面拿着编号,中途不能换
-        self.open(t, net);
+        self.unshare(t, net);
         let v = self.of_channel(ch, t, net, |e| e.epoch() != cur && !e.filtered());
         for r in v {
             let e = *self.rtes.get(r);
@@ -3457,7 +3545,9 @@ impl Shard {
             let from = src.src;
             match f.modify_stale(self.attrs.arc(e.attr)) {
                 StaleAction::Keep => {}
-                StaleAction::Drop => self.recalc_open(ch, t, net, NONE, src.src),
+                StaleAction::Drop => {
+                    self.recalc_open(ch, t, net, NONE, src.src);
+                }
                 StaleAction::Replace(mut a) => {
                     a.ext.normalize();
                     let h = self.attrs.ents.get(e.attr).host;
@@ -3476,7 +3566,7 @@ impl Shard {
                 }
             }
         }
-        self.close(t, net);
+        self.reshare(t, net);
         self.reap(t, net);
     }
 
@@ -3486,13 +3576,13 @@ impl Shard {
             return;
         }
         // 下面拿着编号,中途不能换
-        self.open(t, net);
+        self.unshare(t, net);
         let v = self.of_channel(ch, t, net, |_| true);
         let mut other = self.rib.default_elsewhere(t, ch) && self.tab(t).default != net;
         let mut r = self.tab(t).nets.head(net);
         while r != NONE && !other {
             other = self.valid(r) && self.src(r).sender != ch && self.view(r).dest.is_reachable();
-            r = self.rtes.get(r).next;
+            r = self.rtes.next(r);
         }
         for r in v {
             // 被过滤的本来就不转发流量
@@ -3506,7 +3596,7 @@ impl Shard {
                 self.stat(ch, |s| inc(&s.shed_routes));
             }
         }
-        self.close(t, net);
+        self.reshare(t, net);
         self.reap(t, net);
     }
 
@@ -3619,7 +3709,7 @@ impl Shard {
                     break;
                 }
             }
-            r = e.next;
+            r = self.rtes.next(r);
         }
         out.routes += v.total as u64;
         out.networks += (v.total > 0) as u64;
@@ -3652,18 +3742,55 @@ impl Shard {
             n += s.news.capacity() * (std::mem::size_of::<(u32, News)>() + 1);
         }
         self.mem.store(n);
-        if self.tidy_at.is_none() && self.subs.iter().flatten().any(|s| s.roomy()) {
+        let due = || self.scattered() || self.subs.iter().flatten().any(|s| s.roomy());
+        if self.tidy_at.is_none() && due() {
             self.tidy_at = Some(self.now.0 + TIDY);
             self.subs.iter_mut().flatten().for_each(|s| s.peak = 0);
         }
     }
 
-    /// 把灌表时撑大、之后用不着的待发队列缩回去。分片线程闲下来时调,返回隔多久再来看;
-    /// `None`:没有撑大的。
+    /// 拆开没合回去的多到值得走一遍了:至少占独有条目的八分之一。
+    fn scattered(&self) -> bool {
+        self.loose > ROOMY && self.loose > self.rtes.len().0 / 8
+    }
+
+    /// 走一段,把能合的链尾合上。走完返回假。
+    fn regroup_step(&mut self) -> bool {
+        let Some((mut k, mut at)) = self.regroup else {
+            return false;
+        };
+        let mut look = REGROUP;
+        while look > 0 {
+            let top = match self.tables.get(k) {
+                None => {
+                    self.regroup = None;
+                    return false;
+                }
+                Some(t) => t.as_ref().map_or(0, |t| t.nets.top()),
+            };
+            let end = top.min(at.saturating_add(look));
+            for net in at..end {
+                self.reshare(TableId(k as u32), net);
+            }
+            look -= end.saturating_sub(at);
+            at = end.max(at);
+            if at >= top {
+                (k, at) = (k + 1, 0);
+            }
+        }
+        self.regroup = Some((k, at));
+        true
+    }
+
+    /// 把灌表时撑大、之后用不着的待发队列缩回去;拆开了的链尾补合上。分片线程闲下来时调,返回隔多久再来看;
+    /// `None`:没有要收拾的。
     ///
     /// 整整 [`TIDY`] 内最多只用到八分之一才缩,而且留一倍余量:要再撑大,得先真的用到那么多,
     /// 所以持续有变化时不会缩了又涨。
     pub fn rest(&mut self, now: BTime) -> Option<Duration> {
+        if self.regroup_step() {
+            return Some(Duration::from_micros(REGROUP_GAP));
+        }
         let at = self.tidy_at?;
         if now.0 < at {
             return Some(Duration::from_micros((at - now.0) as u64));
@@ -3680,6 +3807,11 @@ impl Shard {
             left |= s.roomy();
         }
         self.tidy_at = left.then_some(now.0 + TIDY);
+        if self.scattered() {
+            self.loose = 0;
+            self.regroup = Some((0, 0));
+            return Some(Duration::from_micros(REGROUP_GAP));
+        }
         left.then_some(Duration::from_micros(TIDY as u64))
     }
 }
@@ -3978,7 +4110,7 @@ mod tests {
                 *live.entry(h).or_insert(0u32) += 1;
                 let u = &s.hosts[h as usize].users[0];
                 assert!(u.nets.contains(&n));
-                r = e.next;
+                r = s.rtes.next(r);
             }
         }
         for (h, x) in s.hosts.iter().enumerate() {
@@ -4248,7 +4380,7 @@ mod tests {
         for src in 1..=2 {
             (0..1000).for_each(|k| put_from(&mut s, k, src, 100 + src as u16));
         }
-        let count = |s: &Shard| (s.rtes.own.len(), s.rtes.twins.len());
+        let count = |s: &Shard| s.rtes.len();
         let (own, twins) = count(&s);
         // 头一条各自一份,尾一条合成几份(最先来的那条还没有第二个用同一属性的)
         assert!((1000..1010).contains(&own) && twins < 10, "{own} {twins}");
@@ -4260,7 +4392,7 @@ mod tests {
             while r != NONE {
                 let v = s.view(r);
                 got.push((v.src.global, v.attrs.preference));
-                r = s.rtes.get(r).next;
+                r = s.rtes.next(r);
             }
             got.sort_unstable();
             assert_eq!(got, [(1, if k == 7 { 300 } else { 101 }), (2, 102)], "{k}");
@@ -4272,6 +4404,60 @@ mod tests {
         assert_eq!(s.srcs.ents.len(), 0);
     }
 
+    /// 整表换一遍属性:当场不合,闲下来分小步合回去,内容不变;零星改几个不值得走一遍。
+    #[test]
+    fn scattered_tails_are_regrouped_when_idle() {
+        const N: u32 = 20_000;
+        let mut s = single(3);
+        (0..N).for_each(|k| put_from(&mut s, k, 1, 100));
+        (0..N).for_each(|k| put_from(&mut s, k, 2, 90));
+        let count = |s: &Shard| s.rtes.len();
+        let (own, twins) = count(&s);
+        assert!(own < N as usize + 10 && twins < 10, "{own} {twins}");
+        let idle_for = |s: &mut Shard, us: i64| {
+            idle(s);
+            s.account();
+            let (end, mut now, mut walks) = (s.now.0 + us, s.now, 0);
+            while let Some(d) = s.rest(now) {
+                now.0 += d.as_micros() as i64;
+                walks += (d.as_micros() as u64 == REGROUP_GAP) as u32;
+                if now.0 > end {
+                    break;
+                }
+            }
+            walks
+        };
+        // 反复改同几个前缀:拆开一次就不再合,也不值得专门走一遍
+        for round in 0..5 {
+            (0..100).for_each(|k| put_from(&mut s, k, 2, 80 + round));
+        }
+        assert_eq!(s.loose, 100);
+        assert_eq!(count(&s).0, own + 100);
+        assert_eq!(idle_for(&mut s, 3 * TIDY), 0);
+        // 落选的(链尾)整批换掉
+        (0..N).for_each(|k| put_from(&mut s, k, 2, 70));
+        assert!(count(&s).0 > 2 * N as usize - 10);
+        let walks = idle_for(&mut s, 3 * TIDY);
+        assert!(walks >= N / REGROUP, "{walks}");
+        let (own, twins) = count(&s);
+        assert!(own < N as usize + 10 && twins < 10, "{own} {twins}");
+        assert!(s.regroup.is_none() && s.loose == 0 && s.tidy_at.is_none());
+        for k in (0..N).step_by(37) {
+            let n = s.tab(T).nets.find(&nth(k)).unwrap();
+            let (mut got, mut r) = (Vec::new(), s.tab(T).nets.head(n));
+            while r != NONE {
+                let v = s.view(r);
+                got.push((v.src.global, v.attrs.preference));
+                r = s.rtes.next(r);
+            }
+            assert_eq!(got, [(1, 100), (2, 70)], "{k}");
+        }
+        for src in 1..=2 {
+            (0..N).for_each(|k| del_from(&mut s, k, src));
+        }
+        assert_eq!((count(&s), s.attrs.ents.len()), ((0, 0), 0));
+    }
+
     /// 到时候会自己走一遍,把太久没变的钉住;年轻的不动,别的字段也不动。
     #[test]
     fn old_routes_are_pinned_in_background() {
@@ -4280,13 +4466,13 @@ mod tests {
         let old = BTime(s.now.0 - (AGED + 86_400_000) * 1000);
         // 链尾可能是共用的:打开再改,改完合回去,两种都要走到
         for n in 0..10 {
-            s.open(T, n);
+            s.unshare(T, n);
             let r = s.tab(T).nets.head(n);
             let e = *s.rtes.get(r);
             let mut aged = Rte::new(e.attr, e.src(), old, e.epoch(), e.filtered());
             aged.next = e.next;
             *s.rtes.get_mut(r) = aged;
-            s.close(T, n);
+            s.reshare(T, n);
         }
         assert!((0..20).any(|n| s.tab(T).nets.head(n) & TWIN != 0));
         s.pin_next = BTime(0);
