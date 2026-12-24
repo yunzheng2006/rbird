@@ -425,7 +425,11 @@ def main():
                 # 每轮换一个打头的,免得先跑后跑的影响总落在同一份上
                 names = list(rigs)[k % len(rigs) :] + list(rigs)[: k % len(rigs)]
                 for name, r in [(x, rigs[x]) for x in names] if k < n else ():
-                    got[rate, g, name].append(step(r, rate, g, secs, f"{a.rec}.{name}"))
+                    t = time.time()
+                    x = step(r, rate, g, secs, f"{a.rec}.{name}")
+                    # 起止时刻用来对宿主那边的忙闲;大页每段都看一眼(都用列表,汇总时不当成开销)
+                    x["起止"], x["大页兆"] = [round(t, 3), round(time.time(), 3)], [v["大页"] for v in pages({name: r}).values()]
+                    got[rate, g, name].append(x)
                     print(json.dumps({"rate": rate, "group": g, "dut": name, **got[rate, g, name][-1]}, ensure_ascii=False), flush=True)
         table(got, next(iter(rigs)), [a.vs] if a.vs else [], a.noise)
         print(json.dumps({"计时之后": pages(rigs)}, ensure_ascii=False), flush=True)
