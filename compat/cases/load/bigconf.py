@@ -1,7 +1,8 @@
 """大配置的耗时与内存:五万条的前缀集,加上几百个会话各自的过滤器;官方与 rbird 同一份配置轮流跑,取多次里的中位数。
 
-  python3 -B compat/cases/load/bigconf.py [--rounds 5]
+  python3 -B compat/cases/load/bigconf.py [--rounds 5] [--also 另一份 rbird]
 判定:`-p`、configure(一字不改 / 改一个过滤器 / 前缀集换一条)、启动、常驻内存,rbird 都不高于官方;耗时在 50 毫秒以内的差别不算。
+--also 的那份同场轮流跑,只列数、不判:看这次改动省了多少。
 """
 import argparse
 import importlib.util
@@ -29,13 +30,19 @@ STEPS = [("一字不改", CONF), ("改一个过滤器", CONF.replace("(64500, 7,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--also")
     o = ap.parse_args()
-    got = {"bird": {}, "rbird": {}}
+    got = {"bird": {}, "rbird": {}, **({"also": {}} if o.also else {})}
+    mine = os.environ.get("RBIRD")
+    if o.also and not mine:
+        ap.error("--also 要同时用 RBIRD 指明被测的那份")
     for _ in range(o.rounds):
         for impl in got:
             put = lambda k, v: got[impl].setdefault(k, []).append(v)
+            if o.also:
+                os.environ["RBIRD"] = o.also if impl == "also" else mine
             with lab.Lab() as l:
-                d = l.node("a").daemon(impl, CONF, start=False)
+                d = l.node("a").daemon("bird" if impl == "bird" else "rbird", CONF, start=False)
                 t = time.monotonic()
                 subprocess.run([d.bin, "-p", "-c", d.conf_path], check=True, capture_output=True)
                 put("-p 秒", time.monotonic() - t)
@@ -58,7 +65,7 @@ def main():
         x, y = (statistics.median(got[i][k]) for i in ("bird", "rbird"))
         ok = y <= x + (0.05 if "秒" in k else 0)
         bad += not ok
-        print(f"{'达标' if ok else '不达标'} {k}:官方 {x:.3f},rbird {y:.3f}(各 {o.rounds} 次:{[round(v, 3) for v in got['bird'][k]]} / {[round(v, 3) for v in got['rbird'][k]]})")
+        print(f"{'达标' if ok else '不达标'} {k}:官方 {x:.3f},rbird {y:.3f}(各 {o.rounds} 次:{[round(v, 3) for v in got['bird'][k]]} / {[round(v, 3) for v in got['rbird'][k]]})" + (f";另一份 {statistics.median(got['also'][k]):.3f} {[round(v, 3) for v in got['also'][k]]}" if o.also else ""))
     sys.exit(bool(bad))
 
 
