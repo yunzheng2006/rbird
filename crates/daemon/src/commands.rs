@@ -922,6 +922,7 @@ impl Daemon {
     pub fn start_waits(&mut self) {
         let now = BTime::now();
         let ready = !self.configuring;
+        let parts = self.parts();
         let (mut late, mut next) = (Vec::new(), None::<BTime>);
         for (id, c) in &mut self.clients.list {
             let Some(w) = c.wait.as_mut().filter(|w| w.queued) else {
@@ -931,15 +932,7 @@ impl Daemon {
                 late.push(*id);
             } else if ready {
                 w.queued = false;
-                let p = settled::Parts {
-                    main: self.r.mailbox(),
-                    bgp: self.bgp.workers.clone(),
-                    ospf: self.ospf.clone(),
-                    rpki: self.rpki.clone(),
-                    krt: self.krt.clone(),
-                    rib: self.rib.clone(),
-                };
-                if settled::spawn(p, w).is_err() {
+                if settled::spawn(parts.clone(), w).is_err() {
                     late.push(*id);
                 }
             } else {

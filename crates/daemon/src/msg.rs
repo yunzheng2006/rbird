@@ -43,6 +43,8 @@ pub enum Msg {
     /// 排在它前面的都处理过了:放开发送端就是答复。
     Mark(#[allow(dead_code)] std::sync::mpsc::Sender<()>),
     /// `show status kernel wait` 的结果;`None` 是到时没等到。
+    /// 平滑重启放开之后路由算完了没有(假:等到了时限)。
+    GrSettled(bool),
     KernelWaited(u64, Option<Vec<(ProtoId, crate::settled::Progress)>>),
     /// 内核线程对第几次询问的回答。
     KernelProgress(u64, Vec<(ProtoId, crate::settled::Progress)>),
@@ -59,6 +61,7 @@ impl Msg {
     pub fn name(&self) -> &'static str {
         match self {
             Msg::Ifaces(..) => "interface change",
+            Msg::GrSettled(_) => "graceful restart",
             Msg::Flushed(_) => "table flushed",
             Msg::Bgp(..) => "BGP state",
             Msg::Igp(..) => "protocol state",

@@ -82,6 +82,8 @@ pub const MAY_LOSE: &str =
 pub const T_UNDO: TimerId = TimerId(1);
 pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
+/// 平滑重启放开后,写内核之前最多等路由算完多久(微秒)。
+const GR_SETTLE: i64 = 2_000_000;
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
 /// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
@@ -2396,6 +2398,7 @@ impl Daemon {
             } => self.rows(client, query, lines, last),
             Msg::QueryEnded(s) => self.query_ended(s),
             Msg::KernelWaited(id, r) => self.kernel_waited(id, r),
+            Msg::GrSettled(ok) => self.gr_kernel(ok),
             Msg::KernelProgress(n, v) => self.kernel_progress(n, v),
             Msg::Dumped(w, e) => self.mrt_done(w, e),
             Msg::Trial(plan, r) => self.plan_done(plan, Some(r)),
@@ -2702,7 +2705,30 @@ impl Daemon {
             c.gr_lock = false;
         }
         self.bgp.broadcast(|| BgpMsg::GrDone);
+        // iBGP 走环回时,对端要等 OSPF 通了才连得上,一连上就收完、放开:这时 OSPF 的第一轮多半
+        // 还没算完。马上写内核,下一跳会先按兜底的写一遍再改回来。内核里还留着旧路由,等得起
+        let ospf = |p: &Proto| matches!(p.driver, Driver::Ospf) && p.state != ProtoState::Down;
+        let wait = self.protos.iter().any(ospf);
+        if !wait || crate::settled::before_kernel(self.parts(), GR_SETTLE).is_err() {
+            self.gr_kernel(true);
+        }
+    }
+    /// 平滑重启之后开始写内核。`settled`:OSPF 和下一跳都算完了,不是等到时限。
+    fn gr_kernel(&mut self, settled: bool) {
+        if !settled {
+            log!(Warn, "Routes are still being recalculated after graceful restart, updating the kernel anyway");
+        }
         let _ = self.krt.send_wait(Lane::Control, KrtMsg::GrDone);
+    }
+    pub fn parts(&self) -> crate::settled::Parts {
+        crate::settled::Parts {
+            main: self.r.mailbox(),
+            bgp: self.bgp.workers.clone(),
+            ospf: self.ospf.clone(),
+            rpki: self.rpki.clone(),
+            krt: self.krt.clone(),
+            rib: self.rib.clone(),
+        }
     }
     /// `show status` 里的几行。
     pub fn gr_status(&self) -> Option<(usize, i64, u32)> {

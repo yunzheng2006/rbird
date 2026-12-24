@@ -102,6 +102,7 @@ impl Drop for Wait {
     }
 }
 
+#[derive(Clone)]
 pub struct Parts {
     pub main: Mailbox<Msg>,
     pub bgp: Vec<Mailbox<BgpMsg>>,
@@ -136,7 +137,32 @@ pub fn spawn(p: Parts, w: &Wait) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// 平滑重启放开之后、写内核之前:等已经排上的 OSPF 重算做完,连同它引出的下一跳重算。
+/// 只看"排上的做完没有",`limit`(微秒)是上限。结果由 `Msg::GrSettled` 报回。
+pub fn before_kernel(p: Parts, limit: i64) -> std::io::Result<()> {
+    let w = Waiter {
+        p,
+        deadline: BTime(BTime::now().0 + limit),
+        cancel: Arc::default(),
+    };
+    std::thread::Builder::new()
+        .name("gr-settle".into())
+        .spawn(move || {
+            let ok = w.routes().is_some();
+            let _ = w.p.main.send_wait(Lane::Control, Msg::GrSettled(ok));
+        })
+        .map(drop)
+}
+
 impl Waiter {
+    fn routes(&self) -> Option<()> {
+        self.ask(|tx| {
+            let m = OspfMsg::Sync(tx);
+            self.p.ospf.send_wait(Lane::Control, m).is_ok()
+        })?;
+        self.fence()
+    }
+
     fn run(&self) -> Option<Vec<(ProtoId, Progress)>> {
         for _ in 0..2 {
             self.ask(|tx| self.p.main.send_wait(Lane::Control, Msg::Mark(tx)).is_ok())?;
