@@ -155,6 +155,17 @@ struct RxLimit {
     tokens: i64,
     at: BTime,
 }
+impl RxLimit {
+    /// 把到现在为止该得的额度加上,最多攒一秒的量。不足一个字节时先不动,免得问得太勤反而永远攒不起来。
+    fn settle(&mut self, now: BTime) {
+        let us = (now.0 - self.at.0).clamp(0, 10 * SEC);
+        let gain = us * self.rate / SEC;
+        if gain > 0 {
+            self.tokens = (self.tokens + gain).min(self.rate);
+            self.at = now;
+        }
+    }
+}
 
 impl Conn {
     fn new() -> Self {
@@ -2813,13 +2824,25 @@ impl Session {
         self.now = now;
         let Some(c) = self.est else { return };
         let floor = self.rx_floor() as i64;
+        // 先按旧速率结清:压力在两级之间来回时速率反复变,不结清的话每变一次就白等一段,
+        // 一直变就一直读不到
+        if let Some(l) = &mut self.conns[c].limit {
+            l.settle(now);
+        }
         self.conns[c].limit = rate.map(|r| {
             let rate = (r as i64).max(floor);
-            let tokens = self.conns[c].limit.map_or(rate, |l| l.tokens.min(rate));
-            RxLimit {
-                rate,
-                tokens,
-                at: now,
+            match self.conns[c].limit {
+                // 不足一个字节的零头也留着,所以起算时刻不动
+                Some(l) => RxLimit {
+                    rate,
+                    tokens: l.tokens.min(rate),
+                    ..l
+                },
+                None => RxLimit {
+                    rate,
+                    tokens: rate,
+                    at: now,
+                },
             }
         });
     }
@@ -2842,12 +2865,7 @@ impl Session {
         let Some(l) = &mut self.conns[c].limit else {
             return (usize::MAX, None);
         };
-        let us = (now.0 - l.at.0).clamp(0, 10 * SEC);
-        let gain = us * l.rate / SEC;
-        if gain > 0 {
-            l.tokens = (l.tokens + gain).min(l.rate);
-            l.at = now;
-        }
+        l.settle(now);
         if l.tokens > 0 {
             (l.tokens as usize, None)
         } else {
