@@ -4,7 +4,7 @@
 //   MEMLIVE=<文件> [MEMLIVE_SECS=20] [MEMLIVE_BASE=60] LD_PRELOAD=./memlive.so <程序>
 //
 // malloc_info 把各线程缓存着的已释放内存(同一大小最多 7 块)也算作在用,分不清缓存和泄漏;这里只看分配与释放。
-// 每 MEMLIVE_SECS 秒一行:时刻 分配总次数 没释放的字节 块数 | 与第 MEMLIVE_BASE 秒相比有变化的各档(按 16 字节分)的块数差。
+// 每 MEMLIVE_SECS 秒一行:时刻 分配总次数 没释放的字节 块数 堆里空着的字节 堆总共 单独映射的 | 与第 MEMLIVE_BASE 秒相比有变化的各档(按 16 字节分)的块数差。
 // 哪一档一直涨,再设 MEMLIVE_TRACE=200,1800 MEMLIVE_DUMP=1000 跑一遍:到第 1000 秒把这些大小里还活着的块
 // 连同分配时刻、调用栈(程序内偏移)列出来,用 addr2line 对到代码。
 #define _GNU_SOURCE
@@ -88,7 +88,8 @@ static void *run(void *x) {
             pthread_mutex_unlock(&mu);
             inside = 0;
         }
-        fprintf(f, "%d %ld %ld %ld |%s\n", t, c, b, k, line); fflush(f);
+        struct mallinfo2 m = mallinfo2();
+        fprintf(f, "%d %ld %ld %ld %zu %zu %zu |%s\n", t, c, b, k, m.fordblks, m.arena, m.hblkhd, line); fflush(f);
     }
     return 0;
 }
