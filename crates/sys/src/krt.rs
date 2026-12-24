@@ -1489,6 +1489,57 @@ mod tests {
         }
     }
 
+    /// 缺的当轮就补,不管扫到第几轮。轮次各协议共用、一直往上涨,标记要是只记它的低几位,
+    /// 转过一圈就把从没见过的、很久以前见过的当成刚见过。
+    ///
+    /// 现在两个标记扫完就清。怎么改坏会不过:`end_scan` 里没扫完整时不清,或者扫完时留着 [`SEEN`];
+    /// 改回记轮次,低 8 位的在第 256 轮不过,只把 0 让出来的隔 255 轮不过。
+    #[test]
+    fn missing_routes_are_added_whatever_the_scan_number() {
+        // 从没在内核里见过的
+        for first in (1..=520).chain(65_530..=65_540) {
+            let mut r = Rig::new();
+            r.s.scans = first - 1;
+            r.set(1, Some(via(1, 32)));
+            r.s.feed_end(ID);
+            r.sync();
+            assert_eq!(r.dump().len(), 1, "第 {first} 轮");
+        }
+        // 见过,后来没了;中间隔的是别的协议的扫描。上一轮扫完整了没有都一样
+        for gap in (1..=520).chain(65_530..=65_540) {
+            for complete in [true, false] {
+                let mut r = Rig::new();
+                r.set(1, Some(via(1, 32)));
+                r.s.feed_end(ID);
+                r.sync();
+                let q = r.s.begin_scan(ID).unwrap();
+                for x in r.dump() {
+                    r.s.scanned(&q, x);
+                }
+                r.s.end_scan(&q, complete);
+                r.finish();
+                r.k.borrow_mut().routes.clear();
+                r.s.scans += gap - 1;
+                r.sync();
+                assert_eq!(r.dump().len(), 1, "隔 {gap} 轮,扫完整 {complete}");
+            }
+        }
+        // 扫描途中写过、又被别人删掉的,也一样
+        for gap in (1..=520).chain(65_530..=65_540) {
+            let mut r = Rig::new();
+            r.s.feed_end(ID);
+            r.sync();
+            let q = r.s.begin_scan(ID).unwrap();
+            r.set(1, Some(via(1, 32)));
+            r.s.end_scan(&q, true);
+            r.finish();
+            r.k.borrow_mut().routes.clear();
+            r.s.scans += gap - 1;
+            r.sync();
+            assert_eq!(r.dump().len(), 1, "写过,隔 {gap} 轮");
+        }
+    }
+
     /// 随机操作序列:不论何时扫描、扫描看到的是新是旧,最后内核必须与期望一致。
     #[test]
     fn random_interleavings_converge() {
