@@ -65,6 +65,8 @@ struct Entry {
     info: Iface,
     seen: bool,
     addr_seen: Vec<bool>,
+    /// 上次发布之后关掉过。
+    fell: bool,
 }
 
 #[derive(Default)]
@@ -151,6 +153,7 @@ impl IfaceTable {
                 self.broken.push(m.index);
             } else {
                 let e = &mut self.list[p];
+                e.fell |= e.info.flags.admin_up && !fl.admin_up;
                 (e.info.mtu, e.info.flags, e.seen) = (m.mtu, fl, true);
                 return;
             }
@@ -167,6 +170,7 @@ impl IfaceTable {
             },
             seen: true,
             addr_seen,
+            fell: false,
         });
     }
 
@@ -269,6 +273,33 @@ impl IfaceTable {
             e.addr_seen.push(true);
         }
         Ok(())
+    }
+
+    /// 上次 `flush` 之后关掉过、现在又开着的接口,先当它关着给出变化;调用者发布之后再调 `flush`。
+    /// 断开和恢复的通知一起到时,只看最后的样子等于没断过:协议不会重来,而内核早把经它的路由删了。
+    /// 官方逐条处理通知,两次变化都看得到。
+    pub fn flush_fallen(&mut self) -> Vec<IfaceNotice> {
+        let mut back = Vec::new();
+        for e in &mut self.list {
+            let was = self
+                .published
+                .iter()
+                .any(|p| p.index == e.info.index && p.flags.up);
+            if std::mem::take(&mut e.fell) && e.info.flags.admin_up && was {
+                e.info.flags.admin_up = false;
+                back.push(e.info.index);
+            }
+        }
+        if back.is_empty() {
+            return Vec::new();
+        }
+        let out = self.flush();
+        for i in back {
+            if let Some(e) = self.find(i) {
+                e.info.flags.admin_up = true;
+            }
+        }
+        out
     }
 
     /// 重算派生状态,给出与上次 `flush` 相比的变化。先报消失的,再按次序报其余的。
@@ -727,5 +758,31 @@ mod tests {
         assert!(s.iter().any(|i| i.flags.loopback && i.index.0 > 0));
         m.rescan().unwrap();
         assert!(m.table.flush().is_empty());
+    }
+
+    /// 断开和恢复一起到:两次变化都要发布出去。
+    #[test]
+    fn a_quick_flap_is_not_merged_away() {
+        const DOWN: u32 = libc::IFF_BROADCAST as u32;
+        let mut t = IfaceTable::default();
+        t.link(link(2, "wg0", UP));
+        t.link(link(3, "wg1", UP));
+        t.addr(addr(2, "192.0.2.1", 30)).unwrap();
+        t.flush();
+        t.link(link(2, "wg0", DOWN));
+        t.link(link(2, "wg0", UP));
+        let ev = t.flush_fallen();
+        assert!(matches!(&ev[..], [IfaceNotice::Update(i, c)] if i.name == "wg0" && c.down));
+        assert!(!t.snapshot().iter().any(|i| i.name == "wg0" && i.flags.up));
+        let ev = t.flush();
+        assert!(matches!(&ev[..], [IfaceNotice::Update(i, c)] if i.name == "wg0" && c.up));
+        // 平常的断开、恢复分开到,不多报
+        t.link(link(2, "wg0", DOWN));
+        assert!(t.flush_fallen().is_empty());
+        assert_eq!(t.flush().len(), 1);
+        t.link(link(2, "wg0", UP));
+        assert!(t.flush_fallen().is_empty());
+        assert_eq!(t.flush().len(), 1);
+        assert!(t.flush_fallen().is_empty() && t.flush().is_empty());
     }
 }
