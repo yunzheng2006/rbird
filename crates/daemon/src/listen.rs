@@ -45,6 +45,11 @@ impl Keys {
     fn same(a: &Md5Key, b: &Md5Key) -> bool {
         (a.remote, a.plen, a.scope) == (b.remote, b.plen, b.scope)
     }
+    /// 内核里现在生效的就是这一把:后装的盖掉先装的,所以只看同一范围的最后一条。
+    fn holds(&self, k: &Md5Key) -> bool {
+        let last = self.0.iter().rev().find(|o| Self::same(&o.1, k));
+        last.is_some_and(|o| o.1.password == k.password)
+    }
     fn add(&mut self, who: ProtoId, k: Md5Key) {
         self.0.push((who, k));
     }
@@ -100,12 +105,20 @@ fn md5(l: &ListenSpec, ifs: &[Arc<Iface>]) -> Option<Md5Key> {
     })
 }
 
-/// 会话能不能认领从某个监听口来的连接。
+/// 会话在第几轮能不能认领从某个监听口来的连接。`dynamic`:地址段的原协议;`trusted`:没有密码,
+/// 或者在这个监听口上登记过。
+///
+/// 三轮:写明对端、收得了的;写明对端、第一轮没认的(停着,或者还没登记监听口:在等邻居、等锁);地址段。
+/// 第二轮认领了也不收,连接到此为止。否则停用一个写明的会话,地址段马上替它另生成一个。
 ///
 /// 密钥只装在会话自己登记的监听口上。没有登记的那些口(比如别的会话 `strict bind` 的具体地址)
 /// 不替它验证,从那里来的连接等于没有密码,有密码的会话不能认。没密码的照 BIRD:都可以认。
-pub fn may_claim(secured: bool, who: ProtoId, owners: &[ProtoId]) -> bool {
-    !secured || owners.contains(&who)
+pub fn claims(round: usize, dynamic: bool, running: bool, trusted: bool) -> bool {
+    match round {
+        0 => !dynamic && running && trusted,
+        1 => !dynamic,
+        _ => dynamic && (trusted || !running),
+    }
 }
 
 fn in_range(a: IpAddr, k: &Md5Key) -> bool {
@@ -156,7 +169,12 @@ impl Listeners {
         };
         let e = &mut self.list[at];
         let mut early = Vec::new();
-        if let Some(m) = md5(l, ifs) {
+        // 同一把已经装着的不用再装,排着的连接也都是验证过的
+        let held = |k: &Md5Key| e.keys.holds(k);
+        let have = md5(l, ifs);
+        if let Some(m) = have.clone().filter(held) {
+            e.keys.add(who, m);
+        } else if let Some(m) = have {
             if let Err(err) = e.sock.add_md5(&m) {
                 if e.users.is_empty() {
                     self.list.remove(at);
@@ -258,9 +276,14 @@ mod tests {
         assert_eq!(k.remove(a), None);
         assert_eq!(k.remove(a), None);
         assert_eq!(k.remove(b), Some(Fix::Remove(key_for("x"))));
+        assert!(!k.holds(&key_for("x")));
+        k.add(a, key_for("x"));
+        assert!(k.holds(&key_for("x")) && !k.holds(&key_for("y")));
+        k.remove(a);
         // 密码不同:后装的生效,它走了要换回前一个的,而不是删光
         k.add(a, key_for("x"));
         k.add(b, key_for("y"));
+        assert!(!k.holds(&key_for("x")), "已经被盖掉了");
         assert_eq!(k.remove(b), Some(Fix::Set(key_for("x"))));
     }
 
@@ -279,10 +302,24 @@ mod tests {
 
     #[test]
     fn sessions_with_a_password_only_claim_from_their_own_listener() {
-        let (me, other) = (ProtoId(1), ProtoId(2));
-        assert!(!may_claim(true, me, &[other]));
-        assert!(may_claim(true, me, &[other, me]));
-        assert!(may_claim(false, me, &[other]));
+        // 在跑的
+        for (round, dynamic) in [(0, false), (2, true)] {
+            assert!(claims(round, dynamic, true, true));
+            assert!(!claims(round, dynamic, true, false));
+        }
+    }
+
+    #[test]
+    fn stopped_session_keeps_its_peer_from_the_range() {
+        let rounds =
+            |dynamic, running, trusted| [0, 1, 2].map(|r| claims(r, dynamic, running, trusted));
+        assert!(rounds(false, true, true)[0]);
+        // 停着的、在跑却没登记监听口的:没有登记也认领,但排在收得了的后面、地址段前面
+        assert_eq!(rounds(false, true, false), [false, true, false]);
+        assert_eq!(rounds(false, false, false), [false, true, false]);
+        assert_eq!(rounds(false, false, true), [false, true, false]);
+        assert_eq!(rounds(true, true, true), [false, false, true]);
+        assert_eq!(rounds(true, false, false), [false, false, true]);
     }
 
     #[test]

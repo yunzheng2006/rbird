@@ -5,17 +5,19 @@ use rbird_bgp::neigh::Vrf;
 use rbird_core::{IfIndex, ProtoId};
 use std::net::IpAddr;
 
-/// 对端或地址段、本地地址、端口、接口、VRF。
+/// 对端或地址段、本地地址、端口、接口、VRF、是不是动态邻居(只有一个地址的地址段不能与它生成的会话相争)。
 pub type Key = (
     Option<IpRange>,
     Option<IpAddr>,
     u16,
     Option<String>,
     IfIndex,
+    bool,
 );
 
-/// 会话的键(`bgp_start`)。写了接口就不看 VRF。
-pub fn lock_key(c: &BgpConfig, vrf: Vrf) -> Key {
+/// 会话的键(`bgp_start`)。写了接口就不看 VRF。`remote`:动态邻居生成的会话的对端。
+pub fn lock_key(c: &BgpConfig, vrf: Vrf, remote: Option<IpAddr>) -> Key {
+    let remote = remote.or(c.remote_ip);
     let host = |a: IpAddr| IpRange {
         addr: a,
         len: if a.is_ipv4() { 32 } else { 128 },
@@ -25,11 +27,12 @@ pub fn lock_key(c: &BgpConfig, vrf: Vrf) -> Key {
         None => vrf.map(Option::unwrap_or_default).unwrap_or_default(),
     };
     (
-        c.remote_ip.map(host).or(c.remote_range),
+        remote.map(host).or(c.remote_range),
         c.local_ip,
         c.remote_port,
         c.iface.clone(),
         vrf,
+        remote.is_none(),
     )
 }
 
@@ -49,6 +52,7 @@ fn same(a: &Key, b: &Key) -> bool {
         && a.2 == b.2
         && a.3 == b.3
         && a.4 == b.4
+        && a.5 == b.5
 }
 
 impl Locks {
@@ -88,7 +92,7 @@ mod tests {
         let addr: IpAddr = remote.parse().unwrap();
         let r = IpRange { addr, len: 32 };
         let local = local.map(|l| l.parse().unwrap());
-        (Some(r), local, 179, None, IfIndex(0))
+        (Some(r), local, 179, None, IfIndex(0), false)
     }
 
     #[test]

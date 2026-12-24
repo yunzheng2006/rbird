@@ -4,6 +4,7 @@
 use crate::args::Args;
 use crate::bfdd::{BfdHub, BfdRequest, BfdSub, IgpNotice};
 use crate::bgp::{BgpMsg, Pool};
+use crate::children::Children;
 use crate::clients::Clients;
 use crate::direct::{Change, Direct};
 use crate::hits::Hits;
@@ -146,6 +147,7 @@ pub struct Daemon {
     pressure: Arc<Pressure>,
     pub overload: Control,
     pub losses: crate::overload::Losses,
+    pub children: Children,
     pub txn: Txn,
     /// 等试算结果的 `configure plan`。
     pub planning: Vec<crate::impact::Waiting>,
@@ -241,9 +243,6 @@ pub fn check_supported(c: &Config) -> Result<(), String> {
                 }
             }
             ProtoKind::Bgp(b) => {
-                if b.remote_range.is_some() {
-                    return bad("Dynamic BGP neighbors are not supported yet");
-                }
                 if let Err(e) = crate::bgpconf::convert(c, p, b) {
                     return bad(&e);
                 }
@@ -319,6 +318,7 @@ impl Daemon {
             args: p.args,
             overload: Control::new(p.limits.refuse, p.limits.shed),
             losses: Default::default(),
+            children: Children::new(p.limits.dynamic),
             report: None,
             txn: p.txn,
             planning: Vec::new(),
@@ -627,11 +627,21 @@ impl Daemon {
     }
 
     fn commit_protos(&mut self, c: &Arc<Config>, how: Reconf) {
+        self.children.counters.clear();
         for id in self.ids(|_| true) {
             let Some(at) = self.protos.iter().position(|p| p.id == id) else {
                 continue;
             };
             let p = &self.protos[at];
+            if p.conf.child.is_some() {
+                let name = p.name.clone();
+                let new = self.child_conf(c, &self.protos[at]);
+                if !new.is_some_and(|n| self.reconfigure(id, &n, how)) {
+                    log!(Info, "Removing protocol {name}");
+                    self.replace(id, None, Down::CfRemove);
+                }
+                continue;
+            }
             let new = c.protos.iter().position(|n| n.name == p.name);
             let Some(new) = new.map(|i| Conf::new(c, i)) else {
                 log!(Info, "Removing protocol {}", p.name);
@@ -656,7 +666,8 @@ impl Daemon {
             self.replace(id, Some(new), why);
         }
         for i in 0..c.protos.len() {
-            if !self.protos.iter().any(|p| p.name == c.protos[i].name) {
+            let same = |p: &Proto| p.conf.child.is_none() && p.name == c.protos[i].name;
+            if !self.protos.iter().any(same) {
                 log!(Info, "Adding protocol {}", c.protos[i].name);
                 self.add_proto(Conf::new(c, i));
             }
@@ -1172,7 +1183,7 @@ impl Daemon {
                         router_id: p.conf.router_id.unwrap_or(self.router_id),
                         hostname: p.conf.hostname.clone().unwrap_or(self.hostname.clone()),
                         vrf: p.vrf,
-                        dynamic_ip: None,
+                        dynamic_ip: p.conf.remote(),
                         seed: BTime::now().0 as u64
                             ^ (u64::from(p.id.0) << 40)
                             ^ u64::from(std::process::id()),
@@ -1197,7 +1208,7 @@ impl Daemon {
         }
     }
 
-    fn build(&mut self, c: Conf) -> Proto {
+    pub fn build(&mut self, c: Conf) -> Proto {
         let main = c.main_channel().map_or(0, |c| c.preference);
         let driver = match &c.kind {
             ProtoKind::Direct(d) => {
@@ -1252,6 +1263,7 @@ impl Daemon {
             reconfiguring: None,
             waiting: false,
             stopping: false,
+            arrival: None,
             logged: "",
             conf: c,
         };
@@ -1548,7 +1560,7 @@ impl Daemon {
                     self.protos[at].vrf = vrf;
                     self.create_session(&self.protos[at]);
                 }
-                let gr_recovery = self.gr.init;
+                let gr_recovery = self.gr.init && conf.child.is_none();
                 // 恢复期里每个通道都要等:收齐对端的路由,或者知道等不来了
                 let lock = gr_recovery && b.gr_mode != rbird_conf::GrMode::Off;
                 self.set_state(id, ProtoState::Start);
@@ -1566,9 +1578,13 @@ impl Daemon {
                         gr_recovery,
                     },
                 );
+                // 赶在开始监听之前交出去,与官方一样等会话起好了才用
+                if let Some(a) = self.proto(id).and_then(|p| p.arrival.take()) {
+                    self.bgp.send(id, BgpMsg::Adopt(id, a));
+                }
                 // 在这里排队而不是等会话线程来要:先来后到按配置的次序,不看哪个线程快
                 let held = match crate::bgpconf::convert(&conf.all, &conf, b) {
-                    Ok(c) => self.locks.acquire(id, lock_key(&c, vrf)),
+                    Ok(c) => self.locks.acquire(id, lock_key(&c, vrf, conf.remote())),
                     Err(_) => true,
                 };
                 if held {
@@ -2448,6 +2464,7 @@ impl Daemon {
                     i.remote_port
                 );
             }
+            BgpNotice::Spawn(a) => self.spawn_child(id, a),
             BgpNotice::GrUnlock(c) => {
                 if let Some(x) = self.proto(id).and_then(|p| p.chans.get_mut(c)) {
                     x.gr_lock = false;

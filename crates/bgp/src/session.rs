@@ -800,16 +800,14 @@ impl Session {
         } else {
             ZERO6
         };
-        let peer = self
-            .remote_ip
-            .map(|a| IpRange {
-                addr: a,
-                len: if a.is_ipv4() { 32 } else { 128 },
-            })
-            .or(cf.remote_range);
+        // 动态邻居生成的会话也登记整段的钥匙:原协议停了,内核里这把还得在,否则不带密码的也连得上。
+        // 不按单个地址各装一把:内核给每个套接字的钥匙有上限
+        let peer = cf.remote_range.or(self.remote_ip.map(|a| IpRange {
+            addr: a,
+            len: if a.is_ipv4() { 32 } else { 128 },
+        }));
         let md5 = match (&cf.password, peer) {
-            // 动态子会话用父会话设好的钥匙
-            (Some(k), Some(peer)) if self.p.dynamic_ip.is_none() => Some(Md5Spec {
+            (Some(k), Some(peer)) => Some(Md5Spec {
                 local: cf.local_ip,
                 peer,
                 iface: cf.iface.clone(),
@@ -1224,6 +1222,26 @@ impl Session {
         ok.then_some(self.remote_ip.is_none())
     }
 
+    fn trace_incoming(&mut self, i: &Incoming, acc: bool) {
+        let a = with_iface(
+            i.remote,
+            neigh::by_index(&self.ifaces, i.iface).map(|i| i.name.as_str()),
+        );
+        self.trace(
+            D_EVENTS,
+            format_args!(
+                "Incoming connection from {a} (port {}) {}",
+                i.remote_port,
+                if acc { "accepted" } else { "rejected" }
+            ),
+        );
+    }
+    /// 连接是给这个会话的,但不能收(来自没有替它验过密钥的监听口):只写日志。
+    pub fn turn_away(&mut self, now: BTime, i: &Incoming) {
+        self.now = now;
+        self.trace_incoming(i, false);
+    }
+
     /// 接受一条进来的连接(`bgp_incoming_connection`)。
     pub fn accept(&mut self, now: BTime, i: &Incoming) -> Accept {
         self.now = now;
@@ -1250,18 +1268,7 @@ impl Session {
                 self.drop_conn(IN);
             }
         }
-        let a = with_iface(
-            i.remote,
-            neigh::by_index(&self.ifaces, i.iface).map(|i| i.name.as_str()),
-        );
-        self.trace(
-            D_EVENTS,
-            format_args!(
-                "Incoming connection from {a} (port {}) {}",
-                i.remote_port,
-                if acc { "accepted" } else { "rejected" }
-            ),
-        );
+        self.trace_incoming(i, acc);
         let r = if !acc {
             Accept::No
         } else if self.remote_ip.is_none() {

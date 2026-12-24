@@ -3,7 +3,7 @@
 
 use crate::bfdd::{BfdHub, BfdRequest, BfdSub};
 use crate::dev::{device, ENODEV};
-use crate::listen::{may_claim, Arrival};
+use crate::listen::{claims, Arrival};
 use crate::msg::{BgpNotice, Msg, Opened};
 use crate::overload::{reading, Act};
 use ahash::AHashMap;
@@ -65,6 +65,8 @@ pub enum BgpMsg {
         /// 已经问过几个线程;问满一圈后再问一圈,这次接受动态邻居。
         asked: usize,
     },
+    /// 生成这个会话的那条连接。
+    Adopt(ProtoId, Box<Arrival>),
     ListenFailed(ProtoId, bool),
     Debug(ProtoId, u32),
     /// 平滑重启恢复结束,放开推迟的导出。
@@ -1196,6 +1198,7 @@ impl Worker {
                 let _ = tx.send(r);
             }
             BgpMsg::Offer { a, asked } => self.offer(a, asked),
+            BgpMsg::Adopt(p, a) => self.accept(p, *a),
             BgpMsg::ListenFailed(p, auth) => self.with(p, |s, now| s.listen_failed(now, auth)),
             BgpMsg::Debug(p, d) => {
                 if let Some(x) = self.sess.get_mut(&p) {
@@ -1223,16 +1226,18 @@ impl Worker {
     }
 
     fn offer(&mut self, a: Arrival, asked: usize) {
-        let dynamic = asked >= self.peers.len();
+        let round = asked / self.peers.len();
         let hit = self
             .sess
             .iter()
             .find(|(p, x)| {
-                may_claim(x.secured, **p, &a.owners) && x.s.matches(&a.what) == Some(dynamic)
+                let trusted = !x.secured || a.owners.contains(p);
+                x.s.matches(&a.what)
+                    .is_some_and(|dynamic| claims(round, dynamic, running(&x.s), trusted))
             })
             .map(|(p, _)| *p);
         let Some(p) = hit else {
-            if asked + 1 >= 2 * self.peers.len() {
+            if asked + 1 >= 3 * self.peers.len() {
                 self.notify(ProtoId(0), BgpNotice::Unclaimed(a.what));
                 return;
             }
@@ -1245,12 +1250,21 @@ impl Worker {
             let _ = next.try_send(Lane::Data, m);
             return;
         };
-        let Arrival { what, stream, .. } = a;
+        // 在跑却没登记监听口:连接没有验过密钥,而刚生成的会话会先收下备用,所以不能交给它
+        if round == 1 && running(&self.sess[&p].s) {
+            self.with(p, |s, now| s.turn_away(now, &a.what));
+            return;
+        }
+        self.accept(p, a);
+    }
+
+    fn accept(&mut self, p: ProtoId, a: Arrival) {
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
-        match x.s.accept(self.now, &what) {
+        match x.s.accept(self.now, &a.what) {
             Accept::Yes(id, o) => {
+                let stream = a.stream;
                 let set = o.min_ttl.map_or(Ok(()), |t| stream.set_min_ttl(t));
                 let r = set
                     .and_then(|()| stream.set_ttl(o.ttl))
@@ -1260,11 +1274,19 @@ impl Worker {
                     self.with(p, |s, now| s.closed(now, id, n));
                 }
             }
-            // 动态邻居还没做:配置阶段已拒绝 `neighbor range`
-            Accept::No | Accept::Spawn(_) => {}
+            Accept::No => {}
+            // 走可以丢的那一档:连接洪水不能挤掉会话状态的通知。丢了对端会重连
+            Accept::Spawn(_) => {
+                let m = Msg::Bgp(p, BgpNotice::Spawn(Box::new(a)));
+                let _ = self.main.try_send(Lane::Data, m);
+            }
         }
         self.settle(p);
     }
+}
+
+fn running(s: &Session) -> bool {
+    matches!(s.state(), ProtoState::Start | ProtoState::Up)
 }
 
 fn libc_eio() -> i32 {
