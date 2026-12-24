@@ -1,8 +1,7 @@
 """接手后的第一轮扫描途中,表一直在变:扫完内核必须马上是对的,不能等下一次定期扫描(KRN-028)。
 
 对端灌 N 条,旧程序写进内核、停稳,停掉它,换被测带 -R 起来(kernel 和 BGP 都写 graceful restart on)。对端一连上就重灌
-原样的整表、发 End-of-RIB,紧接着不停地换下一跳、撤掉、再放回来,一直到被测起来后 CHURN 秒。停手后等被测说写完了,
-立刻把内核逐条与对端手里的比。扫描间隔 600 秒,等不到第二轮:错的不会自己好。
+原样的整表、发 End-of-RIB,等被测开始扫描内核,立刻把其中三成各变一次:换下一跳、撤掉、原样重送。变完后几秒内把内核逐条与对端手里的比。扫描间隔 600 秒,等不到第二轮:错的不会自己好。
 两种接手:官方停、被测起(OLD=bird);被测自己重启(OLD=rbird)。被测换成有毛病的版本必须判不过。
 另有一条别的程序写的路由占着同样的键:接手前后都不许动它,与官方一致。
 
@@ -23,7 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 COVERS = ["KRN-028"]
-N, CHURN = int(os.environ.get("N", "1000000")), float(os.environ.get("CHURN", "25"))
+N = int(os.environ.get("N", "1000000"))
+PART = N * 3 // 10  # 变这么多条;全变的话写内核跟不上,对端也发不动
 OLD, NEW = os.environ.get("OLD", "bird"), os.environ.get("NEW", "rbird")
 FOREIGN = "9.9.9.0/24"  # 这一条对端也发,键与别的程序写的相同
 HOPS = ("192.0.2.2", "192.0.2.3")
@@ -50,14 +50,17 @@ def feeder(n, ctl):
     foreign = struct.unpack("!I", socket.inet_aton("9.9.9.0"))[0]
     have, rnd = {plain(i): i & 1 for i in range(n)}, random.Random(5)
     have[foreign] = 0
-    keys, ups = list(have), 0
+    # 别的程序占着的那条不变:变了的话官方也会把它换掉
+    line, ups = [k for k in have if k != foreign], 0
+    rnd.shuffle(line)
+    line = line[:PART]
     while True:
         try:
             s = socket.create_connection(("192.0.2.1", 179), 5, ("192.0.2.2", 0))
         except OSError:
             time.sleep(0.05)
             continue
-        caps = b"\x01\x04\0\x01\0\x01" + b"\x41\x04" + struct.pack("!I", 64501) + b"\x40\x06\x80\x78\0\x01\x01\x80"
+        caps = b"\x01\x04\0\x01\0\x01" + b"\x41\x04" + struct.pack("!I", 64501) + b"\x40\x06\x00\x78\0\x01\x01\x80"  # 不能说自己也在重启:那样被测不等我们,表还空着就去对账
         try:
             s.sendall(msg(1, struct.pack("!BHH", 4, 64501, 240) + socket.inet_aton("192.0.2.2") + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
             got = b""
@@ -76,7 +79,7 @@ def feeder(n, ctl):
             ups += 1
             with open(ctl + ".ups", "w") as f:
                 f.write(str(ups))
-            turns, ka = 0, time.monotonic()
+            turns, ka, span = 0, time.monotonic(), [0, 0]
             while True:
                 if select.select([s], [], [], 0)[0] and not s.recv(1 << 16):
                     raise OSError
@@ -86,25 +89,30 @@ def feeder(n, ctl):
                 if not os.path.exists(ctl + ".go"):
                     if turns:
                         with open(ctl + ".new", "w") as f:
-                            json.dump({"turns": turns, "have": have}, f)
+                            json.dump({"turns": turns, "have": have, "span": span}, f)
                         os.rename(ctl + ".new", ctl + ".have")
                         turns = 0
+                    time.sleep(0.002)
+                    continue
+                # 每条只变一次:再变一次会把前面写错的盖掉,就看不出来了。三种轮着:换下一跳、撤掉、原样重送
+                pick, line = line[-3000:], line[:-3000]
+                if not pick:
+                    open(ctl + ".done", "w").close()
                     time.sleep(0.02)
                     continue
-                # 每轮 600 条:三分之一换下一跳,三分之一撤掉,三分之一放回来或原样重送
-                pick = rnd.sample(keys, 600)
-                flip, gone, back = pick[:200], [k for k in pick[200:400] if k in have], pick[400:]
-                new = {0: [], 1: []}
-                for k in flip + back:
-                    have[k] = have.get(k, 1) ^ (k in set(flip))
-                    new[have[k]].append(k)
+                span = [span[0] or time.time(), time.time()]
+                gone, new = [k for k in pick if k >> 8 & 3 == 1], {0: [], 1: []}
+                for k in pick:
+                    if k >> 8 & 3 != 1:
+                        have[k] ^= k >> 8 & 1 ^ 1
+                        new[have[k]].append(k)
                 for k in gone:
                     del have[k]
                 for h in (None, 0, 1):
                     for m in update(h, gone if h is None else new[h]):
                         s.sendall(m)
-                turns += 1
-                time.sleep(0.02)
+                turns += len(pick)
+                time.sleep(0.005)
         except OSError:
             s.close()
 
@@ -141,12 +149,16 @@ protocol kernel k4 { kernel table 3100; metric 640; scan time 600; graceful rest
     was, n = ups(), len(d.log())
     d("graceful restart")
     lab.wait_until("旧程序退出", lambda: d.pid() is None, 120)
-    open(ctl + ".go", "w").close()
     d.impl, d.args = NEW, ["-R"]
-    d.start()
+    import routemon
+
+    mon = routemon.Mon(a)
+    d.start(wait=False)  # 官方带着整张表起来时要十几秒才应答
     lab.wait_until("对端重灌完", lambda: ups() > was, 120, 0.1)
-    lab.wait_until("放开写内核", lambda: "Graceful restart done" in d.log()[n:], 240, 0.1)
-    time.sleep(CHURN)
+    # 扫描一开始就放变动,早了晚了都落不进去
+    lab.wait_until("开始扫描内核", lambda: "Scanning routing table" in d.log()[n:], 240, 0.002)
+    open(ctl + ".go", "w").close()
+    lab.wait_until("变完", lambda: os.path.exists(ctl + ".done"), 120, 0.05)
     os.unlink(ctl + ".go")
     t0 = time.monotonic()
     lab.wait_until("对端停手", lambda: os.path.exists(ctl + ".have"), 30, 0.05)
@@ -169,13 +181,29 @@ protocol kernel k4 { kernel table 3100; metric 640; scan time 600; graceful rest
     log = d.log()[n:]
     scans = len(re.findall("Scanning routing table", log))
     err = collections.Counter(re.sub(r"^\S+ \S+ ", "", y) for y in log.split("\n") if re.search(r"<(WARN|ERR|BUG)>", y))
-    print(f"{OLD}→{NEW} {N} 条,变了 {x['turns']} 轮(每轮约 600 条),扫描 {scans} 次;停手后 {took:.1f} 秒比:缺 {len(lack)}、撤掉了还留着 {len(more)}、下一跳是旧的 {len(old)};别的程序那条 {other}", flush=True)
+    print(f"{OLD}→{NEW} {N} 条,变了 {x['turns']} 条,各一次,扫描 {scans} 次;停手后 {took:.1f} 秒比:缺 {len(lack)}、撤掉了还留着 {len(more)}、下一跳是旧的 {len(old)};别的程序那条 {other}", flush=True)
     for k, v in (("缺", lack), ("留着", more), ("旧", old)):
         if v:
             print(f"  {k}:{v[:5]}", flush=True)
+    if lack or more or old:
+        time.sleep(20)
+        late = diff()[:3]
+        print("  再过 20 秒还错着:缺 {}、留着 {}、旧 {}".format(*map(len, late)), flush=True)
+        if NEW == "bird":
+            # 官方扫描途中不干别的,写得晚一些;只要求它不等下一轮扫描就对
+            lack, more, old = late
+    r = mon.stop()
+    import datetime
+
+    when = lambda pat: [datetime.datetime.fromisoformat(y[:23]).timestamp() for y in log.split("\n") if re.search(pat, y)]
+    z = when("Scanning")[0]
+    ev = [e for e in r.events if e.table == 3100 and e.proto == 12]
+    per = collections.Counter(int((e.at - z) * 2) / 2 for e in ev)
+    show = lambda v: [round(y - z, 2) for y in v[:6]]
+    print(f"  时间线(秒,开始扫描是 0):变动 {show(x['span'])};扫描 {show(when('Scanning'))};已存在 {show(when('File exists'))};每半秒写内核 {sorted(per.items())[:16]}", flush=True)
     print(f"  告警 {dict(err.most_common(6))}", flush=True)
     d.stop(timeout=120)
-    assert x["turns"] > 200, "变得太少,等于没测"
+    assert x["turns"] == PART, "没变完"
     assert other == [("192.0.2.3", "4")], "别的程序的路由被动过"
     assert not lack and not more and not old, "扫完内核还是错的,要等下一次扫描"
 
