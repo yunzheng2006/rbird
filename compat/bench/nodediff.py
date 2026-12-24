@@ -337,12 +337,16 @@ def swap(a):
                 f.write(s)
         c = shape.Conf(src, tmp + "/conf")
         if a.how == "gr":
+            added = 0
             for p in __import__("glob").glob(tmp + "/conf/**/*.conf", recursive=True):
                 with open(p) as f:
                     s = f.read()
-                s = re.sub(r"^(protocol kernel \w+ \{)", r"\1 graceful restart yes;", s, flags=re.M)
+                s, n = re.subn(r"^(protocol kernel \w+ \{)", r"\1 graceful restart yes;", s, flags=re.M)
+                added += n
                 with open(p, "w") as f:
                     f.write(s)
+            # 不说出来的话,原配置缺这一行也测不出来,真换装时内核路由会被清掉
+            print(f"注意:{added} 个内核协议的 graceful restart 是这里加上的,不代表原配置里有;原配置要另外查", file=sys.stderr, flush=True)
         net = shape.Net(c, tmp)
         roa = shape.Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp") if "protocol rpki" in c.text else None
         top_up = [k for k in c.bgp if want.get(k, {}).get("file") and not k.startswith("ibgp")]
