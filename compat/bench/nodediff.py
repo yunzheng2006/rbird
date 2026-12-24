@@ -571,10 +571,10 @@ def swap(a):
                     subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=f, check=True)
         if a.churn or a.flow:  # 同一条规则必须数得到一次真的断开,否则前面的"没掉"不可信
             f0, n0 = fell(), sum(x[0] == "closed" for f in feeds.values() for x in f.lines)
-            if dut.poll() is None:
-                shape.ctl(sock, "down")
+            dut.kill()  # 不能用 down:OSPF 先告别,邻居直接撤掉 BFD 会话,不写"从 Up 变 Down"
+            dut.wait()
             bgp = lambda: sum(x[0] == "closed" for f in feeds.values() for x in f.lines) - n0
-            shape.until("收尾真断一次,OSPF、BFD、BGP 都数得到", lambda: all(v > f0[k] for k, v in fell().items()) and bgp() >= len(feeds), 60)
+            shape.until("收尾真断一次,OSPF、BFD、BGP 都数得到(前面的\"没掉\"不可信)", lambda: all(v > f0[k] for k, v in fell().items()) and bgp() >= len(feeds), 60)
             say(f"收尾真断一次,数到 {({k: v - f0[k] for k, v in fell().items()})}、BGP {bgp()}")
         for x in log:
             print(f"    {x[0]:8.2f} {x[1]}")
