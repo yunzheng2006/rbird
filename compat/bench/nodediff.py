@@ -1021,6 +1021,8 @@ def tidy(q, t):
         t = "\n".join(sorted(t.split("\n")))
     if q.startswith("show route"):
         t = norm.routes(t)
+    # RPKI 的倒计时:还剩几秒随查询时刻变,定的间隔照比
+    t = re.sub(r"^(\s*(?:Refresh|Retry|Expire) timer\s*: )[\d.]+/", r"\1-/", t, flags=re.M)
     return re.sub(r"[ \t]+$", "", t, flags=re.M)
 
 
