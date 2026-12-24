@@ -10,8 +10,10 @@ use crate::fd::Af;
 use crate::ledger::{Cursor, Ledger, DIRTY, SEEN, SYNCED};
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
+// 每条变化都要查几次,标准库的太慢。属性的内容来自外部路由,所以不能用固定种子的;这个每次启动随机取
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use rbird_core::{BTime, Dest, IfIndex, Net, NextHops};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
