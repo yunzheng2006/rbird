@@ -322,7 +322,7 @@ def once(o, impl, prog):
         levels = {level()}
         for v in range(1, o.swaps + 1):
             perf = Perf(o, os.path.basename(prog), pid, f"v{v}")
-            c0, t0 = threads(pid), time.monotonic()
+            l0, c0, t0 = steal(), threads(pid), time.monotonic()
             for s in states:
                 with open(s + ".cmd.new", "w") as fh:
                     fh.write(str(v))
@@ -337,8 +337,11 @@ def once(o, impl, prog):
             perf.stop()
             if t2:
                 r["收齐"] = round(t2 - t0, 2)
+            r["被宿主拿走 秒"] = round(steal() - l0, 2)
             if t3:
                 r["内核"] = round(t3 - t0, 2)
+            if "收齐" in r and "内核" in r:
+                r["都收齐"] = max(r["收齐"], r["内核"])
             info["换表"].append(r)
             rest(v)
         empty = lambda: re.search(r"^\S*?0 of 0 routes", d("show route count").text, re.M) is not None
@@ -364,7 +367,7 @@ def once(o, impl, prog):
         for k in range(0 if o.split else o.drops):
             ups = [load(i)["ups"] for i in range(o.peers)]
             perf = Perf(o, os.path.basename(prog), pid, "up")
-            c0, t0 = threads(pid), time.monotonic()
+            l0, c0, t0 = steal(), threads(pid), time.monotonic()
             for i in range(o.peers):
                 d(f"restart s{i}")
             up = wait("重新建立", lambda: all(load(i)["ups"] > ups[i] for i in range(o.peers)))
@@ -376,7 +379,7 @@ def once(o, impl, prog):
             t3 = wait("写进内核", lambda: fib(o.swaps)) if o.kernel else None
             c1 = threads(pid)
             perf.stop()
-            more = {**({"收齐": round(t2 - t0, 2)} if t2 else {}), **({"内核": round(t3 - t0, 2)} if t3 else {})}
+            more = {"被宿主拿走 秒": round(steal() - l0, 2), **({"收齐": round(t2 - t0, 2)} if t2 else {}), **({"内核": round(t3 - t0, 2)} if t3 else {}), **({"都收齐": round(max(t2, t3) - t0, 2)} if t2 and t3 else {})}
             info["重连"].append({"建立": round(up - t0, 2), "发完": round(sent - t0, 2), "进表": round(t1 - t0, 2), **more, "CPU 秒": {k: round(x - c0.get(k, 0), 2) for k, x in sorted(c1.items()) if x - c0.get(k, 0) >= 0.05}})
             rest(o.swaps)
         log = d.log()
@@ -416,7 +419,7 @@ def main():
     for name, v in all_.items():
         row = []
         for part in ("换表", "重连"):
-            for key in ("清空", "建立", "灌表", "发完", "进表", "收齐", "内核"):
+            for key in ("清空", "建立", "灌表", "发完", "进表", "收齐", "内核", "都收齐", "被宿主拿走 秒"):
                 y = [r[key] for i in v for r in i[part] if key in r]
                 if y:
                     row.append(f"{part}{key} {mid(y)}({min(y)}–{max(y)})")
