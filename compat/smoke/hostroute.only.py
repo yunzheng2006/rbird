@@ -5,7 +5,7 @@
 二、接口断一下(PART=2):内核会删掉经它的 /32,要靠守护进程重写。瞬断(关掉马上打开)和断 1 秒各几次,量缺多久。
 三、两头抢着写时(PART=3):对端把 N 条全撤,同时放出几万条静态的,量撤销多久发完,和不放静态时比;撤销途中放出
 一条、几千条静态的,量多久写进内核。每遍三种轮着来。
-只出数,不判。内核对账间隔第二种设成 20 秒,缺到那么久就是靠对账才补上的;`GAP=0|1` 只做瞬断或断 1 秒。"""
+只出数,不判。内核对账间隔第二种设成 20 秒,缺到那么久就是靠对账才补上的;`GAP=0|1|2` 只做瞬断、断 1 秒,或停住进程时瞬断(两条通知必然一起到)。"""
 import os
 import re
 import statistics
@@ -129,6 +129,8 @@ def run(t):
         print(f"{WHO} 重灌 {N} 条 {len(took)} 遍,内核里撤、灌各用(秒) {took};enable 命令本身最长 {max(ask):.3f} 秒", flush=True)
         d.stop()
         return
+    # 灌的以外还有几条:静态的,加上 OSPF 自己的
+    rest = count() - N
     if PART == "3":
         lv = Levels(d)
         out = {"只撤": [], "撤的同时放几万条静态": [], "放出一条": [], "放出几千条,最后一条": []}
@@ -146,7 +148,7 @@ def run(t):
                     at2 = time.time()
                     d("enable few")
                 extra = {"只撤": 0, "几万": MANY, "零散": 1 + FEW}[kind]
-                lab.wait_until("撤完", lambda: abs(count() - 2 - extra) <= 1, 200, 0.5)
+                lab.wait_until("撤完", lambda: abs(count() - rest - extra) <= 1, 200, 0.5)
                 time.sleep(1)
                 print(f"  {WHO} 第 {k} 遍 {kind}:负载级别 {lv.since(t0, time.time())}", flush=True)
                 r = mon.stop()
@@ -166,7 +168,7 @@ def run(t):
                 for x in ("many", "few", f"h{k}"):
                     d(f"disable {x}")
                 big("enable d")
-                lab.wait_until("又灌完", lambda: abs(count() - N - 2) <= 1, 200, 0.5)
+                lab.wait_until("又灌完", lambda: abs(count() - N - rest) <= 1, 200, 0.5)
                 time.sleep(2)
         lv.over = True
         for name, v in out.items():
@@ -175,13 +177,15 @@ def run(t):
         return
     # 二
     three = {"192.0.2.102/32": "OSPF 学来的", "192.0.2.202/32": "静态的", "192.0.2.103/32": "OSPF 优先、静态兜底的"}
-    for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
+    for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30), ("进程停住时瞬断", "", 15))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
         out, firsts = {x: [] for x in three}, {x: [] for x in three}
         for _ in range(times):
             have = lambda: all(x[:-3] in o for o in [a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])] for x in three)
             lab.wait_until("都在", have, 70, 0.2)
             n = len(d.log())
-            a.sh(["sh", "-c", f"ip link set eth0 down; {gap} ip link set eth0 up"])
+            # 停住进程,断开和恢复的通知就一定一起到:机器忙、被抢走时也会这样
+            hold = (f"kill -STOP {d.pid()};", f"; sleep 0.05; kill -CONT {d.pid()}") if "停住" in name else ("", "")
+            a.sh(["sh", "-c", f"{hold[0]} ip link set eth0 down; {gap} ip link set eth0 up{hold[1]}"])
             # 缺着的时间全加起来:先补上、随后又被撤掉的也算。都在了 5 秒、且至少看了 9 秒才停
             t0 = last = time.monotonic()
             miss, first, whole = dict.fromkeys(three, 0.0), {}, t0
