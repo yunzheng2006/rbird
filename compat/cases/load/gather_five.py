@@ -110,10 +110,10 @@ MON = r'''
 import select, socket, struct, sys, time
 s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
 s.setsockopt(socket.SOL_SOCKET, 33, 1 << 26); s.bind((0, 0x40))
-f = open(sys.argv[1], "w")
+f = open(sys.argv[1], "w", buffering=1)  # 逐行落盘:更新不停时没有空闲,攒着的会在收场时丢掉
 print("好", flush=True)
 while True:
-    if not select.select([s], [], [], 0.2)[0]: f.flush(); continue
+    if not select.select([s], [], [], 0.2)[0]: continue
     d, now, o = s.recv(1 << 18), time.time(), 0   # ENOBUFS 就让它退出:漏了不能当没事
     while o + 28 <= len(d):
         n, ty = struct.unpack_from("=IH", d, o)
@@ -145,7 +145,7 @@ def config():
 
 def far(k):
     nets = " ".join(f"route 60.{k}.{i}.0/24 blackhole;" for i in range(GROUP))
-    return head(10 + k) + f"""protocol bfd {{ interface "e0" {{ {BFD} }}; }}
+    return head(10 + k).replace("timeformat log iso long;", "timeformat log iso long us;") + "debug protocols { events, states };\n" + f"""protocol bfd {{ interface "e0" {{ {BFD} }}; }}
 protocol static {{ ipv4; {nets} }}
 protocol bgp up {{ local 198.51.100.{4 * k + 2} as {64600 + k}; neighbor 198.51.100.{4 * k + 1} as 64500; bfd on; connect delay time 1; connect retry time 1; error wait time 1, 1; ipv4 {{ import none; export all; next hop self; }}; }}
 """
@@ -176,7 +176,7 @@ def run(o, name, impl, prog):
             f.stdin.flush()
             return float(f.stdout.readline())
 
-        seen, at = [], 0
+        seen, offset = [], 0
         t_begin, ticks = time.time(), []
 
         def beat():  # 整机卡住时它也会卡住:拿来分清是程序慢还是机器停
@@ -191,12 +191,12 @@ def run(o, name, impl, prog):
         threading.Thread(target=beat, daemon=True).start()
 
         def news():
-            nonlocal at
+            nonlocal offset
             with open(f"{a.dir}/mon") as g:
-                g.seek(at)
+                g.seek(offset)
                 t = g.read()
             t = t[:t.rfind("\n") + 1]
-            at += len(t.encode())
+            offset += len(t.encode())
             for x in t.split("\n")[:-1]:
                 t0, op, dst, gw = x.split()
                 seen.append((float(t0), op, dst, gw))
@@ -207,7 +207,7 @@ def run(o, name, impl, prog):
         if o.busy:
             lab.wait_until("普通更新流转起来", lambda: table("50.") == 2000, 60)
         slow = Slow(a.dir)
-        marks, R = [], o.rounds
+        marks, stops, conts, R = [], [], [], o.rounds
         for i in range(200 if "撤" in o.only else 0):
             tell(f"backup {i}")
         time.sleep(1)
@@ -240,7 +240,7 @@ def run(o, name, impl, prog):
             marks.append(("保持时间到期", t, "-", group(70, int(m[3])), None))
 
         def steady(k):
-            """会话和 BFD 都起来,而且一秒没有变动:对端刚恢复时 BFD 会话还会再起落一次,那时停它,被测看到的不是掉线。"""
+            """会话和 BFD 都起来、一秒没有变动,而且是两头都认的 Up。"""
             who, up = f"198.51.100.{4 * k + 2}", re.compile(rf"live{k}: |Session to 198\.51\.100\.{4 * k + 2} ")
             last = [x for x in d.log().split("\n")[-4000:] if up.search(x)][-1:]
             if last:
@@ -248,25 +248,50 @@ def run(o, name, impl, prog):
                 if time.time() - time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")) - float("0." + m[2]) < 1:
                     return False
             row = next((x for x in d("show bfd sessions").text.split("\n") if x.split()[:1] == [who]), "")
-            return " Up " in row and "Established" in d(f"show protocols live{k}").text and table(f"60.{k}.") == GROUP
+            # 对端被放开时先发一个旧会话的包,随即换了新编号:被测照旧包转成 Up,之后两头编号对不上,挂满 3 秒才掉,
+            # 会话也跟着断一次(官方也这样)。这种 Up 的超时还是没协商过的 3 秒,协商好的是 0.150
+            return " Up " in row and row.endswith(" 0.150") and "Established" in d(f"show protocols live{k}").text and table(f"60.{k}.") == GROUP
 
-        for i in range(R if "BFD" in o.only else 0):
+        def downs(k, n):
+            return [time.mktime(time.strptime(x[1], "%Y-%m-%d %H:%M:%S")) + float("0." + x[2])
+                    for x in re.finditer(rf"^(\S+ \S+?)\.(\d+) .*live{k}: BFD session down", d.log()[n:], re.M)]
+
+        def both(path):
+            """两边的整份日志连同停、放对端的时刻:摘录往往缺关键的那几行。"""
+            with open(path, "w") as g:
+                g.write(f"停(时刻, 第几路) {stops[-12:]}\n放 {conts[-12:]}\n" + d.log())
+                for x, q in enumerate(far_):
+                    g.write(f"\n==== 对端 {x}\n" + q.log())
+
+        i = early = 0
+        while i < (R if "BFD" in o.only else 0):
             k = i % BFDS
             lab.wait_until("带 BFD 的这路回来", lambda: steady(k), 40)
-            time.sleep(0.2 + 0.0037 * (i % 10))
             n = len(d.log())
+            time.sleep(0.2 + 0.0037 * (i % 10))
+            halt = time.time()
+            stops.append((halt, k))
             far_[k].signal(signal.SIGSTOP)  # 只停进程,TCP 还连着,只有 BFD 能发现
             try:
-                m = lab.wait_until("BFD 掉线", lambda: re.search(rf"^(\S+ \S+?)\.(\d+) .*live{k}: BFD session down", d.log()[n:], re.M), 10)
+                hit = lab.wait_until("BFD 掉线", lambda: downs(k, n), 10)
                 time.sleep(0.15)
             except lab.Fail:
-                print(f"  第 {i} 遍没等到 BFD 掉线:进程 {d.pid()},发送端 {f.poll()},整机停顿 {ticks[-8:]}", flush=True)
-                print("  停住前后的日志:\n    " + "\n    ".join(x[:170] for x in d.log()[max(0, n - 1500):].split("\n")[-24:]), flush=True)
-                print("  " + d("show bfd sessions").text[:900].replace("\n", "\n  "), flush=True)
+                both(f"/tmp/five-{name}.log")
+                print(f"  第 {i} 遍没等到 BFD 掉线:进程 {d.pid()},发送端 {f.poll()},整机停顿 {ticks[-8:]};两边的日志在 /tmp/five-{name}.log", flush=True)
                 raise
             finally:
                 far_[k].signal(signal.SIGCONT)
-            marks.append(("BFD 掉线", time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")) + float("0." + m[2]), "-", group(60, k), None))
+                conts.append((time.time(), k))
+            if hit[0] < halt:  # 停之前自己就掉过线(官方也会):不是我们造成的那次,重来
+                early += 1
+                both(f"/tmp/five-{name}-early{early}.log")
+                if early > R / 5:
+                    raise lab.Fail(f"停之前自己掉线的太多:{early} 次")
+                continue
+            marks.append(("BFD 掉线", hit[0], "-", group(60, k), None))
+            i += 1
+        if early:
+            print(f"  BFD 掉线:停之前会话自己掉过,作废重来 {early} 遍", flush=True)
         if ticks:
             print(f"  整机停顿(秒,多久):{ticks[:20]}", flush=True)
         time.sleep(1)
@@ -290,9 +315,12 @@ def run(o, name, impl, prog):
                 near = [(round((q - t) * 1000, 2), sign, x) for x in nets for sign in "+-" for q, _ in by.get((sign, x), []) if abs(q - t) < 5]
                 near.sort()
                 print(f"  没看到改完:{kind} {nets[0]} 等,起点 {time.strftime('%H:%M:%S', time.localtime(t))}.{int(t % 1 * 1e6):06d};前后 5 秒内核(毫秒,增删,前缀):头 {near[:4]} 尾 {near[-4:]} 共 {len(near)}", flush=True)
+                if stops:
+                    x = min(stops, key=lambda v: abs(v[0] - t))
+                    print(f"    停对端进程的时刻:起点前 {(t - x[0]) * 1000:.1f} 毫秒(第 {x[1]} 路)", flush=True)
                 hms = [time.strftime("%H:%M:%S", time.localtime(t + x)) for x in (-1, 0, 1)]
                 tag = {"60": "live", "70": "cut"}.get(nets[0].split(".")[0], "main") + (nets[0].split(".")[1] if nets[0][0] in "67" else "")
-                for x in [x for x in full.split("\n") if any(h in x for h in hms) and tag + ":" in x][:16]:
+                for x in [x for x in full.split("\n") if any(h in x for h in hms) and (tag + ":" in x or tag[:4] == "live" and f"Session to 198.51.100.{4 * int(tag[4:]) + 2} " in x)][-34:]:
                     print("    " + x[:170], flush=True)
         rows = [(t, x) for kind in res if kind != "普通宣告" for t, x in zip([m[1] for m in marks if m[0] == kind], res[kind])]
         slow.keep(rows if sum(x is not None and x > slow.limit for _, x in rows) <= 20 else [], name)

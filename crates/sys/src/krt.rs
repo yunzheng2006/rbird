@@ -183,6 +183,18 @@ const TRIES: u32 = 10;
 /// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
 const HOPELESS: u32 = 3;
 
+/// 本线程的 CPU 耗时(微秒)和主动让出次数。
+fn thread_cpu() -> (i64, i64) {
+    // SAFETY: 全零是合法的;指针在调用期间有效。
+    unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+        (t.tv_sec * 1_000_000 + t.tv_nsec / 1000, u.ru_nvcsw)
+    }
+}
+
 pub struct Syncer<K> {
     io: K,
     tables: HashMap<KrtId, Table>,
@@ -205,6 +217,9 @@ pub struct Syncer<K> {
     /// 写内核花掉的时间(微秒),调用者取走后清零。
     spent: i64,
     target: i64,
+    /// "有人等才歇"参考线:每条写入的 CPU 耗时(微秒 * 100)的历史最小值。
+    /// 实际值远超此线时,说明别的进程在争抢 RTNL 锁。
+    base: i64,
 }
 
 enum Work {
@@ -317,6 +332,7 @@ impl<K: KernelIo> Syncer<K> {
             batch_msgs: BATCH_MSGS / 4,
             spent: 0,
             target: 2000,
+            base: i64::MAX / 4,
         }
     }
 
@@ -688,16 +704,28 @@ impl<K: KernelIo> Syncer<K> {
         if self.batch.is_empty() {
             return true;
         }
+        let (cpu0, csw0) = thread_cpu();
         let from = Instant::now();
         let r = self.io.exec(&self.batch);
-        let us = from.elapsed().as_micros() as i64;
-        self.spent += us;
-        // 每批控制在目标耗时上下
+        let wall = from.elapsed().as_micros() as i64;
+        let (cpu1, csw1) = thread_cpu();
+        let cpu = cpu1 - cpu0;
+        let slept = csw1 > csw0;
+        // "有人等才歇":只在有迹象说明别人在等 RTNL 锁时才把这批时间算进节流的分母。
+        // 迹象:本线程睡过(等锁被调走),或每条 CPU 耗时远超基线(等锁自旋)。
+        // 没有别人在等时不记账:机器空闲时不必白白等,全速把路由写完。
         let n = self.slots.len();
-        if us > self.target {
-            let fit = n as i64 * self.target / us.max(1);
+        let per = cpu * 100 / n.max(1) as i64;
+        let big = n >= 32;
+        if big && per > 0 {
+            self.base = self.base.min(per);
+        }
+        self.spent += if slept || big && per > self.base * 2 { wall } else { 0 };
+        // 每批控制在目标耗时上下
+        if wall > self.target {
+            let fit = n as i64 * self.target / wall.max(1);
             self.batch_msgs = (fit as usize).clamp(BATCH_MIN, BATCH_MSGS);
-        } else if us < self.target / 2 && n >= self.batch_msgs {
+        } else if wall < self.target / 2 && n >= self.batch_msgs {
             self.batch_msgs = (self.batch_msgs * 2).min(BATCH_MSGS);
         }
         self.batch.clear();
@@ -2149,5 +2177,25 @@ mod tests {
         let v: Vec<_> = r.dump().iter().map(|x| x.net).collect();
         assert_eq!(v, [net(1), net(2), net(3), net(4)]);
         assert_eq!(r.s.unsynced(ID), (0, 0));
+    }
+
+    /// 节流的默认记账方式是"有人等才歇":假内核没有锁争抢,flush 不应该记账。
+    #[test]
+    fn pace_default_no_charge_without_contention() {
+        let mut r = Rig::new();
+        r.s.feed_end(ID);
+        r.sync(); // 表必须初始化过,否则 set 不写内核
+        r.s.spent = 0; // sync 本身可能记了账,清掉
+        // 先把 batch_msgs 调大,让 64 条攒成一批再 flush:
+        // push 在达到 batch_msgs 时自动 flush,而我们要测一次性 flush 时的记账。
+        r.s.batch_msgs = BATCH_MSGS;
+        for i in 0..64u8 {
+            r.s.set(ID, net(i), Some(via(1, 100)));
+        }
+        assert!(r.s.slots.len() >= 32, "需要攒够 big 阈值");
+        r.s.flush();
+        // 假内核没有真实的 RTNL 锁,exec 瞬间完成:CPU 耗时与基线持平,
+        // 线程不会睡,per 不会超 base*2,记账结果应为 0。
+        assert_eq!(r.s.spent, 0, "无争抢时 spent 应为 0(有人等才歇)");
     }
 }
