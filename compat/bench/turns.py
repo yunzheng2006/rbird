@@ -298,7 +298,7 @@ def main():
     p.add_argument("--vs", default="", help="另外对这一份也算逐轮倍数")
     p.add_argument("--noise", default="", help="和 --vs 是同一程序的另一份,拿它们之差当波动;中位超出波动、而且至少四分之三的轮次更高,才算变差")
     a = p.parse_args()
-    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKLS])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
+    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKNLS])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
     if any(g in SAMPLE for _, g, _, _ in plan) and not a.rec:
         sys.exit("采样要写 --rec")
     cores = sorted(os.sched_getaffinity(0))
