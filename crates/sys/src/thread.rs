@@ -48,6 +48,7 @@ pub fn spawn<T: Send + 'static>(
 ) -> io::Result<JoinHandle<T>> {
     let n: String = name.chars().take(15).collect();
     Builder::new().name(n.clone()).spawn(move || {
+        crate::process::hold_heap();
         if let Err(e) = apply(class, policy) {
             on_warn(&format!("Cannot set scheduling policy of thread {n}: {e}"));
         }
