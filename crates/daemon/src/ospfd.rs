@@ -66,7 +66,13 @@ pub enum OspfMsg {
     /// 可以用接口了。与 `Start` 分开,日志的次序才和 BIRD 一样:先是区域,再是 up,再是接口。
     Run(ProtoId),
     /// 停下、路由的清空请求送进各分片之后报 `State(Down)`。
-    Stop(ProtoId),
+    Stop {
+        proto: ProtoId,
+        /// 邻居马上断开,算出来的路由先留在表里,等 `Release` 再清。
+        hold: bool,
+    },
+    /// 清掉 `hold` 停下的那些留着的路由。
+    Release,
     Reconfigure {
         proto: ProtoId,
         cfg: Box<OspfConfig>,
@@ -166,6 +172,8 @@ struct Closing {
     proto: ProtoId,
     slot: u32,
     importer: Importer,
+    /// 路由还留着,清空请求等 `Release` 才送。
+    held: bool,
 }
 
 struct Worker {
@@ -519,7 +527,7 @@ impl Worker {
         let Some(c) = self.closing.get_mut(i) else {
             return;
         };
-        if !c.importer.flush() {
+        if !c.importer.flush() || c.held {
             return;
         }
         let c = self.closing.remove(i);
@@ -555,7 +563,17 @@ impl Worker {
                     }
                 }
             }
-            OspfMsg::Stop(p) => self.stop(p),
+            OspfMsg::Stop { proto, hold } => self.stop(proto, hold),
+            OspfMsg::Release => {
+                // 倒着来:收完尾的会从列表里去掉
+                for i in (0..self.closing.len()).rev() {
+                    if let Some(c) = self.closing.get_mut(i).filter(|c| c.held) {
+                        c.held = false;
+                        c.importer.op(ChannelOp::Flush);
+                        self.finish(i);
+                    }
+                }
+            }
             OspfMsg::Reconfigure {
                 proto,
                 cfg,
@@ -691,7 +709,7 @@ impl Worker {
         true
     }
 
-    fn stop(&mut self, p: ProtoId) {
+    fn stop(&mut self, p: ProtoId, hold: bool) {
         let Some(i) = self.at(p) else {
             // 没起来过
             let n = IgpNotice::State(ProtoState::Down);
@@ -707,11 +725,14 @@ impl Worker {
         x.exporter.stop();
         // 要在主线程关通道之前释放
         drop(x.exporter);
-        x.importer.op(ChannelOp::Flush);
+        if !hold {
+            x.importer.op(ChannelOp::Flush);
+        }
         self.closing.push(Closing {
             proto: p,
             slot: x.slot,
             importer: x.importer,
+            held: hold,
         });
         self.finish(self.closing.len() - 1);
     }
@@ -845,8 +866,8 @@ mod tests {
             Box::new(c)
         };
         let chan = || Box::new(ChannelConfig::new(ch, p, "ipv4", t));
-        let mut wait = |n: usize| {
-            let (mut v, end) = (vec![], Instant::now() + Duration::from_secs(20));
+        let mut wait = |n: usize, ms: u64| {
+            let (mut v, end) = (vec![], Instant::now() + Duration::from_millis(ms));
             while v.len() < n && Instant::now() < end {
                 r.timers.set(TimerId(0), BTime(BTime::now().0 + 100_000));
                 let mut ev = vec![];
@@ -866,7 +887,7 @@ mod tests {
             show(&mb, p, "ospf1", OspfShow::Summary)[0].1,
             "ospf1: is not up"
         );
-        for _ in 0..3 {
+        for hold in [false, true, false] {
             let (reply, rx) = channel();
             send(OspfMsg::Start {
                 rib: rib.clone(),
@@ -892,8 +913,16 @@ mod tests {
             let (tx, rx) = channel();
             send(OspfMsg::Status(vec![p], tx));
             assert_eq!(rx.recv().unwrap(), [(p, "Alone".to_string())]);
-            send(OspfMsg::Stop(p));
-            assert_eq!(wait(2), ["State(Down)", "flushed 1"]);
+            send(OspfMsg::Stop { proto: p, hold });
+            if hold {
+                // 答得了这句就是已经停了;路由要等放开才清
+                let (tx, rx) = channel();
+                send(OspfMsg::Status(vec![p], tx));
+                assert_eq!(rx.recv().unwrap(), []);
+                assert_eq!(wait(1, 300), [""; 0]);
+                send(OspfMsg::Release);
+            }
+            assert_eq!(wait(2, 20_000), ["State(Down)", "flushed 1"]);
             // 导入、导出两头都已放手,主线程才能关
             rib.close_channel(ch).unwrap();
         }

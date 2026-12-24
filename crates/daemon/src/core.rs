@@ -322,6 +322,9 @@ fn rib_channel(p: &Conf, c: &rbird_conf::ChannelConfig, rid: RouterId) -> rbird_
     o
 }
 
+/// 停机时最多等 OSPF 多久。它只要发出空的 hello、关掉套接字。
+const OSPF_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Daemon {
     pub fn new(p: Parts) -> Self {
         let now = BTime::now();
@@ -1176,6 +1179,7 @@ impl Daemon {
         }
     }
 
+    /// 次序:内核协议、OSPF(路由先留着)、BGP、放开 OSPF 的路由、其余的按配置里的先后。
     pub fn shutdown(&mut self, graceful: bool) {
         if self.shutting_down {
             return;
@@ -1198,6 +1202,22 @@ impl Daemon {
         for k in self.ids(|p| matches!(p.driver, Driver::Kernel(_))) {
             self.replace(k, None, why);
         }
+        // OSPF 接着停,并等它停好。官方是一口气停完全部协议才清路由表,OSPF 看不到清出来的撤销;
+        // 放在 BGP 后面的话,邻居会先收到一条条外部 LSA 被冲掉,会话多时还要很久才知道我们停了。
+        // 它算出来的路由先留着:这时就清,撤销会赶在断开之前发给 BGP 对端
+        let igp = self.ids(|p| matches!(p.driver, Driver::Ospf));
+        for o in &igp {
+            self.replace(*o, None, why);
+        }
+        self.drain();
+        if !igp.is_empty() {
+            let (tx, rx) = channel();
+            self.send_ospf(OspfMsg::Status(Vec::new(), tx));
+            // 平常几毫秒。它要是卡住了就不等了,接着停别的:邻居晚一点知道,好过整机停不下来
+            if rx.recv_timeout(OSPF_STOP_WAIT).is_err() {
+                log!(Warn, "OSPF is slow to shut down, not waiting for it");
+            }
+        }
         // 会话接着停,并等它们处理完。别的协议先停的话:撤销会赶在断开之前发给对端,平滑重启时
         // 对端就不替我们留路由了;device 一停,会话又会以为是邻居没了,报错的原因就不对
         for b in self.ids(|p| matches!(p.driver, Driver::Bgp)) {
@@ -1209,6 +1229,7 @@ impl Daemon {
             .broadcast(|| BgpMsg::Status(Vec::new(), tx.clone()));
         drop(tx);
         while rx.recv().is_ok() {}
+        self.send_ospf(OspfMsg::Release);
         for p in self.ids(|p| p.reconfiguring.as_ref().is_none_or(Option::is_some)) {
             self.replace(p, None, why);
         }
@@ -1944,7 +1965,10 @@ impl Daemon {
                 }
                 p.stopping = true;
                 match p.driver {
-                    Driver::Ospf => self.send_ospf(OspfMsg::Stop(id)),
+                    Driver::Ospf => self.send_ospf(OspfMsg::Stop {
+                        proto: id,
+                        hold: self.shutting_down,
+                    }),
                     Driver::Bfd => self.hub.stop(id),
                     _ => {
                         let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
