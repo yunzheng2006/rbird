@@ -103,6 +103,13 @@ impl Reclaim {
     pub fn kept(&self) -> u64 {
         self.kept
     }
+    /// 没数出来:当什么都没变。
+    pub fn unknown(&self) -> Seen {
+        Seen {
+            left: self.kept,
+            back: None,
+        }
+    }
 
     /// 看过了。
     pub fn done(&mut self, now: BTime, l: Seen) {
