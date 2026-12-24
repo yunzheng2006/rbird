@@ -198,6 +198,9 @@ protocol kernel k4 { kernel table 3100; metric 640; scan time 600; graceful rest
     when = lambda pat: [datetime.datetime.fromisoformat(y[:23]).timestamp() for y in log.split("\n") if re.search(pat, y)]
     z = when("Scanning")[0]
     ev = [e for e in r.events if e.table == 3100 and e.proto == 12]
+    # 通知丢过的话 stop() 会报错作废;收到的时刻只会比真的写入晚
+    late = max((e.at for e in ev), default=0) - x["span"][1]
+    print(f"  停手后最后一次写内核在 {late:.2f} 秒", flush=True)
     per = collections.Counter(int((e.at - z) * 2) / 2 for e in ev)
     show = lambda v: [round(y - z, 2) for y in v[:6]]
     print(f"  时间线(秒,开始扫描是 0):变动 {show(x['span'])};扫描 {show(when('Scanning'))};已存在 {show(when('File exists'))};每半秒写内核 {sorted(per.items())[:16]}", flush=True)
@@ -206,6 +209,7 @@ protocol kernel k4 { kernel table 3100; metric 640; scan time 600; graceful rest
     assert x["turns"] == PART, "没变完"
     assert other == [("192.0.2.3", "4")], "别的程序的路由被动过"
     assert not lack and not more and not old, "扫完内核还是错的,要等下一次扫描"
+    assert NEW == "bird" or late <= 5, "停手后写了 5 秒还没写完"
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["feeder"]:
