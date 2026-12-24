@@ -3195,6 +3195,8 @@ impl Shard {
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
     fn drain(&mut self, bulk: bool) -> (bool, bool) {
         let mut lazy = false;
+        // 在途的每条都带着填好的属性。内存紧时只留两批:快慢另由 `BulkPace` 管,对方照样接得上
+        let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
         for _ in 0..self.ready.len() {
             let Some(id) = self.ready.pop_front() else {
                 break;
@@ -3203,7 +3205,7 @@ impl Shard {
                 continue;
             };
             s.queued = false;
-            if !s.q.credit(self.id) {
+            if !s.q.credit(self.id, tight) {
                 s.stalled = true;
                 self.subs[id as usize] = Some(s);
                 continue;
