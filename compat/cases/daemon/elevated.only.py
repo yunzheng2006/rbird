@@ -13,8 +13,8 @@ from common import head, link  # noqa: E402
 
 COVERS = ["OVL-007"]
 N = 5000  # 路由数
-# 阈值设得低:rbird 启动加几千条路由就到"偏高"但不到"高"
-LIMITS = "memory-limit = 80M\nmemory-elevated = 10%\nmemory-high = 85%\nmemory-critical = 95%\n"
+# 阈值设得低:rbird 基础 ~7 MB + 5000 路由 ~7.5 MB;memory-limit=9M → 83% > elevated(70%) < high(85%)
+LIMITS = "memory-limit = 9M\nmemory-elevated = 70%\nmemory-high = 85%\nmemory-critical = 95%\n"
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head() + f"""protocol bgp src {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ipv4 {{ import all; export all; }}; }}
 protocol bgp dst {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; {T} ipv4 {{ import none; export where proto = "src"; }}; }}
