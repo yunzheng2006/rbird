@@ -51,6 +51,8 @@ guard.isolate()
 import full  # noqa: E402
 
 IP = ipaddress.ip_address
+UP = os.environ.get("UPLINK", "vmbr0")  # 被测那台的上联接口名
+LEN = {4: int(os.environ.get("UPLINK4", 24)), 6: int(os.environ.get("UPLINK6", 64))}  # 上联口的掩码长度
 
 
 def spawn(c, **kw):
@@ -143,7 +145,8 @@ class Conf:
         self.bfd = {}
         for _, b in blocks(text, r"^protocol bfd\s+\w+"):
             self.bfd.update({i[1]: o for i, o in blocks(b, r'interface "(\w+)"')})
-        self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)\s*;", text)}
+        self.via = {IP(a): IP(b) for a, b in re.findall(r"route (\S+)/(?:32|128) via ([0-9a-f.:]+)(?:%\w+)?(?: onlink)?\s*;", text)}
+        self.at = {IP(a): i for a, i in re.findall(r'route (\S+)/(?:32|128) via "(\w+)"', text)}
         self.src = [IP(a) for a in dict.fromkeys(re.findall(r"krt_prefsrc = ([0-9a-f.:]+);", text))]
         self.bgp = {}
         for m, b in blocks(text, r"^protocol bgp (\w+)"):
@@ -168,11 +171,19 @@ class Net:
         self.home = {}  # 地址 -> 命名空间
         self.near = {}  # OSPF 接口 -> (邻居命名空间, 它的控制口)
         d = self.d
-        veth(d, "vmbr0", self.up, "e0")
+        veth(d, UP, self.up, "e0")
+        # 次序与 MAC 都固定,否则接口号、链路本地地址每次不同
+        for k, i in enumerate(sorted(c.names - set(c.ospf) - {"lo", UP})):
+            d.sh(f"ip link add {i} address 02:00:00:01:00:{k:02x} type dummy; ip link set {i} up")
         for s in c.bgp.values():
             v = s["ip"].version
             if s["asn"] != c.asn:
-                d.addr(s["src"], "vmbr0", 24 if v == 4 else 64)
+                # 配置里写明在哪个接口上的主机地址照它放,其余在上联口
+                if s["src"] in c.at:
+                    d.addr(s["src"], c.at[s["src"]])
+                else:
+                    d.addr(s["src"], UP, LEN[v])
+                self.up.sh(f"ip -{v} route replace {s['src']} dev e0")
                 self.up.addr(s["ip"])
                 self.home[s["ip"]] = self.up
             elif s["ip"].is_loopback:
@@ -181,11 +192,11 @@ class Net:
                 d.addr(s["src"])
         for v, g in c.gw.items():
             if g:
-                self.up.addr(g, "e0", 24 if v == 4 else 64)
-                d.sh(f"ip -{v} route add default via {g}")
+                self.up.addr(g, "e0", LEN[v])
+                d.sh(f"ip -{v} route replace {g} dev {UP}; ip -{v} route add default via {g} dev {UP}")
         for a in [*c.stub, *c.src]:
-            if not any(a == str(s["src"]) for s in c.bgp.values()):
-                d.addr(a)
+            if not any(IP(a) == s["src"] for s in c.bgp.values()):
+                d.addr(a, c.at.get(IP(a), "lo"))
         # iBGP 对端的环回地址归谁宣告:配置里有静态解析路由的照它,其余轮流
         lo = {i: [] for i in c.ospf}
         for k, a in enumerate(x["ip"] for x in c.bgp.values() if x["ip"] not in self.home):
@@ -206,8 +217,6 @@ class Net:
                 n.addr(a)
                 self.home[a] = n
             self.near[i] = n, self.bird(i, n, k, lo[i], tmp)
-        for i in c.names - set(c.ospf) - {"lo", "vmbr0"}:
-            d.sh(f"ip link add {i} type dummy; ip link set {i} up")
         for a in {str(s["src"]) for s in c.bgp.values() if s["asn"] == c.asn and not s["src"].is_loopback}:
             d.sh(f"ip -{IP(a).version} rule add from {a} lookup 1000 pref 90")
 
