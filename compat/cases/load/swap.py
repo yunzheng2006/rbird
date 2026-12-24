@@ -275,13 +275,16 @@ def fibwatch(state):
 
     整表倒一遍会和写的抢锁(v6 尤其:表在变时每段都从头走),紧着倒能把写内核拖慢好几倍,所以不能拿它盯着。
     被测自己也在听同样的通知,多一个听的只多一次引用。只认主表里 proto bird 的写入;丢过通知(内核会说)的那遍作废重跑。
+    处理得慢时"写完"会记晚,所以每 0.1 秒看一次自己还压着多少没读(积压,字节)。每秒 9.5 万条时一点不压
+    (不经过路由程序直接整表换 30 万条量的);压到 4 MB 约合落后 0.05 秒,那遍的内核用时不能要。两次看之间一闪而过的积压看不到。
     """
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     s.setsockopt(socket.SOL_SOCKET, 33, 1 << 30)  # SO_RCVBUFFORCE
     s.bind((0, 1 << 6 | 1 << 10))  # v4、v6 的路由变更
     s.settimeout(0.05)
-    seen, lost, told = {}, 0, 0.0
-    save(state, {"到": time.monotonic(), "丢": 0, "写": {}})
+    seen, lost, told, late = {}, 0, 0.0, 0
+    port = str(s.getsockname()[0])
+    save(state, {"到": time.monotonic(), "丢": 0, "写": {}, "积压": 0})
     pats = {4: (struct.pack("=HH", 8, 5), 4), 6: (struct.pack("=HH", 20, 5), 16)}
     while True:
         try:
@@ -306,7 +309,9 @@ def fibwatch(state):
                 at += (ln + 3 & ~3) or 4
         if t - told > 0.1:
             told = t
-            save(state, {"到": t, "丢": lost, "写": {str(ipaddress.ip_address(g)): v for g, v in seen.items()}})
+            with open("/proc/net/netlink") as f:
+                late = max([late] + [int(x[4]) for x in map(str.split, f) if x[1:3] == ["0", port]])
+            save(state, {"到": t, "丢": lost, "积压": late, "写": {str(ipaddress.ip_address(g)): v for g, v in seen.items()}})
 
 
 def written(path, gws, since, check):
@@ -556,7 +561,8 @@ def once(o, impl, prog):
         info["限速"] = {"内存级别": sorted(levels), "级别变动日志": len(re.findall("Load level", log)), "低内存提示": log.count("Low memory"), "状态": next((x.strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "没有这一行") if impl == "rbird" else "-"}
         info["常驻 MB"] = round(d.rss_kb() / 1024)
         if o.kernel:
-            info["旁听"] = {"丢了几次": json.load(open(f"{a.dir}/fib"))["丢"], "CPU 秒": round(sum(threads(ear).values()), 2)}
+            heard = json.load(open(f"{a.dir}/fib"))
+            info["旁听"] = {"丢了几次": heard["丢"], "最多压着 MB": round(heard["积压"] / 1e6, 2), "CPU 秒": round(sum(threads(ear).values()), 2)}
         info["会话多断了"] = sum(load(i)["drops"] for i in range(o.peers)) - o.drops * o.peers
         d.stop(timeout=60)
     return info
@@ -587,11 +593,11 @@ def main():
             name, _, prog = x.partition("=")
             for _ in range(3):
                 i = once(o, "bird" if name == "bird" else "rbird", prog)
-                if not i.get("旁听", {}).get("丢了几次"):
+                if not i.get("旁听", {}).get("丢了几次") and i.get("旁听", {}).get("最多压着 MB", 0) <= 4:
                     break
-                print(f"  {name} 第 {k + 1} 遍 旁听丢过通知,作废重跑", json.dumps(i, ensure_ascii=False), flush=True)
+                print(f"  {name} 第 {k + 1} 遍 旁听丢过通知或落后,作废重跑", json.dumps(i, ensure_ascii=False), flush=True)
             else:
-                sys.exit("旁听三次都丢通知")
+                sys.exit("旁听三次都丢通知或落后")
             all_.setdefault(name, []).append(i)
             print(f"  {name} 第 {k + 1} 遍", json.dumps(i, ensure_ascii=False), flush=True)
     mid = lambda v: sorted(v)[len(v) // 2]
