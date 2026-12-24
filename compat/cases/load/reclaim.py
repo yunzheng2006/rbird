@@ -2,7 +2,7 @@
 """断线重连、撤掉一大片之后,空出来的内存还不还得回去:还多少、多久还、还的时候 BFD 与 OSPF 断不断、会不会一直还。
 
   python3 -B compat/cases/load/reclaim.py [--routes 500000] [--rounds 3]
-两路灌表,每轮把一路断开重连;每轮之后静止 75 秒。BFD 50 毫秒 × 3、OSPF hello 1 秒 dead 4 秒一直开着。
+两路灌表,每轮把一路断开重连;每轮之后静止 75 秒。--gone 时断开的那路隔一轮才连回来。BFD 50 毫秒 × 3、OSPF hello 1 秒 dead 4 秒一直开着。
 官方同一套配置跑一遍,作常驻的对照。独占整台虚拟机跑。
 """
 import argparse
@@ -70,8 +70,11 @@ def once(o, impl):
         info["灌完用 CPU 秒"] = cpu(d.pid())
         info["灌完时常驻 MB"] = round(d.rss_kb() / 1024, 1)
         for k in range(o.rounds + 1):
-            if k:
-                d("restart s1")
+            if k and o.gone and k % 2:
+                d("disable s1")
+                lab.wait_until("撤干净", lambda: re.search(r"^0 of ", d("show route count protocol s1").text, re.M), 60, 0.2)
+            elif k:
+                d("enable s1" if o.gone else "restart s1")
                 time.sleep(2)
                 lab.wait_until("又收齐", full, 180, 0.5)
             r = {"收齐时 MB": round(d.rss_kb() / 1024, 1), "收齐时线程堆 MB": heaps(d.pid()), "收齐时大页 MB": huge(d.pid())}
@@ -103,6 +106,7 @@ def main():
     ap.add_argument("--routes", type=int, default=500000)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--long", type=int, default=0, help="最后再静置这么多秒")
+    ap.add_argument("--gone", action="store_true", help="单数轮把一路关掉不连回来,双数轮才连:一定会空出一大块,不会测不到")
     ap.add_argument("--alone", action="store_true", help="只跑 rbird、只看数,不判")
     o = ap.parse_args()
     if o.alone:
@@ -116,7 +120,7 @@ def main():
     ok = {
         "还过": bool(last),
         "静止后常驻不高于官方": all(x <= y["静止 75 秒后 MB"] for x, y in zip(end, b["轮"])),
-        "一轮轮不往上爬": len(end) < 3 or max(end[2:]) <= end[1] * 1.03,
+        "一轮轮不往上爬": len(end) < 3 or max(end[2::2]) <= end[0 if o.gone else 1] * 1.03,
         "没有一直还": bool(last) and int(last[2]) <= o.rounds + 2,
         "还一次不超过 20 毫秒": bool(last) and int(last[3]) <= 20000,
         "OSPF、BFD 没断": tuple(r["OSPF、BFD 断过"]) == (0, 0),
