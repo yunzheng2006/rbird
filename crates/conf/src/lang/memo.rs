@@ -9,6 +9,7 @@
 
 use super::net::{FNet, NetKind};
 use super::program::{Cmp, Program};
+use super::trie::Trie;
 use super::value::{Value, R};
 use rbird_core::{FilterId, ProtoId, RoaResult, Route, RouteAttrs, TableId, Verdict};
 use smallvec::SmallVec;
@@ -60,7 +61,7 @@ impl Query {
 impl Query {
     /// 对这条路由重问,答案是不是还一样。
     #[inline]
-    pub fn holds(&self, host: &super::exec::Host<'_>, net: &FNet) -> bool {
+    pub fn holds(&self, host: &super::exec::Host<'_>, net: &FNet, seen: &Seen) -> bool {
         let konst = |u: u32, i: u32| {
             let u = host.prog.units.get(u as usize)?;
             u.consts.get(i as usize)
@@ -69,7 +70,7 @@ impl Query {
         let yes = w >> 16 != 0;
         match w & 255 {
             IN => match konst(a, b) {
-                Some(Value::PrefixSet(t)) => t.matches(net) == yes,
+                Some(Value::PrefixSet(t)) => seen.within(t, net) == yes,
                 _ => false,
             },
             EQ => konst(a, b).is_some_and(|c| Value::Net(R::S(net)).same(c) == yes),
@@ -90,6 +91,41 @@ impl Query {
 }
 /// 次序同 [`Cmp`]。
 const CMPS: [Cmp; 6] = [Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge, Cmp::Eq, Cmp::Ne];
+
+/// 这条路由在不在某个集合里,问过就记下:一个过滤器常把同几个集合问几遍,每次都从树根走起。
+///
+/// 只在一次执行里有效,执行前造、执行完就没了,所以不会跨到下一条变化、下一份配置;集合在这期间不会动。
+/// ROA 会自己变,不在这里记。
+pub(super) struct Seen {
+    /// 集合的地址,最低位是答案;0 是没有。
+    sets: [Cell<usize>; Self::SETS],
+}
+
+impl Seen {
+    const SETS: usize = 8;
+
+    pub const fn new() -> Self {
+        Seen {
+            sets: [const { Cell::new(0) }; Self::SETS],
+        }
+    }
+    /// `net` 必须一直是同一个。
+    #[inline]
+    pub fn within(&self, t: &Trie, net: &FNet) -> bool {
+        const { assert!(align_of::<Trie>() > 1) };
+        let at = std::ptr::from_ref(t) as usize;
+        let Some(c) = self.sets.get((at >> 5) % Self::SETS) else {
+            return t.matches(net);
+        };
+        let v = c.get();
+        if v & !1 == at {
+            return v & 1 != 0;
+        }
+        let yes = t.matches(net);
+        c.set(at | usize::from(yes));
+        yes
+    }
+}
 
 /// 一次执行的结果。盒子一直留在格子里就地改写:连同提问有两三百字节,每次造一份新的再搬进去,
 /// 比执行本身便宜不了多少。
