@@ -1134,6 +1134,38 @@ fn fence_covers_whole_recursive_chain() {
     });
 }
 
+/// 完整下发没走完,栅栏也放行,之前提交的都查得到:`show route` 靠它,不该等着给别的会话发整张表。
+#[test]
+fn fence_does_not_wait_for_a_full_feed() {
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(2, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..1000 {
+        let n = format!("10.{}.{}.0/24", k / 200, k % 200);
+        send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+    }
+    rib.settle();
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    for k in 0..50 {
+        let n = format!("192.0.2.{k}/32");
+        send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+        assert!(rib.fence().wait(Duration::from_secs(5)));
+        let q = Query {
+            pick: Pick::Exact(net(&n)),
+            ..Query::all(T0)
+        };
+        assert_eq!(rib.query(q).unwrap().count(), 1, "{n}");
+    }
+    // 没人取,下发一定还没完
+    assert!(e.is_feeding());
+}
+
 /// 标记只管放下那一刻已经在排的;停过之后不再等。
 #[test]
 fn marks_bound_the_wait() {
