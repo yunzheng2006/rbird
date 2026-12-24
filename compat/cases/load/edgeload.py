@@ -21,9 +21,12 @@
 判据:两种次序各自判、都要过;进表、写齐各取中位,都不超过同场官方,最长照列。进表过了不能顶写齐;内容要与官方相同。每遍核对官方写了几遍内核:甲里经 iBGP 的只有
 那几条独有的,乙里经 iBGP 的正好一路那么多;不对的作废重跑,报作废几遍。旁路负载实得不到八成、会话多断过、丢过通知,都不算数。
 反证:--stop 0.6 让被测每秒停住 0.6 秒,用时必须不过;--bend 让它改掉一条落选路由的属性,内容必须不过。写内核,独占虚拟机,至少 4 个核。
-退出码:0 全过,1 性能不过(内容相同),2 内容不同。
+--bend 必须指出正是那一条。两种反证分开跑,一起加就分不清是哪样不过。
+退出码:0 全过;1 内容相同,用时不过;2 内容不同;3 没判成:作废到底、旁路或会话不合格、缺一方、参数不对、程序出错。
 """
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -31,8 +34,10 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
@@ -45,36 +50,75 @@ from onecore import SIDE, read, wait  # noqa: E402
 OWN = 14
 
 
-def digest(sock):
-    """整张表的摘要,与次序无关:每条路由连同前缀和全部属性算一个散列再相加。时刻去掉。"""
-    import hashlib
-
+def routes(sock):
+    """整张表逐条:前缀、来自哪条会话、全部属性。时刻去掉。"""
     p = subprocess.Popen([lab.BIRDC, "-s", sock, "show route all"], stdout=subprocess.PIPE, text=True)
-    total, n, net, block = 0, 0, "", []
-
-    def close():
-        nonlocal total, n
-        if block:
-            total += int.from_bytes(hashlib.blake2b("".join(block).encode(), digest_size=8).digest(), "big")
-            n += 1
-
+    net, block = "", []
     for x in p.stdout:
-        if x[0] in "\t ":
-            if x[0] == "\t" or not re.search(r"\[\S+ [\d:.-]+", x):
-                block.append(x)
-                continue
-        elif not re.search(r"\[\S+ [\d:.-]+", x):
+        first = x[0] != "\t" and re.search(r"\[(\S+) [\d:.-]+", x)
+        if not first:
+            if x[0] in "\t ":
+                block.append(" ".join(x.split()))
             continue
-        close()
+        if block:
+            yield block
         net = x[:20].strip() if x[0] != " " else net
-        block = [net, re.sub(r"(\[\S+) [\d:. -]+(?=[\] f])", r"\1 ", x[20:] if x[0] == " " else x[len(net):].lstrip() + "\n")]
-        block[1] = " ".join(block[1].split())
-    close()
-    p.wait()
-    print(n, f"{total % (1 << 64):016x}")
+        rest = x[20:] if x[0] == " " else x[len(net):]
+        block = [net, first[1], " ".join(re.sub(r"(\[\S+) [\d:. -]+(?=[\] f])", r"\1 ", rest).split())]
+    if block:
+        yield block
+    if p.wait():
+        raise lab.Fail("查整张表没查成")
 
 
-def once(o, impl, prog, order, ask=True, check=False):
+def mark(line):
+    return int.from_bytes(hashlib.blake2b(line.encode(), digest_size=8).digest(), "big")
+
+
+def digest(sock, keep):
+    """路由表和内核逐条存进 keep.表、keep.内核,各打印条数和摘要(与次序无关:逐条的散列相加)。"""
+
+    def kernel():
+        for v in "46":
+            t = subprocess.run(["ip", f"-{v}", "route", "show", "table", "main", "proto", "bird"], stdout=subprocess.PIPE, text=True, check=True).stdout
+            for x in t.splitlines():
+                yield [x.split()[1 if x.startswith(("unreachable", "blackhole", "prohibit")) else 0], "内核", " ".join(x.split())]
+
+    for what, rows in (("表", routes(sock)), ("内核", kernel())):
+        n = total = 0
+        with gzip.open(f"{keep}.{what}", "wt", compresslevel=1) as f:
+            for r in rows:
+                line = "\x1f".join(r)
+                n, total = n + 1, total + mark(line)
+                f.write(line + "\n")
+        print(n, f"{total % (1 << 64):016x}")
+
+
+def differ(ours, theirs, most=5):
+    """两份逐条存下来的比一比:头几条不同的是哪条前缀、来自哪条会话、两边各是什么样。"""
+
+    def lines(p):
+        with gzip.open(p, "rt") as f:
+            for x in f:
+                yield x.rstrip("\n")
+
+    left = []
+    for a, b in ((ours, theirs), (theirs, ours)):
+        have = {mark(x) for x in lines(b)}
+        left.append({})
+        for x in lines(a):
+            if mark(x) not in have:
+                net, who, text = x.split("\x1f", 2)
+                left[-1].setdefault((net, who), []).append(text.replace("\x1f", " | "))
+    keys = sorted(set(left[0]) | set(left[1]))
+    print(f"  不同的有 {len(keys)} 条,列前 {min(most, len(keys))} 条" if keys else "  逐条都有,只是重复的条数不同")
+    for k in keys[:most]:
+        print(f"  {k[0]} 来自 {k[1]}")
+        for name, side in (("被测", left[0]), ("官方", left[1])):
+            print(f"    {name}:", *(side.get(k) or ["没有这条,或与对方某条相同"]))
+
+
+def once(o, impl, prog, order, ask=True, keep=None):
     os.environ["RBIRD"] = prog
     whole = os.sched_getaffinity(0)
     mine, ear = {min(whole)}, {max(whole)}
@@ -113,6 +157,9 @@ def once(o, impl, prog, order, ask=True, check=False):
         for i in range(o.small):
             f.ask(op="spawn", argv=["python3", "-B", src, "receiver", ips[3 + i], "64500", "192.0.2.1", "1000000000", f"{f.dir}/r{i}", "v6=1"], cwd="/", output=f"{f.dir}/errr{i}")
         gws = [[ip, str(swap.hop6(ip, 0))] for ip in ips[:3]]
+        # iBGP 独有的那条 v6,edge.py 的 feeder 把末位照字面拼进地址(11 就是 ::11),整表用的是数值(::b):两个都要数
+        for g in gws[1:]:
+            g.append("2001:db8::" + g[0].rpartition(".")[2])
         count = lambda g: [int(x) for x in a.sh(["python3", "-B", src, "fibcount", *g], timeout=60).split()]
         # 内核里每族:走上游的、总数。总数里另有自己的那几条、两路 iBGP 各自独有的一条
         full = lambda: count(gws[0]) == [o.up[0], o.up[0] + OWN + 2, o.up[1], o.up[1] + OWN + 2]
@@ -189,19 +236,22 @@ def once(o, impl, prog, order, ask=True, check=False):
                     wait("发完", lambda: all(sent(names.index(n)) for n in step))
                     time.sleep(2)
             end = kernel(t1)
-            c1, w1 = swap.threads(pid), wrote()
+            c1 = swap.threads(pid)
             wait("全部进表", lambda: all(got(n) == size[n] for n in size), every=0.5)
             stop, b1 = time.monotonic(), busy()
+            # 旁听的每 0.1 秒才存一次盘,读早了会少数最后几条,把好的一遍当成走错
+            time.sleep(0.5)
+            w1 = wrote()
         finally:
             over.set()
         r = {"进表 敲下、答完": [round(x - t1, 2) for x in seen["up"]] if ask else None, "写齐": round(end - t1, 2), "开上游起写齐": round(end - upat, 2), "清空": round(clear, 1), "次序": order}
         if asks:
             r["查询 次数、最慢"] = [len(asks), round(max(asks), 2)]
-        if check:
+        if keep:
             side and os.kill(side, signal.SIGSTOP)
             time.sleep(3)
-            r["表"] = a.sh(["python3", "-B", me, "digest", d.sock], timeout=600).split()
-            r["内核"] = [a.sh(["sh", "-c", f"ip -{x} route show table main proto bird | sort | sha256sum | cut -c1-16"], timeout=300).strip() for x in (4, 6)]
+            x = a.sh(["python3", "-B", me, "digest", d.sock, keep], timeout=600).split()
+            r["表"], r["内核"] = x[:2], x[2:]
         r["写进内核几条"] = [y - x for x, y in zip(w0, w1)]
         r["CPU 秒"] = {k: round(v - c0.get(k, 0), 2) for k, v in sorted(c1.items()) if v - c0.get(k, 0) >= 0.05}
         r["旁路实得"] = round((b1 - b0) / (stop - t0) * 1000 / o.side / 10, 2) if side else None
@@ -222,7 +272,7 @@ def right(o, r):
 
 def main():
     if sys.argv[1:2] == ["digest"]:
-        return digest(sys.argv[2])
+        return digest(*sys.argv[2:4])
     if sys.argv[1:2] == ["feeder"]:
         x = sys.argv[2:]
         return feeder(x[0], *map(int, x[1:5]), x[5])
@@ -242,7 +292,11 @@ def main():
     progs = [("bird", "") if x == "bird" else tuple(x.split("=", 1)) for x in o.progs]
     knobs = dict(x.split(":", 1) for x in filter(None, os.environ.pop("KNOBS", "").split("/")))
     orders = o.order.split(",")
-    got, content_bad, perf_bad, void = {(n, q): [] for n, _ in progs for q in orders}, False, False, dict.fromkeys(orders, 0)
+    got, void = {(n, q): [] for n, _ in progs for q in orders}, dict.fromkeys(orders, 0)
+    # 内容不同的、用时不过的、不能算数的、判过几项
+    content = slow = spoilt = judged = 0
+    keeps = tempfile.TemporaryDirectory(prefix="edgeload-", dir=os.getcwd())
+    keep = lambda n, q: f"{keeps.name}/{n}-{q}"
     quiet = {}
     # 最后多一遍不查询的
     for t in range(o.times + 1):
@@ -254,14 +308,14 @@ def main():
                 os.environ.update(mine)
                 try:
                     for _ in range(3):
-                        r = once(o, "rbird" if p else "bird", p, q, ask, t == 0)
+                        r = once(o, "rbird" if p else "bird", p, q, ask, keep(n, q) if t == 0 else None)
                         why = "旁听丢过通知" if r["丢了几次"] else "官方没走该走的那条" if not p and not right(o, r) else ""
                         if not why:
                             break
                         void[q] += "官方" in why
                         print(f"第 {t + 1} 遍 {q} {n} {why},作废重跑", json.dumps(r, ensure_ascii=False), flush=True)
                     else:
-                        sys.exit(f"{q} {n} 三次都作废")
+                        raise lab.Fail(f"{q} {n} 三次都作废")
                 finally:
                     for k, v in was.items():
                         os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -279,33 +333,37 @@ def main():
         for n, p in progs:
             rs = got[n, q]
             why = [w for w, x in (("旁路负载没得到该得的", any(r["旁路实得"] is not None and r["旁路实得"] < 0.8 for r in rs)), ("会话多断过", any(r["会话多断了"] for r in rs))) if x]
+            spoilt += bool(why)
             if p and ("bird", q) in got:
-                x, y = got[n, q][0], got["bird", q][0]
-                tab_same = x["表"] == y["表"]
-                kern_same = x["内核"] == y["内核"]
-                same = tab_same and kern_same
-                content_bad |= not same
-                if same:
-                    print(f"相同 {q} {n} 内容:表和内核都与官方一致")
-                else:
-                    diff = []
-                    if not tab_same:
-                        diff.append(f"表不同({x['表']} 对官方 {y['表']})")
-                    if not kern_same:
-                        diff.append(f"内核不同({x['内核']} 对官方 {y['内核']})")
-                    print(f"不达标 {q} {n} 内容:{','.join(diff)}")
+                x, y = rs[0], got["bird", q][0]
+                for k in ("表", "内核"):
+                    same = x[k] == y[k]
+                    content += not same
+                    print("达标" if same else "不达标", f"{q} {n} 内容 {k}:{'相同' if same else '不同'},{x[k]} 对官方 {y[k]}")
+                    if not same:
+                        differ(f"{keep(n, q)}.{k}", f"{keep('bird', q)}.{k}")
             for k in ("进表", "写齐"):
                 v = [r[k] for r in rs]
                 text = f"{q} {n} {k}:中位 {mid(n, q, k)} 秒({min(v)}–{max(v)})"
                 if not p or ("bird", q) not in got:
                     print(text, *why)
                     continue
-                ok = mid(n, q, k) <= mid("bird", q, k) and not why
-                perf_bad |= not ok
+                ok = mid(n, q, k) <= mid("bird", q, k)
+                judged += 1
+                slow += not ok
                 print("达标" if ok else "不达标", f"{text},官方的 {mid(n, q, k) / mid('bird', q, k):.2f} 倍", *why)
-    # 退出码:2 内容不同,1 性能不过,0 全过
-    sys.exit(2 if content_bad else 1 if perf_bad else 0)
+    if not judged:
+        print("没判:要官方(bird)和被测都在")
+    return 2 if content else 3 if spoilt or not judged else 1 if slow else 0
 
 
 if __name__ == "__main__":
-    main()
+    # 出错、作废、参数不对一律 3:不能和"用时不过"、"内容不同"混在一起
+    try:
+        code = main()
+    except SystemExit as e:
+        code = 3 if e.code else 0
+    except Exception:
+        traceback.print_exc()
+        code = 3
+    sys.exit(code)
