@@ -15,6 +15,7 @@
 重连从下 restart 算起,包括重新建立会话。--split 把它拆开:停掉全部会话到表清空、再打开到全部重新建立、之后到进表。
 对端每 10 毫秒拨一次号,被测这边不等随机的重连计时,所以"建立"里没有碰运气的部分。同时记被测各线程用的 CPU、限速触发过几次、内存级别到过哪一级。
 """
+import ipaddress
 import json
 import os
 import re
@@ -47,13 +48,23 @@ def nets(n):
     return out
 
 
+def nets6(n):
+    """文档用的 3fff::/20 里连续的 /48。"""
+    return [b"\x30" + struct.pack("!IH", 0x3FFF0000 | i >> 16, i & 0xFFFF) for i in range(n)]
+
+
+def hop6(local, v):
+    """v6 的下一跳:2001:db8:: 加上 v4 地址的末位,单数版同样换一个。"""
+    return ipaddress.ip_address("2001:db8::") + int(local.rpartition(".")[2]) + 100 * (v % 2)
+
+
 def hop(local, v):
     """单数版用另一个同网段的下一跳。"""
     head, _, x = local.rpartition(".")
     return f"{head}.{int(x) + 100 * (v % 2)}"
 
 
-def table(local, asn, n, v, mixed=False):
+def table(local, asn, n, v, mixed=False, n6=0):
     """第 v 版整张表的报文。属性个数约为路由数的 1/6,与真实全表相近。"""
     out, nl = [], nets(n)
     nh = b"\x40\x03\x04" + socket.inet_aton(hop(local, v))
@@ -67,7 +78,16 @@ def table(local, asn, n, v, mixed=False):
         a += b"\xc0\x08\x08" + struct.pack("!HHHH", 65010, h % 60000, 65011, k // GROUP % 60000)
         body = struct.pack("!HH", 0, len(a)) + a + b"".join(nl[k:k + GROUP])
         out.append(msg(2, body))
-    return b"".join(out) + msg(2, b"\0\0\0\0")
+    out.append(msg(2, b"\0\0\0\0"))
+    nl = nets6(n6)
+    for k in range(0, n6, GROUP):
+        h = (k * 2654435761 + asn + 1) & 0xFFFFFFFF
+        path = [asn, 1000 + h % 50000, 1000 + (h >> 7) % 50000, 1000 + (h >> 13) % 50000, 70000 + v]
+        body = struct.pack("!HBB", 2, 1, 16) + hop6(local, v).packed + b"\0" + b"".join(nl[k:k + GROUP])
+        a = b"\x40\x01\x01\x00\x40\x02" + bytes([22, 2, 5]) + struct.pack("!5I", *path) + b"\xc0\x08\x08" + struct.pack("!HHHH", 65010, h % 60000, 65011, k // GROUP % 60000)
+        a += b"\x90\x0e" + struct.pack("!H", len(body)) + body
+        out.append(msg(2, struct.pack("!HH", 0, len(a)) + a))
+    return b"".join(out) + (msg(2, b"\0\0\0\x06\x80\x0f\x03\x00\x02\x01") if n6 else b"")
 
 
 def save(path, x):
@@ -76,12 +96,12 @@ def save(path, x):
     os.rename(path + ".new", path)
 
 
-def dial(local, asn, peer):
+def dial(local, asn, peer, v6=False):
     s = socket.socket()
     s.bind((local, 0))
     s.settimeout(20)
     s.connect((peer, 179))
-    caps = b"\x01\x04\x00\x01\x00\x01\x41\x04" + struct.pack("!I", asn)
+    caps = b"\x01\x04\x00\x01\x00\x01" + b"\x01\x04\x00\x02\x00\x01" * v6 + b"\x41\x04" + struct.pack("!I", asn)
     s.sendall(msg(1, struct.pack("!BHH", 4, 23456, 240) + socket.inet_aton(local) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
     got = b""
     while got.count(b"\xff" * 16) < 2:
@@ -94,14 +114,14 @@ def dial(local, asn, peer):
     return s
 
 
-def sender(local, asn, peer, n, state, mixed):
+def sender(local, asn, peer, n, state, mixed, n6=0):
     """听命令文件:swap V。断了就重连,从头发现在这一版。"""
     v, st = 0, {"sent": {}, "ups": 0, "drops": 0}
-    tabs = {0: table(local, asn, n, 0, mixed)}
+    tabs = {0: table(local, asn, n, 0, mixed, n6)}
     want = lambda: int((open(state + ".cmd").read().split() or ["0"])[0]) if os.path.exists(state + ".cmd") else 0
     while True:
         try:
-            s = dial(local, asn, peer)
+            s = dial(local, asn, peer, n6 > 0)
         except OSError:
             time.sleep(0.01)
             continue
@@ -120,7 +140,7 @@ def sender(local, asn, peer, n, state, mixed):
                     st["sent"][tag] = time.monotonic()
                     # 下一版现在就造好,换表时不耽误
                     save(state, st)
-                    tabs = {v: tabs[v], v + 1: table(local, asn, n, v + 1, mixed)}
+                    tabs = {v: tabs[v], v + 1: table(local, asn, n, v + 1, mixed, n6)}
                     st["ready"] = v + 1
                     save(state, st)
                     tag = None
@@ -135,9 +155,9 @@ def sender(local, asn, peer, n, state, mixed):
             s.close()
 
 
-def receiver(local, asn, peer, n, state):
+def receiver(local, asn, peer, n, state, n6=0):
     """只收:每一版第一次全部收齐的时刻;断线重连造成的撤销之后再收齐的另记。"""
-    s, buf = dial(local, asn, peer), b""
+    s, buf = dial(local, asn, peer, n6 > 0), b""
     have, count, done, ka = {}, {}, {}, time.monotonic()
     save(state, done)
     while True:
@@ -164,7 +184,7 @@ def receiver(local, asn, peer, n, state):
                 p += 2 + w
                 a = struct.unpack_from("!H", buf, p)[0]
                 p += 2
-                v = None
+                v, more, less = None, (0, 0), (0, 0)
                 q = p
                 while q < p + a:
                     f, c = buf[q], buf[q + 1]
@@ -177,16 +197,23 @@ def receiver(local, asn, peer, n, state):
                         # 最后都该是第一路胜出;别的几路暂时顶上的不算收齐
                         if struct.unpack_from("!I", buf, q + 6)[0] != 64510:
                             v = -1
+                    elif c == 14:
+                        more = q + 4 + buf[q + 3] + 1, q + m
+                    elif c == 15:
+                        less = q + 3, q + m
                     q += m
-                for i in range(p + a, e, 4):
-                    x = buf[i:i + 4]
+                for i in range(*less, 7):
+                    old = have.pop(buf[i:i + 7], None)
+                    if old is not None:
+                        count[old] -= 1
+                for x in [buf[i:i + 4] for i in range(p + a, e, 4)] + [buf[i:i + 7] for i in range(*more, 7)]:
                     old = have.get(x)
                     if old != v:
                         if old is not None:
                             count[old] -= 1
                         have[x] = v
                         count[v] = count.get(v, 0) + 1
-                        if count[v] == n:
+                        if count[v] == n + n6:
                             done[str(v)] = time.monotonic()
                             save(state, done)
             at += ln
@@ -267,12 +294,13 @@ def once(o, impl, prog):
     with lab.Lab() as l:
         a, f = l.node("a"), l.node("f")
         ips = [f"192.0.2.{i + 10}" for i in range(o.peers + 1)]
-        link(a, f, "f0", "f0", ["192.0.2.1/24"], [x + "/24" for x in ips], 1)
-        conf = head(1) + "debug protocols { states, events };\n" * o.states + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(o.peers))
+        link(a, f, "f0", "f0", ["192.0.2.1/24", "2001:db8::1/64"], [y for x in ips for y in (x + "/24", f"{hop6(x, 0)}/64")], 1)
+        six = lambda x: f"ipv6 {{ {x} }};" if o.v6 else ""
+        conf = head(1) + "debug protocols { states, events };\n" * o.states + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; {six("import all; export none;")} }}\n" for i in range(o.peers))
         if o.out:
-            conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[-1]} as 64600; hold time 240; ipv4 {{ import none; export all; }}; }}\n"
+            conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[-1]} as 64600; hold time 240; ipv4 {{ import none; export all; }}; {six("import none; export all;")} }}\n"
         if o.kernel:
-            conf += "protocol kernel k { ipv4 { import none; export all; }; }\n"
+            conf += "protocol kernel k { ipv4 { import none; export all; }; }\n" + "protocol kernel k6 { ipv6 { import none; export all; }; }\n" * (o.v6 > 0)
         d = a.daemon(impl, conf, start=False)
         if impl == "rbird" and o.set:
             with open(f"{d.dir}/rbird.limits", "a") as fh:
@@ -283,11 +311,13 @@ def once(o, impl, prog):
         d.start()
         pid = d.pid()
         if o.out:
-            f.ask(op="spawn", argv=["python3", "-B", me, "receiver", ips[-1], "64600", "192.0.2.1", str(o.routes), f"{f.dir}/out"], cwd="/", output=f"{f.dir}/errout")
+            f.ask(op="spawn", argv=["python3", "-B", me, "receiver", ips[-1], "64600", "192.0.2.1", str(o.routes), f"{f.dir}/out", f"v6={o.v6}"], cwd="/", output=f"{f.dir}/errout")
         for i, s in enumerate(states):
-            f.ask(op="spawn", argv=["python3", "-B", me, "sender", ips[i], str(64510 + i), "192.0.2.1", str(o.routes), s] + ["mixed"] * o.mixed, cwd="/", output=f"{f.dir}/err{i}")
+            f.ask(op="spawn", argv=["python3", "-B", me, "sender", ips[i], str(64510 + i), "192.0.2.1", str(o.routes), s, f"v6={o.v6}"] + ["mixed"] * o.mixed, cwd="/", output=f"{f.dir}/err{i}")
         last = nets(o.routes)[-1]
         net = f"{last[1]}.{last[2]}.{last[3]}.0/24"
+        if o.v6:  # v6 排在后面发
+            net = f"{ipaddress.IPv6Address(nets6(o.v6)[-1][1:] + bytes(10))}/48"
 
         def seen(v):
             """最后一个前缀,每一路都是第 v 版。"""
@@ -301,7 +331,11 @@ def once(o, impl, prog):
             """内核里全部前缀都走新的下一跳了。各路属性一样长,最后都是路由器号最小的第一路胜出。"""
             gw = struct.pack("<4B", *socket.inet_aton(hop(ips[0], v))[::-1]).hex().upper()
             x = a.sh(["awk", f'$3 == "{gw}" {{ n++ }} $3 ~ /^[0-9A-F]+$/ && $3 != "00000000" {{ m++ }} END {{ print n + 0, m + 0 }}', "/proc/net/route"]).split()
-            return int(x[0]) == o.routes and int(x[1]) == o.routes
+            if [int(y) for y in x] != [o.routes, o.routes]:
+                return False
+            six = hop6(ips[0], v).packed.hex()
+            x = a.sh(["awk", f'$5 == "{six}" {{ n++ }} /^3fff/ {{ m++ }} END {{ print n + 0, m + 0 }}', "/proc/net/ipv6_route"]).split() if o.v6 else [0, 0]
+            return [int(y) for y in x] == [o.v6, o.v6]
 
         def wait(what, fn, most=240):
             t = time.monotonic()
@@ -435,6 +469,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--peers", type=int, default=5)
     ap.add_argument("--routes", type=int, default=500000)
+    ap.add_argument("--v6", type=int, default=0, help="每路另带这么多条 v6 的 /48")
     ap.add_argument("--times", type=int, default=3)
     ap.add_argument("--swaps", type=int, default=2)
     ap.add_argument("--drops", type=int, default=1)
@@ -456,7 +491,7 @@ def main():
             all_.setdefault(name, []).append(i)
             print(f"  {name} 第 {k + 1} 遍", json.dumps(i, ensure_ascii=False), flush=True)
     mid = lambda v: sorted(v)[len(v) // 2]
-    print(f"{o.peers} 路 × {o.routes} 条{' 有收的对端' if o.out else ''}{' 写内核' if o.kernel else ''} {o.set},秒,中位(最小–最大)")
+    print(f"{o.peers} 路 × {o.routes} 条{f' + v6 {o.v6} 条' if o.v6 else ''}{' 有收的对端' if o.out else ''}{' 写内核' if o.kernel else ''} {o.set},秒,中位(最小–最大)")
     for name, v in all_.items():
         row = []
         for part in ("换表", "重连"):
@@ -470,9 +505,10 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] in (["sender"], ["receiver"]):
         k, local, asn, peer, n, state = sys.argv[1:7]
+        n6 = next((int(x[3:]) for x in sys.argv[7:] if x.startswith("v6=")), 0)
         if k == "sender":
-            sender(local, int(asn), peer, int(n), state, "mixed" in sys.argv[7:])
+            sender(local, int(asn), peer, int(n), state, "mixed" in sys.argv[7:], n6)
         else:
-            receiver(local, int(asn), peer, int(n), state)
+            receiver(local, int(asn), peer, int(n), state, n6)
     else:
         main()
