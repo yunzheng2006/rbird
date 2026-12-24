@@ -24,3 +24,4 @@ ospf 互通的 soak、pressure、fullpress | 两头:changed state from | 可靠:
 bench/shape.py 的 drops   | 对端:邻居、BFD 掉 | 原先假通过:看被测的日志,真实配置没开 debug,OSPF、BFD 恒为 0。已改成数官方邻居的日志,跑完真断一次,数不到就退出;在这之前引用过的 0 都不算数
 bench/soak.py             | 随 shape.py | 同上
 bgp/slowready.only      | 被测:灌完之前没写 UP/READY | 可靠:同一条会话随后真写一次并核对时刻;没有那处修正的程序判不过。End-of-RIB 早没早看对端,没有会早发的程序作反证
+kernel/stall.only       | 对端:带 BFD 的邻居断 | 每一档跑完停掉被测,对端必须写出来

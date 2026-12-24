@@ -161,4 +161,6 @@ def run(t):
             bad.append(f"{note or what}:带 BFD 的邻居断了")
         print(name, note or what, json.dumps(out, ensure_ascii=False), f"带 BFD 的邻居断了 {why}" if down() > n0 else "带 BFD 的邻居没断", flush=True)
         d.stop()
+        # "没断"靠对端日志里没有那一行:真断了必须看得到
+        lab.wait_until("真断了对端日志里看得到", lambda: down() > n0, 20)
     assert not bad, bad
