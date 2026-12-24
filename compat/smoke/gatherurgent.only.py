@@ -3,6 +3,7 @@
 (整组的看最后一条)。拿 `kernel-gather-time = 0` 的同一程序作对照;另量普通的宣告确实在等窗口,否则等于没测到。只跑 rbird。"""
 import json
 import os
+import random
 import re
 import signal
 import subprocess
@@ -85,6 +86,8 @@ def run(t):
     import lab
 
     res = {}
+    # 间隔要随机:固定的若是窗口的整数倍,就一直落在窗口的同一处
+    nap = lambda least: time.sleep(least + random.random() * 0.05)
     for name, ms in (("不攒", 0), ("攒", 25)):
         a, b, c = (t.lab.node(x + str(ms)) for x in "abc")
         link(a, b, "eth0", "eth0", ["192.0.2.1/24"], ["192.0.2.2/24", "192.0.2.4/24", "192.0.2.5/24"])
@@ -108,20 +111,20 @@ def run(t):
         tell(f"open {GROUP}")
         for i in range(ROUNDS * 3):  # 撤一条,和普通的宣告轮着来
             marks.append(("宣告", tell(f"add {i}"), f"80.0.{i}.0/24", 1))
-            time.sleep(0.113)
+            nap(0.1)
             at = tell(f"del {i}")
             marks += [("撤一条", at, f"80.0.{i}.0/24", 1), ("撤一条,有备用", at, f"81.0.{i}.0/24", 1)]
-            time.sleep(0.137)
+            nap(0.1)
         tell(f"base {ROUNDS * 3}")
         lab.wait_until("换下一跳用的收齐", lambda: a.sh(["ip", "route", "show", "table", "3100"]).count("via 192.0.2.21 ") == ROUNDS * 9, 30)
         time.sleep(0.5)
         for i in range(ROUNDS * 3):
             for k, w, n in (("换下一跳", "hop", 82), ("更好的排着时撤", "better", 83), ("让位排着时撤", "worse", 84)):
                 marks.append((k, tell(f"{w} {i}"), f"{n}.0.{i}.0/24", 1))
-                time.sleep(0.061)
+                nap(0.05)
         for i in range(ROUNDS):
             lab.wait_until("断开的那路收齐", lambda: kernel("70.") == GROUP, 30)
-            time.sleep(0.3 + 0.007 * i)
+            nap(0.3)
             at = tell("cut")
             marks += [("对端断开", at, "70.", GROUP), ("对端断开,有备用", at, "71.", GROUP)]
             lab.wait_until("断开后删完", lambda: kernel("70.") == 0, 10)
@@ -129,7 +132,7 @@ def run(t):
         for i in range(ROUNDS):
             lab.wait_until("带 BFD 的那路收齐", lambda: kernel("60.") == GROUP, 30)
             lab.wait_until("BFD 起来", lambda: " Up " in d("show bfd sessions").text, 20)
-            time.sleep(0.3 + 0.007 * i)
+            nap(0.3)
             n = len(d.log())
             # 只停进程:TCP 还连着,只有 BFD 能发现
             p.signal(signal.SIGSTOP)
