@@ -194,10 +194,10 @@ impl Gather {
         if !self.resting.contains(&p) {
             self.resting.push(p);
         }
-        // 几个协议合用一个钟点,不往后推
-        let at = self.until.filter(|t| *t > now);
-        let at = at.unwrap_or(BTime(now.0 + self.time));
-        self.until = Some(at);
+        // 几个协议合用一个钟点,定了就不往后推。已经过了的也照样返回,下一轮马上回来取:本线程忙得
+        // 跨过了钟点时另起一个,先歇下的那个协议就要多等一段,一直这么忙就一直等下去
+        let at = *self.until.get_or_insert(BTime(now.0 + self.time));
+        debug_assert!(at.0 <= now.0 + self.time, "歇得比 `time` 久");
         Some(at)
     }
     fn due(&mut self) -> Vec<ProtoId> {
@@ -1112,6 +1112,39 @@ mod tests {
         assert_eq!(g.took(ms(900), 1, a), None);
         let mut off = Gather::new(0);
         assert_eq!(off.took(ms(1), 500, a), None);
+    }
+
+    /// 从歇下到该回来取,最多 `time`:变化一直来、两个协议交错着来、线程忙得跨过了钟点,都不往后推。
+    #[test]
+    fn a_rest_is_never_extended() {
+        const TIME: i64 = 25_000;
+        let (a, b) = (ProtoId(1), ProtoId(2));
+        // 线程一轮要忙多久(微秒):从很闲到比一次歇的还久
+        for busy in [100, 1000, 7000, 24_000, 26_000, 60_000] {
+            let mut g = Gather::new(TIME);
+            // 各协议从什么时候歇下的
+            let mut since = [None::<i64>; 2];
+            let (mut now, mut rests) = (1_000_000, 0);
+            for k in 0..2000 {
+                // 到点的计时排在一轮的最前面,之后才是叫醒
+                if g.until.is_some_and(|t| t.0 <= now) {
+                    for p in g.due() {
+                        let from = since[p.0 as usize - 1].take().unwrap();
+                        // 到点那一刻线程可能正忙着上一轮
+                        assert!(now - from <= TIME + busy, "忙 {busy}:等了 {}", now - from);
+                    }
+                }
+                // 一轮忙到一半,另一个协议的急事来了
+                now += busy;
+                let p = [a, b][k % 2];
+                if let Some(at) = g.took(BTime(now), 20, p) {
+                    rests += 1;
+                    let from = since[p.0 as usize - 1].get_or_insert(now);
+                    assert!(at.0 <= *from + TIME, "忙 {busy}:钟点被推后");
+                }
+            }
+            assert!(rests > 1000, "忙 {busy}:没歇过,等于没测");
+        }
     }
 
     #[test]
