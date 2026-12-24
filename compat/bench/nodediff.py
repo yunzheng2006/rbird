@@ -409,7 +409,7 @@ def swap(a):
         def up(exe, tag, recover=False):
             note(f"{tag} 起动")
             if a.why:  # 官方:主循环里每件超过 0.2 秒的事都记下来(带函数地址,用 addr2line 查)
-                more = "" if "rbird" in os.path.basename(exe) else "debug latency on;\ndebug latency limit 200 ms;\nwatchdog warning 1 s;\ndebug protocols { states, events };\n"
+                more = "debug protocols { states, events };\n" + ("" if "rbird" in os.path.basename(exe) else "debug latency on;\ndebug latency limit 200 ms;\nwatchdog warning 1 s;\n")
                 with open(tmp + "/conf/bird.conf", "w") as f:
                     f.write(more + plain)
             with open(tmp + "/limits", "w") as f:
@@ -639,7 +639,7 @@ def swap(a):
                 say(f"{tag}:骨干邻居 {i} 看到的(秒):" + ("、".join(ev) or "没掉"))
             no = [x for x in short if x >= at]
             say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
-            gone, late, n_del = {}, [], 0
+            gone, late, n_del, vias = {}, [], 0, {}
             key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             when = lambda x: __import__("datetime").datetime.fromisoformat(x[1:-1].decode()).timestamp()
             with open(f"{a.out}/{tag}.mon", "rb") as f:
@@ -650,8 +650,14 @@ def swap(a):
                     if x[1] == b"Deleted":
                         gone[key(x[2:])] = when(x[0])
                         n_del += 1
-                    elif gone and key(x[1:]) in gone:
+                    else:
+                        w = x[1:]
+                        vias.setdefault(key(w), []).append((when(x[0]), b" ".join(w[w.index(b"via") : w.index(b"via") + 4]) if b"via" in w else w[0]))
+                    if x[1] != b"Deleted" and gone and key(x[1:]) in gone:
                         late.append(when(x[0]) - gone.pop(key(x[1:])))
+            two = [v for v in vias.values() if len({y for _, y in v}) > 1]
+            away = [v[-1][0] - next(t for t, y in v if y != v[-1][1]) for v in two]
+            say(f"{tag}:听到写入 {len(vias)} 个前缀,其中 {len(two)} 个先后写了不同的去向" + (f",隔 {min(away) * 1000:.0f} 到 {max(away) * 1000:.0f} 毫秒" if two else ""))
             w = [x for x in size if x[0] >= at]
             low = [x for x in w if x[1] < base * 0.99]
             say(f"{tag}:内核原有 {base} 条,最少剩 {min(x[1] for x in w)} 条;少于 99% 的时间 {low[-1][0] - low[0][0] if low else 0:.1f} 秒;现在 {w[-1][1]} 条;可用内存最少 {min(x[2] for x in w)} MB;内核删除通知 {n_del} 次,其中 {len(late)} 次随后补回、最久隔 {max(late, default=0) * 1000:.2f} 毫秒,{len(gone)} 条没有补回", shape.rss(dut.pid))
