@@ -50,8 +50,9 @@ while 1:
     if not (kid := os.fork()):
         import ctypes
         ctypes.CDLL(None).prctl(1, signal.SIGKILL)
-        open(sys.argv[1] + "/cgroup.procs", "w").write(str(os.getpid()))
+        # 先标成头一个该杀的再进组:反过来的话,刚进组那一刻内核会挑中被测
         open("/proc/self/oom_score_adj", "w").write("1000")
+        open(sys.argv[1] + "/cgroup.procs", "w").write(str(os.getpid()))
         while 1:
             b = bytearray(int(sys.argv[2]) << 20)
             for i in range(0, len(b), 4096): b[i] = 1
@@ -121,6 +122,8 @@ def main():
     ap.add_argument("--hog", action="store_true")
     ap.add_argument("--secs", type=int, default=60)
     ap.add_argument("--json")
+    ap.add_argument("--fill", action="store_true", help="只看灌表(加 --kernel 则到写完内核)用了多少 CPU、慢在等还是在算,打印完就走,不判")
+    ap.add_argument("--mute", action="store_true", help="期间不敲控制口:分清 CPU 是不是花在答查询上")
     ap.add_argument("--squeeze", action="store_true")
     ap.add_argument("--back", type=int, default=10, help="压力撤掉后多少秒内必须补全;官方实测 ≤ 6.7 秒(含用例自己等停稳的 5 秒)")
     ap.add_argument("--room", type=int, default=60)
@@ -205,7 +208,8 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         ths = [threading.Thread(target=probe, args=(i,), daemon=True) for i in range(len(PROBES))]
         t0 = time.monotonic()
         for x in ths:
-            x.start()
+            if not o.mute:
+                x.start()
 
         def inj():
             try:
@@ -250,6 +254,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 if d.pid():
                     # 剩下的是自己在歇:没活干,或到了自己的限额
                     fill = {k: {"CPU": round(c, 1), "等核": round(w, 1), "歇着": round(max(loaded - c - w, 0), 1)} for k, (c, w) in sorted(sched().items(), key=lambda x: -x[1][0]) if c >= 0.1}
+                if o.fill:
+                    print("灌表", json.dumps({"实现": o.impl, "秒": round(loaded, 1), "CPU 合计": fill and round(sum(x["CPU"] for x in fill.values()), 1), "各线程": fill}, ensure_ascii=False), flush=True)
+                    l.close()
+                    os._exit(0)
                 if o.squeeze:
                     with open(f"{cg}/memory.current") as fh:
                         used = int(fh.read()) >> 20

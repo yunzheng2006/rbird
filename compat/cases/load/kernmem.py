@@ -178,7 +178,7 @@ def once(o, name, prog, n4, n6, cap):
         a, f = l.node("a"), l.node("f")
         ips = [hops(k, 0) for k in range(o.peers)]
         link(a, f, "f0", "f0", ["192.0.2.1/24", "2001:db8::1/64"], [y for x in ips for y in (x[0] + "/24", x[1] + "/64")], 1)
-        conf = head(1) + "protocol kernel k4 { ipv4 { import none; export all; }; }\nprotocol kernel k6 { ipv6 { import none; export all; }; }\n"
+        conf = head(1) + "protocol kernel k4 { graceful restart yes; ipv4 { import none; export all; }; }\nprotocol kernel k6 { graceful restart yes; ipv6 { import none; export all; }; }\n"
         conf += "".join(f"protocol bgp s{k} {{ local 192.0.2.1 as 64500; neighbor {ips[k][0]} as {64510 + k}; hold time 240; graceful restart yes; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; ipv6 {{ import all; export none; }}; }}\n" for k in range(o.peers))
         states = [f"{f.dir}/s{k}" for k in range(o.peers)]
         load = lambda k: json.load(open(states[k])) if os.path.exists(states[k]) else {"sent": {}, "ups": 0, "drops": 0}
