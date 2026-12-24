@@ -238,9 +238,12 @@ def main():
         out = json.load(open(o.measure)) if os.path.exists(o.measure) else {}
         for x in o.progs:
             name, _, prog = x.partition("=")
+            if name in out:
+                continue  # 一场不够,下一场接着量剩下的
             i = out[name] = once(o, "bird" if name == "bird" else "rbird", prog, None, o.calm)
             print("量", name, show(i), flush=True)
-        json.dump(out, open(o.measure, "w"), ensure_ascii=False)
+            with open(o.measure, "w") as fh:
+                json.dump(out, fh, ensure_ascii=False)
         return
     base = json.load(open(o.base))
     got = json.load(open(o.keep)) if o.keep and os.path.exists(o.keep) else {}
