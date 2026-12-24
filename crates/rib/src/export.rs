@@ -125,8 +125,10 @@ impl<B> Queue<B> {
         ok
     }
     /// `items`:这一批几条。`urgent`:取的一方歇着也要马上叫。
-    pub fn push(&self, shard: usize, b: B, items: usize, urgent: bool) {
+    /// 返回(这个分片之前压的都取走了, 取的一方还歇着)。
+    pub fn push(&self, shard: usize, b: B, items: usize, urgent: bool) -> (bool, bool) {
         let mut g = lock(&self.inner);
+        let first = g.out[shard] == 0;
         g.out[shard] += 1;
         g.items[shard] += items;
         let wake = match g.resting {
@@ -139,6 +141,7 @@ impl<B> Queue<B> {
         };
         g.resting &= !wake;
         g.q.push_back((shard, items, b));
+        let resting = g.resting;
         drop(g);
         if wake {
             let w = lock(&self.waker).clone();
@@ -146,6 +149,7 @@ impl<B> Queue<B> {
                 w();
             }
         }
+        (first, resting)
     }
     /// 取一批。后两个返回值:要不要去叫醒那个分片,后面还有没有。
     pub fn pop(&self) -> Option<(usize, B, bool, bool)> {
@@ -1005,7 +1009,7 @@ mod loom_tests {
             let (p, b) = (q.clone(), bell.clone());
             let t = loom::thread::spawn(move || {
                 for i in 0..3 {
-                    while !p.credit(0) {
+                    while !p.credit(0, false) {
                         let mut g = b.0.lock().unwrap();
                         while !g.1 {
                             g = b.1.wait(g).unwrap();
