@@ -6,7 +6,8 @@
 
 配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
   {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
-`file` 是数据目录里的对端编号(见 mrt_feed.rs 的 prep),没列的会话只收不发;`share` 是这个对端占更新速率的几成。
+`file` 是数据目录里的对端编号(见 mrt_feed.rs 的 prep),没列的会话只收不发;`share` 是这个对端占更新速率的几成;
+`{"dead": 1}` 的会话没有对端,一直连不上。
 
 环境全从配置里推:OSPF 的每个接口各接一个跑官方 bird 的邻居,iBGP 对端的环回地址由它宣告;上行网关和 eBGP 对端
 在另一个命名空间;其余提到的接口用 dummy。副本里只改三处:去掉密码、RPKI 改连本机、不写 syslog。
@@ -154,6 +155,12 @@ class Conf:
             s = re.search(r"source address (\S+);", b) or re.search(r"local (\S+) as", b)
             af = "".join(v for v in "46" if re.search(rf"\bipv{v}\s*\{{", b))
             self.bgp[m[1]] = dict(ip=IP(n[1]), port=int(n[2] or 179), asn=int(n[3]), src=IP(s[1]), af=af)
+        # 标了 dead 的会话留在配置里,但没有对端:一直连不上
+        with open(src + "/shape.json") as f:
+            self.dead = {k for k, v in json.load(f).items() if v.get("dead")}
+        assert self.dead <= set(self.bgp), self.dead - set(self.bgp)
+        for k in self.dead:
+            del self.bgp[k]
         self.names = set(re.findall(r'via "(\w+)"', text))
         for _, b in blocks(text, r"^protocol direct\s+\w+"):
             self.names |= {x for x in re.findall(r'"([\w*]+)"', b) if "*" not in x}
@@ -444,7 +451,7 @@ class Rig:
         with open(a.conf + "/shape.json") as f:
             self.shape = shape = json.load(f)
         self.c = c = Conf(a.conf, tmp + "/conf")
-        assert set(shape) <= set(c.bgp), set(shape) - set(c.bgp)
+        assert set(shape) <= set(c.bgp) | c.dead, set(shape) - set(c.bgp) - c.dead
         self.net = net = Net(c, tmp)
         self.roa = Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp")
         for k, s in c.bgp.items():
