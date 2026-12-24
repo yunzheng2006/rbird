@@ -70,7 +70,7 @@ impl Query {
         let yes = w >> 16 != 0;
         match w & 255 {
             IN => match konst(a, b) {
-                Some(Value::PrefixSet(t)) => seen.within(t, net) == yes,
+                Some(Value::PrefixSet(t)) => seen.within(t, net, false).0 == yes,
                 _ => false,
             },
             EQ => konst(a, b).is_some_and(|c| Value::Net(R::S(net)).same(c) == yes),
@@ -97,7 +97,7 @@ const CMPS: [Cmp; 6] = [Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge, Cmp::Eq, Cmp::Ne];
 /// 只在一次执行里有效,执行前造、执行完就没了,所以不会跨到下一条变化、下一份配置;集合在这期间不会动。
 /// ROA 会自己变,不在这里记。
 pub(super) struct Seen {
-    /// 集合的地址,最低位是答案;0 是没有。
+    /// 集合的地址,最低位是答案,次低位是这个提问记过没有;0 是没有。
     sets: [Cell<usize>; Self::SETS],
 }
 
@@ -109,21 +109,22 @@ impl Seen {
             sets: [const { Cell::new(0) }; Self::SETS],
         }
     }
-    /// `net` 必须一直是同一个。
+    /// 给出答案,和这次执行里是不是头一回问(`note` 为假时不算问过)。`net` 必须一直是同一个。
     #[inline]
-    pub fn within(&self, t: &Trie, net: &FNet) -> bool {
-        const { assert!(align_of::<Trie>() > 1) };
+    pub fn within(&self, t: &Trie, net: &FNet, note: bool) -> (bool, bool) {
+        const { assert!(align_of::<Trie>() > 3) };
         let at = std::ptr::from_ref(t) as usize;
         let Some(c) = self.sets.get((at >> 5) % Self::SETS) else {
-            return t.matches(net);
+            return (t.matches(net), true);
         };
         let v = c.get();
-        if v & !1 == at {
-            return v & 1 != 0;
-        }
-        let yes = t.matches(net);
-        c.set(at | usize::from(yes));
-        yes
+        let v = if v & !3 == at {
+            v
+        } else {
+            at | usize::from(t.matches(net))
+        };
+        c.set(v | usize::from(note) << 1);
+        (v & 1 != 0, v & 2 == 0)
     }
 }
 

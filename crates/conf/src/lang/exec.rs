@@ -382,8 +382,14 @@ impl<'a> State<'a> {
                     let Value::PrefixSet(t) = &u.consts[i as usize] else {
                         return Err("~ applied on unknown type pair".into());
                     };
-                    let yes = self.seen.map_or_else(|| t.matches(n), |s| s.within(t, n));
-                    self.asked(Query::within(self.at, i, yes));
+                    let (yes, first) = match self.seen {
+                        Some(x) => x.within(t, n, true),
+                        None => (t.matches(n), true),
+                    };
+                    // 问过的不用再到记录里找一遍
+                    if first {
+                        self.asked(Query::within(self.at, i, yes));
+                    }
                     test!(self, u, pc, s, yes);
                 }
                 Op::NetEq(i) => {
@@ -412,7 +418,7 @@ impl<'a> State<'a> {
                     // 最常见的一种:查有没有某个大团体
                     if let (Value::Lc(x), EaKind::Lclist) = (c, e.kind) {
                         if let Some(l) = self.lclist(&e)? {
-                            let (n, r) = (l.len(), l.contains(x));
+                            let (n, r) = (l.len(), has_lc(l, x));
                             self.charge(n)?;
                             test!(self, u, pc, s, r);
                             continue;
@@ -1163,6 +1169,14 @@ impl<'a> State<'a> {
         a.ext = route.attrs.ext.edit(&edits);
         Some(new)
     }
+}
+
+/// 列表里有没有这个大团体。同一家的团体第一段都一样,先一次比后两段。
+#[inline]
+fn has_lc(l: &[[u32; 3]], x: &[u32; 3]) -> bool {
+    let tail = |y: &[u32; 3]| u64::from(y[2]) << 32 | u64::from(y[1]);
+    let t = tail(x);
+    l.iter().any(|y| tail(y) == t && y[0] == x[0])
 }
 
 /// `roa_check(表, 前缀, ASN)`
