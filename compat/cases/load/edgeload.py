@@ -21,6 +21,7 @@
 判据:两种次序各自判、都要过;进表、写齐各取中位,都不超过同场官方,最长照列。进表过了不能顶写齐;内容要与官方相同。每遍核对官方写了几遍内核:甲里经 iBGP 的只有
 那几条独有的,乙里经 iBGP 的正好一路那么多;不对的作废重跑,报作废几遍。旁路负载实得不到八成、会话多断过、丢过通知,都不算数。
 反证:--stop 0.6 让被测每秒停住 0.6 秒,用时必须不过;--bend 让它改掉一条落选路由的属性,内容必须不过。写内核,独占虚拟机,至少 4 个核。
+退出码:0 全过,1 性能不过(内容相同),2 内容不同。
 """
 import argparse
 import json
@@ -241,7 +242,7 @@ def main():
     progs = [("bird", "") if x == "bird" else tuple(x.split("=", 1)) for x in o.progs]
     knobs = dict(x.split(":", 1) for x in filter(None, os.environ.pop("KNOBS", "").split("/")))
     orders = o.order.split(",")
-    got, bad, void = {(n, q): [] for n, _ in progs for q in orders}, False, dict.fromkeys(orders, 0)
+    got, content_bad, perf_bad, void = {(n, q): [] for n, _ in progs for q in orders}, False, False, dict.fromkeys(orders, 0)
     quiet = {}
     # 最后多一遍不查询的
     for t in range(o.times + 1):
@@ -280,9 +281,19 @@ def main():
             why = [w for w, x in (("旁路负载没得到该得的", any(r["旁路实得"] is not None and r["旁路实得"] < 0.8 for r in rs)), ("会话多断过", any(r["会话多断了"] for r in rs))) if x]
             if p and ("bird", q) in got:
                 x, y = got[n, q][0], got["bird", q][0]
-                same = x["表"] == y["表"] and x["内核"] == y["内核"]
-                bad |= not same
-                print("达标" if same else "不达标", f"{q} {n} 内容:表 {x['表']} 对官方 {y['表']},内核 {x['内核']} 对 {y['内核']}")
+                tab_same = x["表"] == y["表"]
+                kern_same = x["内核"] == y["内核"]
+                same = tab_same and kern_same
+                content_bad |= not same
+                if same:
+                    print(f"相同 {q} {n} 内容:表和内核都与官方一致")
+                else:
+                    diff = []
+                    if not tab_same:
+                        diff.append(f"表不同({x['表']} 对官方 {y['表']})")
+                    if not kern_same:
+                        diff.append(f"内核不同({x['内核']} 对官方 {y['内核']})")
+                    print(f"不达标 {q} {n} 内容:{','.join(diff)}")
             for k in ("进表", "写齐"):
                 v = [r[k] for r in rs]
                 text = f"{q} {n} {k}:中位 {mid(n, q, k)} 秒({min(v)}–{max(v)})"
@@ -290,9 +301,10 @@ def main():
                     print(text, *why)
                     continue
                 ok = mid(n, q, k) <= mid("bird", q, k) and not why
-                bad |= not ok
+                perf_bad |= not ok
                 print("达标" if ok else "不达标", f"{text},官方的 {mid(n, q, k) / mid('bird', q, k):.2f} 倍", *why)
-    sys.exit(1 if bad else 0)
+    # 退出码:2 内容不同,1 性能不过,0 全过
+    sys.exit(2 if content_bad else 1 if perf_bad else 0)
 
 
 if __name__ == "__main__":
