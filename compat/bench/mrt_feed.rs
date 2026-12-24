@@ -11,7 +11,7 @@
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
 //!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、
-//!   `churn=1`(限了 `max` 也照样能按 `rate` 重放更新)。标准输入一行一个命令,见 [`peer`]。
+//!   `churn=1`(限了 `max` 也照样能按 `rate` 重放更新)、`gr=1`(宣告平滑重启能力,整表末尾带 End-of-RIB)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -440,6 +440,19 @@ fn peer(a: &[String]) {
     caps.extend(asn.to_be_bytes());
     for v6 in &af {
         caps.extend([1, 4, 0, if *v6 { 2 } else { 1 }, 0, 1]);
+    }
+    if o.contains_key("gr") {
+        // 平滑重启:两族都保留着转发;整表末尾各带一个 End-of-RIB
+        caps.extend([64, 2 + 4 * af.len() as u8, 0, 120]);
+        for v6 in &af {
+            caps.extend([0, if *v6 { 2 } else { 1 }, 1, 0x80]);
+            let mut m = Vec::new();
+            match v6 {
+                false => message(&mut m, 2, &[0, 0, 0, 0]),
+                true => message(&mut m, 2, &[0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1]),
+            }
+            up.extend(m);
+        }
     }
     open.extend([caps.len() as u8 + 2, 2, caps.len() as u8]);
     open.extend(caps);
