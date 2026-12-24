@@ -1407,13 +1407,22 @@ fn routes_to_neighbours_do_not_wait_behind_a_full_table() {
     let full = &ev[4..][..N];
     let got = [12, 13, 10].map(|a| count(full, a));
     assert!(
-        near(got[0], N * 12 / 16) && near(got[1], N * 3 / 16),
+        near(got[0], N * 9 / 16) && near(got[1], N * 3 / 16) && near(got[2], N * 4 / 16),
         "{got:?}"
     );
     // 撤完之后去邻居的占大头,普通的还是有它那一份
     let end = ev.iter().rposition(|a| *a == 12).unwrap() + 1;
     let got = [13, 10].map(|a| count(&ev[end..][..800], a));
     assert!(near(got[0], 150) && near(got[1], 650), "{got:?}");
+
+    // 撤整表途中放出一批去邻居的:四个名额里总有一个是它们的,末尾那条不用等撤完
+    (0..N).for_each(|k| send(&mut bgp, &nth(13, k), None));
+    let few = N / 8;
+    (0..few).for_each(|k| send(&mut own, &nth(14, k), Some(attrs(200, "198.51.100.1"))));
+    let ev: Vec<_> = collect(&rib, &mut e).iter().map(class).collect();
+    let last = ev.iter().rposition(|a| *a == 14).unwrap();
+    assert_eq!(count(&ev, 14), few);
+    assert!(last <= 4 + 4 * (few + 4), "{last}");
 }
 
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。

@@ -483,13 +483,14 @@ impl Lane {
     const ALL: [Lane; 3] = [Lane::Vital, Lane::First, Lane::Rest];
     /// 第 `turn` 个名额依次问哪几条队,取头一条不空的。
     ///
-    /// 每十六个里 `First` 十二个、`Rest` 三个、`Vital` 一个,`Vital` 那个是从 `Rest` 里出的:
-    /// 去邻居的路再多(内核里学来整张表),撤销最多慢十五分之一,`Rest` 也总有三个。
+    /// 每十六个里 `First` 九个、`Vital` 四个、`Rest` 三个。`Vital` 只给一个时,撤整表途中放出
+    /// 几千条静态的,末尾那条要陪着发掉近五万条撤销,比不分队还晚半秒多。给到四个,去邻居的路
+    /// 再多(内核里学来整张表),撤销也总有一半以上的名额,`Rest` 仍总有三个。
     fn order(turn: u8) -> [Lane; 3] {
         use Lane::*;
         match turn % 16 {
-            0 => [Vital, Rest, First],
-            4 | 8 | 12 => [Rest, First, Vital],
+            0 | 4 | 8 | 12 => [Vital, First, Rest],
+            2 | 7 | 13 => [Rest, First, Vital],
             _ => [First, Vital, Rest],
         }
     }
