@@ -139,8 +139,8 @@ def run(o, impl, prog, case, g):
         if n:
             lab.wait_until("邻居", lambda: "Full/" in n("show ospf neighbors").text and "Up" in n("show bfd sessions").text, 60)
         wait("装好表", lambda: all((read(s) or {}).get("ready") == 1 for s in states), 240)
-        want = 2 * o.routes
-        wait("进表", lambda: f"{want} of {want} routes" in d("show route count").text, 120)
+        # 分开数每一路:带 --near 时表里还有 OSPF 的几条,看总数永远对不上
+        wait("进表", lambda: all(re.search(rf"^{o.routes} of ", d(f"show route count protocol s{i}").text, re.M) for i in range(2)), 120)
 
         moves, over = [], threading.Event()
 
