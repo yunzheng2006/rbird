@@ -24,10 +24,12 @@ if PART == "2":
     N = 1000
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 OSPF = 'protocol ospf v2 o { ipv4 { import all; export none; }; area 0 { interface "eth0" { type ptp; hello 1; dead 4; }; interface "lo0" { stub; }; }; }'
+# 平时走 OSPF 的,同一前缀另有一条优先级低的静态兜底:口恢复后先靠它补上,邻接重建后再换回
+FALL = "" if PART != "2" else "protocol static fb { ipv4 { preference 140; }; route 192.0.2.103/32 via 192.0.2.2; }\n"
 CONF = head(1).replace("log iso long;", "log iso long ms;") + f"""debug protocols {{ states, events }};
 protocol kernel k4 {{ kernel table 3100; metric 640; scan time {SCAN}; ipv4 {{ export where source != RTS_DEVICE; }}; }}
 {"".join(f"protocol static h{i} {{ disabled; ipv4 {{ preference 250; }}; route 198.51.100.{i}/32 via 192.0.2.2; }}{chr(10)}" for i in range(M))}protocol static s {{ ipv4 {{ preference 250; }}; route 192.0.2.202/32 via 192.0.2.2; }}
-{OSPF}
+{FALL}{OSPF}
 protocol static many {{ disabled; ipv4 {{ preference 250; }};
 include "many.inc";
 }}
@@ -80,7 +82,7 @@ def run(t):
     link(a, b, "eth0", "eth0", ["192.0.2.1/30"], ["192.0.2.2/30"], 1)
     link(a, c, "eth1", "eth1", ["192.0.2.5/30"], ["192.0.2.6/30"], 2)
     a.dummy("lo0", "192.0.2.101/32")
-    b.dummy("lo0", "192.0.2.102/32")
+    b.dummy("lo0", "192.0.2.102/32", *(["192.0.2.103/32"] if FALL else []))
     local = lambda net, n: "".join(f"route {net}.{i >> 8}.{i & 255}/32 via 192.0.2.2;\n" for i in range(n))
     n3 = PART == "3"
     d = a.daemon(WHO, CONF, files={"many.inc": local("10.1", MANY if n3 else 1), "few.inc": local("10.3", FEW if n3 else 1)})
@@ -172,7 +174,7 @@ def run(t):
         d.stop()
         return
     # 二
-    three = {"192.0.2.102/32": "OSPF 学来的", "192.0.2.202/32": "静态的"}
+    three = {"192.0.2.102/32": "OSPF 学来的", "192.0.2.202/32": "静态的", "192.0.2.103/32": "OSPF 优先、静态兜底的"}
     for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
         out = {x: [] for x in three}
         for _ in range(times):
@@ -181,7 +183,7 @@ def run(t):
             n = len(d.log())
             a.sh(["sh", "-c", f"ip link set eth0 down; {gap} ip link set eth0 up"])
             t0 = time.monotonic()
-            while time.monotonic() < t0 + 70 and len([1 for x in three if out[x] and out[x][-1][0] == t0]) < 2:
+            while time.monotonic() < t0 + 70 and len([1 for x in three if out[x] and out[x][-1][0] == t0]) < len(three):
                 o = a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])
                 for x in three:
                     if x[:-3] in o and not (out[x] and out[x][-1][0] == t0):
