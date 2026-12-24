@@ -58,8 +58,9 @@ pub struct Reclaim {
     calm: Option<(BTime, u64)>,
     looked: BTime,
     gap: i64,
-    /// 上次还过之后仍然剩着的:各线程的栈、碎在各页里的。从这里往上算才是新空出来的。
-    kept: u64,
+    /// 从这里往上算才是新空出来的。还过之后是剩着还不回去的(各线程的栈、碎在页里的);
+    /// 也可以是负的:分配了还没碰过的不占常驻,见过多低就从多低算起。
+    kept: i64,
 }
 
 impl Default for Reclaim {
@@ -100,7 +101,7 @@ impl Reclaim {
         Say::Look
     }
 
-    pub fn kept(&self) -> u64 {
+    pub fn kept(&self) -> i64 {
         self.kept
     }
     /// 没数出来:当什么都没变。
@@ -132,8 +133,8 @@ impl Reclaim {
 /// 看了一次的结果。
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
-    /// 现在占着没在用的一共多少;还了的话是还过之后的。
-    pub left: u64,
+    /// 现在占着的比分配出去的多多少,可能是负的;还了的话是还过之后的。
+    pub left: i64,
     /// 还了的话:新空出来的有多少、实际拿回多少。
     pub back: Option<(u64, u64)>,
 }
@@ -158,12 +159,12 @@ pub fn tally() -> Tally {
 }
 
 /// 数一遍,值得就还。
-pub fn look(tight: bool, kept: u64) -> Option<Seen> {
+pub fn look(tight: bool, kept: i64) -> Option<Seen> {
     let t0 = BTime::now();
     let (resident, live) = heap_use()?;
     let t1 = BTime::now();
     let mut seen = Seen {
-        left: resident.saturating_sub(live),
+        left: resident as i64 - live as i64,
         back: None,
     };
     let spare = worth(resident, live, kept, tight);
@@ -173,7 +174,7 @@ pub fn look(tight: bool, kept: u64) -> Option<Seen> {
         let (r, l) = heap_use()?;
         let got = resident.saturating_sub(r);
         seen = Seen {
-            left: r.saturating_sub(l),
+            left: r as i64 - l as i64,
             back: Some((spare, got)),
         };
         let mut t = TALLY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -192,8 +193,8 @@ pub fn look(tight: bool, kept: u64) -> Option<Seen> {
 
 /// 占着 `resident`、用着 `live`,差的那些比上次剩下的多出来多少,值不值得去还。
 /// 内存已经偏高时有一块就还。
-fn worth(resident: u64, live: u64, kept: u64, tight: bool) -> Option<u64> {
-    let spare = resident.saturating_sub(live).saturating_sub(kept);
+fn worth(resident: u64, live: u64, kept: i64, tight: bool) -> Option<u64> {
+    let spare = (resident as i64 - live as i64 - kept).max(0) as u64;
     let share = if tight { 0 } else { resident / 8 };
     (spare > FLOOR.max(share)).then_some(spare)
 }
@@ -202,6 +203,7 @@ fn worth(resident: u64, live: u64, kept: u64, tight: bool) -> Option<u64> {
 mod tests {
     use super::*;
     const MB: u64 = 1 << 20;
+    const M: i64 = 1 << 20;
 
     /// 每 0.2 秒一步,记账由 `f`(秒)给;返回哪几秒去看了。每次看都拿回 `got`(空着的占 `spare`)。
     fn run(r: &mut Reclaim, secs: i64, spare: u64, got: u64, f: impl Fn(i64) -> Now) -> Vec<i64> {
@@ -210,7 +212,7 @@ mod tests {
             let now = BTime(k * SEC / 5);
             if r.step(now, f(k / 5)) == Say::Look {
                 at.push(k / 5);
-                let left = spare - got;
+                let left = (spare - got) as i64;
                 let back = Some((spare, got));
                 r.done(now, Seen { left, back });
             }
@@ -290,8 +292,11 @@ mod tests {
         assert_eq!(worth(260 * MB, 210 * MB, 0, true), Some(50 * MB));
         assert_eq!(worth(260 * MB, 180 * MB, 0, false), Some(80 * MB));
         // 上次就还不回去的不再算
-        assert_eq!(worth(260 * MB, 180 * MB, 60 * MB, true), Some(20 * MB));
-        assert_eq!(worth(260 * MB, 180 * MB, 75 * MB, true), None);
+        assert_eq!(worth(260 * MB, 180 * MB, 60 * M, true), Some(20 * MB));
+        assert_eq!(worth(260 * MB, 180 * MB, 75 * M, true), None);
+        // 分配了没碰过的有 11 MB:常驻只多出 22,实际空着 33
+        assert_eq!(worth(230 * MB, 208 * MB, 0, false), None);
+        assert_eq!(worth(230 * MB, 208 * MB, -11 * M, false), Some(33 * MB));
     }
 
     /// 真的分配、释放一大片小块再还:数出来的和拿回的对得上。
@@ -334,32 +339,26 @@ mod tests {
         let mut r = Reclaim::default();
         let at = |s: i64| BTime(s * SEC);
         let back = Some((90 * MB, 30 * MB));
-        r.done(
-            at(0),
-            Seen {
-                left: 60 * MB,
-                back,
-            },
-        );
-        assert_eq!(r.kept(), 60 * MB);
+        r.done(at(0), Seen { left: 60 * M, back });
+        assert_eq!(r.kept(), 60 * M);
         assert_eq!(worth(300 * MB, 240 * MB, r.kept(), false), None);
         // 表长大,空着的只剩 5 MB
         let filled = Seen {
-            left: 5 * MB,
+            left: 5 * M,
             back: None,
         };
         r.done(at(100), filled);
-        assert_eq!(r.kept(), 5 * MB);
+        assert_eq!(r.kept(), 5 * M);
         assert!(worth(300 * MB, 240 * MB, r.kept(), false).is_some());
         // 之后空得再多,没还过就不往上调
         r.done(
             at(200),
             Seen {
-                left: 40 * MB,
+                left: 40 * M,
                 back: None,
             },
         );
-        assert_eq!(r.kept(), 5 * MB);
+        assert_eq!(r.kept(), 5 * M);
     }
 
     /// 数了不值得还的越数越少,但最多十分钟;内存偏高时最多五分钟。
@@ -377,7 +376,7 @@ mod tests {
                     r.done(
                         BTime(s * SEC),
                         Seen {
-                            left: MB,
+                            left: M,
                             back: None,
                         },
                     );
