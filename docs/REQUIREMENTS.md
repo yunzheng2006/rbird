@@ -14,7 +14,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 51 | 374 | 7 |
 | 全部 | 841 | 312 (37%) | 52 | 376 | 7 |
 
-用例 82 个已在官方 bird 上跑通且两遍一致,12 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/cli/nosock、cases/daemon/chanlog、cases/filter/ops、cases/interop/routeros、cases/kernel/relearn、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts、cases/ospf/stubarea、cases/pipe/log。
+用例 82 个已在官方 bird 上跑通且两遍一致,13 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/cli/nosock、cases/daemon/chanlog、cases/filter/ops、cases/interop/routeros、cases/kernel/relearn、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
