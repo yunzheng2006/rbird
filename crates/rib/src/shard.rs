@@ -464,27 +464,62 @@ enum Done {
     Moved,
 }
 
+/// 有变化的前缀排哪一条队。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lane {
+    /// 去邻居、去下一跳的路:不是从 BGP 对端学来的,以及默认路由。平常只有几十到几千条,
+    /// 别的路由却都指望它;整表补写时等在后面,隧道、会话就跟着断。
+    ///
+    /// 按来源分,不按主机路由分:主机路由对端想发多少有多少。
+    Vital,
+    /// 前缀没了,或下一跳变了:晚了会把流量送进黑洞。
+    First,
+    Rest,
+}
+impl Lane {
+    const ALL: [Lane; 3] = [Lane::Vital, Lane::First, Lane::Rest];
+    /// 第 `turn` 个名额依次问哪几条队,取头一条不空的。
+    ///
+    /// 每十六个里 `First` 十二个、`Rest` 三个、`Vital` 一个,`Vital` 那个是从 `Rest` 里出的:
+    /// 去邻居的路再多(内核里学来整张表),撤销最多慢十五分之一,`Rest` 也总有三个。
+    fn order(turn: u8) -> [Lane; 3] {
+        use Lane::*;
+        match turn % 16 {
+            0 => [Vital, Rest, First],
+            4 | 8 | 12 => [Rest, First, Vital],
+            _ => [First, Vital, Rest],
+        }
+    }
+}
+
+/// 一条待发的队。
+#[derive(Default)]
+struct Line {
+    q: VecDeque<u32>,
+    /// 在 `q` 里的。`Rest` 不用:头一次进待发集合才放。
+    has: PagedBits,
+    /// 一共取出过多少个;和 `marks` 里记的比。
+    popped: u64,
+}
+
 struct Sub {
     q: Arc<SubQueue>,
     gen: u32,
     table: TableId,
     mode: ExportMode,
     pending: PagedBits,
-    /// 已放进 `first` 的。
-    pending_first: PagedBits,
-    changed: VecDeque<u32>,
-    /// 上次查看以来,`first`、`changed` 合起来最长有过多少,见 [`Shard::rest`]。
+    /// 按 [`Lane`] 分的几条队。
+    lines: [Line; 3],
+    /// 轮到第几个名额。跨批接着数:零散变化一批只有一两条,每批重数就总轮不到后面的。
+    turn: u8,
+    /// 上次查看以来,几条队合起来最长有过多少,见 [`Shard::rest`]。
     peak: usize,
-    /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
-    popped: [u64; 2],
     marks: VecDeque<Mark>,
     /// 待发的前缀里哪几个来源的路由改过。只有逐条导出的(`Any`)用:同前缀里没改过的要跟着重过
     /// 一遍过滤器,但不再计数。
     news: HashMap<u32, News, ahash::RandomState>,
     /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
     gone: u32,
-    /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
-    first: VecDeque<u32>,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
@@ -497,28 +532,45 @@ struct Sub {
 }
 impl Sub {
     fn roomy(&self) -> bool {
-        self.first.capacity().max(self.changed.capacity()) > ROOMY
+        self.lines.iter().any(|l| l.q.capacity() > ROOMY)
+    }
+    /// 几条队里一共排着多少。
+    fn queued(&self) -> usize {
+        self.lines.iter().map(|l| l.q.len()).sum()
+    }
+    /// 取下一个要发的。
+    fn next(&mut self) -> Option<u32> {
+        self.turn = self.turn.wrapping_add(1);
+        for lane in Lane::order(self.turn) {
+            let l = &mut self.lines[lane as usize];
+            if let Some(n) = l.q.pop_front() {
+                l.popped += 1;
+                l.has.clear(n);
+                return Some(n);
+            }
+        }
+        None
     }
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
-    /// `first`:前缀没了或下一跳变了,要优先发。返回真:新记的,前缀要多占一个引用。
+    /// 已经排在别的队里、后来又要紧了的,再排进要紧的队,先轮到哪边就由哪边发。
+    /// 返回真:新记的,前缀要多占一个引用。
     fn mark(
         &mut self,
         me: usize,
         ready: &mut VecDeque<u32>,
         id: u32,
         net: u32,
-        first: bool,
+        lane: Lane,
     ) -> bool {
         let fresh = self.pending.set(net);
-        if first {
-            if self.pending_first.set(net) {
-                self.first.push_back(net);
-            }
-        } else if fresh {
-            self.changed.push_back(net);
+        let l = &mut self.lines[lane as usize];
+        if match lane {
+            Lane::Rest => fresh,
+            _ => l.has.set(net),
+        } {
+            l.q.push_back(net);
         }
-        self.q
-            .set_waiting(me, self.first.len() + self.changed.len());
+        self.q.set_waiting(me, self.queued());
         Shard::enqueue(ready, self, id);
         fresh
     }
@@ -615,10 +667,10 @@ impl Gate {
     }
 }
 
-/// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
+/// 放标记时排着的到哪里为止:几条队各要取到第几个,完整下发要走到哪。
 struct Mark {
     id: u64,
-    due: [u64; 2],
+    due: [u64; 3],
     feed: Option<u32>,
 }
 
@@ -1083,10 +1135,10 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
                     s.marks.push_back(Mark {
                         id,
-                        due: [
-                            s.popped[0] + s.first.len() as u64,
-                            s.popped[1] + s.changed.len() as u64,
-                        ],
+                        due: Lane::ALL.map(|l| {
+                            let l = &s.lines[l as usize];
+                            l.popped + l.q.len() as u64
+                        }),
                         feed: top,
                     });
                     Self::enqueue(&mut self.ready, s, sub);
@@ -1137,8 +1189,9 @@ impl Shard {
                 }
                 // 前缀不在表里也要答复:内核里可能多出一条
                 if let Some(n) = self.tab_mut(t).nets.get_or_insert(&net) {
-                    let first = !self.valid(self.tab(t).nets.head(n));
-                    self.mark(sub, t, n, first);
+                    let r = self.tab(t).nets.head(n);
+                    let lane = self.lane(t, n, if self.valid(r) { r } else { NONE }, NONE);
+                    self.mark(sub, t, n, lane);
                     self.reap(t, n);
                 }
             }
@@ -2538,9 +2591,12 @@ impl Shard {
             self.report_cover(t, net);
         }
         let gone = new == NONE && old != NONE;
-        let first = self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net));
         let every = self.tab(t).every > 0;
         let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        let lane = match self.tab(t).subs.is_empty() || !(best_moved || every) {
+            true => Lane::Rest,
+            false => self.lane(t, net, nb, ob),
+        };
         // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
         let me = self.id;
         let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);
@@ -2589,7 +2645,7 @@ impl Shard {
                         best_moved || (one.is_none() && best.is_some()) || near
                     }
                 };
-                if hit && s.mark(me, ready, id, net, first) {
+                if hit && s.mark(me, ready, id, net, lane) {
                     tab.nets.add_ref(net);
                 }
             }
@@ -2897,14 +2953,12 @@ impl Shard {
             table: t,
             mode,
             pending: PagedBits::default(),
-            pending_first: PagedBits::default(),
-            changed: VecDeque::new(),
+            lines: Default::default(),
+            turn: 0,
             peak: 0,
-            popped: [0; 2],
             marks: VecDeque::new(),
             news: HashMap::default(),
             gone: 0,
-            first: VecDeque::new(),
             feed: Some((feed, 0)),
             stalled: false,
             queued: true,
@@ -2943,11 +2997,23 @@ impl Shard {
         }
     }
 
-    fn mark(&mut self, id: u32, t: TableId, net: u32, first: bool) {
+    /// 最优路由从 `ob` 变成 `nb`(没有为 `NONE`),要排哪条队。
+    fn lane(&self, t: TableId, net: u32, nb: u32, ob: u32) -> Lane {
+        let own = |r: u32| r != NONE && self.src(r).peer.is_none();
+        if own(nb) || own(ob) || self.tab(t).default == net {
+            Lane::Vital
+        } else if self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net)) {
+            Lane::First
+        } else {
+            Lane::Rest
+        }
+    }
+
+    fn mark(&mut self, id: u32, t: TableId, net: u32, lane: Lane) {
         let Some(Some(s)) = self.subs.get_mut(id as usize) else {
             return;
         };
-        if s.mark(self.id, &mut self.ready, id, net, first) {
+        if s.mark(self.id, &mut self.ready, id, net, lane) {
             self.tab_mut(t).nets.add_ref(net);
         }
     }
@@ -3024,7 +3090,7 @@ impl Shard {
         let busy = self.ready.iter().any(|id| {
             self.subs[*id as usize]
                 .as_ref()
-                .is_some_and(|s| bulk || !s.changed.is_empty() || !s.first.is_empty())
+                .is_some_and(|s| bulk || s.queued() > 0)
         });
         (busy, lazy)
     }
@@ -3032,7 +3098,7 @@ impl Shard {
     /// 组一批发出去。返回还有没有(现在就能发的)。
     fn fill(&mut self, s: &mut Sub, bulk: bool) -> bool {
         // 只在这里取出,所以取之前就是最长的时候
-        s.peak = s.peak.max(s.first.len() + s.changed.len());
+        s.peak = s.peak.max(s.queued());
         let max = self.rib.tuning.export_batch;
         let mut b = Batch {
             gen: s.gen,
@@ -3045,28 +3111,21 @@ impl Shard {
         // 有几条就一次要够,不逐次翻倍
         let due = match s.feed {
             Some(_) if bulk => max,
-            _ => s.first.len() + s.changed.len(),
+            _ => s.queued(),
         };
         if due > 1 {
             b.items.reserve(due.min(max));
         }
         self.last_out = NONE;
-        let mut turn = 0u32;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
             Some(_) if bulk => max - (max / 4).max(1),
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            // 要紧的优先,但每四个里留一个给别的,免得一直轮不到
-            turn += 1;
-            let other = turn.is_multiple_of(4) && !s.changed.is_empty() || s.first.is_empty();
-            let line = if other { &mut s.changed } else { &mut s.first };
-            let Some(n) = line.pop_front() else {
+            let Some(n) = s.next() else {
                 break;
             };
-            s.popped[other as usize] += 1;
-            s.pending_first.clear(n);
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
                 if !s.skip(self.id, n, |_| blocked, false) {
@@ -3078,23 +3137,25 @@ impl Shard {
                 self.reap(s.table, n);
             }
         }
-        // 前缀来回变时 `changed` 里会留下作废的编号,别让它一直长
-        if s.changed.len() > 1024 && s.changed.len() > 2 * self.tab(s.table).nets.len() {
+        // 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另两条里一个前缀最多一个
+        const REST: usize = Lane::Rest as usize;
+        let rest = &mut s.lines[REST];
+        if rest.q.len() > 1024 && rest.q.len() > 2 * self.tab(s.table).nets.len() {
             let mut seen = PagedBits::default();
             let p = &s.pending;
             // 标记记的是"取到第几个",抽掉的要扣去
-            let (base, mut at, mut kept) = (s.popped[1], 0u64, 0u64);
+            let (base, mut at, mut kept) = (rest.popped, 0u64, 0u64);
             let mut due = s.marks.iter_mut().peekable();
-            s.changed.retain(|n| {
-                while let Some(m) = due.next_if(|m| m.due[1] <= base + at) {
-                    m.due[1] = base + kept;
+            rest.q.retain(|n| {
+                while let Some(m) = due.next_if(|m| m.due[REST] <= base + at) {
+                    m.due[REST] = base + kept;
                 }
                 at += 1;
                 let keep = p.test(*n) && seen.set(*n);
                 kept += keep as u64;
                 keep
             });
-            due.for_each(|m| m.due[1] = base + kept);
+            due.for_each(|m| m.due[REST] = base + kept);
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
             let step = if self.rib.pressure.level() == PressureLevel::Normal {
@@ -3134,19 +3195,19 @@ impl Shard {
         }
         while let Some(m) = s.marks.front() {
             let fed = m.feed.is_none_or(|top| s.feed.is_none_or(|f| f.1 >= top));
-            if !fed || s.popped[0] < m.due[0] || s.popped[1] < m.due[1] {
+            if !fed || s.lines.iter().zip(m.due).any(|(l, d)| l.popped < d) {
                 break;
             }
             b.mark = Some(m.id);
             s.marks.pop_front();
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
-        s.q.set_waiting(self.id, s.first.len() + s.changed.len() + feed);
+        s.q.set_waiting(self.id, s.queued() + feed);
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
             s.q.push(self.id, b);
         }
-        !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
+        s.queued() > 0 || (bulk && s.feed.is_some())
     }
 
     fn snapshot(
@@ -3830,8 +3891,8 @@ impl Shard {
         }
         let mut left = false;
         for s in self.subs.iter_mut().flatten() {
-            let used = s.peak.max(s.first.len() + s.changed.len());
-            for q in [&mut s.first, &mut s.changed] {
+            let used = s.peak.max(s.queued());
+            for q in s.lines.iter_mut().map(|l| &mut l.q) {
                 if q.capacity() > ROOMY && q.capacity() > 8 * used {
                     q.shrink_to(2 * used);
                 }
@@ -3870,29 +3931,29 @@ mod tests {
         }
         let now = |s: &Shard, secs: i64| BTime(s.now.0 + secs * 1_000_000);
         assert_eq!(s.rest(now(&s, 100)), None);
-        sub!().changed.reserve(1 << 20);
+        sub!().lines[Lane::Rest as usize].q.reserve(1 << 20);
         s.account();
         // 没到时候
         assert!(s.rest(now(&s, 9)).is_some_and(|d| d.as_secs() == 1));
-        assert!(sub!().changed.capacity() >= 1 << 20);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() >= 1 << 20);
         // 窗口里用到过四分之一:不缩,接着看
         sub!().peak = 1 << 18;
         assert!(s.rest(now(&s, 10)).is_some());
-        assert!(sub!().changed.capacity() >= 1 << 20);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() >= 1 << 20);
         // 整个窗口最多用了 3 万:缩,但留一倍
         sub!().peak = 30_000;
         s.rest(now(&s, 20));
-        let c = sub!().changed.capacity();
+        let c = sub!().lines[Lane::Rest as usize].q.capacity();
         assert!((60_000..=130_000).contains(&c), "{c}");
         // 用量照旧,就不再动
         for k in 3..9 {
             sub!().peak = 30_000;
             s.rest(now(&s, k * 10));
-            assert_eq!(sub!().changed.capacity(), c);
+            assert_eq!(sub!().lines[Lane::Rest as usize].q.capacity(), c);
         }
         // 彻底闲了:缩到底,也不用再醒
         assert_eq!(s.rest(now(&s, 100)), None);
-        assert!(sub!().changed.capacity() <= ROOMY);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() <= ROOMY);
         assert_eq!(s.rest(now(&s, 200)), None);
     }
 
