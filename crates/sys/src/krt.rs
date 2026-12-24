@@ -900,7 +900,9 @@ impl<K: KernelIo> Syncer<K> {
         if via.is_empty() {
             return again;
         }
-        let ids: Vec<_> = self.tables.iter().filter(|t| t.1.initialized).collect();
+        // 起来后的第一轮还没扫完的也算:已经见到的可能刚被内核删掉
+        let live = |t: &Table| t.initialized || t.scanning;
+        let ids: Vec<_> = self.tables.iter().filter(|t| live(t.1)).collect();
         let mut ids: Vec<_> = ids.into_iter().map(|t| *t.0).collect();
         ids.sort_by_key(|k| k.0);
         for id in ids {
@@ -914,6 +916,10 @@ impl<K: KernelIo> Syncer<K> {
                 t.stale.clear();
                 t.routes.remark(|f| f & SYNCED);
                 again.push(id);
+            }
+            if !t.initialized {
+                // 重扫时自然补上
+                continue;
             }
             let table = t.cfg.table;
             // 去邻居的往往是单个地址,会话和别的路由都等着它:先写。有上限,多的跟着后面一起补
@@ -2115,5 +2121,31 @@ mod tests {
             assert_eq!(k.ops.len(), 41);
             assert_eq!(r.s.unsynced(ID), (0, 0));
         }
+    }
+
+    /// 起来后的第一轮扫描途中接口断了又恢复:见到之后才被内核删掉的,不能当成还在。
+    #[test]
+    fn a_flap_during_the_first_scan_restarts_it() {
+        let mut r = Rig::new();
+        for i in 1..=4 {
+            r.preload(i, via(1, 0), RTPROT_BIRD);
+            r.set(i, Some(via(1, 0)));
+        }
+        r.preload(9, via(1, 0), RTPROT_BIRD);
+        r.s.feed_end(ID);
+        let q = r.s.begin_scan(ID).unwrap();
+        for x in r.dump() {
+            r.s.scanned(&q, x);
+        }
+        r.k.borrow_mut().routes.clear();
+        r.preload(9, via(1, 0), RTPROT_BIRD);
+        assert_eq!(r.s.iface_back(IfIndex(2)), [ID]);
+        assert!(!r.s.is_current(&q));
+        r.s.end_scan(&q, true);
+        assert!(!r.s.is_initialized(ID));
+        r.sync();
+        let v: Vec<_> = r.dump().iter().map(|x| x.net).collect();
+        assert_eq!(v, [net(1), net(2), net(3), net(4)]);
+        assert_eq!(r.s.unsynced(ID), (0, 0));
     }
 }
