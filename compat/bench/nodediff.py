@@ -382,6 +382,7 @@ def swap(a):
         for k, f in feeds.items():
             threading.Thread(target=attend, args=(k, f), daemon=True).start()
         size, need = [], sum(len(o) for o in c.ospf.values())
+        used = []  # 控制组里的 (时刻, 用量不算文件缓存, 进程自己的),MB
 
         def watch():
             while not stop.wait(0.2):
@@ -389,6 +390,11 @@ def swap(a):
                 with open("/proc/meminfo") as f:
                     mem = int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) // 1024
                 size.append((round(time.monotonic() - t0, 2), sum(n.values()), mem))
+                if box:
+                    try:
+                        used.append((size[-1][0], use("memory.current") - stat("file") / (1 << 20), stat("anon") / (1 << 20)))
+                    except (OSError, ValueError):  # 刚好收尾
+                        pass
                 if "起" in top:
                     try:
                         cur = {"常驻": shape.rss(dut.pid)["VmRSS"], "换出": use("memory.swap.current"), "用量": use("memory.current") - stat("file") / (1 << 20)}
@@ -603,7 +609,13 @@ def swap(a):
                     f.write(s)
             cut, wall = time.monotonic(), time.time()
             down(dut, tag.split("-")[0] + " 之前的")
+            start = time.monotonic() - t0
             dut = up(exe, tag, a.how == "gr")
+            if box:
+                u = [x for x in used if x[0] >= start]
+                i, j = (max(u, key=lambda x: x[k]) for k in (1, 2))
+                again = {k: n - 1 for k in feeds if (n := sum(x[1] == f"{k} 断开" for x in log if x[0] >= at)) > 1}  # 停旧程序时的那次不算
+                say(f"{tag}:从起动到停稳 用量最高 {i[1]:.0f} MB(第 {i[0] - start:.0f} 秒),进程自己的最高 {j[2]:.0f} MB(第 {j[0] - start:.0f} 秒),停稳后 {u[-1][1]:.0f} / {u[-1][2]:.0f} MB;起动之后又断开的会话 {again or '无'}")
             if half:
                 note(f"{tag} 打开 v6 内核协议")
                 shape.ctl(sock, "enable kernel6")
