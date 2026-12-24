@@ -1,6 +1,6 @@
 """改过滤器后全表重算完要多久:只改导入、只改导出、两边一起改,从 configure 到对端收齐全部新属性。
 
-  python3 -B compat/cases/load/refilter.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--import-table] [--rounds 2] [--json 文件]
+  python3 -B compat/cases/load/refilter.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog | --side 10] [--import-table] [--rounds 2] [--json 文件]
 结构:灌表对端(自制)→ 被测 → 接收对端(自制,数每个前缀最新的导入、导出版本)。两个对端都不绑核,被测和抢占程序绑在同样几个核上。
 守护进程自己一个 cgroup,与 systemd 服务一样;内存上限按核数给:线程数同时看核数和内存上限,给小了 4 核也只开一个线程。rbird 每秒记一次过载级别;两边都每秒记对端发出与收到的字节,看有没有被限速。
 """
@@ -42,6 +42,7 @@ def main():
     ap.add_argument("--routes", type=int, default=1000000)
     ap.add_argument("--cpus", type=int, default=2)
     ap.add_argument("--hog", action="store_true")
+    ap.add_argument("--side", type=int, default=0, help="旁边另有一个程序,每秒忙百分之几、其余时间睡着;与被测同一组核")
     ap.add_argument("--import-table", action="store_true")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--mem", help="守护进程的内存上限;4 核给 2G 时 rbird 默认只开一个会话线程和一个分片")
@@ -92,6 +93,9 @@ def main():
         if o.hog:
             for _ in range(o.cpus):
                 a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
+        if o.side:
+            code = f"import time\nwhile 1:\n e=time.monotonic()+{o.side / 100}\n while time.monotonic()<e: pass\n time.sleep({1 - o.side / 100})\n"
+            a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", code], cwd="/", output="/dev/null")
         time.sleep(15)  # 等级别回到平时
 
         def threads():
@@ -136,12 +140,12 @@ def main():
                 if x.get("refresh_at", 0) > w0 - 1:
                     res["对端重发"] = {"第几秒收到请求": round(x["refresh_at"] - w0, 1), "第几秒发完": x.get("resent_at") and round(x["resent_at"] - w0, 1), "MB": x.get("resent_mb")}
                 out.append(res)
-                print(o.impl, f"{o.cpus} 核", "抢占" if o.hog else "不抢占", kind, res["秒"] if done else "180 秒没完", "秒;CPU", res["CPU 秒"], "秒;", res.get("对端重发", ""), used, flush=True)
+                print(o.impl, f"{o.cpus} 核", "抢占" if o.hog else f"旁路 {o.side}%" if o.side else "不抢占", kind, res["秒"] if done else "180 秒没完", "秒;CPU", res["CPU 秒"], "秒;", res.get("对端重发", ""), used, flush=True)
                 time.sleep(12)
         levels = [x for x in d.log().split("\n") if "Load level" in x]
         if o.json:
             with open(o.json, "w") as fh:
-                json.dump({"impl": o.impl, "cpus": o.cpus, "hog": o.hog, "table": o.import_table, "runs": out, "levels": levels}, fh, ensure_ascii=False, indent=1)
+                json.dump({"impl": o.impl, "cpus": o.cpus, "hog": o.hog, "side": o.side, "table": o.import_table, "runs": out, "levels": levels}, fh, ensure_ascii=False, indent=1)
         l.close()
         for _ in range(100):
             try:
