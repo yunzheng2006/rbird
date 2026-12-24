@@ -113,7 +113,7 @@
 | `configure commit <编号> [timeout N]` | 0003 / 0004 | 默认 300 秒内要确认 |
 | `configure confirm [编号]` | 0018 | 编号对不上时拒绝,倒计时照走 |
 | `configure rollback [版本]` | 0003 / 0004 | 不带版本:内容与现在不同的、最近一个确认过的 |
-| `configure history` | 0000 | 0029 行:版本号、时间、摘要、是否确认、`current`、来源 |
+| `configure history` | 0000 | 0029 行:版本号、时间、摘要、是否确认、`current`、来源;读不懂的版本写 `cannot be used` 和原因 |
 
 拒绝一律 8011。最多留 3 份没提交的计划。
 
@@ -121,6 +121,8 @@
 
 - 试算只算出过滤器的变化。入过滤器写 `not counted`;增删或改动了静态、直连、pipe 协议时另有一行说明它们没有计入。
 - 两段式提交的倒计时中,普通 `configure` 读到坏配置**不**取消倒计时;`configure timeout` 的倒计时会取消,与 BIRD 相同。
+- 存档格式:现在写 `rbird-config 2`,`rbird-config 1` 照样能读、能退回。从装上第一台机器起,再改格式必须让上一版程序读得了。
+- 换回只认旧格式的程序(`7c7f284f` 及更早):照常启动,按磁盘上的配置跑,新格式的文件不动也不用。**换回之前先确认没有待确认的提交、磁盘与运行的一致**(先执行 `configure plan`,它不应用任何东西;再看 `configure status`,里面不能有 `undo in` 和 `differs from`。不先 `plan`,只用过原有命令的进程不会在应答里写 `differs from`);否则它读不到确认过的那份,会用上没确认或已被退掉的配置。
 - 默认的存档目录用不了时照常启动,不报错;`plan` 可以用,`commit` 拒绝,原有的 `configure` 照做并写错误日志。
 
 ## 与 BIRD 不同的地方
