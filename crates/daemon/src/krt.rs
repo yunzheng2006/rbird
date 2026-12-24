@@ -196,7 +196,10 @@ impl Gather {
         }
         {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/tmp/gathered") {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .open("/tmp/gathered")
+            {
                 let _ = f.write_all(format!("{}\n", std::process::id()).as_bytes());
             }
         }
