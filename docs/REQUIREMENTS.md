@@ -6,15 +6,15 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
 | 1 | 225 | 214 | 4 | 218 | 2 |
-| 2 | 102 | 89 | 1 | 91 | 3 |
+| 2 | 102 | 89 | 1 | 92 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 83 | 8 | 42 | 61 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
-| 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 51 | 374 | 7 |
-| 全部 | 841 | 312 (37%) | 52 | 376 | 7 |
+| 6 | 424 | 2 | 1 | 3 | 0 |
+| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 51 | 375 | 6 |
+| 全部 | 841 | 313 (37%) | 52 | 378 | 6 |
 
-用例 82 个已在官方 bird 上跑通且两遍一致,13 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/cli/nosock、cases/daemon/chanlog、cases/filter/ops、cases/interop/routeros、cases/kernel/relearn、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts、cases/ospf/stubarea、cases/pipe/log。
+用例 87 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -314,7 +314,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-009 | 1 | 客户端不读(输出堵住):内存不涨,别的客户端不受影响 | B/nest/cli.c | 用例 | cli | cli/clients | 通过 |
 | CMD-010 | 1 | 命令关键字可缩写到不歧义(`show proto`、`sh ro`)与 `?` 帮助(由 birdc 本地完成) | 上层系统;B/client/commands.c | 用例 | cli | cli/detail | 通过 |
 | CMD-011 | 1 | 认不出的命令、语法错误:`9001 syntax error, unexpected …`,退出码 1 | 上层系统;实跑 | 用例 | cli | cli/show | 通过 |
-| CMD-012 | 1 | 套接字不存在 / 没人听:birdc 自己的 `Unable to connect to server control socket`;守护进程崩溃时连接立即断(birdc 报 `Connection closed`),调用方据此重试 | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
+| CMD-012 | 1 | 套接字不存在 / 没人听:birdc 自己的 `Unable to connect to server control socket`;守护进程崩溃时连接立即断(birdc 报 `Connection closed`),调用方据此重试 | 上层系统 | 用例 | daemon | cli/nosock<br>daemon/unit | 通过 |
 
 ### 8.2 查询命令
 
@@ -370,7 +370,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 通过 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 通过 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states<br>daemon/lifelog | 不一致 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 通过 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 通过 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
@@ -420,7 +420,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-005 | 1 | 别的程序删了自己的路由:下一次扫描(按 `scan time`)补回;补回之前不告警不崩 | 上层系统 | 用例:scan time 2 | sys | kernel/foreign | 通过 |
 | KRN-006 | 1 | 表里多出 `proto bird` 但自己没有的路由:扫描时删掉 | B/sysdep/unix/krt.c:633-720 | 用例 | sys | kernel/foreign | 通过 |
 | KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 通过 |
-| KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/restart<br>load/oom | 通过 |
+| KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/relearn<br>kernel/restart<br>load/oom | 通过 |
 | KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 通过 |
 | KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/trouble | 通过 |
 | KRN-011 | 2 | netlink 通知丢失(缓冲溢出):`Kernel dropped some netlink messages, will resync on next scan.`,之后状态正确 | B/sysdep/linux/netlink.c:2009 | 用例:大量外部改动 | sys | kernel/overrun | 通过 |
@@ -447,7 +447,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | LIFE-002 | 1 | `-f` 前台;`-d` 前台;`-D 文件` 调试输出写文件、仍转后台。配置里没写 `log` 时:`-d` 的日志到 stderr,`-f` 的只到 syslog、stderr 是空的;写了 `log` 就只按配置走 | 上层系统 | 用例 | daemon | daemon/args | 通过 |
 | LIFE-003 | 1 | `-p -c 配置`:只检查。对 0 / 错 1;错误写 stderr,形如 `bird: 文件:行:列 说明` | 上层系统;实跑 | 用例 | daemon, conf | conf/errors | 通过 |
 | LIFE-004 | 1 | `--version` 输出到 **stderr**,首行须匹配 `^BIRD( version)? 2\.17\.5(空白\|行尾)`。安装脚本据此判断版本,不匹配会重装 | 上层系统;实跑 | 用例 | daemon | daemon/unit | 通过 |
-| LIFE-005 | 1 | 安装位置不变:`/usr/local/sbin/bird`、`/usr/local/sbin/birdc`,两者同目录 | 上层系统 | 部署说明 + 用例 | daemon | daemon/systemd | 通过 |
+| LIFE-005 | 1 | 安装位置不变:`/usr/local/sbin/bird`、`/usr/local/sbin/birdc`,两者同目录 | 上层系统 | 部署说明 + 用例 | daemon | cli/nosock<br>daemon/systemd | 通过 |
 | LIFE-006 | 1 | pid 文件:内容 `PID\n`,退出时删除;转后台后写的是子进程的 | 上层系统;B/main.c:680-730 | 用例 | daemon | daemon/unit | 通过 |
 | LIFE-007 | 1 | 配置文件打不开、语法错时不启动,退出码非 0 | B/main.c:258 | 用例 | daemon | conf/errors<br>daemon/args | 通过 |
 | LIFE-008 | 1 | `-u 用户 -g 组` 降权后仍能写内核路由、开特权端口(保留 CAP_NET_ADMIN / NET_BIND_SERVICE / NET_RAW) | B/sysdep/linux/syspriv.h | 用例 | daemon, sys | — | 未测 |
@@ -827,7 +827,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-ospf-merge-external | 6 | `merge external switch` | B/doc/bird.sgml:4901 | 用例 | ospf | — | 未测 |
 | M6-ospf-graceful-restart | 6 | `graceful restart switch\|aware` | B/doc/bird.sgml:4909 | 用例 | ospf | — | 未测 |
 | M6-ospf-graceful-restart-time | 6 | `graceful restart time number` | B/doc/bird.sgml:4929 | 用例 | ospf | — | 未测 |
-| M6-ospf-stub | 6 | `stub` | B/doc/bird.sgml:4939 | 用例 | ospf | — | 未测 |
+| M6-ospf-stub | 6 | `stub` | B/doc/bird.sgml:4939 | 用例 | ospf | ospf/stubarea | 通过 |
 | M6-ospf-nssa | 6 | `nssa` | B/doc/bird.sgml:4945 | 用例 | ospf | — | 未测 |
 | M6-ospf-summary | 6 | `summary switch` | B/doc/bird.sgml:4953 | 用例 | ospf | — | 未测 |
 | M6-ospf-default-nssa | 6 | `default nssa switch` | B/doc/bird.sgml:4961 | 用例 | ospf | — | 未测 |
