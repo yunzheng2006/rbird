@@ -6,6 +6,8 @@
 //! - **先后**:会话线程先投"建立了",之后才往路由表送路由。所以取到一批路由之后,先把邮箱里的处理完再处理这批。
 //! - **站收得慢**:攒了 [`SOFT`] 还没发出去,就不再取路由,变化在路由表里合并,只留最后一次;`tx buffer limit`
 //!   管的是已经编好的。一分钟一个字节都发不出去,断开重连。
+//! - **攒一会儿再取**:闲着时来了变化,等 [`LINGER`] 再取,取就取到没有为止。站上看晚几十毫秒没有关系,
+//!   一条一条地醒、一条一条地写,CPU 要多花几倍。
 
 use crate::bfdd::{wall_base, IgpNotice};
 use crate::dev::device;
@@ -32,17 +34,23 @@ const GATHER: i64 = 100_000;
 const STALLED: i64 = 60_000_000;
 /// 编好还没发出去的超过这么多就先不取路由。
 const SOFT: usize = 4 << 20;
+/// 发空以后缓冲最多留这么大。
+const SPARE: usize = 256 << 10;
 const BATCH: usize = 512;
+const LINGER: i64 = 20_000;
 /// 通道编号从这里往上找空的:与配置里的、动态会话的都隔开。
 const CHANNELS: u32 = rbird_conf::SPAWNED_IDS + (8 << 10);
 
 const T_CONNECT: TimerId = TimerId(0);
 const T_FEED: TimerId = TimerId(1);
 const T_STALL: TimerId = TimerId(2);
-/// 路由表有变化,或者手里还有没处理的。
-const F_AGAIN: u32 = 0;
+const T_TAKE: TimerId = TimerId(3);
+/// 路由表有变化。
+const F_CHANGED: u32 = 0;
 /// 有一条会话起落没投进来:站上的已经不对了,断开重报。
 const F_MISSED: u32 = 1;
+/// 手里还有取到没处理的。
+const F_HELD: u32 = 2;
 
 pub enum BmpMsg {
     Peer(Box<PeerEvent>),
@@ -135,6 +143,10 @@ struct Worker {
     tables: HashMap<TableId, Table>,
     /// 取到还没处理的,见模块说明。
     held: Vec<(TableId, ExportEvent)>,
+    /// 攒够了,正在取;取空了再从头攒。
+    taking: bool,
+    /// 编一条用的,反复用。
+    buf: Vec<u8>,
     token: u64,
     /// 墙上时间减单调时间。
     wall: i64,
@@ -149,7 +161,7 @@ pub fn spawn(
 ) -> io::Result<Mailbox<BmpMsg>> {
     let (r, mb) = Reactor::new(ReactorSize {
         queue: 64 * 1024,
-        flags: 2,
+        flags: 3,
         preallocate: false,
     })?;
     let id = x.proto;
@@ -167,6 +179,8 @@ pub fn spawn(
         peers: HashMap::new(),
         tables: HashMap::new(),
         held: Vec::new(),
+        taking: false,
+        buf: Vec::new(),
         token: 0,
         wall: 0,
         stop: false,
@@ -223,7 +237,9 @@ impl Worker {
                     Event::Timer(T_CONNECT) if !self.started => self.connect(),
                     Event::Timer(T_FEED) => self.feed(),
                     Event::Timer(T_STALL) if !self.out.is_empty() => self.stalled(),
+                    Event::Timer(T_TAKE) => self.taking = true,
                     Event::Flag(F_MISSED) => self.missed(),
+                    Event::Flag(F_CHANGED) if !self.taking => self.after(T_TAKE, LINGER),
                     Event::Timer(_) | Event::Flag(_) => {}
                 }
             }
@@ -380,8 +396,10 @@ impl Worker {
         for (_, t) in self.tables.drain() {
             let _ = self.rib.close_channel(t.chan);
         }
+        self.taking = false;
         self.r.timers.cancel(T_FEED);
         self.r.timers.cancel(T_STALL);
+        self.r.timers.cancel(T_TAKE);
     }
     /// 停协议。
     fn shut(&mut self) {
@@ -439,7 +457,7 @@ impl Worker {
         (self.sent, self.total) = (self.sent + n, self.total + n);
         if self.out.is_empty() {
             self.r.timers.cancel(T_STALL);
-            if self.out.capacity() > SOFT {
+            if self.out.capacity() > SPARE {
                 self.out = VecDeque::new();
             }
         } else if n > 0 {
@@ -573,7 +591,7 @@ impl Worker {
                 Err(e) => return log!(Err, "{}: Cannot open channel: {e}", self.x.name),
             };
             let mb = self.r.mailbox();
-            let ex = ch.exporter(Arc::new(move || mb.set_flag(F_AGAIN)));
+            let ex = ch.exporter(Arc::new(move || mb.set_flag(F_CHANGED)));
             let new = Table {
                 chan: id,
                 ex,
@@ -598,6 +616,9 @@ impl Worker {
 
     /// 取一批,下一轮先处理邮箱再处理它。
     fn take(&mut self) {
+        if !self.taking {
+            return;
+        }
         // 上限配得很小时也要在碰到它之前停下,否则一灌全表就断开重连
         if self.out.len() >= SOFT.min(self.x.cfg.tx_limit as usize / 4) {
             // 写出去之后会再来
@@ -610,8 +631,10 @@ impl Worker {
                 self.held.extend(ev.drain(..).map(|e| (*id, e)));
             }
         }
-        if !self.held.is_empty() {
-            self.r.mailbox().set_flag(F_AGAIN);
+        // 取空之后再来的,订阅会另外叫醒
+        self.taking = !self.held.is_empty();
+        if self.taking {
+            self.r.mailbox().set_flag(F_HELD);
         }
     }
 
@@ -662,7 +685,8 @@ impl Worker {
             Some(r) => r.lastmod.0,
             None => BTime::now().0,
         };
-        let mut b = Vec::new();
+        let mut b = std::mem::take(&mut self.buf);
+        b.clear();
         let ok = bmp::route(
             &mut b,
             &p.p,
@@ -677,6 +701,7 @@ impl Worker {
         } else {
             log!(Warn, "{}: Cannot encode update for {}", self.x.name, c.net);
         }
+        self.buf = b;
     }
 
     // ---- 显示 ----
