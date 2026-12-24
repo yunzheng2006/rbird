@@ -145,6 +145,42 @@ pub enum Output {
     /// `shed` 过的通道不再有缺口:取回完了,或者会话断开、重连了。每次 `shed` 对应一次。
     Recovered(usize),
     Log(LogClass, String),
+    /// 旁听到的,只在 [`crate::Session::set_tap`] 开了才有。
+    Tap(Box<Tap>),
+}
+
+/// 旁听一个会话要什么;数值与配置里的 `mrtdump` 掩码相同。
+pub mod tap {
+    pub const STATES: u32 = 1;
+    /// 收到的报文。
+    pub const MESSAGES: u32 = 2;
+}
+
+/// 旁听到的一件事:原样的报文或状态变化,连同当时的会话情况。MRT 用它写文件;BMP 要的也是这些。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Tap {
+    pub peer_as: u32,
+    pub local_as: u32,
+    /// 直连邻居所在的接口,没有是 0。
+    pub iface: IfIndex,
+    /// 会话是不是 IPv4 的;两个地址可能还没有。
+    pub v4: bool,
+    /// 这条连接两头的地址;没有连接时没有。
+    pub peer_ip: Option<IpAddr>,
+    pub local_ip: Option<IpAddr>,
+    pub what: Tapped,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Tapped {
+    /// 状态机的状态,按 RFC 6396 的编号(1 是 Idle,6 是 Established)。
+    State { old: u8, new: u8 },
+    /// 收到的整条报文,连报文头。`as4`:双方都用四字节 AS 号;`add_path`:前缀带路径号。
+    Received {
+        message: Vec<u8>,
+        as4: bool,
+        add_path: bool,
+    },
 }
 
 /// 会话建立后一个通道的情况。

@@ -1188,6 +1188,7 @@ impl Daemon {
                             ^ (u64::from(p.id.0) << 40)
                             ^ u64::from(std::process::id()),
                         debug: p.debug,
+                        tap: 0,
                         tx_cap: rbird_bgp::session::DEFAULT_TX_CAP,
                         log_rate: rbird_bgp::session::DEFAULT_LOG_RATE,
                     };

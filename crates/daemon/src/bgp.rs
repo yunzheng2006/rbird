@@ -500,6 +500,7 @@ impl Worker {
             }
             Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
             Output::Bfd(spec) => self.bfd(p, spec),
+            Output::Tap(_) => {}
         }
     }
 

@@ -133,6 +133,7 @@ pub fn session_with(host: usize, mut cf: BgpConfig, f: impl Fn(&mut SessionParam
         dynamic_ip: None,
         seed: host as u64 + 7,
         debug: 0xff,
+        tap: 0,
         tx_cap: 200_000,
         log_rate: session::DEFAULT_LOG_RATE,
     };
