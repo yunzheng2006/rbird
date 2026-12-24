@@ -1110,7 +1110,7 @@ mod queue_tests {
             })));
             assert!(q.rest());
             let mut pushed = 0;
-            while q.credit(0) {
+            while q.credit(0, false) {
                 // 每秒 500 条、歇 25 毫秒只有十来批,不该叫
                 assert!(pushed > 20 || each > 3 || n.load(Relaxed) == 0);
                 q.push(0, (), each, false);
@@ -1118,7 +1118,7 @@ mod queue_tests {
             }
             assert_eq!(n.load(Relaxed), 1, "每批 {each} 条,压了 {pushed} 批");
             // 别的分片没被连累
-            assert!(q.credit(1));
+            assert!(q.credit(1, false));
         }
     }
 }
