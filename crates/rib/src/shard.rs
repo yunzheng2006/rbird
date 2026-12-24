@@ -389,6 +389,13 @@ impl Rtes {
     }
 }
 
+/// 见 [`Shard::entrant`]。
+struct Entrant<'a> {
+    r: u32,
+    /// (优先级, 协议类别, 依据);无效的没有。
+    brief: Option<(u64, ProtoClass, Brief<'a>)>,
+}
+
 struct Table {
     cfg: Arc<TableConfig>,
     nets: NetTab,
@@ -1453,54 +1460,60 @@ impl Shard {
 
     /// `rte_better()`:`new` 不比 `old` 差。
     fn better(&self, new: u32, old: u32) -> bool {
-        if !self.valid(old) {
-            return true;
-        }
-        if !self.valid(new) {
-            return false;
-        }
-        let brief = |r: u32| {
+        self.beats(&self.entrant(new), &self.entrant(old))
+    }
+    /// 参加比较的一条路由,连同不看属性就能拿到的依据。整组选的时候擂主的只取一次。
+    #[inline(always)]
+    fn entrant(&self, r: u32) -> Entrant<'_> {
+        let of = || {
             let e = self.rtes.get(r);
             let a = self.attrs.ents.get(e.attr);
-            let dest = match self.host_state(a.host, false) {
-                Some(s) => &s.dest,
-                None => &self.attrs.arc(e.attr).dest,
-            };
-            Brief {
-                rank: a.rank,
+            let s = self.srcs.ents.get(self.src_id(r, e));
+            // 没有解析结果的,下一跳和度量在属性里,`rank` 已经替它们看过
+            let (unreachable, igp_metric) = self
+                .host_state(a.host, false)
+                .map_or((false, 0), |s| (s.dest == Dest::Unreachable, s.igp_metric));
+            let b = Brief {
+                rank: a.rank & ((1 << 48) - 1),
                 pflags: e.pflags(),
-                unreachable: *dest == Dest::Unreachable,
-            }
+                unreachable,
+                igp_metric,
+                peer: s.peer.as_ref().map(|p| &*p.0),
+            };
+            (a.rank >> 48, s.class, b)
         };
-        let (mut n, mut o) = (brief(new), brief(old));
-        let pref = |b: &mut Brief| {
-            let p = b.rank >> 48;
-            b.rank &= (1 << 48) - 1;
-            p
+        Entrant {
+            r,
+            brief: self.valid(r).then(of),
+        }
+    }
+    fn beats(&self, new: &Entrant<'_>, old: &Entrant<'_>) -> bool {
+        let Some((op, oc, bo)) = &old.brief else {
+            return true;
         };
-        let (np, op) = (pref(&mut n), pref(&mut o));
+        let Some((np, nc, bn)) = &new.brief else {
+            return false;
+        };
         if np != op {
             return np > op;
         }
-        let (nc, oc) = (self.src(new).class, self.src(old).class);
         if nc != oc {
             return nc.rank() > oc.rank();
         }
-        let Some(f) = self.ops.get(nc) else {
+        let Some(f) = self.ops.get(*nc) else {
             return false;
         };
-        let quick = f.quick(n, o);
-        if let (Some(v), false) = (quick, cfg!(debug_assertions)) {
+        if let Some(v) = f.quick(bn, bo) {
+            debug_assert_eq!(v, f.better(&self.view(new.r), &self.view(old.r)));
             return v;
         }
-        let (n, o) = (self.view(new), self.view(old));
-        debug_assert!(quick.is_none_or(|v| v == f.better(&n, &o)));
-        if f.better(&n, &o) {
+        let (n, o) = (self.view(new.r), self.view(old.r));
+        if f.settle(&n, &o, bn, bo) {
             return true;
         }
         // 平局本来是先到先得。启动时谁先到要看线程快慢,改按协议的声明次序,每次都一样;
         // 之后维持先到先得(与 BIRD 相同),已经选定的不会因此变动
-        nc == ProtoClass::Static
+        *nc == ProtoClass::Static
             && self.rib.starting.load(Relaxed)
             && !f.better(&o, &n)
             && (n.src.proto.0, n.src.private) < (o.src.proto.0, o.src.private)
@@ -2142,15 +2155,17 @@ impl Shard {
         if head == NONE {
             return;
         }
-        let (mut best, mut best_prev) = (head, NONE);
+        let (mut best, mut best_prev) = (self.entrant(head), NONE);
         let (mut prev, mut r) = (head, self.rtes.next(head));
         while r != NONE {
-            if self.better(r, best) {
-                (best, best_prev) = (r, prev);
+            let e = self.entrant(r);
+            if self.beats(&e, &best) {
+                (best, best_prev) = (e, prev);
             }
             prev = r;
             r = self.rtes.next(r);
         }
+        let best = best.r;
         if best_prev != NONE {
             let best = self.own_tail(t, net, best);
             self.unlink_after(t, net, best_prev, best);

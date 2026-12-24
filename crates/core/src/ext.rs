@@ -456,6 +456,31 @@ impl ExtAttrs {
             (AttrCode(r.code), v)
         })
     }
+    /// 按编号升序走到 `last` 为止,每项给编号、数据的首字、字数。只看项头,数据一概不解:
+    /// 选路打平之后每比一次都要走,走一项只有十来条指令。首字只对整数类的有意义,别的类型为 `None`。
+    #[inline(always)]
+    pub fn heads(&self, last: AttrCode, mut f: impl FnMut(AttrCode, Option<u32>, usize)) {
+        let words = self.words();
+        let mut pos = 0;
+        while let Some([h0, h1]) = words.get(pos..).and_then(|w| w.first_chunk()) {
+            let code = (h0 >> 16) as u16;
+            if code > last.0 {
+                return;
+            }
+            let n = ((h1 & 0xff_ffff) as usize).div_ceil(4);
+            let kind = (h1 >> 24) as u8;
+            let int = matches!(kind, K_U32 | K_BITFIELD | K_ROUTER_ID);
+            let v = if int {
+                words.get(pos + 2).copied()
+            } else {
+                None
+            };
+            if kind != K_UNSET {
+                f(AttrCode(code), v, n);
+            }
+            pos += 2 + n;
+        }
+    }
     /// 是不是同一块内存(快速判等用)。
     pub fn ptr_eq(&self, o: &Self) -> bool {
         match (&self.0, &o.0) {
@@ -677,6 +702,20 @@ mod tests {
                 assert_eq!(many[i], slow(*c));
                 assert_eq!(e.get(*c), slow(*c));
                 assert_eq!(e.get_u32(*c), slow(*c).and_then(|v| v.as_u32()));
+            }
+            for last in [codes[4], codes[9]] {
+                let mut heads = Vec::new();
+                e.heads(last, |c, v, n| heads.push((c, v, n)));
+                let want: Vec<_> = e.iter().take_while(|x| x.code <= last).collect();
+                assert_eq!(heads.len(), want.len());
+                for ((c, v, n), w) in heads.iter().zip(want) {
+                    assert_eq!((*c, *v), (w.code, w.value.as_u32()));
+                    let len = match w.value {
+                        AttrRef::Opaque(b) => b.len().div_ceil(4),
+                        _ => 1,
+                    };
+                    assert_eq!(*n, len);
+                }
             }
             let some = e.get_many([codes[2], codes[7]]);
             assert_eq!(some, [slow(codes[2]), slow(codes[7])]);
