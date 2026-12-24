@@ -10,7 +10,7 @@ use crate::fd::Af;
 use crate::ledger::{Cursor, Ledger, DIRTY, SEEN, SYNCED};
 use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
-use rbird_core::{BTime, Dest, Net, NextHops};
+use rbird_core::{BTime, Dest, IfIndex, Net, NextHops};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,6 +169,8 @@ pub enum Step {
     Rescan(KrtId),
 }
 
+/// 接口恢复时先写多少条主机路由:约一批,几毫秒的事。
+const HOSTS_FIRST: usize = 512;
 /// 同一小批最多试几次。
 const TRIES: u32 = 10;
 /// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
@@ -227,6 +229,8 @@ enum Work {
         left: usize,
         redo: Vec<Net>,
         tries: u32,
+        /// 内核里可能还有同键的:是我们自己写过的,照换。首次补缺时同键的可能是别人的,不换。
+        ours: bool,
     },
 }
 
@@ -528,6 +532,7 @@ impl<K: KernelIo> Syncer<K> {
             left,
             redo,
             tries,
+            ours,
         } = &mut w
         else {
             return Step::Idle;
@@ -557,7 +562,11 @@ impl<K: KernelIo> Syncer<K> {
             };
             if let Some(a) = self.attrs.get(i) {
                 // 不用替换:同键的可能是别人写的。重试时遇到"已存在",由随后的扫描核对
-                self.push(Who::Route(*id, *n), Op::Add, n, table, &a);
+                if *ours {
+                    self.replace(*id, n, table, Some(&a), Some(&a));
+                } else {
+                    self.push(Who::Route(*id, *n), Op::Add, n, table, &a);
+                }
             }
         }
         if self.flush() {
@@ -835,11 +844,75 @@ impl<K: KernelIo> Syncer<K> {
                 left: missing,
                 redo: Vec::new(),
                 tries: 0,
+                ours: false,
             });
         }
         // 先补后删:缺的比多余的要紧
         self.purge(req.id, cfg, stale);
         self.flush();
+    }
+
+    /// 接口断开又恢复了:内核在断开时把经它的路由都删了,不管协议看没看出来,照账本补写一遍。
+    /// 不等平常的扫描,也不必扫全表。返回正在扫描、因此要重新安排一次的:扫到的可能是断开时的样子。
+    pub fn iface_back(&mut self, i: IfIndex) -> Vec<KrtId> {
+        let via: HashSet<u32> = (0u32..)
+            .zip(&self.attrs.items)
+            .filter(|(_, a)| {
+                let hops = a.as_ref().map_or(&[][..], |a| a.0.dest.next_hops());
+                hops.iter().any(|h| h.iface == i)
+            })
+            .map(|(n, _)| n)
+            .collect();
+        let mut again = Vec::new();
+        if via.is_empty() {
+            return again;
+        }
+        let ids: Vec<_> = self.tables.iter().filter(|t| t.1.initialized).collect();
+        let mut ids: Vec<_> = ids.into_iter().map(|t| *t.0).collect();
+        ids.sort_by_key(|k| k.0);
+        for id in ids {
+            let Some(t) = self.tables.get_mut(&id) else {
+                continue;
+            };
+            if t.scanning {
+                // 换掉轮次,这一轮剩下的结果就不认了;标记也只在那一轮里有意义
+                t.scanning = false;
+                t.epoch = 0;
+                t.stale.clear();
+                t.routes.remark(|f| f & SYNCED);
+                again.push(id);
+            }
+            let table = t.cfg.table;
+            // 去邻居的往往是单个地址,会话和别的路由都等着它:先写。有上限,多的跟着后面一起补
+            let first: Vec<_> = t
+                .routes
+                .iter()
+                .filter(|(n, a, _)| host(n) && via.contains(a))
+                .take(HOSTS_FIRST)
+                .map(|(n, a, _)| (n, a))
+                .collect();
+            let left = t.routes.stale_attrs(|a| via.contains(&a));
+            for (n, _) in &first {
+                t.routes.mark(n, 0);
+            }
+            for (n, a) in &first {
+                if let Some(a) = self.attrs.get(*a) {
+                    self.replace(id, n, table, Some(&a), Some(&a));
+                }
+            }
+            self.flush();
+            if left > first.len() {
+                self.work.push_back(Work::Fill {
+                    id,
+                    at: Cursor::default(),
+                    left: left - first.len(),
+                    redo: Vec::new(),
+                    tries: 0,
+                    ours: true,
+                });
+            }
+        }
+        again
     }
 
     /// 某个内核协议现在记着多少条。
@@ -903,6 +976,14 @@ fn kernel_metric(net: &Net, m: u32) -> u32 {
     match net {
         Net::Ip6(_) if m == 0 => 1024,
         _ => m,
+    }
+}
+
+fn host(n: &Net) -> bool {
+    match n {
+        Net::Ip4(p) => p.plen() == 32,
+        Net::Ip6(p) => p.plen() == 128,
+        _ => false,
     }
 }
 
@@ -1851,5 +1932,59 @@ mod tests {
         }
         let share = busy * 1000 / (now - from);
         assert!((200..=280).contains(&share), "占了千分之 {share}");
+    }
+
+    /// 接口断过:内核悄悄删了经它的路由,恢复后只补这些,别的不碰;扫描途中恢复的,那轮结果作废。
+    #[test]
+    fn routes_lost_with_an_interface_are_written_back() {
+        for scanning in [false, true] {
+            let mut r = Rig::new();
+            let other = |gw: u8| {
+                Arc::new(KAttrs::new(
+                    Dest::via([203, 0, 113, gw].into(), IfIndex(3)),
+                    0,
+                ))
+            };
+            for i in 0..60 {
+                r.set(
+                    i,
+                    Some(if i % 3 == 0 {
+                        other(i)
+                    } else {
+                        via(i % 5 + 1, 0)
+                    }),
+                );
+            }
+            let far = Net::Ip4(Prefix4::new([192, 0, 2, 201].into(), 32).unwrap());
+            r.s.set(ID, far, Some(via(9, 0)));
+            r.s.feed_end(ID);
+            r.sync();
+            let whole = r.dump();
+            assert_eq!(whole.len(), 61);
+            let q = scanning.then(|| r.s.begin_scan(ID).unwrap());
+            let gone = |x: &KRoute| x.attrs.dest.next_hops()[0].iface == IfIndex(2);
+            {
+                let mut k = r.k.borrow_mut();
+                k.routes.retain(|_, x| !gone(x));
+                assert_eq!(k.routes.len(), 20);
+                k.ops.clear();
+            }
+            assert_eq!(r.s.iface_back(IfIndex(7)), []);
+            assert!(r.k.borrow().ops.is_empty());
+            let again = r.s.iface_back(IfIndex(2));
+            assert_eq!(again.len(), usize::from(scanning));
+            // 主机路由不等后面那一大批
+            assert_eq!(r.k.borrow().ops[0].1, far);
+            if let Some(q) = q {
+                assert!(!r.s.is_current(&q));
+                r.s.end_scan(&q, true);
+            }
+            r.finish();
+            assert_eq!(r.dump(), whole);
+            let k = r.k.borrow();
+            assert!(k.ops.iter().all(|o| o.0 == Op::Replace));
+            assert_eq!(k.ops.len(), 41);
+            assert_eq!(r.s.unsynced(ID), (0, 0));
+        }
     }
 }

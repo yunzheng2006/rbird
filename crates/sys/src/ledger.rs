@@ -367,6 +367,23 @@ impl Ledger {
         self.v6.each(&mut one);
         self.rest.values_mut().for_each(|e| e.1 = f(e.1));
     }
+    /// 属性编号合条件的,标上 [`DIRTY`]、去掉 [`SYNCED`];返回有几条。
+    pub fn stale_attrs(&mut self, want: impl Fn(u32) -> bool) -> usize {
+        let mut n = 0;
+        let mut one = |c: &mut u32| {
+            if want(*c & ATTRS) {
+                *c = with(*c, (flags(*c) | DIRTY) & !SYNCED);
+                n += 1;
+            }
+        };
+        self.v4.each(&mut one);
+        self.v6.each(&mut one);
+        for e in self.rest.values_mut().filter(|e| want(e.0)) {
+            e.1 = (e.1 | DIRTY) & !SYNCED;
+            n += 1;
+        }
+        n
+    }
     /// 接着上次走,把标了 [`DIRTY`] 的取到 `out` 里、去掉标记;`out` 够 `max` 条或看过 `look` 条就停。
     /// 走完了返回真。途中加进来、改过的由放入的人决定带不带标记。
     pub fn take_dirty(

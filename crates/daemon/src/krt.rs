@@ -46,6 +46,8 @@ pub enum KrtMsg {
     Relearn(ProtoId),
     /// `learn`:有接口关了。内核清走它的路由时不一定通知,马上扫一遍。
     IfaceDown,
+    /// 接口断开后又恢复了,经它的路由要补写。
+    IfaceBack(IfIndex),
     /// `learn`:通道的 preference 换了。
     Preference(ProtoId, u16),
     Scanned(ScanRequest, Vec<KRoute>),
@@ -803,6 +805,11 @@ impl<K: KernelIo> Worker<K> {
                 self.rescan_learning(1_000_000);
             }
             KrtMsg::IfaceDown => self.rescan_learning(0),
+            KrtMsg::IfaceBack(i) => {
+                for k in self.s.iface_back(i) {
+                    self.r.timers.set(TimerId(k.0.into()), BTime::now());
+                }
+            }
             KrtMsg::Relearn(p) => {
                 if let Some(l) = self.protos.get_mut(&p).and_then(|p| p.learn.as_mut()) {
                     l.importer.reset_limits();

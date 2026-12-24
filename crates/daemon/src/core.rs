@@ -2156,12 +2156,22 @@ impl Daemon {
         };
         let up = |v: &Snapshot, i| v.iter().any(|x| x.index == i && x.flags.up);
         let down = self.ifaces.iter().any(|i| i.flags.up && !up(&s, i.index));
+        // 刚出现的不算:没有路由经过它
+        let was = |i| self.ifaces.iter().any(|x| x.index == i && !x.flags.up);
+        let back: Vec<_> = s
+            .iter()
+            .filter(|i| i.flags.up && was(i.index))
+            .map(|i| i.index)
+            .collect();
         self.ifaces = s.clone();
         if down && self.protos.iter().any(learns) {
             let _ = self.krt.send_wait(Lane::Control, KrtMsg::IfaceDown);
         }
         for e in &ev {
             self.rib.iface_event(e);
+        }
+        for i in back {
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::IfaceBack(i));
         }
         self.bgp.broadcast(|| BgpMsg::Ifaces(s.clone()));
         self.hub.ifaces(s.clone());
