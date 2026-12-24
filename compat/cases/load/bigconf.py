@@ -1,7 +1,7 @@
 """大配置的耗时与内存:五万条的前缀集,加上几百个会话各自的过滤器;官方与 rbird 同一份配置轮流跑,取多次里的中位数。
 
   python3 -B compat/cases/load/bigconf.py [--rounds 5] [--also 另一份 rbird]
-判定:`-p`、configure(一字不改 / 改一个过滤器 / 前缀集换一条)、启动、常驻内存,rbird 都不高于官方;耗时在 50 毫秒以内的差别不算。
+判定:`-p`、configure(一字不改 / 改一个过滤器 / 前缀集换一条)、启动、常驻内存(刚起来,和重配置 1、4、10、20、40 次之后),rbird 都不高于官方;耗时在 50 毫秒以内的差别不算。
 --also 的那份同场轮流跑,只列数、不判:看这次改动省了多少。
 """
 import argparse
@@ -25,6 +25,8 @@ protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor 198.18.{i >> 8}.{i & 255
 """ for i in range(300))
 CONF = B.CONF + SESS
 STEPS = [("一字不改", CONF), ("改一个过滤器", CONF.replace("(64500, 7, 5)", "(64500, 8, 5)")), ("前缀集换一条", CONF.replace("define BIG = [ 20.0.0.0/24{24,28}", "define BIG = [ 20.0.0.0/24{24,27}")), ("改回", CONF)]
+
+AGAIN = (1, 4, 10, 20, 40)
 
 
 def main():
@@ -59,13 +61,25 @@ def main():
                     lab.wait_until("重配置", lambda: d("configure status").text.startswith("Daemon is up"), 60, 0.005)
                     put(f"configure({w}) 秒", time.monotonic() - t)
                     time.sleep(0.5)
-                put("重配置四次后内存 MB", d.rss_kb() / 1024)
+                    if w == STEPS[0][0]:
+                        put("重配置 1 次后内存 MB", d.rss_kb() / 1024)
+                # 接着反复改:停在一个水平,还是一直涨
+                for n in range(1, AGAIN[-1] + 1):
+                    if n > len(STEPS):
+                        d.write(STEPS[(n - 1) % len(STEPS)][1])
+                        d("configure")
+                        lab.wait_until("重配置", lambda: d("configure status").text.startswith("Daemon is up"), 60, 0.005)
+                        time.sleep(0.5)
+                    if n in AGAIN[1:]:
+                        time.sleep(1)
+                        put(f"重配置 {n} 次后内存 MB", d.rss_kb() / 1024)
     bad = 0
     for k in got["bird"]:
         x, y = (statistics.median(got[i][k]) for i in ("bird", "rbird"))
         ok = y <= x + (0.05 if "秒" in k else 0)
         bad += not ok
-        print(f"{'达标' if ok else '不达标'} {k}:官方 {x:.3f},rbird {y:.3f}(各 {o.rounds} 次:{[round(v, 3) for v in got['bird'][k]]} / {[round(v, 3) for v in got['rbird'][k]]})" + (f";另一份 {statistics.median(got['also'][k]):.3f} {[round(v, 3) for v in got['also'][k]]}" if o.also else ""))
+        diff = f",相差 {(y - x) * 1000:+.0f} 毫秒" if "秒" in k else ""
+        print(f"{'达标' if ok else '不达标'} {k}:官方 {x:.3f},rbird {y:.3f}{diff}(各 {o.rounds} 次:{[round(v, 3) for v in got['bird'][k]]} / {[round(v, 3) for v in got['rbird'][k]]})" + (f";另一份 {statistics.median(got['also'][k]):.3f} {[round(v, 3) for v in got['also'][k]]}" if o.also else ""))
     sys.exit(bool(bad))
 
 
