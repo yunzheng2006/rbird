@@ -112,7 +112,8 @@ class Watch:
         self.t, self.a, self.d, self.between, self.new = t, ns["a"], d, between, routemon.Mon
         self.mon = self.new(self.a)
 
-    def __call__(self, w, allow=None):
+    def __call__(self, w, allow=None, back=False):
+        """back:改回这一步开始时那个首跳的不比。"""
         t, d = self.t, self.d
         time.sleep(2)
         r = self.mon.stop()  # 听漏了、与前后两张整表对不上,都会抛
@@ -124,7 +125,8 @@ class Watch:
         t.rec(w + ":内核", self.a.routes(3100))
         # 途中换过哪些首跳、删过哪些;次数与先后取决于两族 OSPF 各自算完的时刻,不比
         if self.between and not allow:
-            t.rec(w + ":期间写过的", sorted({str(x[1:]) for x in ev if x[0] != "del"}))
+            was = {(k[2], tuple(sorted(h))) for k, h in r.before.items() if k[1] == 3100} if back else ()
+            t.rec(w + ":期间写过的", sorted({str(x[1:]) for x in ev if x[0] != "del" and (x[1], tuple(x[2])) not in was}))
         t.rec(w + ":期间删过的", sorted({str(x[1:]) for x in ev if x[0] == "del"}))
         t.rec(w + ":最多同时缺几条", r.short({k[2] for k in r.before if k[1] == 3100}, 3100)[0])
         if allow:

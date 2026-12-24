@@ -20,7 +20,7 @@ def run(t):
     a, both = ns["a"], lambda k: all(full(d, i, k) for i in OSPF)
     settle(t, d, "收敛", lambda: both(2))
     snap = Watch(t, ns, d)  # 起动途中先写成什么样,取决于各会话谁先到,不比
-    snap("开始")
+    snap("开始", back=True)  # 官方有时把 v6 原样重写一遍,首跳没变
     a.sh(["nft", "add table inet x; add chain inet x i { type filter hook input priority 0; }; add rule inet x i iifname to-b meta l4proto ospf drop"])
     settle(t, d, "a、b 之间断", lambda: both(1))
     snap("a、b 之间断,改经 c")
@@ -43,7 +43,9 @@ def run(t):
             for i in OSPF:
                 ps["b"]("enable " + i)
         settle(t, d, "b 回来", lambda: both(2))
-        snap(w + "b 回来")
+        # b 自己的旧 LSA 还在别人库里:有时先照旧的算通,等它 5 秒后重发才又断又通,100 就在 b、c 之间多来回一趟。
+        # 正好没算到中间那下就没有这一趟,官方也时有时无
+        snap(w + "b 回来", back=True)
         ps["b"].kill()
         settle(t, d, "b 没了", lambda: both(1) and "Established" not in d("show protocols one").text)
         snap(w + "b 没了")
@@ -52,4 +54,4 @@ def run(t):
             d.wait_proto("one")
             d.wait_proto("old")
         settle(t, d, "b 重起", lambda: both(2))
-        snap(w + "b 重起")
+        snap(w + "b 重起", back=True)
