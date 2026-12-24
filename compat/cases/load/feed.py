@@ -202,6 +202,7 @@ def run(o, impl, prog, case, g):
                 # 几份 rbird 用同一个上限:各按自己的定,占得多的反而宽
                 cap = int(o.cap * 1e6) if o.cap else o.caps.setdefault((impl, case), int(int(g.get("memory.current")) / part))
                 g.set("memory.max", cap)
+                r["起 自身"] = round(next(int(x.split()[1]) for x in g.get("memory.stat").splitlines() if x.startswith("anon ")) / 1e6, 2)
 
                 def watch():
                     # 被杀的那遍也要有数:边跑边记各项最高,连同最后一刻的
@@ -265,6 +266,13 @@ def run(o, impl, prog, case, g):
         wait("收齐", lambda: (read(out) or {}).get("0"), most)
         t1 = read(out)["0"]
         r["收齐"], r["收齐停留"] = round(t1 - t0, 2), stay(t0, t1)
+        if o.fixed:
+            # 自身占用分段记:收齐那刻、停半秒以后、写内核期间。差几百 KB 时光看被没被杀分不出来
+            anon = lambda: round(next(int(x.split()[1]) for x in g.get("memory.stat").splitlines() if x.startswith("anon ")) / 1e6, 2)
+            r["自身 MB"] = {"起": r["起 自身"], "收齐": anon()}
+            time.sleep(0.5)
+            r["自身 MB"]["停半秒"] = anon()
+            r["自身 MB"]["下发最高"], r["最高"]["anon"] = r["最高"]["anon"], 0
         r["收齐时各线程 CPU 秒"] = {k: round(v - used.get(k, 0), 2) for k, v in sorted(threads(pid).items()) if v - used.get(k, 0) >= 0.05}
 
         def fib():
