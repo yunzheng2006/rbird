@@ -64,6 +64,8 @@ pub struct Sample {
 pub struct Thresholds {
     /// 用量占上限的千分数:偏高、高、危急。
     pub memory: [u32; 3],
+    /// 离上限不到这么多字节就算危急,不管占了几成(见 [`Thresholds::gap`])。
+    pub reserve: u64,
     /// 内存 PSI some:偏高;full:高。
     pub mem_some: u32,
     pub mem_full: u32,
@@ -80,6 +82,7 @@ impl Default for Thresholds {
     fn default() -> Self {
         Self {
             memory: [700, 850, 950],
+            reserve: 16 << 20,
             mem_some: 100,
             mem_full: 100,
             swap: [1_000, 10_000],
@@ -87,6 +90,20 @@ impl Default for Thresholds {
             cpu_some: 500,
             hold: 10_000_000,
         }
+    }
+}
+
+/// 支持的最小内存上限。再小的话,空进程、在途数据和给它们留的余量就占去了大半,限速救不了。
+pub const MIN_LIMIT: u64 = 64 << 20;
+
+impl Thresholds {
+    /// 离 `limit` 不到多少字节算危急。放慢读取之前已经收下、正在处理的数据还要占内存,
+    /// 占多少与上限大小无关,所以小机器上只按比例留不够。
+    ///
+    /// 缺省 16 MB 的依据:五路会话塞满前缀、不限速地改路由,在途数据实测最多 13.7 MB。
+    /// 上限低于 [`MIN_LIMIT`] 时最多留四分之一,不然一起动就是危急。
+    pub fn gap(&self, limit: u64) -> u64 {
+        self.reserve.min(limit / 4)
     }
 }
 
@@ -112,6 +129,10 @@ pub fn judge_memory(s: &Sample, t: &Thresholds) -> Verdict {
         if usage >= *th {
             raise(l, Reason::Memory);
         }
+    }
+    let near = |used: u64, limit: u64| limit > 0 && limit.saturating_sub(used) < t.gap(limit);
+    if near(s.used, s.limit) || near(s.cg_used, s.cg_limit) {
+        raise(Level::Critical, Reason::Memory);
     }
     if s.mem_full >= t.mem_full {
         raise(Level::High, Reason::MemoryStall);
@@ -375,6 +396,7 @@ mod tests {
 
     const T: Thresholds = Thresholds {
         memory: [700, 850, 950],
+        reserve: 0,
         mem_some: 100,
         mem_full: 100,
         swap: [1_000, 10_000],
@@ -405,6 +427,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(judge_memory(&s, &T).0, Level::Normal);
+    }
+
+    /// 按比例和按离上限多少字节,哪个先到算哪个。
+    #[test]
+    fn critical_comes_early_enough_on_small_limits() {
+        const M: u64 = 1 << 20;
+        let t = Thresholds::default();
+        let at = |used: u64, limit: u64| {
+            let own = Sample {
+                used: used * M,
+                limit: limit * M,
+                ..Default::default()
+            };
+            let group = Sample {
+                cg_used: used * M,
+                cg_limit: limit * M,
+                ..Default::default()
+            };
+            assert_eq!(judge_memory(&own, &t), judge_memory(&group, &t));
+            judge_memory(&own, &t).0
+        };
+        // 大上限:95% 先到
+        assert_eq!(
+            (at(949, 1000), at(950, 1000)),
+            (Level::High, Level::Critical)
+        );
+        // 小上限:离上限 16 MB 先到(71 MB 的 95% 是 67.5)
+        assert_eq!((at(55, 71), at(56, 71)), (Level::Elevated, Level::Critical));
+        // 比支持的最小值还小:最多留四分之一
+        assert_eq!((at(24, 32), at(25, 32)), (Level::Elevated, Level::Critical));
+        assert_eq!(t.gap(MIN_LIMIT), 16 * M);
     }
 
     #[test]

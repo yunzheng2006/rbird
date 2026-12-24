@@ -6,7 +6,9 @@ use crate::msg::Msg;
 use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
-use rbird_sys::pressure::{judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler};
+use rbird_sys::pressure::{
+    judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler, MIN_LIMIT,
+};
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
 use std::collections::VecDeque;
@@ -59,6 +61,7 @@ pub fn monitor(
         let (mut mem, mut cpu) = (Hysteresis::default(), Hysteresis::default());
         let mut unsent = false;
         let mut ease = Ease::default();
+        let mut small = false;
         let mut trim = Trim::default();
         let mut next = lag;
         while !main.is_closed() {
@@ -81,6 +84,17 @@ pub fn monitor(
             let strained = x.mem_some > 50 || x.swap_rate > 0;
             let eased = ease.step(now, room(&x), strained);
             meter.eased.store(eased, Relaxed);
+            let least = strict(room(&x), th.gap(x.limit));
+            meter.cut.store(STRICT - least, Relaxed);
+            if !small && x.limit > 0 && x.limit < MIN_LIMIT {
+                small = true;
+                log!(
+                    Warn,
+                    "Memory limit {} MB is below the supported minimum of {} MB",
+                    x.limit >> 20,
+                    MIN_LIMIT >> 20
+                );
+            }
             let changed = mem.update(now, judge_memory(&x, &th), th.hold)
                 | cpu.update(now, judge_cpu(&x, &th), th.hold);
             if changed {
@@ -358,6 +372,8 @@ pub struct Meter {
     hungry: Arc<AtomicU32>,
     /// 占用平稳时放宽到合计每秒多少字节;0 是没放宽。监视线程写。
     eased: Arc<AtomicU32>,
+    /// 离上限太近时,比 [`STRICT`] 还要少多少(见 [`strict`])。监视线程写。
+    cut: Arc<AtomicU32>,
 }
 /// 一个正被限速的会话;丢掉就不算了。
 pub struct Seat(Arc<AtomicU32>);
@@ -384,7 +400,8 @@ pub fn reading(p: &Pressure, internal: bool, m: &Meter, sharers: u32) -> (usize,
     let rate = if internal {
         None
     } else {
-        read_rate(mem, m.eased.load(Relaxed), sharers)
+        let cut = m.cut.load(Relaxed);
+        read_rate(mem, m.eased.load(Relaxed), cut, sharers)
     };
     (read_turn(mem.max(cpu)), rate)
 }
@@ -396,17 +413,29 @@ pub fn reading(p: &Pressure, internal: bool, m: &Meter, sharers: u32) -> (usize,
 ///
 /// 合计的数按"重启后五路全表(约 300 MB)在 100 秒内收齐"定:再慢,对端平滑重启的等待时间(常见 120 秒)
 /// 就过了,会真的撤掉我们的路由。放慢只是拖延,省不下最后要占的内存,所以占用平稳了就放宽(见 [`Ease`])。
-fn read_rate(level: Level, eased: u32, sharers: u32) -> Option<u32> {
+fn read_rate(level: Level, eased: u32, cut: u32, sharers: u32) -> Option<u32> {
     let all = match level {
         Level::Normal | Level::Elevated => return None,
         Level::High => 32 << 20,
-        Level::Critical => STRICT,
+        Level::Critical => STRICT.saturating_sub(cut),
     };
     let all = eased.max(all);
     Some((all / 4).min(all / sharers.max(1)))
 }
 /// "危急"时合计每秒读多少。
 const STRICT: u32 = 4 << 20;
+/// 离上限再近也不低于这个数:平时的变化(每秒几十条到几百条)仍跟得上。
+const LEAST: u32 = 256 << 10;
+
+/// "危急"时合计该读多快:离上限不到 `gap` 以后,剩得越少越慢。在途数据占多少内存大致跟着
+/// 读入速率走,到了这里不再放慢,最后一点余量就是被它吃掉的。
+fn strict(room: u64, gap: u64) -> u32 {
+    if room >= gap {
+        return STRICT;
+    }
+    let v = u128::from(STRICT) * u128::from(room) / u128::from(gap);
+    (v as u32).max(LEAST)
+}
 
 /// 限速只该在内存还在涨时管用:一台稳定运行时就贴着危急线的机器,不能永远慢。
 ///
@@ -714,8 +743,8 @@ mod tests {
             p.set_now(l, Level::Normal);
             assert_eq!(reading(&p, true, &m, 1).1, None);
         }
-        assert_eq!(read_rate(Level::Elevated, 0, 1), None);
-        assert!(read_rate(Level::High, 0, 1) > read_rate(Level::Critical, 0, 1));
+        assert_eq!(read_rate(Level::Elevated, 0, 0, 1), None);
+        assert!(read_rate(Level::High, 0, 0, 1) > read_rate(Level::Critical, 0, 0, 1));
     }
 
     /// 不管几个会话在分,合计都不超过一个数;走一个,别的马上多分。
@@ -723,11 +752,11 @@ mod tests {
     fn the_limit_is_shared() {
         for (l, all) in [(Level::High, 32 << 20), (Level::Critical, 4 << 20)] {
             for n in [1, 5, 20, 300] {
-                let each = u64::from(read_rate(l, 0, n).unwrap());
+                let each = u64::from(read_rate(l, 0, 0, n).unwrap());
                 assert!(each > 0 && each * u64::from(n) <= all);
             }
             // 五路全表 300 MB,100 秒内收得完
-            let five = u64::from(read_rate(l, 0, 5).unwrap()) * 5;
+            let five = u64::from(read_rate(l, 0, 0, 5).unwrap()) * 5;
             assert!(300_000_000 / five < 100);
         }
         let m = Meter::default();
@@ -839,8 +868,26 @@ mod tests {
         let v = (0..200).map(|_| e.step(40 * MB, false)).max().unwrap();
         assert!(v < STRICT);
         assert_eq!(
-            read_rate(Level::Critical, v, 1),
-            read_rate(Level::Critical, 0, 1)
+            read_rate(Level::Critical, v, 0, 1),
+            read_rate(Level::Critical, 0, 0, 1)
+        );
+    }
+
+    /// 离上限不到预留的数以后越近越慢,但总有保底;还远时和原来一样。
+    #[test]
+    fn strict_gets_slower_near_the_limit() {
+        let gap = 16 * MB;
+        assert_eq!((strict(gap, gap), strict(400 * MB, gap)), (STRICT, STRICT));
+        assert_eq!(strict(gap / 2, gap), STRICT / 2);
+        assert_eq!((strict(0, gap), strict(1, gap)), (LEAST, LEAST));
+        // 不知道上限时余量算 0、预留也是 0:照原来的
+        assert_eq!(strict(0, 0), STRICT);
+        let one = |room| read_rate(Level::Critical, 0, STRICT - strict(room, gap), 5).unwrap();
+        assert!(one(2 * MB) < one(8 * MB) && one(8 * MB) < one(gap));
+        // "高"不受影响
+        assert_eq!(
+            read_rate(Level::High, 0, STRICT - LEAST, 5),
+            read_rate(Level::High, 0, 0, 5)
         );
     }
 }

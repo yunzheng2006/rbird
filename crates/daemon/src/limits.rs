@@ -111,6 +111,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "memory-elevated" => t.memory[0] = percent(v)?,
         "memory-high" => t.memory[1] = percent(v)?,
         "memory-critical" => t.memory[2] = percent(v)?,
+        "memory-critical-reserve" => t.reserve = bytes(v)?,
         "memory-stall-some" => t.mem_some = percent(v)?,
         "memory-stall-full" => t.mem_full = percent(v)?,
         "queue-delay-elevated" => t.queue_delay[0] = time(v)?,
