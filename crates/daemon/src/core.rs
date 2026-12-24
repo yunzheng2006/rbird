@@ -2425,12 +2425,11 @@ impl Daemon {
                 let s = &r.sample;
                 log!(
                     Warn,
-                    "Load level {}: memory {} ({}), {} of {} MB used; cpu {} ({}), queue delay {} ms",
+                    "Load level {}: memory {} ({}), {}; cpu {} ({}), queue delay {} ms",
                     level.as_str(),
                     r.mem.0.as_str(),
                     r.mem.1.as_str(),
-                    s.used >> 20,
-                    s.limit >> 20,
+                    crate::overload::usage(s),
                     r.cpu.0.as_str(),
                     r.cpu.1.as_str(),
                     s.queue_delay / 1000
