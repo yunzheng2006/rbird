@@ -8,7 +8,7 @@
 共用的宿主上同一个程序每段能差两倍,先跑完一个再跑另一个,比出来的多半是宿主的忙闲。
 
   --plan 500:A8*5,60:A12*3,0:A12*3,500:C4*3     每秒多少条:量什么、几秒 * 几段
-     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数;L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;I、J、K 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失(要 --rec)
+     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数;L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
   --cpus 2        各程序都只用前两个核;对端和本脚本用其余的
   --rec 前缀      采样写到 <前缀>.<名字>.<I|J>;同名 .txt 是按函数的占比
 
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -43,7 +44,7 @@ GROUPS = {
     # 系统调用次数:走跟踪点,不占硬件计数器;本身有开销,别和计时的段混着看
     "S": ["raw_syscalls:sys_enter"] + ["syscalls:sys_enter_" + x for x in "epoll_wait epoll_pwait2 recvfrom recvmsg recvmmsg sendto sendmsg sendmmsg read write writev futex".split()],
 }
-SAMPLE = {"I": ("L1-icache-load-misses:u", 211), "J": ("cycles:u", 20011), "K": ("cache-misses:u", 101)}
+SAMPLE = {"I": ("L1-icache-load-misses:u", 211), "J": ("cycles:u", 20011), "K": ("cache-misses:u", 101), "N": ("instructions:u", 20011)}
 
 
 class Count:
@@ -123,6 +124,93 @@ def late(r, must=True):
     if must and not all(n.values()):
         sys.exit(f"段太短,没抓到间隔:{n}")
     return {f"{k} 最多晚毫秒": ms[k] if n[k] else None for k in ms} | {f"{k} 个数": v for k, v in n.items()}
+
+
+class Walk(threading.Thread):
+    """一遍接一遍地翻整表,边收边丢:不收的话对方写满缓冲就停,量到的就不是遍历了。"""
+
+    def __init__(self, r):
+        super().__init__(daemon=True)
+        self.r, self.go, self.runs = r, True, []
+        self.start()
+
+    def run(self):
+        while self.go:
+            t, n, tail = time.monotonic(), 0, b""
+            with socket.socket(socket.AF_UNIX) as c:
+                c.settimeout(120)
+                c.connect(self.r.sock)
+                c.recv(4096)  # 问候
+                c.sendall(b"show route\n")
+                while not re.search(rb"(?:^|\n)[089]\d{3} [^\n]*\n$", tail):
+                    d = c.recv(1 << 20)
+                    if not d:
+                        return
+                    n += d.count(b"\n")
+                    tail = (tail + d)[-400:]
+            self.runs.append((time.monotonic() - t, n))
+
+    def stop(self):
+        self.go = False
+        self.join()
+        if not self.runs or self.runs[0][1] < 1000000:
+            sys.exit(f"没翻完过整表:{self.runs}")
+        return {"翻整表遍数": len(self.runs), "每遍秒": [round(t, 1) for t, _ in self.runs][:8], "每遍行数": [n for _, n in self.runs][:8]}
+
+
+def burst(r):
+    """撤掉最大的那一路全表,同时一遍接一遍翻整表,看挡不挡控制口、OSPF、BFD(RIB-008)。"""
+    k = max((k for k in r.feeds if r.c.bgp[k]["af"] == "4"), key=lambda k: r.feeds[k].total)
+    late(r, False)
+    walk, ask, t = Walk(r), Ask(r), time.monotonic()
+    time.sleep(1)
+    with r.feeds[k].cv:  # 灌表时的回执还留着,不清掉会当成这次的
+        r.feeds[k].lines[:] = [l for l in r.feeds[k].lines if l and l[0] != "sent"]
+    r.feeds[k].cmd("withdraw")
+    if r.feeds[k].want("sent", 300)[1] != "true" or r.feeds[k].total < 1000000:
+        sys.exit(f"没撤成整路全表:{r.feeds[k].total}")
+    time.sleep(max(0, 25 - (time.monotonic() - t)))
+    out = {"撤回条数": r.feeds[k].total, **walk.stop(), **ask.stop(), "撤完停稳秒": round(shape.quiet(r.pid) - t, 1), **late(r)}
+    left = shape.ctl(r.sock, f"show route protocol {k} count").split("\n")[0]
+    if not left.startswith("0 of "):
+        sys.exit(f"撤完还有:{left}")
+    return {**out, "撤后这一路还剩": left}
+
+
+THP = "/sys/kernel/mm/transparent_hugepage/"
+
+
+def pages(rigs):
+    """每份的常驻、其中的大页(MiB),以及内核让不让它用大页。"""
+    out = {}
+    for n, r in rigs.items():
+        with open(f"/proc/{r.pid}/smaps_rollup") as f:
+            m = dict(re.findall(r"^(\w+):\s+(\d+) kB", f.read(), re.M))
+        with open(f"/proc/{r.pid}/status") as f:
+            on = re.search(r"^THP_enabled:\s+(\d)", f.read(), re.M)
+        out[n] = {"常驻": int(m["Rss"]) >> 10, "大页": int(m["AnonHugePages"]) >> 10, "可用大页": on and int(on[1])}
+    return out
+
+
+def collapse(rigs):
+    """真机跑久了,后台早把能合的大页合好了;默认每 10 秒只扫 16 MiB,四份要扫十几分钟。先临时调快,合到不再变,再恢复默认才计时。"""
+    fast = {"pages_to_scan": "262144", "scan_sleep_millisecs": "200"}
+    show = lambda: {k: open(THP + k).read().strip() for k in ("enabled", "defrag", *("khugepaged/" + x for x in ("max_ptes_none", *fast)))}
+    was, before = {k: open(THP + "khugepaged/" + k).read() for k in fast}, pages(rigs)
+    try:
+        for k, v in fast.items():
+            with open(THP + "khugepaged/" + k, "w") as f:
+                f.write(v)
+        last, still, end = None, 0, time.monotonic() + 180
+        while still < 4 and time.monotonic() < end:
+            time.sleep(5)
+            now = [x["大页"] for x in pages(rigs).values()]
+            still, last = still + 1 if now == last else 0, now
+    finally:
+        for k, v in was.items():
+            with open(THP + "khugepaged/" + k, "w") as f:
+                f.write(v)
+    print(json.dumps({"大页设置": show(), "合成前": before, "合成后": pages(rigs), "合稳了": still >= 4}, ensure_ascii=False), flush=True)
 
 
 def finish(rigs, first):
@@ -205,6 +293,8 @@ def main():
     p.add_argument("--plan", default="500:A8*5,60:A12*3,0:A12*3,500:C4*3")
     p.add_argument("--cpus", type=int, default=2)
     p.add_argument("--rec", default="")
+    p.add_argument("--burst", action="store_true", help="计时的都做完后,各份轮流撤掉整路全表、同时翻整表,量控制口与 hello、BFD 晚多少")
+    p.add_argument("--thp", action="store_true", help="计时之前先让后台把透明大页合成到位(临时调快,合完恢复),比开不开大页时用")
     p.add_argument("--vs", default="", help="另外对这一份也算逐轮倍数")
     p.add_argument("--noise", default="", help="和 --vs 是同一程序的另一份,拿它们之差当波动;中位超出波动、而且至少四分之三的轮次更高,才算变差")
     a = p.parse_args()
@@ -230,6 +320,8 @@ def main():
             took = shape.quiet(r.pid) - t
             print(json.dumps({"load": name, "secs": round(took, 1), "cpu_s": round((sum(cpu(r.pid).values()) - u) / 1e6, 1), "ginst": c.since(i, c.now())[0], **shape.rss(r.pid), **ask.stop(), **late(r, False)}, ensure_ascii=False), flush=True)
             c.p.kill()
+        if a.thp:
+            collapse(rigs)
         got = defaultdict(list)
         # 各档也交错开,别让某一档全落在宿主忙的时候
         for k in range(max(n for *_, n in plan)):
@@ -240,6 +332,9 @@ def main():
                     got[rate, g, name].append(step(r, rate, g, secs, f"{a.rec}.{name}"))
                     print(json.dumps({"rate": rate, "group": g, "dut": name, **got[rate, g, name][-1]}, ensure_ascii=False), flush=True)
         table(got, next(iter(rigs)), [a.vs] if a.vs else [], a.noise)
+        print(json.dumps({"计时之后": pages(rigs)}, ensure_ascii=False), flush=True)
+        for name, r in rigs.items() if a.burst else ():
+            print(json.dumps({"burst": name, **burst(r)}, ensure_ascii=False), flush=True)
         finish(rigs, first)
     finally:
         for r in rigs.values():
