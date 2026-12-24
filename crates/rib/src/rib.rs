@@ -172,6 +172,14 @@ fn put<T>(v: &mut Vec<Option<T>>, i: usize, x: Option<T>) -> Option<T> {
 }
 
 impl Inner {
+    /// `c` 是某条 pipe 的一侧时,另一侧的通道。
+    pub(crate) fn pipe_other_side(&self, c: ChannelId) -> Option<ChannelId> {
+        read(&self.pipes).values().find_map(|p| match c {
+            c if c == p.primary => Some(p.peer),
+            c if c == p.peer => Some(p.primary),
+            _ => None,
+        })
+    }
     /// 只搭好公用部分,不起线程。
     pub fn build(cfg: RibConfig) -> Arc<Self> {
         let n = match cfg.shards {

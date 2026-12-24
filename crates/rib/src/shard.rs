@@ -3695,6 +3695,15 @@ impl Shard {
         }
     }
 
+    /// `r` 经 pipe 送到了对端表,`to` 是 pipe 在那一侧的通道。同一前缀在两张表里归同一个分片。
+    fn went_through(&self, to: ChannelId, net: &Net, r: u32) -> bool {
+        let there = self.table_of(to).and_then(|t| {
+            let n = self.tab(t).nets.find(net)?;
+            self.find_src(t, n, self.src(r).src)
+        });
+        there.is_some_and(|(_, x)| self.src(x).sender == to)
+    }
+
     fn scan_net(&mut self, s: &Scan, i: u32, out: &mut ScanReply) {
         let head = self.scan_nets(s).head(i);
         let net = self.scan_nets(s).net(i);
@@ -3710,7 +3719,8 @@ impl Shard {
             let e = *self.rtes.get(r);
             if e.filtered() == s.filtered {
                 v.total += 1;
-                let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p);
+                let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p)
+                    && s.piped.is_none_or(|to| self.went_through(to, &net, r));
                 if mine {
                     out.shown += 1;
                     if !s.count_only {

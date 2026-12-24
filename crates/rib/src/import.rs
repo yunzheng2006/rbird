@@ -247,6 +247,7 @@ impl Importer {
             filtered: false,
             count_only: false,
             store: Store::Import(self.ch.id),
+            piped: None,
             base: true,
             to,
         }));

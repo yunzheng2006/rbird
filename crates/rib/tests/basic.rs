@@ -395,6 +395,18 @@ fn pipe_both_ways_no_loop() {
         ..Query::all(T0)
     });
     assert_eq!((n.shown, n.routes, n.networks), (1, 3, 3));
+    // `show route exported pipe1`:真送过去的,别的协议放在对端表里的、反方向来的都不算
+    let went = |table, from| {
+        let q = Query {
+            export: Some((ChannelId(from), ExportView::Exported)),
+            ..Query::all(table)
+        };
+        let mut v: Vec<_> = rib.query(q).unwrap().map(|n| n.net.to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(went(T0, 10), ["10.0.0.0/24", "10.0.2.0/24"]);
+    assert_eq!(went(T1, 11), ["10.0.1.0/24"]);
     // 同一来源再从另一条 pipe 进来:报冲突,不覆盖
     rib.add_proto(ProtoId(8), "pipe2", ProtoClass::Pipe);
     rib.open_pipe(PipeConfig {
