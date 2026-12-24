@@ -375,7 +375,7 @@ fn whole_tables() {
         }
         *sum += t.elapsed();
     };
-    let steps = ["装入", "换属性", "再换一次", "清空", "重新装入"];
+    let steps = ["装入", "换属性", "再换一次", "清空", "重新装入", "逐路清空"];
     for (phase, name) in (0..).zip(steps) {
         let mut sum = Duration::ZERO;
         if name == "清空" {
@@ -383,6 +383,12 @@ fn whole_tables() {
                 i.op(ChannelOp::Flush);
             }
             step(&rib, &mut s, phase, &mut sum);
+        } else if name == "逐路清空" {
+            // 一路一路断:清前几路时别的路都还在
+            for i in &mut im {
+                i.op(ChannelOp::Flush);
+                step(&rib, &mut s, phase, &mut sum);
+            }
         } else {
             let mut last = vec![None; peers as usize];
             let mut at = 0;
