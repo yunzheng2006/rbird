@@ -88,11 +88,11 @@ impl Store {
         Ok(v)
     }
 
-    /// 从旧到新。读不懂的版本跳过。
-    pub fn list(&self) -> io::Result<Vec<Meta>> {
+    /// 从旧到新。读不懂的也列出来,连同原因:换过程序之后要看得见哪些退不回去。
+    pub fn list(&self) -> io::Result<Vec<(u64, io::Result<Meta>)>> {
         let v = self.ids()?;
         Ok(v.into_iter()
-            .filter_map(|id| Some(self.load(id).ok()?.0))
+            .map(|id| (id, self.load(id).map(|v| v.0)))
             .collect())
     }
 
@@ -114,7 +114,15 @@ impl Store {
         }
         let mut b = Vec::new();
         f.read_to_end(&mut b)?;
-        decode(id, &b).ok_or_else(|| bad("version file is damaged"))
+        decode(id, &b).ok_or_else(|| {
+            let known = b.starts_with(MAGIC) || b.starts_with(MAGIC1);
+            // 换回较早的程序时会遇到
+            bad(if b.starts_with(b"rbird-config ") && !known {
+                "stored in a format of another version of this program"
+            } else {
+                "version file is damaged"
+            })
+        })
     }
 
     /// 没有记录是正常的(第一次运行);读不懂要报错,不能当成"都确认过"。
@@ -365,7 +373,7 @@ mod tests {
             s.set_state(&st).unwrap();
             assert_eq!(s.state().unwrap(), st);
         }
-        let ids: Vec<_> = s.list().unwrap().iter().map(|m| m.id).collect();
+        let ids: Vec<_> = s.list().unwrap().iter().map(|m| m.0).collect();
         assert_eq!(ids, [first, last - 2, last - 1, last]);
         let _ = fs::remove_dir_all(&d);
     }

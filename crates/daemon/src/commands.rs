@@ -417,7 +417,7 @@ impl Daemon {
                     format!("Configuration versions are not available: {e}"),
                 ),
                 Ok(v) => {
-                    for (m, ok, cur) in v {
+                    for (m, ok, cur) in v.good {
                         let t = std::time::Duration::from_secs(m.time).as_micros() as i64;
                         let f = &self.tf(id, &self.cfg.timeformat.base).fmt1;
                         o.more(
@@ -432,6 +432,9 @@ impl Daemon {
                                 m.origin
                             ),
                         );
+                    }
+                    for (id, e) in v.bad {
+                        o.more(29, format!("{id:<5} cannot be used: {e}"));
                     }
                     o.end(0, "");
                 }

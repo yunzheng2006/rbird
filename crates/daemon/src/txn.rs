@@ -40,10 +40,17 @@ pub struct Txn {
     explain: bool,
 }
 
+/// 存档里的版本,从旧到新。
+#[derive(Default)]
+pub struct History {
+    pub good: Vec<(Meta, bool, bool)>,
+    pub bad: Vec<(u64, String)>,
+}
+
 /// 启动时用哪一份配置。
 pub struct Boot {
     pub cfg: Config,
-    /// 用的是存档的原因;读磁盘时没有。
+    /// 用的是存档的原因,或者该用却用不了;平常读磁盘时没有。
     pub why: Option<String>,
 }
 
@@ -135,13 +142,13 @@ impl Txn {
                     )),
                 })
             }
-            Err(e) => {
-                log!(
-                    Err,
+            // 这时日志还没按配置打开,交给调用的人等打开后再写,不然只进标准错误
+            Err(e) => Ok(Boot {
+                why: Some(format!(
                     "{why}, but the confirmed version cannot be used: {e}. Reading {path}"
-                );
-                disk()
-            }
+                )),
+                ..disk()?
+            }),
         }
     }
 
@@ -307,16 +314,20 @@ impl Txn {
         Ok(self.plans.remove(at))
     }
 
-    pub fn history(&self) -> Result<Vec<(Meta, bool, bool)>, String> {
+    /// 能用的版本,连同确认过没有、是不是当前的;和不能用的版本连同原因。
+    pub fn history(&self) -> Result<History, String> {
         let s = self.store.as_ref().map_err(|e| e.clone())?;
-        let v = s.list().map_err(|e| process::strerror(&e))?;
-        Ok(v.into_iter()
-            .map(|m| {
-                let ok = !self.state.unconfirmed.contains(&m.id);
-                let cur = self.current == Some(m.id);
-                (m, ok, cur)
-            })
-            .collect())
+        let mut h = History::default();
+        for (id, m) in s.list().map_err(|e| process::strerror(&e))? {
+            match m {
+                Ok(m) => {
+                    let ok = !self.state.unconfirmed.contains(&id);
+                    h.good.push((m, ok, self.current == Some(id)));
+                }
+                Err(e) => h.bad.push((id, process::strerror(&e))),
+            }
+        }
+        Ok(h)
     }
 
     /// 找要退回的版本。不指定时是内容与现在不同的、最近一个确认过的。
@@ -325,7 +336,10 @@ impl Txn {
         let load = |id| s.load(id).map(|v| v.1).map_err(|e| process::strerror(&e));
         let all = self.history()?;
         if let Some(w) = want {
-            let Some((m, ok, _)) = all.iter().find(|h| h.0.id.to_string() == w) else {
+            if let Some((_, e)) = all.bad.iter().find(|b| b.0.to_string() == w) {
+                return Err(format!("Version {w} cannot be used: {e}"));
+            }
+            let Some((m, ok, _)) = all.good.iter().find(|h| h.0.id.to_string() == w) else {
                 return Err(format!("No such version: {w}"));
             };
             if !ok {
@@ -333,7 +347,10 @@ impl Txn {
             }
             return Ok((m.id, load(m.id)?));
         }
-        for (m, ok, _) in all.iter().rev() {
+        for (id, e) in &all.bad {
+            log!(Err, "Configuration version {id} cannot be used: {e}");
+        }
+        for (m, ok, _) in all.good.iter().rev() {
             if !ok {
                 continue;
             }
@@ -401,7 +418,8 @@ mod tests {
             let mut t = self.txn();
             let b = t.boot(&self.path()).unwrap();
             t.started(&b.cfg);
-            (t, b.cfg.router_id.unwrap().0 & 255, b.why.is_some())
+            let archive = b.why.is_some_and(|w| w.contains("starting with"));
+            (t, b.cfg.router_id.unwrap().0 & 255, archive)
         }
         fn cfg(&self, n: u32) -> Arc<Config> {
             self.write(n);
@@ -481,7 +499,7 @@ mod tests {
         t.rolled_back(&s, "rollback");
         assert!(t.target(None, &c2).unwrap().1 == c3.sources, "可以再退回来");
         assert!(t.target(Some("999"), &c2).is_err());
-        let h = t.history().unwrap();
+        let h = t.history().unwrap().good;
         assert!(h.len() <= 4 && h.last().unwrap().2);
     }
 
@@ -507,6 +525,28 @@ mod tests {
         t.rolled_back(&s, "rollback");
         // 磁盘上还是被退掉的那份,重启用存档
         assert_eq!((e.boot().1, e.boot().2), (1, true));
+    }
+
+    /// 换回较早的程序:不认识的格式不碰、照常启动,列得出来也说得清为什么退不回去。
+    #[test]
+    fn versions_from_a_newer_program_are_kept_and_reported() {
+        let e = Env::new("newer");
+        let c1 = e.cfg(1);
+        let (mut t, ..) = e.boot();
+        t.record(&e.cfg(2).sources, "commit", true).unwrap();
+        let f = e.dir.join("state/2");
+        let newer = b"rbird-config 9\nwhatever".to_vec();
+        fs::write(&f, &newer).unwrap();
+        let (t, n, archive) = e.boot();
+        assert_eq!((n, archive), (2, false), "按磁盘上的跑");
+        assert_eq!(fs::read(&f).unwrap(), newer);
+        let h = t.history().unwrap();
+        assert_eq!(h.bad.len(), 1);
+        assert!(h.bad[0].0 == 2 && h.bad[0].1.contains("another version"));
+        let why = t.target(Some("2"), &c1).err().unwrap();
+        assert!(why.contains("another version"), "{why}");
+        let (id, s) = t.target(None, &e.cfg(2)).unwrap();
+        assert!(id == 1 && s == c1.sources, "跳过它,退到更早的");
     }
 
     /// 盘上那份没了或坏了,再来一份相同的配置要重新存,不能只凭内存里记得。
@@ -557,7 +597,7 @@ mod tests {
         for _ in 0..5 {
             t.record(&c.sources, "configure", true).unwrap();
         }
-        assert_eq!(t.history().unwrap().len(), 2);
+        assert_eq!(t.history().unwrap().good.len(), 2);
     }
 
     /// 存档一度写不了:恢复后提交新的,退路要是当时真正在跑的那份。
