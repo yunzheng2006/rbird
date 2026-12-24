@@ -46,6 +46,8 @@ def sample(r, live):
     text = shape.ctl(r.sock, "show memory")
     d = {k: re.search(rf"{n}:\s+(\S+ +\S+)", text)[1] for k, n in (("tables", "Routing tables"), ("attrs", "Route attributes"))}
     d |= {"rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
+    # 透明大页(KiB):内核合成大页时会把已经还给系统的零头一起占上,常驻自己涨,与没释放的对不上时先看它
+    d["huge"] = int(re.search(r"AnonHugePages:\s+(\d+)", open(f"/proc/{pid}/smaps_rollup").read())[1])
     if live and os.path.exists(live):
         x = open(live).read().strip().split("\n")[-1].split("|")
         if len(x) == 2 and len(x[0].split()) == 7:
