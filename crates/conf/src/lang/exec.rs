@@ -5,7 +5,7 @@
 
 use super::env::{LogClass, Sink};
 use super::inst::{BinOp, Ea, EaKind, Inst, Sa, UnOp};
-use super::memo::{self, Query, Trace};
+use super::memo::{self, Query, Seen, Trace};
 use super::net::{from_v6, opt_ip, to_v6, FNet, NetKind};
 use super::ops::{self, MAX_LIST};
 use super::program::{build_mask, Op, Program, Unit};
@@ -99,9 +99,10 @@ impl Eval<'_> {
 /// 执行过程就必然相同,直接沿用结果,连改过的属性也共用。见 [`super::memo`]。
 pub fn run(host: Host<'_>, id: FilterId, route: &mut Route) -> Verdict {
     let net = FNet::Core(route.net);
-    let ask = |q: &Query| q.holds(&host, &net);
+    let seen = Seen::new();
+    let ask = |q: &Query| q.holds(&host, &net, &seen);
     memo::with(host.prog, id, route, ask, |route, trace| {
-        run_once(host, id, route, &net, trace)
+        run_once(host, id, route, &net, &seen, trace)
     })
 }
 
@@ -111,6 +112,7 @@ fn run_once(
     id: FilterId,
     route: &Route,
     net: &FNet,
+    seen: &Seen,
     trace: &mut Trace,
 ) -> (Verdict, Option<Arc<RouteAttrs>>, bool) {
     let Some((f, unit)) = host.prog.filter(id) else {
@@ -119,6 +121,7 @@ fn run_once(
     let mut st = State::new(host, Some((route, net)));
     st.at = f.unit;
     st.trace = Some(trace);
+    st.seen = Some(seen);
     // 有只管这个地址族的版本就用它;用了哪一份取决于前缀,要记下
     let special = match net.kind() {
         NetKind::Ip4 => unit.by_kind[0].as_deref(),
@@ -199,6 +202,8 @@ struct State<'a> {
     at: u32,
     /// 取决于前缀的提问;做了别的事(打印、问接口、把 `net` 整个拿走)就变成 `None`。
     trace: Option<&'a mut Trace>,
+    /// 这个前缀已经问过的集合。
+    seen: Option<&'a Seen>,
 }
 
 /// 改过的扩展属性。团体列表多半要连着改几次,摊开放着就地改,用到整个列表时才变回值。
@@ -269,6 +274,7 @@ impl<'a> State<'a> {
             out: String::new(),
             at: 0,
             trace: None,
+            seen: None,
         }
     }
 
@@ -376,7 +382,7 @@ impl<'a> State<'a> {
                     let Value::PrefixSet(t) = &u.consts[i as usize] else {
                         return Err("~ applied on unknown type pair".into());
                     };
-                    let yes = t.matches(n);
+                    let yes = self.seen.map_or_else(|| t.matches(n), |s| s.within(t, n));
                     self.asked(Query::within(self.at, i, yes));
                     test!(self, u, pc, s, yes);
                 }
