@@ -16,10 +16,14 @@ from ospfnet import full, ospf  # noqa: E402
 
 COVERS = ["OSPF-012", "OSPF-018"]
 MUTATE = ("route 198.51.100.0/24 unreachable;", "route 198.51.101.0/24 unreachable;")
-N = int(os.environ.get("STOP_N", 600))
+N = int(os.environ.get("STOP_N", 600))  # 每族条数,最多 16000;大了要另给 STOP_WAIT
+WAIT = float(os.environ.get("STOP_WAIT", 1))  # 各处等待上限的倍数
 PTP = "type ptp; cost 10;"
 FAST = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 WAYS = [("普通", "down", False), ("平滑重启", "graceful restart", False), ("信号", None, False), ("普通,OSPF 写在 BGP 前面", "down", True)]
+# 条数多时再加一种:路由还在往里灌,OSPF 手里积着没发完的,这时停。停在哪一条每次不同,只比有没有先冲刷、断得快不快
+if N >= 4000:
+    WAYS.append(("灌到一半", None, False))
 
 
 def ms(x):
@@ -39,7 +43,7 @@ def dut(first):
 
 
 def far():
-    r4 = "".join(f"route 198.18.{i // 4}.{i % 4 * 64}/26 unreachable;\n" for i in range(N))
+    r4 = "".join(f"route 198.18.{i // 64}.{i % 64 * 4}/30 unreachable;\n" for i in range(N))
     r6 = "".join(f"route 2001:db8:{0x1000 + i:x}::/48 unreachable;\n" for i in range(N))
     return ms(head(3)) + f"""protocol static r4 {{ ipv4; {r4} }}
 protocol static r6 {{ ipv6; {r6} }}
@@ -50,7 +54,7 @@ protocol bgp d {{ debug {{ states, events, packets }}; local 192.0.2.10 as 64501
 
 M = 50
 B4 = "protocol static x4 { ipv4; " + "".join(f"route 203.0.113.{i * 4}/30 unreachable; " for i in range(M)) + "}\n"
-B6 = "protocol static x6 { ipv6; " + "".join(f"route 2001:db8:{0x2000 + i:x}::/48 unreachable; " for i in range(M)) + "}\n"
+B6 = "protocol static x6 { ipv6; " + "".join(f"route 2001:db8:{0xf000 + i:x}::/48 unreachable; " for i in range(M)) + "}\n"
 
 
 def left(b, i):
@@ -71,12 +75,18 @@ def run(t):
         c = t.peer(cn, far())
         d = t.dut(a, dut(first))
         d.wait_proto("up")
-        lab.wait_until("b 收全", lambda: all(full(b, i, 1) and left(b, i) >= N for i in ("core4", "core6")), 60, 0.3)
+        half = name == "灌到一半"
+        if half:
+            # 查一次库要几十毫秒,那时已经灌完了:盯 b 的日志,见到 a 的第一批外部 LSA 就停
+            come = re.compile(r"Installing LSA: Type: 4005, .*Rt: 192\.0\.2\.1,")
+            lab.wait_until("b 收到第一批", lambda: come.search(b.log()), 60 * WAIT, 0.002)
+        lab.wait_until("b 收全", lambda: half or all(full(b, i, 1) and left(b, i) >= N for i in ("core4", "core6")), 60 * WAIT, 0.3)
         got = lambda: [c(f"show route count protocol d table master{v}").text.split(" of ")[0].split()[-1] for v in (4, 6)]
-        lab.wait_until("c 收全", lambda: got() == [str(M)] * 2, 20, 0.3)
-        lab.wait_until("内核写全", lambda: len(a.routes(3100).splitlines()) == 2 * (N + M), 20, 0.3)
-        time.sleep(3)
-        t.rec(f"{name}:停之前 b 库里 a 的外部 LSA", [left(b, i) for i in ("core4", "core6")])
+        lab.wait_until("c 收全", lambda: half or got() == [str(M)] * 2, 20 * WAIT, 0.3)
+        lab.wait_until("内核写全", lambda: half or len(a.routes(3100).splitlines()) == 2 * (N + M), 20 * WAIT, 0.3)
+        if not half:
+            time.sleep(3)
+            t.rec(f"{name}:停之前 b 库里 a 的外部 LSA", [left(b, i) for i in ("core4", "core6")])
         mon = routemon.Mon(a)
         cat = len(c.log())
         at, t0 = len(b.log()), datetime.datetime.now()
@@ -84,26 +94,34 @@ def run(t):
             d.birdc(*how.split())
         else:
             d.signal(15)
-        lab.wait_until("退出", lambda: d.pid() is None, 20)
+        lab.wait_until("退出", lambda: d.pid() is None, 20 * WAIT)
         took = (datetime.datetime.now() - t0).total_seconds()
         lab.wait_until("b 断开邻居", lambda: all(full(b, i, 0) for i in ("core4", "core6")), 40, 0.05)
         time.sleep(1)
-        t.rec(f"{name}:停之后 b 库里 a 的外部 LSA", [left(b, i) for i in ("core4", "core6")])
+        rest = [left(b, i) for i in ("core4", "core6")]
+        if half:
+            print(f"{t.impl} {name}:停下时 b 已收到 {rest} 条,共 {N}", flush=True)
+            if not any(x < N for x in rest):
+                raise AssertionError(f"没有停在半路:{rest}")
+        else:
+            t.rec(f"{name}:停之后 b 库里 a 的外部 LSA", rest)
         r = mon.stop()
         if how == "graceful restart":
             t.rec(f"{name}:内核里动过的", len(r.pick(table=3100)))
         said = re.findall(r"d: (Got \w+|.*[Cc]onnection.*|Received: .*)", c.log()[cat:])
         said = [x for x in said if x != "Got KEEPALIVE"]
         print(f"{t.impl} {name}:BGP 对端收到 {said[:6]}", flush=True)
-        t.rec(f"{name}:BGP 对端先收到的更新", sum(x == "Got UPDATE" for x in said))
-        t.rec(f"{name}:BGP 对端还留着几条", got())
+        if not half:
+            t.rec(f"{name}:BGP 对端先收到的更新", sum(x == "Got UPDATE" for x in said))
+            t.rec(f"{name}:BGP 对端还留着几条", got())
         log = b.log()[at:].split("\n")
         for i in ("core4", "core6"):
             flushed, gone = 0, None
             for x in log:
                 if f" {i}: " not in x:
                     continue
-                if re.search(r"Neighbor .* changed state from Full", x):
+                # 灌到一半时邻居可能还在 Loading
+                if re.search(r"Neighbor .* changed state from \w+ to (Init|Down)", x):
                     gone = datetime.datetime.fromisoformat(x[:23])
                     break
                 flushed += re.search(r"LSA +Type: \w+, .*Rt: 192\.0\.2\.1, Age: 3600", x) is not None
