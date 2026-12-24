@@ -12,7 +12,7 @@ use rbird_conf::lang::env::Sink;
 use rbird_conf::lang::exec::{self, Host};
 use rbird_conf::lang::program::Program;
 use rbird_conf::{Config, FILTER_ACCEPT, FILTER_REJECT};
-use rbird_core::{FilterCtx, FilterId, Route, RouteFilter, RtsSource, TableId, Verdict};
+use rbird_core::{Clue, FilterCtx, FilterId, Route, RouteFilter, RtsSource, TableId, Verdict};
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
@@ -100,6 +100,14 @@ impl RouteFilter for CompiledFilter {
 
     fn roa_tables(&self) -> &[TableId] {
         &self.roa
+    }
+
+    fn clues(&self, v6: bool) -> Option<Vec<Clue>> {
+        match self.id {
+            FILTER_ACCEPT => None,
+            FILTER_REJECT => Some(Vec::new()),
+            id => self.prog.clues(id, v6),
+        }
     }
 
     fn rejects_source(&self, s: RtsSource) -> bool {

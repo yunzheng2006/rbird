@@ -17,7 +17,7 @@ pub mod time;
 
 pub use attrs::{AttrCode, BgpPeer, PeerRef, Recursive, RouteAttrs, RtsSource, IGP_METRIC_UNKNOWN};
 pub use ext::{AttrFlags, AttrRef, AttrValue, Bare, EcSlice, ExtAttr, ExtAttrs, ExtBuilder};
-pub use filter::{FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
+pub use filter::{Clue, ClueSet, FilterCtx, FilterEnv, RoaResult, RouteFilter, Verdict};
 pub use ids::*;
 pub use iface::{AddrKind, Iface, IfaceAddr, IfaceEvent, IfaceFlags};
 pub use net::{Net, NetType, Prefix4, Prefix6, Rd, Scope};
