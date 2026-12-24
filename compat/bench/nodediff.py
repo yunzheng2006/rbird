@@ -290,8 +290,11 @@ def swap(a):
     cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
     if a.cpus or a.avail:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
-            f.write("+memory")
+            f.write("+memory +cpu" if a.weight else "+memory")
         os.mkdir(cg)
+        if a.weight:
+            with open(cg + "/cpu.weight", "w") as f:
+                f.write(str(a.weight))
         # 限额只由内核执行,不让被测看见:rbird 会沿控制组往上读 memory.max 来定档,而真机上没有这层上限
         box = ["unshare", "-m", "sh", "-c", f'echo $$ > {cg}/cgroup.procs; mount -t tmpfs none /sys/fs/cgroup; exec "$@"', "sh", *(["taskset", "-c", a.cpus] if a.cpus else [])]
 
@@ -322,7 +325,17 @@ def swap(a):
         for x in a.want:  # 会话:JSON,覆盖 shape.json 里喂的内容
             k, v = x.split(":", 1)
             want[k] = json.loads(v)
-        c = shape.Conf(a.conf, tmp + "/conf")
+        src = a.conf
+        if a.dead:  # 两端一起改:邻居的写法照这份配置来
+            src = tmp + "/src"
+            __import__("shutil").copytree(a.conf, src)
+            with open(src + "/protocols/ospf.conf") as f:
+                s = f.read()
+            s, n = re.subn(r"(type ptp; cost \d+;)", rf"\1 dead {a.dead};", s)
+            assert n, "没有改到 OSPF 接口"
+            with open(src + "/protocols/ospf.conf", "w") as f:
+                f.write(s)
+        c = shape.Conf(src, tmp + "/conf")
         if a.how == "gr":
             for p in __import__("glob").glob(tmp + "/conf/**/*.conf", recursive=True):
                 with open(p) as f:
@@ -581,9 +594,22 @@ def swap(a):
                 f.cmd("mark")
             shape.until("各对端记下手上的前缀", lambda: len(had) == len(feeds), 60)
             seen.clear()
+            half = a.split and exe == a.dut  # 旧进程不重读配置,只影响接着起的官方
+            if half:
+                with open(tmp + "/conf/protocols/kernel.conf") as f:
+                    s, n = re.subn(r"^(protocol kernel kernel6 \{)", r"\1 disabled yes;", f.read(), flags=re.M)
+                assert n == 1, "没有找到主表的 v6 内核协议"
+                with open(tmp + "/conf/protocols/kernel.conf", "w") as f:
+                    f.write(s)
             cut, wall = time.monotonic(), time.time()
             down(dut, tag.split("-")[0] + " 之前的")
             dut = up(exe, tag, a.how == "gr")
+            if half:
+                note(f"{tag} 打开 v6 内核协议")
+                shape.ctl(sock, "enable kernel6")
+                shape.until("v6 内核协议起来", lambda: re.search(r"^kernel6 .* up ", shape.ctl(sock, "show protocols"), re.M), 120)
+                shape.quiet(dut.pid, 8)
+                note(f"{tag} v6 也停稳")
             time.sleep(1)
             if a.why:
                 cap_.terminate()
@@ -643,7 +669,7 @@ def swap(a):
             no = [x for x in short if x >= at]
             say(f"{tag}:控制口显示拒收、丢弃或不全 {len(no)} 次" + (f",第 {no[0]} 到 {no[-1]} 秒" if no else ""))
             gone, late, n_del, vias = {}, [], 0, {}
-            key = lambda w: (w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
+            key = lambda w: (b":" in b" ".join(w[:6]), w[1] if w[0] in (b"unreachable", b"blackhole", b"prohibit") else w[0], w[w.index(b"table") + 1])
             when = lambda x: __import__("datetime").datetime.fromisoformat(x[1:-1].decode()).timestamp()
             with open(f"{a.out}/{tag}.mon", "rb") as f:
                 for ln in f:  # [时刻] [Deleted] 路由
@@ -1079,6 +1105,9 @@ q.add_argument("--flow", action="store_true")
 q.add_argument("--only", action="store_true")
 q.add_argument("--hog", type=int, default=0)
 q.add_argument("--why", action="store_true")
+q.add_argument("--dead", type=int, default=0, help="OSPF 失联时间,被测与邻居一起改")
+q.add_argument("--weight", type=int, default=0, help="被测的 CPU 权重(别的进程是 100)")
+q.add_argument("--split", action="store_true", help="换回官方时先只放开 v4,停稳后再打开主表的 v6 内核协议")
 q.add_argument("--late-forward", action="store_true", help="跑稳之后才开转发,查它影响什么")
 q.add_argument("--churn-rate", default="500,20000,reset,cease")
 q.add_argument("--limit", type=int, default=0)
