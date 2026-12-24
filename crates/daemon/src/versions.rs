@@ -38,7 +38,10 @@ pub struct Store {
     keep: usize,
 }
 
-const MAGIC: &[u8] = b"rbird-config 1\n";
+/// 正在写的格式:文件头带校验,内容的校验就是摘要。
+const MAGIC: &[u8] = b"rbird-config 2\n";
+/// 早先的格式:整份末尾一个 [`fnv`]。只读。
+const MAGIC1: &[u8] = b"rbird-config 1\n";
 /// 一个版本文件最大多少:挡住坏文件里离谱的长度。
 const MAX: u64 = 1 << 30;
 
@@ -166,11 +169,27 @@ impl Store {
     }
 }
 
-/// FNV-1a。只用来发现写坏的文件和给人看的摘要,不防故意伪造(目录只有自己能写)。
+/// FNV-1a:早先格式的校验。逐字节,大配置要好几毫秒。
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, c| {
         (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3)
     })
+}
+
+/// 一次八字节。只用来发现写坏的文件和给人看的摘要,不防故意伪造(目录只有自己能写)。
+/// 每一步对 `h` 都可逆,所以只错一处时一定不同;长度也算进去,补零分得出来。
+fn hash(b: &[u8]) -> u64 {
+    let step = |h: u64, w: u64| {
+        let h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^ h >> 32
+    };
+    let (words, tail) = b.as_chunks::<8>();
+    let h = words
+        .iter()
+        .fold(b.len() as u64, |h, w| step(h, u64::from_le_bytes(*w)));
+    let mut last = [0; 8];
+    last[..tail.len()].copy_from_slice(tail);
+    step(h, u64::from_le_bytes(last))
 }
 
 fn put(o: &mut Vec<u8>, b: &[u8]) {
@@ -203,10 +222,10 @@ fn encode(s: &Sources, time: u64, origin: &str) -> Vec<u8> {
     let mut o = MAGIC.to_vec();
     o.extend(time.to_be_bytes());
     put(&mut o, origin.as_bytes());
-    o.extend(fnv(&c).to_be_bytes());
-    o.extend(c);
-    let sum = fnv(&o);
+    o.extend(hash(&c).to_be_bytes());
+    let sum = hash(&o);
     o.extend(sum.to_be_bytes());
+    o.extend(c);
     o
 }
 
@@ -230,14 +249,26 @@ impl<'a> Rd<'a> {
 }
 
 fn decode(id: u64, b: &[u8]) -> Option<(Meta, Sources)> {
-    let (body, sum) = b.split_at_checked(b.len().checked_sub(8)?)?;
-    if fnv(body).to_be_bytes() != sum {
-        return None;
-    }
-    let mut r = Rd(body.strip_prefix(MAGIC)?);
+    let old = b.starts_with(MAGIC1);
+    let body = if old {
+        let (body, sum) = b.split_at_checked(b.len().checked_sub(8)?)?;
+        if fnv(body).to_be_bytes() != sum {
+            return None;
+        }
+        &body[MAGIC1.len()..]
+    } else {
+        b.strip_prefix(MAGIC)?
+    };
+    let mut r = Rd(body);
     let time = r.u64()?;
     let origin = String::from_utf8(r.bytes()?.to_vec()).ok()?;
     let digest = r.u64()?;
+    if !old {
+        let head = &b[..b.len() - r.0.len()];
+        if r.u64()? != hash(head) || digest != hash(r.0) {
+            return None;
+        }
+    }
     let mut s = Sources {
         main: r.path()?,
         ..Default::default()
@@ -261,6 +292,20 @@ fn decode(id: u64, b: &[u8]) -> Option<(Meta, Sources)> {
         digest,
     };
     r.0.is_empty().then_some((m, s))
+}
+
+/// 早先格式的写法,留着给测试用。
+#[cfg(test)]
+pub(crate) fn encode_old(s: &Sources, time: u64, origin: &str) -> Vec<u8> {
+    let c = content(s);
+    let mut o = MAGIC1.to_vec();
+    o.extend(time.to_be_bytes());
+    put(&mut o, origin.as_bytes());
+    o.extend(fnv(&c).to_be_bytes());
+    o.extend(c);
+    let sum = fnv(&o);
+    o.extend(sum.to_be_bytes());
+    o
 }
 
 #[cfg(test)]
@@ -338,10 +383,32 @@ mod tests {
         }
         // 校验和对得上、长度却离谱
         let mut c = MAGIC.to_vec();
+        c.extend([0; 16]);
+        let odd = [0xff; 64];
+        c.extend(hash(&odd).to_be_bytes());
+        c.extend(hash(&c).to_be_bytes());
+        c.extend(odd);
+        assert!(decode(1, &c).is_none());
+        let mut c = MAGIC1.to_vec();
         c.extend([0xff; 64]);
         let sum = fnv(&c);
         c.extend(sum.to_be_bytes());
         assert!(decode(1, &c).is_none());
+    }
+
+    /// 升级前存的版本照样能读、能退回去;写坏了也认得出来。
+    #[test]
+    fn reads_the_old_format() {
+        let s = src("hello");
+        let o = encode_old(&s, 9, "configure");
+        let (m, back) = decode(4, &o).unwrap();
+        assert_eq!((back, m.time, &*m.origin), (s, 9, "configure"));
+        for i in 0..o.len() {
+            assert!(decode(4, &o[..i]).is_none());
+            let mut c = o.clone();
+            c[i] ^= 0x41;
+            assert!(decode(4, &c).is_none(), "第 {i} 字节");
+        }
     }
 
     #[test]
