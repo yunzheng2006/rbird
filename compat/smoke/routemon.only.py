@@ -38,14 +38,23 @@ def run(t):
     assert len(r.gone(table=3100, until=mid)) == N and sum(r.gone(table=3100, since=mid).values()) == N
     # 整张表一条命令清掉是最快的;跟得上才拿得准用时
     assert r.late() < 0.5, f"落后 {r.late():.2f} 秒"
-    # 自己没轮上跑:这期间的都记晚了,要报出来
-    m = routemon.Mon(a)
-    m.p.send_signal(signal.SIGSTOP)
-    ip(["route add 203.0.113.0/24 via 192.0.2.2 table 3102"])
-    time.sleep(0.6)
-    m.p.send_signal(signal.SIGCONT)
-    time.sleep(0.2)
-    assert 0.5 < m.stop().late() < 1.5
+    # 自己没轮上跑:这期间的都记晚了,要报出来。短到 0.08 秒的也要报,判用时的线是 0.05
+    for k, stop in enumerate((0.6, 0.08, 0.08, 0.08)):
+        m = routemon.Mon(a)
+        time.sleep(0.05)
+        m.p.send_signal(signal.SIGSTOP)
+        ip([f"route add 203.0.113.{k}/32 via 192.0.2.2 table 3102"])
+        time.sleep(stop)
+        m.p.send_signal(signal.SIGCONT)
+        time.sleep(0.2)
+        late = m.stop().late()
+        assert max(0.05, stop - 0.02) < late < stop + 1, f"停了 {stop} 秒,只报 {late:.3f} 秒"
+    # 闲着、少量变动时不虚报
+    m = routemon.Mon(a, tight=0.05)
+    for k in range(20):
+        ip([f"route add 203.0.113.{100 + k}/32 via 192.0.2.2 table 3102"])
+        time.sleep(0.03)
+    m.stop()
     worst, first, last = r.short(want, 3100)
     assert worst == N and first < mid < last, (worst, first, mid, last)
     assert r.short(want, 3101)[0] == N and r.short([net(0)], 3100, since=time.time())[0] == 0
