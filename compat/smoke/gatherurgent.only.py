@@ -91,7 +91,8 @@ def run(t):
             f.stdin.flush()
             return float(f.stdout.readline())
 
-        kernel = lambda net8: sum(x.split()[0].startswith(net8) for x in a.sh(["ip", "route", "show", "table", "3100"]).split("\n") if x)
+        # 一条都没写时表还不存在,命令会报错
+        kernel = lambda net8: sum(x.split()[0].startswith(net8) for x in a.sh(["ip", "route", "show", "table", "3100"], check=False).split("\n") if x)
         lab.wait_until("更新流转起来", lambda: kernel("50.") == 2000, 30)
         marks = []
         tell(f"open {GROUP}")
