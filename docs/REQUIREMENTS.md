@@ -6,13 +6,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
 | 1 | 227 | 217 | 5 | 221 | 2 |
-| 2 | 102 | 89 | 1 | 92 | 2 |
+| 2 | 103 | 89 | 1 | 92 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 83 | 8 | 43 | 62 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 2 | 1 | 3 | 0 |
-| **1–4 合计(替换前必须全绿)** | 417 | 314 (75%) | 53 | 379 | 6 |
-| 全部 | 843 | 316 (37%) | 54 | 382 | 6 |
+| **1–4 合计(替换前必须全绿)** | 418 | 314 (75%) | 53 | 379 | 6 |
+| 全部 | 844 | 316 (37%) | 54 | 382 | 6 |
 
 用例 90 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -268,6 +268,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 通过 |
 | OSPF-016 | 2 | v3 使用 link-local 下一跳;`show route` `via fe80::… on if` | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 通过 |
+| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同 | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | — | 未测 |
 
 ## 6. BFD
 
