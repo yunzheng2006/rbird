@@ -117,7 +117,7 @@ struct Sess {
     /// 过载时读满一份就歇到这时(计时器编号加 `THROTTLE`)。
     throttled: bool,
     rate: Option<u32>,
-    /// 被限速、还有数据等着:在分合计的速率。
+    /// 限速期间收过东西:在分合计的速率。隔 [`Seat::TURN`] 结一次账(计时器编号加 `SHARE`)。
     seat: Option<Seat>,
     internal: bool,
     /// 有 TCP 密码。
@@ -129,6 +129,8 @@ struct Sess {
 
 /// 限速计时器:会话编号加上它。
 const THROTTLE: u64 = 1 << 32;
+/// 分份额的结账计时器。
+const SHARE: u64 = 2 << 32;
 
 /// 等着的人,和他还在等的通道。
 type Syncing = (Sender<()>, HashSet<(ProtoId, usize)>);
@@ -287,6 +289,16 @@ impl Worker {
             for e in ev.drain(..) {
                 self.now = BTime::now();
                 match e {
+                    Event::Timer(t) if t.0 >= SHARE => {
+                        let p = ProtoId(t.0 as u32);
+                        if let Some(x) = self.sess.get_mut(&p) {
+                            if x.seat.as_mut().is_some_and(|s| s.settle(x.throttled)) {
+                                self.r.timers.set(t, BTime(self.now.0 + Seat::TURN));
+                            } else {
+                                x.seat = None;
+                            }
+                        }
+                    }
                     Event::Timer(t) if t.0 >= THROTTLE => {
                         let p = ProtoId(t.0 as u32);
                         if let Some(x) = self.sess.get_mut(&p) {
@@ -615,16 +627,16 @@ impl Worker {
         let mut buf = std::mem::take(&mut self.buf);
         let mut total = 0;
         while let Some(x) = self.sess.get_mut(&p) {
-            let others = self.meter.count() - u32::from(x.seat.is_some());
-            let (turn, rate) = reading(&self.pressure, x.internal, &self.meter, others + 1);
+            let (turn, rate) = reading(&self.pressure, x.internal, &self.meter, x.seat.as_ref());
             if rate.is_none() {
                 x.seat = None;
+            } else if x.seat.is_none() {
+                x.seat = Some(self.meter.seat());
+                let t = TimerId(SHARE + u64::from(p.0));
+                self.r.timers.set(t, BTime(self.now.0 + Seat::TURN));
             }
             if total >= turn {
-                // 还有得收,只是这一轮先让别人:也算在分的人里,不等额度用完才算
-                if rate.is_some() {
-                    x.seat.get_or_insert_with(|| self.meter.seat());
-                }
+                // 还有得收,只是这一轮先让别人
                 break;
             }
             if rate != x.rate {
@@ -634,7 +646,9 @@ impl Worker {
             let room = match x.s.read_budget(self.now, id) {
                 (0, Some(until)) => {
                     x.throttled = true;
-                    x.seat.get_or_insert_with(|| self.meter.seat());
+                    if let Some(s) = &mut x.seat {
+                        s.hold();
+                    }
                     let t = TimerId(THROTTLE + u64::from(p.0));
                     self.r.timers.set(t, until);
                     self.rearm(p);
@@ -644,8 +658,6 @@ impl Worker {
                 (n, _) => n.min(buf.len()),
             };
             if x.blocked {
-                // 路由表忙,读不了,份额先让给别的会话
-                x.seat = None;
                 break;
             }
             let Some(c) = x.conns.get(&id) else {
@@ -658,6 +670,9 @@ impl Worker {
                 }
                 Ok(n) => {
                     total += n;
+                    if let Some(s) = &mut x.seat {
+                        s.took(n);
+                    }
                     if total > n {
                         // 一口气读很多时别让时刻落后太久
                         self.now = BTime::now();
@@ -665,12 +680,10 @@ impl Worker {
                     let data = buf.get(..n).unwrap_or(&[]);
                     self.with(p, |s, now| s.recv(now, id, data));
                     if n < room {
-                        self.drained(p);
                         break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.drained(p);
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -682,13 +695,6 @@ impl Worker {
             }
         }
         self.buf = buf;
-    }
-
-    /// 对端发来的都读完了,不再占合计速率的份额。
-    fn drained(&mut self, p: ProtoId) {
-        if let Some(x) = self.sess.get_mut(&p) {
-            x.seat = None;
-        }
     }
 
     fn transmit(&mut self, p: ProtoId, id: SockId) {
@@ -1115,6 +1121,7 @@ impl Worker {
                 }
                 self.r.timers.cancel(TimerId(p.0.into()));
                 self.r.timers.cancel(TimerId(THROTTLE + u64::from(p.0)));
+                self.r.timers.cancel(TimerId(SHARE + u64::from(p.0)));
             }
             BgpMsg::Reconfigure {
                 proto,

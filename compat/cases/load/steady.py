@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """稳定运行时恰好贴着"危急"线的机器,重启后从头收几路全表:多久收齐、峰值多少、有没有被杀;收齐之后平时的变化有没有被拖慢。
 
-  python3 -B compat/cases/load/steady.py [--peers 5] [--routes 500000] [--at 96] [--group 6] [--json 文件]
+  python3 -B compat/cases/load/steady.py [--peers 5] [--routes 500000] [--at 96] [--group 6] [--normal] [--json 文件]
 先不限跑一遍,记下收齐后稳定的占用;再把上限定成 占用 ÷ --at%,从启动第一条指令起就关在里面,从头收。
 上限各按自己的稳定占用算;官方用 --impl bird 跑,别的 rbird 用 RBIRD 指过去,看是谁多用的。
+
+两种判法:
+  极端(缺省,上限 = 占用 ÷ 0.96):可以碰到上限,但不许被杀、会话不许断、路由逐条相同,碰到时限速必须已经生效;
+    碰到几次、那时各类内存各占多少只记不判。
+  正常部署(--normal,上限 = 占用 × 1.2):另外把每一路的属性整表换一遍,再逐路、最后全部断线重连;全程一次也不许碰到上限。
+余量只认内核自己记的 memory.peak:隔一会儿采一次样看不到尖峰。
 """
 import argparse
 import json
@@ -57,11 +63,31 @@ def once(o, limit):
         level = lambda: next((x.split()[2] for x in load()[:1]), "没有")
         turns = lambda: next((int(m[1]) for x in load() if (m := re.search(r"changed (\d+) times", x))), None)
 
+        # 0.2 秒一次的采样看不到尖峰:内核自己记的峰值、碰到上限的次数,连同那时各类内存各占多少
+        hits, most = [], {}
+        kinds = ("anon", "anon_thp", "file", "sock", "kernel", "slab")
+        # 回收掉的是什么:从文件缓存收的还是从程序自己的内存收的,收走以后又读回来多少;套接字那边有没有因此丢包
+        TAKEN = ("pgscan_direct", "pgsteal_direct", "pgsteal_kswapd", "workingset_refault_file", "workingset_refault_anon", "pswpout", "pgmajfault", "thp_fault_alloc", "thp_collapse_alloc", "inactive_file", "active_file")
+        TCP = ("RcvPruned", "PruneCalled", "TCPRcvQDrop", "TCPRcvCollapsed", "TCPMemoryPressures", "TCPBacklogDrop")
+
+        def taken():
+            v = {k: int(n) for k, n in (x.split() for x in g.get("memory.stat").splitlines()) if k in TAKEN}
+            x = [y.split() for y in a.sh(["cat", "/proc/net/netstat"]).splitlines() if y.startswith("TcpExt:")]
+            v.update({k: int(n) for k, n in zip(*x) if k in TCP})
+            return v
+
         def watch():
+            seen = 0
             while not stop.is_set():
                 try:
+                    st = {k: int(v) for k, v in (x.split() for x in g.get("memory.stat").splitlines()) if k in kinds}
+                    for k, v in st.items():
+                        most[k] = max(most.get(k, 0), v)
+                    n = g.events()["max"]
+                    if n > seen:
+                        hits.append((round(time.monotonic() - begun, 1), n - seen, {k: round(v / 1e6, 1) for k, v in st.items()}, level()))
+                        seen = n
                     peak[0] = max(peak[0], d.rss_kb() * 1024)
-                    peak[1] = max(peak[1], int(g.get("memory.current")))
                     x = level()
                     levels[x] = levels.get(x, 0) + 0.2
                     trail.append((round(time.monotonic() - begun), round(int(g.get("memory.current")) / 1e6, 1), x))
@@ -70,7 +96,7 @@ def once(o, limit):
                 stop.wait(0.2)
 
         threading.Thread(target=watch, daemon=True).start()
-        full, alive = None, True
+        full, alive, drops, before = None, True, 0, taken()
         try:
             count = lambda i: int(d(f"show route protocol s{i} count").text.split(" ")[0])
             t0 = time.monotonic()
@@ -133,6 +159,8 @@ def once(o, limit):
                 if n0 is not None:
                     info["全程切换次数"] = turns()
                     info["改动之后切换次数"] = info["全程切换次数"] - n0
+                if o.normal:
+                    drops = whole(o, d, states, count, info)
                 alive = d.pid() == pid
         except (OSError, lab.Fail, TypeError):
             # 多半是进程没了,控制口连不上;停在哪一步看已经记下的
@@ -143,7 +171,13 @@ def once(o, limit):
         stop.set()
         ev = g.events()
         info["收尾"] = g.report()
-        info["峰值 MB(进程, 组)"] = [round(x / 1e6, 1) for x in peak]
+        top = int(g.get("memory.peak"))
+        info["峰值 MB(进程, 组;组的是内核记的)"] = [round(peak[0] / 1e6, 1), round(top / 1e6, 1)]
+        info["余量 MB"] = limit and round((int(limit) - top) / 1e6, 1)
+        info["碰到上限次数"] = ev["max"]
+        info["回收与丢包(全程增加)"] = {k: v - (0 if k.endswith("active_file") else before.get(k, 0)) for k, v in taken().items()}
+        info["各类内存最多时 MB"] = {k: round(v / 1e6, 1) for k, v in most.items()}
+        info["碰到上限(秒, 次, 那时各类 MB, 级别)"] = hits[:20]
         info["各级停留秒数"] = {k: round(v) for k, v in levels.items()}
         st = [json.load(open(s)) for s in states]
         if not alive:
@@ -152,7 +186,7 @@ def once(o, limit):
         ok = {
             "没被杀": alive and not ev["oom_kill"],
             "收齐": bool(full),
-            "会话没断": all(s["drops"] == 0 and s["notify"] is None for s in st),
+            "会话没断": all(s["drops"] == drops and (drops or s["notify"] is None) for s in st),
         }
         if alive and full:
             info["摘要"] = [digest(d, f"s{i}") for i in range(1, o.peers)]
@@ -160,6 +194,44 @@ def once(o, limit):
             d.stop(timeout=60)
     os.rmdir(g.path)
     return info, ok
+
+
+def whole(o, d, states, count, info):
+    """每一路都把整张表的属性换一遍,再逐路断线重连,最后全部一起。返回每一路该断几次。
+
+    重连后对端从头发最初那一份,所以最后的表仍该和不限时逐条相同。
+    """
+    st = lambda i: json.load(open(states[i]))
+
+    def tell(x):
+        for s in states:
+            with open(s + ".cmd", "w") as fh:
+                fh.write(x)
+
+    def until(what, f, most=300):
+        t = time.monotonic()
+        while not f():
+            if time.monotonic() - t > most:
+                now = [(count(i), st(i)["phase"], st(i)["drops"], st(i).get("unsent")) for i in range(o.peers)]
+                raise lab.Fail(f"{most} 秒还没{what}:{now}")
+            time.sleep(0.5)
+        return round(time.monotonic() - t, 1)
+
+    n = o.routes // o.group // 100 + 2
+    first = [st(i)["rounds"] for i in range(o.peers)]
+    tell("churn")
+    info["五路整表换属性用时"] = until("换完", lambda: all(st(i)["rounds"] - first[i] >= n for i in range(o.peers)))
+    tell("quiet")
+    until("停下", lambda: all(st(i)["phase"] == "quiet" and not st(i).get("unsent") for i in range(o.peers)))
+    back = lambda i, k: st(i)["drops"] == k and st(i)["phase"] == "quiet" and not st(i).get("unsent") and count(i) == o.routes
+    used = info["断线重连用时(逐路, 最后全部一起)"] = []
+    for i in range(o.peers):
+        d(f"restart s{i}")
+        used.append(until("重连收齐", lambda: back(i, 1)))
+    d("restart all")
+    used.append(until("一起重连收齐", lambda: all(back(i, 2) for i in range(o.peers))))
+    time.sleep(o.rest)
+    return 2
 
 
 def main():
@@ -174,6 +246,7 @@ def main():
     ap.add_argument("--jump", action="store_true", help="必须看到索引翻倍的那一跳,否则等于没测到")
     ap.add_argument("--watch", type=int, default=30, help="改动之后再看多少秒")
     ap.add_argument("--impl", choices=("rbird", "bird"), default="rbird")
+    ap.add_argument("--normal", action="store_true", help="正常部署:上限是稳定占用的 1.2 倍,一次也不许碰到")
     ap.add_argument("--json")
     o = ap.parse_args()
     free, ok0 = once(o, None)
@@ -181,9 +254,13 @@ def main():
         print("不限时就不过:", ok0, free)
         sys.exit(2)
     print("不限", json.dumps({k: v for k, v in free.items() if k != "摘要"}, ensure_ascii=False), flush=True)
-    got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * 100 / o.at)
-    if o.impl == "rbird":
+    got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * (1.2 if o.normal else 100 / o.at))
+    if o.normal:
+        ok["一次也没碰到上限"] = got["碰到上限次数"] == 0
+    elif o.impl == "rbird":
         ok["稳定时落在危急"] = "critical" in got.get("稳定时", "")
+        # 变化停在对端那里、没有全数读进来,才算真的慢下来了;光看级别说明不了
+        ok["限速已经生效"] = got.get("改动期间每秒宣告", 1 << 30) < free["改动期间每秒宣告"] / 2 and all(x[3] in ("high", "critical") for x in got["碰到上限(秒, 次, 那时各类 MB, 级别)"])
     if free.get("全程切换次数") is not None:
         ok["限速不来回跳"] = got.get("全程切换次数", 99) <= 12 and got.get("改动之后切换次数", 99) <= 2
     ok["实测倍数不超过留的 16 倍"] = free["每收 1 字节多占"] <= 16

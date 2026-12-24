@@ -92,13 +92,13 @@ def once(o, squeeze):
             step = [y - x for x, y in zip(n, nxt[1])]
             fast.append(sum(step) * each / (nxt[0] - t))
             if t > 1 and max(nxt[1]) < o.routes:
-                fair.append((round(min(step) / max(max(step), 1), 2), step))
+                fair.append((round(min(step) / max(max(step), 1), 2), fast[-1]))
         rate = max(fast, default=0)
         info["合计最快 KB/秒"] = round(rate / 1024)
         info["都在收时,最慢的是最快的几成"] = min((x[0] for x in fair), default=None)
         info["这样的段数"] = len(fair)
-        busy = sorted(sum(x[1]) for x in fair)
-        info["都在收时合计 KB/秒,中位"] = round(busy[len(busy) // 2] * each / 3 / 1024) if busy else None
+        busy = sorted(x[1] for x in fair)
+        info["都在收时合计 KB/秒,中位"] = round(busy[len(busy) // 2] / 1024) if busy else None
         st = [json.load(open(s)) for s in states]
         load = d("show status load").text
         with open(d.log_path) as fh:
@@ -116,7 +116,7 @@ def once(o, squeeze):
             # 一开始各给八分之一秒的量,份额按上一刻等着的人数分,留两成
             ok["合计速率不超过上限"] = len(fast) > 5 and rate <= TOTAL * 1.2
             # 上限是配置里划的线,整机内存宽裕:再低也不该比这慢。每段 3 秒多一点,按 3 秒折算,留一成五
-            ok["不低于 4 MB/秒"] = bool(busy) and busy[len(busy) // 2] * each / 3.3 >= TOTAL * 0.85
+            ok["不低于 4 MB/秒"] = bool(busy) and busy[len(busy) // 2] >= TOTAL * 0.85
             ok["限速真的在管"] = rate > 0 and info["收齐秒数"] >= o.sessions * o.routes * each / TOTAL * 0.7
             ok["没有饿着的会话"] = len(fair) > 3 and info["都在收时,最慢的是最快的几成"] >= 0.6
         info["摘要"] = [digest(d, f"s{i}") for i in range(o.sessions)]

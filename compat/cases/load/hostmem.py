@@ -69,8 +69,8 @@ def once(o, target):
         d.start()
         t0, low = time.monotonic(), 1e9
         count = lambda: sum(int(x) for x in re.findall(r"Routes: +(\d+) imported", d("show protocols all").text))
-        n = 0
-        while time.monotonic() - t0 < 900 and d.pid():
+        n, seen = 0, []
+        while time.monotonic() - t0 < o.most and d.pid():
             low = min(low, meminfo("MemAvailable"))
             try:
                 n = count()
@@ -78,7 +78,11 @@ def once(o, target):
                 break
             if n >= o.routes * o.peers:
                 break
+            if not seen or time.monotonic() - t0 - seen[-1][0] >= 10:
+                # 收了几万条、整机还剩多少、自己占多少:收不齐时看是慢还是停了
+                seen.append((round(time.monotonic() - t0), n // 10000, round(meminfo("MemAvailable")), round(d.rss_kb() / 1024)))
             time.sleep(0.3)
+        info["途中(秒, 万条, 可用 MB, 占用 MB)"] = seen[:: max(1, len(seen) // 25)]
         info["收齐秒数"] = round(time.monotonic() - t0, 1) if n >= o.routes * o.peers else None
         time.sleep(5)
         info["途中可用最少 MB"], info["被杀次数"] = round(low), killed() - k0
@@ -99,12 +103,14 @@ def main():
     ap.add_argument("--peers", type=int, default=5)
     ap.add_argument("--routes", type=int, default=300000)
     ap.add_argument("--left", type=int, default=25)
+    ap.add_argument("--most", type=int, default=420, help="收不齐最多等多少秒")
     o = ap.parse_args()
     assert meminfo("SwapTotal") == 0, "有换页空间,压不出整机没内存的情形"
     free = once(o, None)
+    show = lambda n, i: print(n, json.dumps({k: v for k, v in i.items() if k != "摘要"}, ensure_ascii=False), flush=True)
+    show("宽裕", free)
     slow = once(o, round(free["占用 MB"]) + o.left)
-    for n, i in (("宽裕", free), ("整机紧", slow)):
-        print(n, json.dumps({k: v for k, v in i.items() if k != "摘要"}, ensure_ascii=False))
+    show("整机紧", slow)
     ok = {
         "没被杀": slow["活着"] and slow["被杀次数"] == 0,
         "真的因整机内存到了危急": any("critical (system memory)" in x for x in slow["级别"]),

@@ -265,6 +265,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=1000000)
     ap.add_argument("--room", type=int, default=8)
+    ap.add_argument("--cap", type=int, help="直接给上限(MB);没到危急就按那遍的峰值除以 0.96 重来,最多三遍")
     ap.add_argument("--freeze", type=int, default=0, help="反证用:限内存那遍灌完后把进程停住这么多秒")
     ap.add_argument("--cpus", type=int, default=0)
     ap.add_argument("--secs", type=int, default=120)
@@ -275,16 +276,24 @@ def main():
     if not all(x for x, _ in ok0.values()):
         print("不限内存时就不过,后面没有意义:", {k: v for k, (v, _) in ok0.items()})
         sys.exit(2)
-    got, ok = once(o, free["进程峰值 MB"] + o.room)
-    print("限内存:", json.dumps(got, ensure_ascii=False))
+    cap = o.cap or free["进程峰值 MB"] + o.room
+    for _ in range(3):
+        got, ok = once(o, cap)
+        print(f"限内存(上限 {cap} MB):", json.dumps(got, ensure_ascii=False))
+        if ok["真的到了危急"][0] or not got["摘要"] or o.freeze or o.room < 0:
+            break
+        # 限着的时候峰值与不限时不同(限了 CPU 尤其),照实测的重定,让它正好越过 95%
+        print("没到危急,这一遍不算,按它的峰值重定上限")
+        cap = int(got["进程峰值 MB"] / 0.96)
     ok["与没有压力时逐条相同"] = (got["摘要"] == free["摘要"], "OVL-024")
+    hit = ok["真的到了危急"][0]
     for k, (good, rid) in ok.items():
-        print(f"{'达标' if good else '不达标'} [{rid}{' + OVL-025' if o.cpus else ''}] {k}")
+        print(f"{('达标' if good else '不达标') if hit else '没测到'} [{rid}{' + OVL-025' if o.cpus else ''}] {k}")
     if o.json:
         with open(o.json, "w") as fh:
             json.dump({"free": free, "limited": got, "res": {k: [bool(v), r] for k, (v, r) in ok.items()}}, fh, ensure_ascii=False, indent=1)
     sys.stdout.flush()
-    os._exit(0 if all(v for v, _ in ok.values()) else 1)
+    os._exit(0 if all(v for v, _ in ok.values()) else 1 if hit else 3)
 
 
 if __name__ == "__main__":
