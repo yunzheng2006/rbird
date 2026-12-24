@@ -615,6 +615,45 @@ impl Gate {
     }
 }
 
+/// 有压力时,完整下发一类的活按用时放慢:做一小段,歇它的若干倍。
+///
+/// 不按固定的条数和间隔:一小批只要几十微秒,隔十毫秒才做一批就慢了上百倍,一百万条要走几分钟。
+/// 照用时算,最坏慢几倍是写定的。也不完全停住:压力可能长期偏高,停住的话新会话永远收不到路由。
+#[derive(Default)]
+struct BulkPace {
+    /// 这一段已经做了多久。
+    spent: Duration,
+    /// 歇到什么时候。
+    until: Option<Instant>,
+}
+impl BulkPace {
+    /// 一段做多久。太短的话时间都花在睡下、醒来上。
+    const RUN: Duration = Duration::from_millis(1);
+
+    /// 还要歇多久;`None` 表示现在可以做。
+    fn wait(&mut self, slow: u32, now: impl FnOnce() -> Instant) -> Option<Duration> {
+        if slow <= 1 {
+            *self = Self::default();
+            return None;
+        }
+        let left = self.until?.checked_duration_since(now());
+        let left = left.filter(|d| !d.is_zero());
+        if left.is_none() {
+            self.until = None;
+        }
+        left
+    }
+    /// 做了 `took`。零散变化夹在同一步里的也算进去,所以变化多时这类活让得更多。
+    fn spend(&mut self, slow: u32, now: Instant, took: Duration) {
+        self.spent += took;
+        if self.spent >= Self::RUN {
+            // 这线程自己被抢走很久的那种,不照倍数歇那么久
+            let run = std::mem::take(&mut self.spent).min(5 * Self::RUN);
+            self.until = Some(now + run * (slow - 1));
+        }
+    }
+}
+
 /// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
 struct Mark {
     id: u64,
@@ -773,7 +812,7 @@ pub(crate) struct Shard {
     regroup: Option<(usize, u32)>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
-    next_bulk: Option<Instant>,
+    bulk: BulkPace,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
     /// 表还没建好时收到的跟踪请求。
@@ -845,7 +884,7 @@ impl Shard {
             at_tail: false,
             regroup: None,
             last_out: NONE,
-            next_bulk: None,
+            bulk: BulkPace::default(),
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
@@ -880,7 +919,10 @@ impl Shard {
             self.nhu_step(quantum * 4);
             left += 1;
         }
-        let bulk = self.bulk_wait();
+        let slow = self.slowdown();
+        let bulk = self.bulk.wait(slow, Instant::now);
+        // 放慢时才计时
+        let from = (slow > 1 && bulk.is_none() && self.has_bulk()).then(Instant::now);
         let waiting = self.drain(bulk.is_none());
         left += waiting.0 as u32;
         let mut lazy = waiting.1;
@@ -898,6 +940,10 @@ impl Shard {
             if let Some(j) = self.job(j, quantum) {
                 self.jobs.push_back(j);
             }
+        }
+        if let Some(t) = from {
+            let now = Instant::now();
+            self.bulk.spend(slow, now, now - t);
         }
         self.cause.clear();
         if self.now >= self.pin_next {
@@ -927,27 +973,26 @@ impl Shard {
         }
     }
 
-    /// 有压力时完整下发一类的活隔一阵才做一小步。返回还要等多久;`None` 表示现在可以做。
+    /// 完整下发一类的活放慢几倍,1 是不放慢。
     ///
-    /// 不是完全停住:压力可能长期偏高,停住的话新会话永远收不到路由。
-    fn bulk_wait(&mut self) -> Option<Duration> {
-        let gap = match self.rib.pressure.level() {
-            PressureLevel::Normal => {
-                self.next_bulk = None;
-                return None;
-            }
+    /// 内存看稳过的级别。CPU 看此刻的:排队只高一瞬就只慢一瞬,稳过的要多等十秒才降下来。
+    fn slowdown(&self) -> u32 {
+        let p = &self.rib.pressure;
+        match p.parts().0.max(p.now().1) {
+            PressureLevel::Normal => 1,
             PressureLevel::Elevated => 2,
-            PressureLevel::High => 10,
-            PressureLevel::Critical => 50,
-        };
-        let now = Instant::now();
-        match self.next_bulk {
-            Some(t) if t > now => Some(t - now),
-            _ => {
-                self.next_bulk = Some(now + Duration::from_millis(gap));
-                None
-            }
+            PressureLevel::High => 4,
+            PressureLevel::Critical => 10,
         }
+    }
+    /// 有没有正轮到的完整下发一类的活。
+    fn has_bulk(&self) -> bool {
+        let feeding = |id: &u32| {
+            let s = self.subs.get(*id as usize).and_then(Option::as_ref);
+            s.is_some_and(|s| s.feed.is_some())
+        };
+        let piped = |j: &Job| matches!(j.kind, JobKind::PipeFeed { .. });
+        self.ready.iter().any(feeding) || self.jobs.iter().any(piped)
     }
 
     // ---- 消息 ----
@@ -3097,14 +3142,9 @@ impl Shard {
             due.for_each(|m| m.due[1] = base + kept);
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
-            let step = if self.rib.pressure.level() == PressureLevel::Normal {
-                usize::MAX
-            } else {
-                64
-            };
             let mut look = self.rib.tuning.quantum.max(max) * 2;
             let top = self.tab(s.table).nets.top();
-            while at < top && b.items.len() < max.min(step.max(1)) && look > 0 {
+            while at < top && b.items.len() < max && look > 0 {
                 look -= 1;
                 let n = at;
                 at += 1;
@@ -3854,6 +3894,34 @@ mod tests {
     use super::*;
     use crate::rib::RibConfig;
     use smallvec::smallvec;
+
+    /// 压力下完整下发占的时间不低于写定的份额,也不高;压力一过立刻全速。
+    #[test]
+    fn bulk_work_slows_by_a_fixed_factor() {
+        let us = Duration::from_micros;
+        for slow in [2, 4, 10] {
+            for one in [30, 700, 3000] {
+                let (mut p, mut now) = (BulkPace::default(), Instant::now());
+                let (from, mut worked) = (now, Duration::ZERO);
+                for _ in 0..1000 {
+                    if let Some(d) = p.wait(slow, || now) {
+                        now += d;
+                    }
+                    assert_eq!(p.wait(slow, || now), None);
+                    now += us(one);
+                    worked += us(one);
+                    p.spend(slow, now, us(one));
+                }
+                let times = (now - from).as_secs_f64() / worked.as_secs_f64();
+                assert!((times - slow as f64).abs() < 0.3, "{slow} {one} {times}");
+            }
+        }
+        let (mut p, now) = (BulkPace::default(), Instant::now());
+        p.spend(10, now, us(60_000));
+        assert_eq!(p.wait(10, || now), Some(us(45_000)));
+        assert_eq!(p.wait(1, || now), None);
+        assert_eq!(p.wait(10, || now), None);
+    }
 
     /// 撑大的待发队列闲够了才缩;窗口里用得多的不缩,缩过之后用量不变也不再动。
     #[test]
