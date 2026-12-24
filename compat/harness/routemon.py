@@ -62,20 +62,36 @@ def dump(tag):
             s.close()
             if not again: break
         rec.extend((tag, time.time(), b) for b in got)
+# 一次收一批:逐条收时每条都要进出一回内核,对方一秒删几十万条就跟不上
+import ctypes as C
+class Iov(C.Structure): _fields_ = [("base", C.c_void_p), ("len", C.c_size_t)]
+class Msg(C.Structure): _fields_ = [("name", C.c_void_p), ("namelen", C.c_uint), ("iov", C.POINTER(Iov)), ("iovlen", C.c_size_t), ("ctl", C.c_void_p), ("ctllen", C.c_size_t), ("flags", C.c_int)]
+class Hdr(C.Structure): _fields_ = [("m", Msg), ("got", C.c_uint)]
+LOT, ROOM = 512, 8192
+room = C.create_string_buffer(LOT * ROOM); view = memoryview(room)
+iovs = (Iov * LOT)(*[Iov(C.addressof(room) + i * ROOM, ROOM) for i in range(LOT)])
+hdrs = (Hdr * LOT)(*[Hdr(m=Msg(iov=C.pointer(iovs[i]), iovlen=1)) for i in range(LOT)])
+assert C.sizeof(Hdr) == 64
+grab = C.CDLL(None, use_errno=True).recvmmsg
 def drain():
     global seen
     # 一律从上次收空算起:自己没轮上跑的那段,到的也都记晚了。平常每 10 毫秒至少转一圈,最多偏大这么多
-    now = time.time(); from_ = seen
-    try:
-        while True:
-            # 一条通知不过几百字节。缓冲给大了每次都要向系统现要现还,一秒只收得了五万来条
-            b = s.recv(1 << 14); now = time.time(); rec.append((b"E", now, b))
-    except BlockingIOError:
-        if now - from_ > 0.03: rec.append((b"S", from_, struct.pack("=d", now)))
-        seen = now
-    except OSError as e:
-        if e.errno != 105: raise
-        rec.append((b"L", time.time(), b""))
+    from_ = seen
+    while True:
+        n = grab(s.fileno(), hdrs, LOT, 0x40, None); now = time.time()
+        if n < 0:
+            e = C.get_errno()
+            if e == 11: break
+            if e == 4: continue
+            if e != 105: raise OSError(e, "recvmmsg")
+            rec.append((b"L", now, b"")); continue
+        # 装不下的被截断:当成丢了
+        if any(hdrs[i].m.flags & 0x20 for i in range(n)): rec.append((b"L", now, b""))
+        rec.append((b"E", now, b"".join([view[i * ROOM : i * ROOM + hdrs[i].got] for i in range(n)])))
+        # 没装满就是收空了
+        if n < LOT: break
+    if now - from_ > 0.03: rec.append((b"S", from_, struct.pack("=d", now)))
+    seen = now
 rec, seen = [], time.time()
 s = sock(int(sys.argv[1])); s.bind((0, 0x40 | 0x400)); s.setblocking(False)
 dump(b"B")
