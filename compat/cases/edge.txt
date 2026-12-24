@@ -26,4 +26,3 @@ BGP-049 现有配置都不设 bgp_med
 RIB-017 现网没有一处开 import table
 RPKI-010 现网没有一处开 import table,BGP 通道本来就不自动重判
 CFG-096 有意不同:配置与过滤器表达式报错末尾的 expecting 一段,不影响退出码和位置
-KRN-025 选项默认关:不打开就不影响替换;要改成默认开时才须先过
