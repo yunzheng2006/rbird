@@ -11,7 +11,7 @@
     r.short(want, table=3100)         # want 这些前缀最多同时缺几条、从什么时候缺到什么时候
     r.events                          # 逐条:Event(at, op, af, table, net, metric, proto, hops)
 
-时刻是收到通知的时刻,比发生的时候晚一点,忙的时候能晚几十毫秒,所以不要拿 `time.time()` 来分段。
+时刻是收到通知的时刻,比发生的时候晚一点。内核改得比这边收得快时会越落越远,`r.late()` 给出最多晚了多少;所以不要拿 `time.time()` 来分段。
 
 怎么核对:先开始听,再拍一张内核全表;结束时收干净再拍一张。拿记到的通知从第一张推下去,必须与第二张逐条相同。
 
@@ -35,9 +35,11 @@ class Invalid(Exception):
 
 
 # 在节点里跑的部分:只收原始报文,结束时一起交出来,免得边收边算跟不上。
-# 每条记录:一个字母、时刻、长度、内容。B 开始时的全表,E 通知,A 结束时的全表,L 内核说丢了,Z 正常收尾
+# 每条记录:一个字母、时刻、长度、内容。B 开始时的全表,E 通知,A 结束时的全表,L 内核说丢了,
+# S 从这时起一口气收了好一阵才收空(内容是收空的时刻),Z 正常收尾
 _CHILD = r'''
-import os, select, socket, struct, sys, time
+import gc, os, select, socket, struct, sys, time
+gc.disable()  # 几十万条记录攒着,回收一遍要停很久
 def sock(size):
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
     s.setsockopt(socket.SOL_SOCKET, 33 if size > 1 << 16 else socket.SO_RCVBUF, size)  # 33:不受系统上限限制
@@ -61,10 +63,13 @@ def dump(tag):
             if not again: break
         rec.extend((tag, time.time(), b) for b in got)
 def drain():
+    from_ = now = time.time()
     try:
         while True:
-            b = s.recv(1 << 20); rec.append((b"E", time.time(), b))
-    except BlockingIOError: pass
+            # 一条通知不过几百字节。缓冲给大了每次都要向系统现要现还,一秒只收得了五万来条
+            b = s.recv(1 << 14); now = time.time(); rec.append((b"E", now, b))
+    except BlockingIOError:
+        if now - from_ > 0.02: rec.append((b"S", from_, struct.pack("=d", now)))
     except OSError as e:
         if e.errno != 105: raise
         rec.append((b"L", time.time(), b""))
@@ -152,9 +157,13 @@ def _apply(st, op, k, hops):
 
 
 class Result:
-    def __init__(self, before, after, events, silent):
-        self.before, self.after, self.events, self.silent = before, after, events, silent
+    def __init__(self, before, after, events, silent, busy=()):
+        self.before, self.after, self.events, self.silent, self.busy = before, after, events, silent, list(busy)
         """before、after:{(af, 表, 前缀, metric): 下一跳}。silent:没有通知就没了的键。"""
+
+    def late(self, since=0, until=float("inf")):
+        """这段时间里记的时刻最多可能晚多少秒:一直没收空过的那几段里最长的一段。判用时的要看它。"""
+        return max((min(b, until) - max(a, since) for a, b in self.busy if a < until and b > since), default=0.0)
 
     def pick(self, op=None, table=None, since=None, until=None, proto=None, nets=None):
         ops = (op,) if isinstance(op, str) else op
@@ -230,7 +239,7 @@ class Mon:
         with open(self.path, "rb") as f:
             raw = f.read()
         self.dir.cleanup()
-        st, after, events, lost, i, end = {}, {}, [], 0, 0, False
+        st, after, events, lost, i, end, busy = {}, {}, [], 0, 0, False, []
         while i < len(raw):
             tag, (at, n) = raw[i : i + 1], struct.unpack_from("=dI", raw, i + 1)
             b, i = raw[i + 13 : i + 13 + n], i + 13 + n
@@ -239,6 +248,8 @@ class Mon:
                 for _, _, af, tb, net, me, _, hops in _parse(b):
                     # 同一个键可能分几条给出
                     _apply(st if tag == b"B" else after, "append", (af, tb, net, me), hops)
+            elif tag == b"S":
+                busy.append((at, struct.unpack("=d", b)[0]))
             elif tag == b"E":
                 for gone, fl, af, tb, net, me, pr, hops in _parse(b):
                     op = "del" if gone else "replace" if fl & 0x100 else "append" if fl & 0x800 else "add"
@@ -256,4 +267,4 @@ class Mon:
         if extra or (silent and not self.links):
             show = lambda v: [f"表{k[1]} {k[2]} metric {k[3]}" for k in sorted(v, key=str)[:5]]
             raise Invalid(f"通知和内核对不上:没听到就没了 {len(silent)} 条 {show(silent)},没听到就有了 {len(extra)} 条 {show(extra)}")
-        return Result(before, after, events, silent)
+        return Result(before, after, events, silent, busy)
