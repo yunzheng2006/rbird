@@ -388,6 +388,7 @@ def main():
     p.add_argument("--burst", action="store_true", help="计时的都做完后,各份轮流撤掉整路全表、同时翻整表,量控制口与 hello、BFD 晚多少")
     p.add_argument("--thp", action="store_true", help="计时之前先让后台把透明大页合成到位(临时调快,合完恢复),比开不开大页时用")
     p.add_argument("--vs", default="", help="另外对这一份也算逐轮倍数")
+    p.add_argument("--keep", default="", help="结束时把各份的日志拷到这个目录")
     p.add_argument("--noise", default="", help="和 --vs 是同一程序的另一份,拿它们之差当波动;中位超出波动、而且至少四分之三的轮次更高,才算变差")
     a = p.parse_args()
     global PROBE
@@ -404,7 +405,7 @@ def main():
         for x in a.dut:
             name, path = x.split("=", 1)
             path, _, limits = path.partition("@")
-            r = shape.Rig(argparse.Namespace(conf=a.conf, feed=a.feed, data=a.data, dut=path, set=limits, dump="", keep=""), pre)
+            r = shape.Rig(argparse.Namespace(conf=a.conf, feed=a.feed, data=a.data, dut=path, set=limits, dump="", keep=a.keep and os.path.join(a.keep, name + ".log")), pre)
             rigs[name], first[name] = r, r.drops()
             r.sniff = shape.Sniff(r.net)
             r.sniff.start()
