@@ -44,7 +44,7 @@ def main():
     kind, feed, data, dut, out = sys.argv[1:6]
     conf = tempfile.mkdtemp(prefix="train-")
     subprocess.run([sys.executable, HERE + "/gen.py", conf], check=True)
-    a = argparse.Namespace(conf=conf, feed=feed, data=data, dut=dut, set="", dump="", keep="")
+    a = argparse.Namespace(conf=conf, feed=feed, data=data, dut=dut, set=os.environ.get("TRAIN_SET", ""), dump="", keep="")
     env = (("LLVM_PROFILE_FILE", f"{out}-{kind}.profraw"),)
     r = shape.Rig(a, limit=20000 if kind == "steady" else 0, env=env)
     try:
@@ -58,9 +58,13 @@ def main():
                 r.net.d.sh(f"ip link set {i} down; sleep 2; ip link set {i} up")
                 calm(r)
         elif kind == "steady":
+            sent = lambda: sum(r.feeds[k].count()[2] for k, _ in r.src)
             for rate, secs in ((30, 60), (80, 60), (500, 120), (5000, 10)):
+                n = sent()
                 r.rate(rate)
                 time.sleep(secs)
+                if (n := sent() - n) < rate * secs * 0.7:
+                    sys.exit(f"要每秒 {rate} 条,{secs} 秒只发了 {n} 条:白训了")
             r.rate(0)
             shape.quiet(r.pid)
         else:

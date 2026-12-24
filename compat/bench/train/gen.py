@@ -5,8 +5,10 @@
 结构照一个带全表的中转节点:两个上游会话、七个 iBGP 邻居(双栈,四个是反射客户端)、两个只收不发的采集器,
 OSPF 与 BFD 跑在七条隧道上,RPKI,按归属分表,分表用 pipe,内核表六张。过滤器的写法尽量铺开:
 团体判断、前缀集合、AS 路径、ROA、循环、前置、改优先级、设源地址都有,免得训练只偏向某一种写法。
+每个方向还有一串"多半不中"的前缀集和团体判断([`screen`]):真实的过滤器大半时间花在这上面。
 
-`shape.json` 里的 file 是公开路由表快照里的对端编号,数据本身不进仓库,见 mrt_feed.rs。
+`shape.json` 里的 file 是公开路由表快照里的对端编号,数据本身不进仓库,见 mrt_feed.rs。整表和更新取自 81 号;
+量数用的那份形状(shape.py)更新取自 54、41 号。训练和量数不能用同一份更新,否则只证明对考题有效。
 """
 import json
 import os
@@ -59,6 +61,7 @@ function clean() {{
   bgp_large_community.delete([(MY_ASN, *, *)]);
   bgp_community.delete([(MY_ASN, *)]);
 }}
+SCREEN
 function pad(int n) {{
   if n > 0 then bgp_path.prepend(MY_ASN);
   if n > 1 then bgp_path.prepend(MY_ASN);
@@ -75,6 +78,7 @@ function steer(int to) {{
 }}
 function from_upstream(int asn; int pref) {{
   if bgp_path.len > 64 || bgp_path ~ BAD_AS then reject;
+  screen(asn);
   if mine() || bogon() then reject;
   if bgp_path.first != asn then reject;
   if invalid() then reject;
@@ -87,6 +91,7 @@ function from_upstream(int asn; int pref) {{
   accept;
 }}
 function to_upstream(int asn) {{
+  screen(asn);
   if source = RTS_STATIC && mine() then {{ steer(asn); accept; }}
   if LC_QUIET ~ bgp_large_community then reject;
   if LC_CUSTOMER !~ bgp_large_community && LC_INTERNAL !~ bgp_large_community then reject;
@@ -98,6 +103,7 @@ function to_upstream(int asn) {{
 }}
 function from_inside(int peer; int cost) {{
   if (65535, 666) ~ bgp_community then {{ dest = RTD_BLACKHOLE; accept; }}
+  screen(peer);
   if bogon() && !mine() then reject;
   if LC_UPSTREAM ~ bgp_large_community && invalid() then reject;
   if LC_CUSTOMER ~ bgp_large_community then bgp_local_pref = 300;
@@ -107,6 +113,7 @@ function from_inside(int peer; int cost) {{
   accept;
 }}
 function to_inside(int peer; bool client) {{
+  screen(peer);
   if source = RTS_DEVICE || source = RTS_OSPF then reject;
   if source = RTS_STATIC then {{ if mine() then {{ bgp_large_community.add(LC_INTERNAL); accept; }} reject; }}
   if (MY_ASN, 8, peer) ~ bgp_large_community then reject;
@@ -138,8 +145,27 @@ protocol rpki validator {{ roa4 {{ table rpki4; }}; roa6 {{ table rpki6; }}; rem
 """
 
 
+def screen():
+    """两张大表、十几个只有一两条的小集合、几句团体判断,v4、v6 各一套。都是保留地址,公网路由一条也不中。"""
+    host4 = ", ".join(f"198.19.{i >> 8}.{i & 255}/32" for i in range(0, 1800, 4))
+    pool4 = ", ".join(f"10.{64 + (i >> 8)}.{i & 255}.0/24{{24,32}}" for i in range(0, 540, 3))
+    host6 = ", ".join(f"2001:db8:b{i:03x}::1/128" for i in range(0, 1800, 4))
+    pool6 = ", ".join(f"2001:db8:c{i:03x}::/48+" for i in range(0, 540, 3))
+    s = f"define HOSTS4 = [ {host4} ];\ndefine POOLS4 = [ {pool4} ];\ndefine HOSTS6 = [ {host6} ];\ndefine POOLS6 = [ {pool6} ];\n"
+    s += "function screen(int to) {\n"
+    for t, kind, one in (("NET_IP4", "4", lambda i: f"198.18.{200 + i}.0/24+"), ("NET_IP6", "6", lambda i: f"2001:db8:d{i:03x}::/48{{48,64}}")):
+        s += f"  if net.type = {t} then {{\n    if net ~ HOSTS{kind} && (MY_ASN, 31, to) !~ bgp_large_community then reject;\n    if net ~ POOLS{kind} && (MY_ASN, 32, to) !~ bgp_large_community then reject;\n"
+        for i in range(8):
+            two = f", {one(i + 20)}" if i % 3 == 0 else ""
+            s += f"    if net ~ [ {one(i)}{two} ] then {{ if (MY_ASN, {33 + i}, to) ~ bgp_large_community then bgp_med = {i}; else reject; }}\n"
+        s += "  }\n"
+    for i, act in enumerate(("bgp_med = 1;", "bgp_med = 2;", "bgp_local_pref = 90;", "reject;", "reject;")):
+        s += f"  if (MY_ASN, {60 + i}, to) ~ bgp_large_community then {act}\n"
+    return s + "}\n"
+
+
 def config():
-    s = HEAD
+    s = HEAD.replace("SCREEN\n", screen())
     kernels = [("4", "master4", 1000, "filter to_kernel4"), ("6", "master6", 1000, "filter to_kernel6"), ("4", "own4", 1001, "all"), ("6", "own6", 1001, "all"), ("4", "exit4", 1002, "all"), ("6", "exit6", 1002, "all")]
     for k, (v, t, n, e) in enumerate(kernels):
         s += f"protocol kernel krt{k} {{ kernel table {n}; scan time 60; metric 32; ipv{v} {{ table {t}; import none; export {e}; }}; }}\n"
@@ -180,12 +206,12 @@ def shape():
     lc = lambda *v: ",".join(f"{ASN}:{a}:{b}" for a, b in v)
     for v in "46":
         big, small = (3000, 300) if v == "4" else (1000, 100)
-        d[f"up_v{v}"] = {"file": "54", "first": UP, "share": 0.4 if v == "4" else 0.2}
-        d[f"in1_v{v}"] = {"file": "41", "lp": 130, "large": lc((1, 3), (21, 1)), "share": 0.25 if v == "4" else 0.15}
+        d[f"up_v{v}"] = {"file": "81", "first": UP, "share": 0.4 if v == "4" else 0.2}
+        d[f"in1_v{v}"] = {"file": "81", "lp": 130, "large": lc((1, 3), (21, 1)), "share": 0.25 if v == "4" else 0.15}
         for i in (2, 3, 4):
-            d[f"in{i}_v{v}"] = {"file": "81", "max": big if i == 2 else small, "lp": 200, "large": lc((1, 1), (21, i))}
+            d[f"in{i}_v{v}"] = {"file": "54", "max": big if i == 2 else small, "lp": 200, "large": lc((1, 1), (21, i))}
         for i in (5, 6, 7):
-            d[f"in{i}_v{v}"] = {"file": "81", "max": big, "lp": 200, "large": lc((1, 2), (21, i), (41, 5))}
+            d[f"in{i}_v{v}"] = {"file": "41", "max": big, "lp": 200, "large": lc((1, 2), (21, i), (41, 5))}
     return d
 
 
