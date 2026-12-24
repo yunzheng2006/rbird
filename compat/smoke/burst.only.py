@@ -72,7 +72,10 @@ def run(t):
             while not stop.is_set():
                 now = time.monotonic()
                 try:
-                    u = int(g.get("memory.current"))
+                    # 和程序同一口径:组的用量、进程自己的常驻加换出,取大的(后者含未必记在组上的程序文件页)
+                    st = open(f"/proc/{pid}/status").read()
+                    own = sum(int(x) for x in re.findall(r"^Vm(?:RSS|Swap):\s+(\d+)", st, re.M)) * 1024
+                    u = max(int(g.get("memory.current")), own)
                 except (OSError, ValueError):
                     break
                 use.append((now, u))
