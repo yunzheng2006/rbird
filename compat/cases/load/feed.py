@@ -33,8 +33,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
+from swap import threads  # noqa: E402
 from common import head, link  # noqa: E402
-from memory import CPUHOG, Boxed, Group  # noqa: E402
+from memory import BFD, CPUHOG, Boxed, Group  # noqa: E402
 
 ORDER = ["normal", "elevated", "high", "critical"]
 # 情形: (内存占到上限的几成, 要到的级别)
@@ -42,6 +43,11 @@ SQUEEZE = {"偏高": (0.78, 1), "高": (0.90, 2), "危急": (0.965, 3)}
 CASES = ["平常", "抢占", "偏高", "高", "危急", "一瞬"]
 HOGS = 4
 runs = 0
+
+
+def ospf(k):
+    """和旁边一个官方邻居跑 OSPF 加 BFD,看抢占时断不断。"""
+    return BFD + f'protocol ospf v2 o {{ ipv4 {{ import all; export none; }}; area 0 {{ stubnet 198.18.255.{k}/32 {{ cost 1; }}; interface "o0" {{ type ptp; cost 10; bfd yes; }}; }}; }}\n'
 
 
 def take(local, asn, peer, n, state):
@@ -97,6 +103,12 @@ def run(o, impl, prog, case, g):
         conf = head(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor {ips[i]} as {64510 + i}; hold time 240; connect delay time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(2))
         conf += f"protocol bgp out {{ local 192.0.2.1 as 64500; neighbor {ips[2]} as 64600; hold time 240; connect delay time 1; ipv4 {{ import none; export all; }}; }}\n"
         conf += "protocol kernel k { disabled; ipv4 { import none; export all; }; }\n"
+        n = None
+        if o.near:
+            q = l.node("p")
+            link(a, q, "o0", "o0", ["198.18.8.1/30"], ["198.18.8.2/30"], 2)
+            conf += ospf(1)
+            n = q.daemon("bird", head(2) + "debug protocols { events, states };\n" + ospf(2))
         d = a.daemon(impl, conf, start=False)
         d.__class__ = Boxed
         g.set("memory.swap.max", 0)
@@ -124,6 +136,8 @@ def run(o, impl, prog, case, g):
         me, src = os.path.abspath(__file__), os.path.join(HERE, "swap.py")
         for i, s in enumerate(states):
             f.ask(op="spawn", argv=["python3", "-B", src, "sender", ips[i], str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
+        if n:
+            lab.wait_until("邻居", lambda: "Full/" in n("show ospf neighbors").text and "Up" in n("show bfd sessions").text, 60)
         wait("装好表", lambda: all((read(s) or {}).get("ready") == 1 for s in states), 240)
         want = 2 * o.routes
         wait("进表", lambda: f"{want} of {want} routes" in d("show route count").text, 120)
@@ -156,12 +170,18 @@ def run(o, impl, prog, case, g):
                 at, cur = t, v
             return out
 
-        # 落选那一路不停换表,给分片找活干
+        # 落选那一路不停换表,给分片找活干;记每次从下令到它自己发完要多久
+        turns = []
+
         def churn():
             v = 0
             while not over.wait(0.05):
-                if (read(states[1]) or {}).get("ready") == v + 1:
+                x = read(states[1]) or {}
+                if v and len(turns) < v and f"v{v}" in x.get("sent", {}):
+                    turns.append(x["sent"][f"v{v}"] - at)
+                if x.get("ready") == v + 1:
                     v += 1
+                    at = time.monotonic()
                     with open(states[1] + ".cmd.new", "w") as fh:
                         fh.write(str(v))
                     os.rename(states[1] + ".cmd.new", states[1] + ".cmd")
@@ -221,6 +241,21 @@ def run(o, impl, prog, case, g):
             while now() < goal and time.monotonic() < end:
                 time.sleep(0.05)
 
+        slow = []
+
+        def knock():
+            # 主线程多久答一次话
+            while not over.wait(0.2):
+                t = time.monotonic()
+                try:
+                    d("show status")
+                except (OSError, lab.Fail):
+                    return
+                slow.append(time.monotonic() - t)
+
+        if n:
+            threading.Thread(target=knock, daemon=True).start()
+        mark, used = len(n.log()) if n else 0, threads(pid)
         out = f"{f.dir}/out"
         f.ask(op="spawn", argv=["python3", "-B", me, "take", ips[2], "64600", "192.0.2.1", str(o.routes), out], cwd="/", output=f"{f.dir}/errout")
         r["走到"] = "发给对端"
@@ -230,6 +265,7 @@ def run(o, impl, prog, case, g):
         wait("收齐", lambda: (read(out) or {}).get("0"), most)
         t1 = read(out)["0"]
         r["收齐"], r["收齐停留"] = round(t1 - t0, 2), stay(t0, t1)
+        r["收齐时各线程 CPU 秒"] = {k: round(v - used.get(k, 0), 2) for k, v in sorted(threads(pid).items()) if v - used.get(k, 0) >= 0.05}
 
         def fib():
             return sum(int(x) for x in re.findall(r"Prefixes:\s+(\d+)", a.sh(["cat", "/proc/net/fib_triestat"])))
@@ -246,6 +282,12 @@ def run(o, impl, prog, case, g):
             r["走到"] = "做完"
             r["写齐"], r["写齐停留"] = round(t3 - t2, 2), stay(t2, t3)
         over.set()
+        if turns:
+            r["换表一遍 秒"] = [round(x, 2) for x in turns]
+        if n:
+            r["控制口最慢 秒"] = round(max(slow, default=0), 2)
+            # 邻居那头看到的:断开、掉出 Full
+            r["邻居断过"] = len(re.findall(r"(?:BFD session down|Neighbor \S+ on \S+ changed state from Full|from Full to)", n.log()[mark:]))
         r["会话断过"] = os.path.exists(out + ".gone") or sum(read(s)["drops"] for s in states) > 0
         r["变动"] = [x[:100] for _, x in moves][:8]
         r["碰到上限 次"], r["最高 MB"] = g.events()["max"], round(int(g.get("memory.peak")) / 1e6, 1)
@@ -302,6 +344,7 @@ def main():
     ap.add_argument("--times", type=int, default=3)
     ap.add_argument("--most", type=int, default=120, help="一段最多等多少秒,危急是它的四倍;等不到就是不过")
     ap.add_argument("--fixed", action="store_true", help="上限只定一次,几份 rbird 用同一个:看谁在哪一档先被杀")
+    ap.add_argument("--near", action="store_true", help="旁边加一个 OSPF 加 BFD 的邻居,并不停敲控制口")
     ap.add_argument("--cap", type=float, default=0, help="配合 --fixed:直接给上限(MB)。写内核会把内核里的路由也记到组的账上,逐档扫才看得出谁先装不下")
     ap.add_argument("--only", default=",".join(CASES))
     ap.add_argument("progs", nargs="+")
