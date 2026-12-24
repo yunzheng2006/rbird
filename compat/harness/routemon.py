@@ -63,27 +63,30 @@ def dump(tag):
             if not again: break
         rec.extend((tag, time.time(), b) for b in got)
 def drain():
-    from_ = now = time.time()
+    global seen
+    # 平常每 20 毫秒至少转一圈;隔久了是自己没轮上跑,这期间到的都记晚了
+    now = time.time(); from_ = seen if now - seen > 0.1 else now
     try:
         while True:
             # 一条通知不过几百字节。缓冲给大了每次都要向系统现要现还,一秒只收得了五万来条
             b = s.recv(1 << 14); now = time.time(); rec.append((b"E", now, b))
     except BlockingIOError:
         if now - from_ > 0.02: rec.append((b"S", from_, struct.pack("=d", now)))
+        seen = now
     except OSError as e:
         if e.errno != 105: raise
         rec.append((b"L", time.time(), b""))
-rec = []
+rec, seen = [], time.time()
 s = sock(int(sys.argv[1])); s.bind((0, 0x40 | 0x400)); s.setblocking(False)
 dump(b"B")
-print("on", flush=True)
+seen = time.time(); drain(); print("on", flush=True)
 while True:
-    r = select.select([s, 0], [], [])[0]
-    if s in r: drain()
+    r = select.select([s, 0], [], [], 0.02)[0]
+    if s in r or not r: drain()
     elif 0 in r:
         if not os.read(0, 1): break
         drain(); print(repr(time.time()), flush=True)
-drain(); dump(b"A"); drain()
+drain(); dump(b"A"); seen = time.time(); drain()
 with open(sys.argv[2], "wb") as f:
     for t, at, b in rec: f.write(t + struct.pack("=dI", at, len(b)) + b)
     f.write(b"Z" + struct.pack("=dI", 0, 0))
@@ -212,10 +215,11 @@ class Result:
 
 
 class Mon:
-    def __init__(self, node, links=False, buf=256 << 20, table=None):
+    def __init__(self, node, links=False, buf=256 << 20, table=None, tight=None):
+        """tight:要拿时刻判用时的写上容许落后几秒,超了 `stop` 就抛 Invalid。"""
         import lab
 
-        self.links, self.table = links, table
+        self.links, self.table, self.tight = links, table, tight
         self.dir = tempfile.TemporaryDirectory()
         self.path = f"{self.dir.name}/raw"
         self.p = subprocess.Popen(["nsenter", "-t", str(node.p.pid), "-n", "python3", "-c", _CHILD, str(buf), self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -267,4 +271,9 @@ class Mon:
         if extra or (silent and not self.links):
             show = lambda v: [f"表{k[1]} {k[2]} metric {k[3]}" for k in sorted(v, key=str)[:5]]
             raise Invalid(f"通知和内核对不上:没听到就没了 {len(silent)} 条 {show(silent)},没听到就有了 {len(extra)} 条 {show(extra)}")
-        return Result(before, after, events, silent, busy)
+        r = Result(before, after, events, silent, busy)
+        if self.tight is not None and r.late() > self.tight:
+            raise Invalid(f"旁听最多落后 {r.late():.2f} 秒,超过 {self.tight} 秒,时刻作不得准")
+        if r.late() > 0.05:
+            print(f"旁听最多落后 {r.late():.2f} 秒,{len(events)} 条通知", flush=True)
+        return r

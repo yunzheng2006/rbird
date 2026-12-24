@@ -1,5 +1,6 @@
 """旁听内核路由的公用程序(`compat/harness/routemon.py`)自己靠不靠得住:一次增删几万条一条不漏;缓冲故意开小时
-必须判无效,不能悄悄少数;换掉、多下一跳、metric 不同、IPv6、接口关掉都推得对。不跑路由程序。"""
+必须判无效,不能悄悄少数;跟不上时报得出落后多少;换掉、多下一跳、metric 不同、IPv6、接口关掉都推得对。不跑路由程序。"""
+import signal
 import subprocess
 import time
 
@@ -35,6 +36,16 @@ def run(t):
     g = r.gone(table=3100)
     assert set(g) == want and set(g.values()) == {2}, (len(g), sum(g.values()))
     assert len(r.gone(table=3100, until=mid)) == N and sum(r.gone(table=3100, since=mid).values()) == N
+    # 整张表一条命令清掉是最快的;跟得上才拿得准用时
+    assert r.late() < 0.5, f"落后 {r.late():.2f} 秒"
+    # 自己没轮上跑:这期间的都记晚了,要报出来
+    m = routemon.Mon(a)
+    m.p.send_signal(signal.SIGSTOP)
+    ip(["route add 203.0.113.0/24 via 192.0.2.2 table 3102"])
+    time.sleep(0.6)
+    m.p.send_signal(signal.SIGCONT)
+    time.sleep(0.2)
+    assert 0.5 < m.stop().late() < 1.5
     worst, first, last = r.short(want, 3100)
     assert worst == N and first < mid < last, (worst, first, mid, last)
     assert r.short(want, 3101)[0] == N and r.short([net(0)], 3100, since=time.time())[0] == 0
