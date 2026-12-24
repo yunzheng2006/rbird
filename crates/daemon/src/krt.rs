@@ -188,8 +188,17 @@ impl Gather {
         self.last = now;
         self.recent = self.recent * (Self::SPAN - dt) / Self::SPAN + n.min(1000) as i64 * 1000;
         // 照这个速率,歇一次平均攒得到一条半以上
-        if self.recent * self.time < 1500 * Self::SPAN {
+        // 只供测试:GFORCE=1 时每次都攒;真攒了就记一笔
+        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force = *FORCE.get_or_init(|| std::env::var("GFORCE").is_ok());
+        if !force && self.recent * self.time < 1500 * Self::SPAN {
             return None;
+        }
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/tmp/gathered") {
+                let _ = f.write_all(format!("{}\n", std::process::id()).as_bytes());
+            }
         }
         if !self.resting.contains(&p) {
             self.resting.push(p);
