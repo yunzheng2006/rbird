@@ -93,6 +93,7 @@
  },
  "lane": {
   "cases/bgp/igptable": "共用",
+  "cases/bgp/slowready.only": "共用",
   "cases/cli/nosock": "共用",
   "cases/daemon/chanlog": "共用",
   "cases/daemon/lifelog": "共用",
@@ -166,6 +167,7 @@
   "cases/bgp/sethop": "pass",
   "cases/bgp/sethop.only": "pass",
   "cases/bgp/slowpeer": "pass",
+  "cases/bgp/slowready.only": "pass",
   "cases/bgp/wire0": "pass",
   "cases/bgp/wire1": "pass",
   "cases/bgp/wire2": "pass",
