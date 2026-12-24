@@ -23,7 +23,7 @@
 - wake/s:每秒线程主动让出又被唤醒的次数
 - krt_ms:从对端发出一条变化到它进了内核表的毫秒数 [中位数, 99%, 最大]
 - hello_ms、bfd_ms:相邻两个报文的间隔最多超出应有间隔多少(在邻居那头抓包量)
-- drops:OSPF 邻居或 BFD、BGP 会话掉的次数;steal%:被宿主抢走的 CPU,高了延迟就不可信
+- drops:这一档里 OSPF 邻居、BFD、BGP 会话各掉过几次,从邻居那头数;跑完真断一次,证明数得到;steal%:被宿主抢走的 CPU,高了延迟就不可信
 """
 import argparse
 import ctypes
@@ -213,7 +213,7 @@ class Net:
 
     def bird(self, i, n, k, lo, tmp):
         """OSPF / BFD 邻居。"""
-        s = f"router id 10.255.0.{k + 1};\nlog stderr all;\nprotocol device {{ }}\nprotocol kernel {{ ipv4 {{ export all; }}; }}\nprotocol kernel {{ ipv6 {{ export all; }}; }}\n"
+        s = f"router id 10.255.0.{k + 1};\nlog stderr all;\ndebug protocols {{ states, events }};\nprotocol device {{ }}\nprotocol kernel {{ ipv4 {{ export all; }}; }}\nprotocol kernel {{ ipv6 {{ export all; }}; }}\n"
         s += f'protocol bfd b {{ interface "e0" {{ {self.c.bfd.get(i, "")} }}; }}\n'
         for v, o in self.c.ospf[i].items():
             f = 4 if v == "v2" else 6
@@ -232,6 +232,15 @@ class Feed(full.Feed):
         self.lines, self.cv = [], threading.Condition()
         threading.Thread(target=self.read, daemon=True).start()
         self.total = int(self.want("ready", 120)[1])
+
+    def read(self):
+        # 断过几次单独数:`lines` 别处会清
+        self.closed = 0
+        for l in self.p.stdout:
+            with self.cv:
+                self.closed += l.startswith("closed")
+                self.lines.append(l.split())
+                self.cv.notify_all()
 
 
 def ctl(sock, c):
@@ -468,6 +477,31 @@ class Rig:
         s = {k: re.search(rf"^{k} .*", t, re.M)[0].split(None, 6)[-1].strip() for k in self.c.bgp}
         return {k: v for k, v in s.items() if not v.startswith("Established")}
 
+    def drops(self):
+        """至今各类会话掉过几次。看邻居的日志,不看被测的:被测照现网配置跑,没开这些记录。"""
+        n = {"ospf": 0, "bfd": 0, "bgp": sum(f.closed for f in self.feeds.values())}
+        for i in self.net.near:
+            with open(f"{self.tmp}/{i}.log", errors="replace") as f:
+                t = f.read()
+            n["ospf"] += len(re.findall(r"Neighbor \S+ on \S+ changed state from Full to", t))
+            n["bfd"] += len(re.findall(r"Session to \S+ changed state from Up to", t))
+        return n
+
+    def prove_drops(self):
+        """真断一次,证明 `drops` 数得到;数不到就退出。放在最后做:被测会停几秒到一分钟,再让一个 BGP 对端断开。"""
+        was = self.drops()
+        more = lambda k: self.drops()[k] - was[k]
+        self.dut.send_signal(signal.SIGSTOP)
+        try:
+            until("停住被测之后数到 OSPF、BFD 掉线", lambda: more("ospf") and more("bfd"), 90)
+        finally:
+            self.dut.send_signal(signal.SIGCONT)
+        until("OSPF 恢复", self.full, 150)
+        next(iter(self.feeds.values())).cmd("drop")
+        until("断开一个对端之后数到 BGP 掉线", lambda: more("bgp"), 30)
+        until("BGP 恢复", lambda: not self.down(), 300)
+        return {k: more(k) for k in was}
+
     def full(self):
         n = sum(len(re.findall(r"\bFull/", ctl(q, f"show ospf neighbors {o}"))) for _, q in self.net.near.values() for o in ("o4", "o6"))
         return n == self.want
@@ -553,7 +587,6 @@ def main():
         if a.dump:
             print(json.dumps({"dump": r.dump(a.dump)}), flush=True)
             quiet(pid)
-        drops = lambda: len(re.findall(r"changed state from (?:Full|Up) to|Hold timer expired|Error: |Received: ", open(log).read())) + sum(l[0] == "closed" for f in feeds.values() for l in f.lines)
         first = next(k for k, _ in src if c.bgp[k]["af"] == "4")
         idle = None  # 空闲时每秒多少十亿条指令(用户态, 内核态),由 0 那一档量出
         for rate in map(int, a.rates.split(",")):
@@ -567,7 +600,7 @@ def main():
                 time.sleep(1)
             sn.take()
             sent = lambda: sum(feeds[k].count()[2] for k, _ in src)
-            d0, st0, k0, i0, (c0, w0, y0), t0 = drops(), steal(), sent(), count.now(), ran(pid), time.monotonic()
+            d0, st0, k0, i0, (c0, w0, y0), t0 = r.drops(), steal(), sent(), count.now(), ran(pid), time.monotonic()
             late, lost, hw = [], 0, Hw(pid)
             while time.monotonic() - t0 < a.secs:
                 time.sleep(0.9)
@@ -603,7 +636,7 @@ def main():
             print(json.dumps({"rate": rate, "real": round((k1 - k0) / secs), "secs": round(secs), "cpu%": pc(sum(use)), "sys%": pc(y1 - y0), "busy%": pc(use[0]),
                               "ginst": total, "kinst": round(total * 1e6 / (k1 - k0), 1) if k1 > k0 else None, **net, **hw, "by": by, "wake/s": round((w1 - w0) / secs, 1), **rss(pid),
                               "krt_ms": [round(late[int(len(late) * x)], 1) for x in (0.5, 0.99)] + [round(late[-1], 1)] if late else None, "krt_lost": lost,
-                              **{k + "_ms": v for k, v in sn.take().items()}, "drops": drops() - d0, "steal%": round(100 * (st1[0] - st0[0]) / (st1[1] - st0[1]), 2)}), flush=True)
+                              **{k + "_ms": v for k, v in sn.take().items()}, "drops": {k: v - d0[k] for k, v in r.drops().items()}, "steal%": round(100 * (st1[0] - st0[0]) / (st1[1] - st0[1]), 2)}), flush=True)
         r.rate(0)
         quiet(pid)
         bad, full_ok = r.down(), r.full()
@@ -611,6 +644,7 @@ def main():
         if bad or not full_ok:
             print(open(log).read()[-3000:])
             sys.exit(1)
+        print(json.dumps({"drops_proved": r.prove_drops()}), flush=True)
     finally:
         if r:
             r.close()
