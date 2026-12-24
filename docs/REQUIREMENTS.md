@@ -10,11 +10,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 85 | 8 | 43 | 61 | 4 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
-| 6 | 424 | 2 | 1 | 3 | 0 |
+| 6 | 424 | 116 | 1 | 117 | 0 |
 | **1–4 合计(替换前必须全绿)** | 423 | 316 (75%) | 53 | 381 | 9 |
-| 全部 | 849 | 318 (37%) | 54 | 384 | 9 |
+| 全部 | 849 | 432 (51%) | 54 | 498 | 9 |
 
-用例 92 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
+用例 97 个已在官方 bird 上跑通且两遍一致,3 个还没有:cases/interop/routeros、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -374,7 +374,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 通过 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 通过 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 通过 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 通过 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 通过 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
@@ -627,8 +627,8 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-opt-debug-latency-limit | 6 | `debug latency limit time` | B/doc/bird.sgml:611 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-watchdog-warn | 6 | `watchdog warning time` | B/doc/bird.sgml:615 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-watchdog-timeout | 6 | `watchdog timeout time` | B/doc/bird.sgml:619 | 用例 | conf, daemon | — | 未测 |
-| M6-opt-mrtdump | 6 | `mrtdump "filename"` | B/doc/bird.sgml:624 | 用例 | conf, daemon | — | 未测 |
-| M6-opt-mrtdump-protocols | 6 | `mrtdump protocols all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:628 | 用例 | conf, daemon | — | 未测 |
+| M6-opt-mrtdump | 6 | `mrtdump "filename"` | B/doc/bird.sgml:624 | 用例 | conf, daemon | mrt/dump | 通过 |
+| M6-opt-mrtdump-protocols | 6 | `mrtdump protocols all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:628 | 用例 | conf, daemon | mrt/dump | 通过 |
 | M6-opt-template | 6 | `template rip\|ospf\|bgp\|... [name [from name2]] { protocol options }` | B/doc/bird.sgml:648 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-attribute | 6 | `attribute type name` | B/doc/bird.sgml:663 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-router-id-from | 6 | `router id from [-] [ "mask" ] [ prefix ] [, ...]` | B/doc/bird.sgml:673 | 用例 | conf, daemon | — | 未测 |
@@ -642,7 +642,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-rtable-max-settle-time | 6 | `max settle time time` | B/doc/bird.sgml:784 | 用例 | rib | — | 未测 |
 | M6-rtable-gc-threshold | 6 | `gc threshold number` | B/doc/bird.sgml:792 | 用例 | rib | — | 未测 |
 | M6-rtable-gc-period | 6 | `gc period time` | B/doc/bird.sgml:796 | 用例 | rib | — | 未测 |
-| M6-proto-mrtdump | 6 | `mrtdump all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:841 | 用例 | conf, rib | — | 未测 |
+| M6-proto-mrtdump | 6 | `mrtdump all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:841 | 用例 | conf, rib | mrt/dump | 通过 |
 | M6-proto-router-id | 6 | `router id number \| IPv4 address` | B/doc/bird.sgml:851 | 用例 | conf, rib | — | 未测 |
 | M6-proto-hostname | 6 | `hostname "name"` | B/doc/bird.sgml:855 | 用例 | conf, rib | — | 未测 |
 | M6-proto-vrf | 6 | `vrf "text"\|default` | B/doc/bird.sgml:863 | 用例 | conf, rib | — | 未测 |
@@ -666,7 +666,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-mpls-channel-label-policy | 6 | `label policy static\|prefix\|aggregate\|vrf` | B/doc/bird.sgml:1180 | 用例 | rib | — | 未测 |
 | M6-cli-show-rip-interfaces | 6 | `show rip interfaces [name] ["interface"]` | B/doc/bird.sgml:1325 | 用例 | cli | — | 未测 |
 | M6-cli-show-rip-neighbors | 6 | `show rip neighbors [name] ["interface"]` | B/doc/bird.sgml:1328 | 用例 | cli | — | 未测 |
-| M6-cli-mrt-dump | 6 | `mrt dump table name\|"pattern" to "filename" [filter f\|where c]` | B/doc/bird.sgml:1394 | 用例 | cli | — | 未测 |
+| M6-cli-mrt-dump | 6 | `mrt dump table name\|"pattern" to "filename" [filter f\|where c]` | B/doc/bird.sgml:1394 | 用例 | cli | mrt/dump | 通过 |
 | M6-cli-dump | 6 | `dump resources\|sockets\|ao keys\|events\|interfaces\|neighbors\|attributes\|routes\|proto` | B/doc/bird.sgml:1476 | 用例 | cli | — | 未测 |
 | M6-type-quad | 6 | `quad` | B/doc/bird.sgml:1617 | 用例 | filter | — | 未测 |
 | M6-type-bytestring | 6 | `bytestring` | B/doc/bird.sgml:1632 | 用例 | filter | — | 未测 |
@@ -724,78 +724,78 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-bfd-authentication-simple | 6 | `authentication simple` | B/doc/bird.sgml:2764 | 用例 | bfd | — | 未测 |
 | M6-bfd-authentication-keyed | 6 | `authentication [meticulous] keyed md5\|sha1` | B/doc/bird.sgml:2768 | 用例 | bfd | — | 未测 |
 | M6-bfd-password | 6 | `password "text"` | B/doc/bird.sgml:2780 | 用例 | bfd | — | 未测 |
-| M6-bgp-dynamic-name | 6 | `dynamic name "text"` | B/doc/bird.sgml:3100 | 用例 | bgp | — | 未测 |
-| M6-bgp-dynamic-name-digits | 6 | `dynamic name digits number` | B/doc/bird.sgml:3105 | 用例 | bgp | — | 未测 |
+| M6-bgp-dynamic-name | 6 | `dynamic name "text"` | B/doc/bird.sgml:3100 | 用例 | bgp | bgp/dynamic | 通过 |
+| M6-bgp-dynamic-name-digits | 6 | `dynamic name digits number` | B/doc/bird.sgml:3105 | 用例 | bgp | bgp/dynamic | 通过 |
 | M6-bgp-free-bind | 6 | `free bind switch` | B/doc/bird.sgml:3120 | 用例 | bgp | — | 未测 |
-| M6-bgp-check-link | 6 | `check link switch` | B/doc/bird.sgml:3126 | 用例 | bgp | — | 未测 |
+| M6-bgp-check-link | 6 | `check link switch` | B/doc/bird.sgml:3126 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-bfd | 6 | `bfd switch\|graceful\| { options }` | B/doc/bird.sgml:3133 | 用例 | bgp | — | 未测 |
 | M6-bgp-ttl-security | 6 | `ttl security switch` | B/doc/bird.sgml:3146 | 用例 | bgp | — | 未测 |
 | M6-bgp-setkey | 6 | `setkey switch` | B/doc/bird.sgml:3173 | 用例 | bgp | — | 未测 |
 | M6-bgp-keys | 6 | `keys { key { [...] }; [...] }` | B/doc/bird.sgml:3184 | 用例 | bgp | — | 未测 |
-| M6-bgp-confederation | 6 | `confederation number` | B/doc/bird.sgml:3237 | 用例 | bgp | — | 未测 |
-| M6-bgp-confederation-member | 6 | `confederation member switch` | B/doc/bird.sgml:3246 | 用例 | bgp | — | 未测 |
-| M6-bgp-rr-cluster-id | 6 | `rr cluster id number \| IPv4 address` | B/doc/bird.sgml:3256 | 用例 | bgp | — | 未测 |
-| M6-bgp-allow-local-pref | 6 | `allow bgp_local_pref switch` | B/doc/bird.sgml:3274 | 用例 | bgp | — | 未测 |
-| M6-bgp-allow-med | 6 | `allow bgp_med switch` | B/doc/bird.sgml:3282 | 用例 | bgp | — | 未测 |
+| M6-bgp-confederation | 6 | `confederation number` | B/doc/bird.sgml:3237 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-confederation-member | 6 | `confederation member switch` | B/doc/bird.sgml:3246 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-rr-cluster-id | 6 | `rr cluster id number \| IPv4 address` | B/doc/bird.sgml:3256 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-allow-local-pref | 6 | `allow bgp_local_pref switch` | B/doc/bird.sgml:3274 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-allow-med | 6 | `allow bgp_med switch` | B/doc/bird.sgml:3282 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-allow-as-sets | 6 | `allow as sets switch` | B/doc/bird.sgml:3298 | 用例 | bgp | — | 未测 |
-| M6-bgp-enforce-first-as | 6 | `enforce first as switch` | B/doc/bird.sgml:3308 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-route-refresh | 6 | `enable route refresh switch` | B/doc/bird.sgml:3317 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-route-refresh | 6 | `require route refresh switch` | B/doc/bird.sgml:3329 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-enhanced-route-refresh | 6 | `enable enhanced route refresh switch` | B/doc/bird.sgml:3334 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-enhanced-route-refresh | 6 | `require enhanced route refresh switch` | B/doc/bird.sgml:3341 | 用例 | bgp | — | 未测 |
-| M6-bgp-graceful-restart-time | 6 | `graceful restart time number` | B/doc/bird.sgml:3360 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-graceful-restart-time | 6 | `min graceful restart time number` | B/doc/bird.sgml:3366 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-graceful-restart-time | 6 | `max graceful restart time number` | B/doc/bird.sgml:3371 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-graceful-restart | 6 | `require graceful restart switch` | B/doc/bird.sgml:3376 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-graceful-restart | 6 | `long lived graceful restart switch\|aware` | B/doc/bird.sgml:3381 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-stale-time | 6 | `long lived stale time number` | B/doc/bird.sgml:3393 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-long-lived-stale-time | 6 | `min long lived stale time number` | B/doc/bird.sgml:3400 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-long-lived-stale-time | 6 | `max long lived stale time number` | B/doc/bird.sgml:3405 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-long-lived-graceful-restart | 6 | `require long lived graceful restart switch` | B/doc/bird.sgml:3410 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-as4 | 6 | `enable as4 switch` | B/doc/bird.sgml:3426 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-as4 | 6 | `require as4 switch` | B/doc/bird.sgml:3434 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-extended-messages | 6 | `enable extended messages switch` | B/doc/bird.sgml:3439 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-extended-messages | 6 | `require extended messages switch` | B/doc/bird.sgml:3444 | 用例 | bgp | — | 未测 |
-| M6-bgp-capabilities | 6 | `capabilities switch` | B/doc/bird.sgml:3449 | 用例 | bgp | — | 未测 |
-| M6-bgp-advertise-hostname | 6 | `advertise hostname switch` | B/doc/bird.sgml:3457 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-hostname | 6 | `require hostname switch` | B/doc/bird.sgml:3460 | 用例 | bgp | — | 未测 |
-| M6-bgp-disable-after-error | 6 | `disable after error switch` | B/doc/bird.sgml:3464 | 用例 | bgp | — | 未测 |
-| M6-bgp-disable-after-cease | 6 | `disable after cease switch\|set-of-flags` | B/doc/bird.sgml:3469 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-hold-time | 6 | `min hold time number` | B/doc/bird.sgml:3490 | 用例 | bgp | — | 未测 |
-| M6-bgp-startup-hold-time | 6 | `startup hold time number` | B/doc/bird.sgml:3495 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-keepalive-time | 6 | `min keepalive time number` | B/doc/bird.sgml:3505 | 用例 | bgp | — | 未测 |
-| M6-bgp-send-hold-time | 6 | `send hold time number` | B/doc/bird.sgml:3510 | 用例 | bgp | — | 未测 |
-| M6-bgp-connect-delay-time | 6 | `connect delay time number` | B/doc/bird.sgml:3526 | 用例 | bgp | — | 未测 |
+| M6-bgp-enforce-first-as | 6 | `enforce first as switch` | B/doc/bird.sgml:3308 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-route-refresh | 6 | `enable route refresh switch` | B/doc/bird.sgml:3317 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-route-refresh | 6 | `require route refresh switch` | B/doc/bird.sgml:3329 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-enhanced-route-refresh | 6 | `enable enhanced route refresh switch` | B/doc/bird.sgml:3334 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-enhanced-route-refresh | 6 | `require enhanced route refresh switch` | B/doc/bird.sgml:3341 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-graceful-restart-time | 6 | `graceful restart time number` | B/doc/bird.sgml:3360 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-graceful-restart-time | 6 | `min graceful restart time number` | B/doc/bird.sgml:3366 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-graceful-restart-time | 6 | `max graceful restart time number` | B/doc/bird.sgml:3371 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-graceful-restart | 6 | `require graceful restart switch` | B/doc/bird.sgml:3376 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-graceful-restart | 6 | `long lived graceful restart switch\|aware` | B/doc/bird.sgml:3381 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-stale-time | 6 | `long lived stale time number` | B/doc/bird.sgml:3393 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-long-lived-stale-time | 6 | `min long lived stale time number` | B/doc/bird.sgml:3400 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-long-lived-stale-time | 6 | `max long lived stale time number` | B/doc/bird.sgml:3405 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-long-lived-graceful-restart | 6 | `require long lived graceful restart switch` | B/doc/bird.sgml:3410 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-as4 | 6 | `enable as4 switch` | B/doc/bird.sgml:3426 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-as4 | 6 | `require as4 switch` | B/doc/bird.sgml:3434 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-extended-messages | 6 | `enable extended messages switch` | B/doc/bird.sgml:3439 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-extended-messages | 6 | `require extended messages switch` | B/doc/bird.sgml:3444 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-capabilities | 6 | `capabilities switch` | B/doc/bird.sgml:3449 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-advertise-hostname | 6 | `advertise hostname switch` | B/doc/bird.sgml:3457 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-hostname | 6 | `require hostname switch` | B/doc/bird.sgml:3460 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-disable-after-error | 6 | `disable after error switch` | B/doc/bird.sgml:3464 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-disable-after-cease | 6 | `disable after cease switch\|set-of-flags` | B/doc/bird.sgml:3469 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-hold-time | 6 | `min hold time number` | B/doc/bird.sgml:3490 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-startup-hold-time | 6 | `startup hold time number` | B/doc/bird.sgml:3495 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-keepalive-time | 6 | `min keepalive time number` | B/doc/bird.sgml:3505 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-send-hold-time | 6 | `send hold time number` | B/doc/bird.sgml:3510 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-connect-delay-time | 6 | `connect delay time number` | B/doc/bird.sgml:3526 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-path-metric | 6 | `path metric switch` | B/doc/bird.sgml:3546 | 用例 | bgp | — | 未测 |
 | M6-bgp-med-metric | 6 | `med metric switch` | B/doc/bird.sgml:3550 | 用例 | bgp | — | 未测 |
 | M6-bgp-deterministic-med | 6 | `deterministic med switch` | B/doc/bird.sgml:3558 | 用例 | bgp | — | 未测 |
 | M6-bgp-igp-metric | 6 | `igp metric switch` | B/doc/bird.sgml:3573 | 用例 | bgp | — | 未测 |
 | M6-bgp-prefer-older | 6 | `prefer older switch` | B/doc/bird.sgml:3577 | 用例 | bgp | — | 未测 |
-| M6-bgp-default-med | 6 | `default bgp_med number` | B/doc/bird.sgml:3582 | 用例 | bgp | — | 未测 |
-| M6-bgp-default-local-pref | 6 | `default bgp_local_pref number` | B/doc/bird.sgml:3586 | 用例 | bgp | — | 未测 |
-| M6-bgp-local-role | 6 | `local role role-name` | B/doc/bird.sgml:3593 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-roles | 6 | `require roles switch` | B/doc/bird.sgml:3610 | 用例 | bgp | — | 未测 |
-| M6-bgp-mandatory | 6 | `mandatory switch` | B/doc/bird.sgml:3664 | 用例 | bgp | — | 未测 |
-| M6-bgp-next-hop-address | 6 | `next hop address ip` | B/doc/bird.sgml:3691 | 用例 | bgp | — | 未测 |
+| M6-bgp-default-med | 6 | `default bgp_med number` | B/doc/bird.sgml:3582 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-default-local-pref | 6 | `default bgp_local_pref number` | B/doc/bird.sgml:3586 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-local-role | 6 | `local role role-name` | B/doc/bird.sgml:3593 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-roles | 6 | `require roles switch` | B/doc/bird.sgml:3610 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-mandatory | 6 | `mandatory switch` | B/doc/bird.sgml:3664 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-next-hop-address | 6 | `next hop address ip` | B/doc/bird.sgml:3691 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-next-hop-prefer | 6 | `next hop prefer global` | B/doc/bird.sgml:3697 | 用例 | bgp | — | 未测 |
 | M6-bgp-link-local-next-hop-format | 6 | `link local next hop format native\|single\|double` | B/doc/bird.sgml:3711 | 用例 | bgp | — | 未测 |
-| M6-bgp-gateway | 6 | `gateway direct\|recursive` | B/doc/bird.sgml:3723 | 用例 | bgp | — | 未测 |
+| M6-bgp-gateway | 6 | `gateway direct\|recursive` | B/doc/bird.sgml:3723 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-igp-table | 6 | `igp table name` | B/doc/bird.sgml:3740 | 用例 | bgp | — | 未测 |
-| M6-bgp-import-table | 6 | `import table switch` | B/doc/bird.sgml:3746 | 用例 | bgp | — | 未测 |
-| M6-bgp-export-table | 6 | `export table switch` | B/doc/bird.sgml:3763 | 用例 | bgp | — | 未测 |
+| M6-bgp-import-table | 6 | `import table switch` | B/doc/bird.sgml:3746 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-export-table | 6 | `export table switch` | B/doc/bird.sgml:3763 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-secondary | 6 | `secondary switch` | B/doc/bird.sgml:3773 | 用例 | bgp | — | 未测 |
 | M6-bgp-validate | 6 | `validate switch` | B/doc/bird.sgml:3782 | 用例 | bgp | — | 未测 |
 | M6-bgp-base-table | 6 | `base table name` | B/doc/bird.sgml:3798 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-extended-next-hop | 6 | `require extended next hop switch` | B/doc/bird.sgml:3816 | 用例 | bgp | — | 未测 |
-| M6-bgp-add-paths | 6 | `add paths switch\|rx\|tx` | B/doc/bird.sgml:3823 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-add-paths | 6 | `require add paths switch` | B/doc/bird.sgml:3832 | 用例 | bgp | — | 未测 |
-| M6-bgp-aigp | 6 | `aigp switch\|originate` | B/doc/bird.sgml:3840 | 用例 | bgp | — | 未测 |
-| M6-bgp-cost | 6 | `cost number` | B/doc/bird.sgml:3863 | 用例 | bgp | — | 未测 |
-| M6-bgp-graceful-restart-c | 6 | `graceful restart switch` | B/doc/bird.sgml:3870 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-graceful-restart-c | 6 | `long lived graceful restart switch` | B/doc/bird.sgml:3877 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-stale-time-c | 6 | `long lived stale time number` | B/doc/bird.sgml:3884 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-long-lived-stale-time-c | 6 | `min long lived stale time number` | B/doc/bird.sgml:3890 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-long-lived-stale-time-c | 6 | `max long lived stale time number` | B/doc/bird.sgml:3896 | 用例 | bgp | — | 未测 |
+| M6-bgp-require-extended-next-hop | 6 | `require extended next hop switch` | B/doc/bird.sgml:3816 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-add-paths | 6 | `add paths switch\|rx\|tx` | B/doc/bird.sgml:3823 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-add-paths | 6 | `require add paths switch` | B/doc/bird.sgml:3832 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-aigp | 6 | `aigp switch\|originate` | B/doc/bird.sgml:3840 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-cost | 6 | `cost number` | B/doc/bird.sgml:3863 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-graceful-restart-c | 6 | `graceful restart switch` | B/doc/bird.sgml:3870 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-graceful-restart-c | 6 | `long lived graceful restart switch` | B/doc/bird.sgml:3877 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-stale-time-c | 6 | `long lived stale time number` | B/doc/bird.sgml:3884 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-long-lived-stale-time-c | 6 | `min long lived stale time number` | B/doc/bird.sgml:3890 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-long-lived-stale-time-c | 6 | `max long lived stale time number` | B/doc/bird.sgml:3896 | 用例 | bgp | bgp/more | 通过 |
 | M6-rta-bgp-med | 6 | `int bgp_med [O]` | B/doc/bird.sgml:4014 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-atomic-aggr | 6 | `void bgp_atomic_aggr [O]` | B/doc/bird.sgml:4038 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-aggregator | 6 | `void bgp_aggregator [O]` | B/doc/bird.sgml:4043 | 用例 | filter | — | 未测 |
@@ -803,7 +803,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-rta-bgp-originator-id | 6 | `quad bgp_originator_id [I, O]` | B/doc/bird.sgml:4074 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-cluster-list | 6 | `clist bgp_cluster_list [I, O]` | B/doc/bird.sgml:4079 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-aigp | 6 | `void bgp_aigp [O]` | B/doc/bird.sgml:4083 | 用例 | filter | — | 未测 |
-| M6-bgp-otc | 6 | `int bgp_otc [O]` | B/doc/bird.sgml:4088 | 用例 | bgp | — | 未测 |
+| M6-bgp-otc | 6 | `int bgp_otc [O]` | B/doc/bird.sgml:4088 | 用例 | bgp | bgp/more | 通过 |
 | M6-bmp-tx-buffer-limit | 6 | `tx buffer limit number` | B/doc/bird.sgml:4179 | 用例 | M6 协议 | — | 未测 |
 | M6-device-preferred | 6 | `preferred ip` | B/doc/bird.sgml:4233 | 用例 | sys | — | 未测 |
 | M6-direct-check-link | 6 | `check link switch` | B/doc/bird.sgml:4291 | 用例 | sys | — | 未测 |
@@ -821,12 +821,12 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-l3vpn-import-target | 6 | `import target ec\|ec-set` | B/doc/bird.sgml:4540 | 用例 | M6 协议 | — | 未测 |
 | M6-l3vpn-export-target | 6 | `export target ec\|ec-set` | B/doc/bird.sgml:4546 | 用例 | M6 协议 | — | 未测 |
 | M6-l3vpn-route-target | 6 | `route target ec\|ec-set` | B/doc/bird.sgml:4551 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-table | 6 | `table name \| "pattern"` | B/doc/bird.sgml:4655 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-filter | 6 | `filter { filter commands }` | B/doc/bird.sgml:4660 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-where | 6 | `where filter expression` | B/doc/bird.sgml:4665 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-filename | 6 | `filename "filename"` | B/doc/bird.sgml:4668 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-period | 6 | `period number` | B/doc/bird.sgml:4675 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-always-add-path | 6 | `always add path switch` | B/doc/bird.sgml:4679 | 用例 | M6 协议 | — | 未测 |
+| M6-mrt-table | 6 | `table name \| "pattern"` | B/doc/bird.sgml:4655 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-filter | 6 | `filter { filter commands }` | B/doc/bird.sgml:4660 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-where | 6 | `where filter expression` | B/doc/bird.sgml:4665 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-filename | 6 | `filename "filename"` | B/doc/bird.sgml:4668 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-period | 6 | `period number` | B/doc/bird.sgml:4675 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-always-add-path | 6 | `always add path switch` | B/doc/bird.sgml:4679 | 用例 | M6 协议 | mrt/dump | 通过 |
 | M6-ospf-rfc1583compat | 6 | `rfc1583compat switch` | B/doc/bird.sgml:4857 | 用例 | ospf | — | 未测 |
 | M6-ospf-rfc5838 | 6 | `rfc5838 switch` | B/doc/bird.sgml:4861 | 用例 | ospf | — | 未测 |
 | M6-ospf-instance-id | 6 | `instance id number` | B/doc/bird.sgml:4868 | 用例 | ospf | — | 未测 |
@@ -986,13 +986,13 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-cmd-dump-routes | 6 | 命令 `dump routes` | B/nest/config.Y:882 | 用例 | cli | — | 未测 |
 | M6-cmd-dump-protocols | 6 | 命令 `dump protocols` | B/nest/config.Y:884 | 用例 | cli | — | 未测 |
 | M6-cmd-dump-filter-all | 6 | 命令 `dump filter all` | B/nest/config.Y:886 | 用例 | cli | — | 未测 |
-| M6-cmd-mrtdump | 6 | 命令 `mrtdump` | B/nest/config.Y:944 | 用例 | cli | — | 未测 |
+| M6-cmd-mrtdump | 6 | 命令 `mrtdump` | B/nest/config.Y:944 | 用例 | cli | mrt/dump | 通过 |
 | M6-cmd-show-mpls-ranges | 6 | 命令 `show mpls ranges` | B/nest/mpls.Y:194 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-interfaces | 6 | 命令 `show babel interfaces` | B/proto/babel/config.Y:194 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-neighbors | 6 | 命令 `show babel neighbors` | B/proto/babel/config.Y:197 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-entries | 6 | 命令 `show babel entries` | B/proto/babel/config.Y:200 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-routes | 6 | 命令 `show babel routes` | B/proto/babel/config.Y:203 | 用例 | cli | — | 未测 |
-| M6-cmd-mrt-dump | 6 | 命令 `mrt dump` | B/proto/mrt/config.Y:53 | 用例 | cli | — | 未测 |
+| M6-cmd-mrt-dump | 6 | 命令 `mrt dump` | B/proto/mrt/config.Y:53 | 用例 | cli | mrt/dump | 通过 |
 | M6-cmd-show-rip-interfaces | 6 | 命令 `show rip interfaces` | B/proto/rip/config.Y:199 | 用例 | cli | — | 未测 |
 | M6-cmd-show-rip-neighbors | 6 | 命令 `show rip neighbors` | B/proto/rip/config.Y:202 | 用例 | cli | — | 未测 |
 | M6-cmd-graceful-restart | 6 | 命令 `graceful restart` | B/sysdep/unix/config.Y:196 | 用例 | cli | — | 未测 |
@@ -1001,51 +1001,51 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| M6-fi-multiply | 6 | 过滤器指令 `FI_MULTIPLY` 对应的运算 | B/filter/f-inst.c:296 | 用例 | filter | — | 未测 |
-| M6-fi-divide | 6 | 过滤器指令 `FI_DIVIDE` 对应的运算 | B/filter/f-inst.c:301 | 用例 | filter | — | 未测 |
-| M6-fi-ec-construct | 6 | 过滤器指令 `FI_EC_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:338 | 用例 | filter | — | 未测 |
-| M6-fi-pathmask-construct | 6 | 过滤器指令 `FI_PATHMASK_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:385 | 用例 | filter | — | 未测 |
-| M6-fi-defined | 6 | 过滤器指令 `FI_DEFINED` 对应的运算 | B/filter/f-inst.c:494 | 用例 | filter | — | 未测 |
-| M6-fi-for-loop-start | 6 | 过滤器指令 `FI_FOR_LOOP_START` 对应的运算 | B/filter/f-inst.c:562 | 用例 | filter | — | 未测 |
-| M6-fi-path-for-next | 6 | 过滤器指令 `FI_PATH_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:584 | 用例 | filter | — | 未测 |
-| M6-fi-clist-for-next | 6 | 过滤器指令 `FI_CLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:593 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-for-next | 6 | 过滤器指令 `FI_ECLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:602 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-for-next | 6 | 过滤器指令 `FI_LCLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:611 | 用例 | filter | — | 未测 |
+| M6-fi-multiply | 6 | 过滤器指令 `FI_MULTIPLY` 对应的运算 | B/filter/f-inst.c:296 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-divide | 6 | 过滤器指令 `FI_DIVIDE` 对应的运算 | B/filter/f-inst.c:301 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-ec-construct | 6 | 过滤器指令 `FI_EC_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:338 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-pathmask-construct | 6 | 过滤器指令 `FI_PATHMASK_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:385 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-defined | 6 | 过滤器指令 `FI_DEFINED` 对应的运算 | B/filter/f-inst.c:494 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-for-loop-start | 6 | 过滤器指令 `FI_FOR_LOOP_START` 对应的运算 | B/filter/f-inst.c:562 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-for-next | 6 | 过滤器指令 `FI_PATH_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:584 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-for-next | 6 | 过滤器指令 `FI_CLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:593 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-for-next | 6 | 过滤器指令 `FI_ECLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:602 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-for-next | 6 | 过滤器指令 `FI_LCLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:611 | 用例 | filter | filter/ops | 通过 |
 | M6-fi-routes-block-for-next | 6 | 过滤器指令 `FI_ROUTES_BLOCK_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:620 | 用例 | filter | — | 未测 |
-| M6-fi-print | 6 | 过滤器指令 `FI_PRINT` 对应的运算 | B/filter/f-inst.c:644 | 用例 | filter | — | 未测 |
-| M6-fi-flush | 6 | 过滤器指令 `FI_FLUSH` 对应的运算 | B/filter/f-inst.c:652 | 用例 | filter | — | 未测 |
-| M6-fi-net-src | 6 | 过滤器指令 `FI_NET_SRC` 对应的运算 | B/filter/f-inst.c:1005 | 用例 | filter | — | 未测 |
-| M6-fi-net-dst | 6 | 过滤器指令 `FI_NET_DST` 对应的运算 | B/filter/f-inst.c:1041 | 用例 | filter | — | 未测 |
-| M6-fi-route-distinguisher | 6 | 过滤器指令 `FI_ROUTE_DISTINGUISHER` 对应的运算 | B/filter/f-inst.c:1100 | 用例 | filter | — | 未测 |
-| M6-fi-ip-mask | 6 | 过滤器指令 `FI_IP_MASK` 对应的运算 | B/filter/f-inst.c:1281 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-int | 6 | 过滤器指令 `FI_CLIST_ADD_INT` 对应的运算 | B/filter/f-inst.c:1306 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-ip | 6 | 过滤器指令 `FI_CLIST_ADD_IP` 对应的运算 | B/filter/f-inst.c:1313 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-quad | 6 | 过滤器指令 `FI_CLIST_ADD_QUAD` 对应的运算 | B/filter/f-inst.c:1327 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-clist | 6 | 过滤器指令 `FI_CLIST_ADD_CLIST` 对应的运算 | B/filter/f-inst.c:1334 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-add-ec | 6 | 过滤器指令 `FI_ECLIST_ADD_EC` 对应的运算 | B/filter/f-inst.c:1341 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-add-eclist | 6 | 过滤器指令 `FI_ECLIST_ADD_ECLIST` 对应的运算 | B/filter/f-inst.c:1348 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-add-lclist | 6 | 过滤器指令 `FI_LCLIST_ADD_LCLIST` 对应的运算 | B/filter/f-inst.c:1362 | 用例 | filter | — | 未测 |
-| M6-fi-path-delete-int | 6 | 过滤器指令 `FI_PATH_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1369 | 用例 | filter | — | 未测 |
-| M6-fi-path-delete-set | 6 | 过滤器指令 `FI_PATH_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1376 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-pair | 6 | 过滤器指令 `FI_CLIST_DELETE_PAIR` 对应的运算 | B/filter/f-inst.c:1388 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-int | 6 | 过滤器指令 `FI_CLIST_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1396 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-ip | 6 | 过滤器指令 `FI_CLIST_DELETE_IP` 对应的运算 | B/filter/f-inst.c:1403 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-quad | 6 | 过滤器指令 `FI_CLIST_DELETE_QUAD` 对应的运算 | B/filter/f-inst.c:1417 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-clist | 6 | 过滤器指令 `FI_CLIST_DELETE_CLIST` 对应的运算 | B/filter/f-inst.c:1424 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-ec | 6 | 过滤器指令 `FI_ECLIST_DELETE_EC` 对应的运算 | B/filter/f-inst.c:1442 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-eclist | 6 | 过滤器指令 `FI_ECLIST_DELETE_ECLIST` 对应的运算 | B/filter/f-inst.c:1449 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-set | 6 | 过滤器指令 `FI_ECLIST_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1456 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-delete-lc | 6 | 过滤器指令 `FI_LCLIST_DELETE_LC` 对应的运算 | B/filter/f-inst.c:1467 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-delete-lclist | 6 | 过滤器指令 `FI_LCLIST_DELETE_LCLIST` 对应的运算 | B/filter/f-inst.c:1474 | 用例 | filter | — | 未测 |
-| M6-fi-path-filter-set | 6 | 过滤器指令 `FI_PATH_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1492 | 用例 | filter | — | 未测 |
-| M6-fi-clist-filter-clist | 6 | 过滤器指令 `FI_CLIST_FILTER_CLIST` 对应的运算 | B/filter/f-inst.c:1503 | 用例 | filter | — | 未测 |
-| M6-fi-clist-filter-set | 6 | 过滤器指令 `FI_CLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1510 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-filter-eclist | 6 | 过滤器指令 `FI_ECLIST_FILTER_ECLIST` 对应的运算 | B/filter/f-inst.c:1521 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-filter-set | 6 | 过滤器指令 `FI_ECLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1528 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-filter-lclist | 6 | 过滤器指令 `FI_LCLIST_FILTER_LCLIST` 对应的运算 | B/filter/f-inst.c:1539 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-filter-set | 6 | 过滤器指令 `FI_LCLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1546 | 用例 | filter | — | 未测 |
-| M6-fi-roa-check-implicit | 6 | 过滤器指令 `FI_ROA_CHECK_IMPLICIT` 对应的运算 | B/filter/f-inst.c:1557 | 用例 | filter | — | 未测 |
+| M6-fi-print | 6 | 过滤器指令 `FI_PRINT` 对应的运算 | B/filter/f-inst.c:644 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-flush | 6 | 过滤器指令 `FI_FLUSH` 对应的运算 | B/filter/f-inst.c:652 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-net-src | 6 | 过滤器指令 `FI_NET_SRC` 对应的运算 | B/filter/f-inst.c:1005 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-net-dst | 6 | 过滤器指令 `FI_NET_DST` 对应的运算 | B/filter/f-inst.c:1041 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-route-distinguisher | 6 | 过滤器指令 `FI_ROUTE_DISTINGUISHER` 对应的运算 | B/filter/f-inst.c:1100 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-ip-mask | 6 | 过滤器指令 `FI_IP_MASK` 对应的运算 | B/filter/f-inst.c:1281 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-int | 6 | 过滤器指令 `FI_CLIST_ADD_INT` 对应的运算 | B/filter/f-inst.c:1306 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-ip | 6 | 过滤器指令 `FI_CLIST_ADD_IP` 对应的运算 | B/filter/f-inst.c:1313 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-quad | 6 | 过滤器指令 `FI_CLIST_ADD_QUAD` 对应的运算 | B/filter/f-inst.c:1327 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-clist | 6 | 过滤器指令 `FI_CLIST_ADD_CLIST` 对应的运算 | B/filter/f-inst.c:1334 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-add-ec | 6 | 过滤器指令 `FI_ECLIST_ADD_EC` 对应的运算 | B/filter/f-inst.c:1341 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-add-eclist | 6 | 过滤器指令 `FI_ECLIST_ADD_ECLIST` 对应的运算 | B/filter/f-inst.c:1348 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-add-lclist | 6 | 过滤器指令 `FI_LCLIST_ADD_LCLIST` 对应的运算 | B/filter/f-inst.c:1362 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-delete-int | 6 | 过滤器指令 `FI_PATH_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1369 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-delete-set | 6 | 过滤器指令 `FI_PATH_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1376 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-pair | 6 | 过滤器指令 `FI_CLIST_DELETE_PAIR` 对应的运算 | B/filter/f-inst.c:1388 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-int | 6 | 过滤器指令 `FI_CLIST_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1396 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-ip | 6 | 过滤器指令 `FI_CLIST_DELETE_IP` 对应的运算 | B/filter/f-inst.c:1403 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-quad | 6 | 过滤器指令 `FI_CLIST_DELETE_QUAD` 对应的运算 | B/filter/f-inst.c:1417 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-clist | 6 | 过滤器指令 `FI_CLIST_DELETE_CLIST` 对应的运算 | B/filter/f-inst.c:1424 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-ec | 6 | 过滤器指令 `FI_ECLIST_DELETE_EC` 对应的运算 | B/filter/f-inst.c:1442 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-eclist | 6 | 过滤器指令 `FI_ECLIST_DELETE_ECLIST` 对应的运算 | B/filter/f-inst.c:1449 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-set | 6 | 过滤器指令 `FI_ECLIST_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1456 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-delete-lc | 6 | 过滤器指令 `FI_LCLIST_DELETE_LC` 对应的运算 | B/filter/f-inst.c:1467 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-delete-lclist | 6 | 过滤器指令 `FI_LCLIST_DELETE_LCLIST` 对应的运算 | B/filter/f-inst.c:1474 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-filter-set | 6 | 过滤器指令 `FI_PATH_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1492 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-filter-clist | 6 | 过滤器指令 `FI_CLIST_FILTER_CLIST` 对应的运算 | B/filter/f-inst.c:1503 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-filter-set | 6 | 过滤器指令 `FI_CLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1510 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-filter-eclist | 6 | 过滤器指令 `FI_ECLIST_FILTER_ECLIST` 对应的运算 | B/filter/f-inst.c:1521 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-filter-set | 6 | 过滤器指令 `FI_ECLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1528 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-filter-lclist | 6 | 过滤器指令 `FI_LCLIST_FILTER_LCLIST` 对应的运算 | B/filter/f-inst.c:1539 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-filter-set | 6 | 过滤器指令 `FI_LCLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1546 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-roa-check-implicit | 6 | 过滤器指令 `FI_ROA_CHECK_IMPLICIT` 对应的运算 | B/filter/f-inst.c:1557 | 用例 | filter | filter/ops | 通过 |
 | M6-fi-aspa-check-explicit | 6 | 过滤器指令 `FI_ASPA_CHECK_EXPLICIT` 对应的运算 | B/filter/f-inst.c:1609 | 用例 | filter | — | 未测 |
-| M6-fi-from-hex | 6 | 过滤器指令 `FI_FROM_HEX` 对应的运算 | B/filter/f-inst.c:1625 | 用例 | filter | — | 未测 |
-| M6-fi-format | 6 | 过滤器指令 `FI_FORMAT` 对应的运算 | B/filter/f-inst.c:1640 | 用例 | filter | — | 未测 |
-| M6-fi-assert | 6 | 过滤器指令 `FI_ASSERT` 对应的运算 | B/filter/f-inst.c:1645 | 用例 | filter | — | 未测 |
+| M6-fi-from-hex | 6 | 过滤器指令 `FI_FROM_HEX` 对应的运算 | B/filter/f-inst.c:1625 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-format | 6 | 过滤器指令 `FI_FORMAT` 对应的运算 | B/filter/f-inst.c:1640 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-assert | 6 | 过滤器指令 `FI_ASSERT` 对应的运算 | B/filter/f-inst.c:1645 | 用例 | filter | filter/ops | 通过 |
