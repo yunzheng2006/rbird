@@ -177,18 +177,20 @@ def run(t):
         return
     # 二
     three = {"192.0.2.102/32": "OSPF 学来的", "192.0.2.202/32": "静态的", "192.0.2.103/32": "OSPF 优先、静态兜底的"}
-    for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30), ("进程停住时瞬断", "", 15))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
+    for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30), ("两条通知必然合并时", "", 15))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
         out, firsts = {x: [] for x in three}, {x: [] for x in three}
+        times = int(os.environ.get("TIMES", times))
         for _ in range(times):
             have = lambda: all(x[:-3] in o for o in [a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])] for x in three)
             lab.wait_until("都在", have, 70, 0.2)
             n = len(d.log())
             # 停住进程,断开和恢复的通知就一定一起到:机器忙、被抢走时也会这样
-            hold = (f"kill -STOP {d.pid()};", f"; sleep 0.05; kill -CONT {d.pid()}") if "停住" in name else ("", "")
+            hold = (f"kill -STOP {d.pid()};", f"; sleep 0.05; kill -CONT {d.pid()}") if "合并" in name else ("", "")
             a.sh(["sh", "-c", f"{hold[0]} ip link set eth0 down; {gap} ip link set eth0 up{hold[1]}"])
             # 缺着的时间全加起来:先补上、随后又被撤掉的也算。都在了 5 秒、且至少看了 9 秒才停
             t0 = last = time.monotonic()
             miss, first, whole = dict.fromkeys(three, 0.0), {}, t0
+            scene, seen, start = [], 0.0, time.time()
             while (now := time.monotonic()) < t0 + 70 and not (now - whole > 5 and now - t0 > 9):
                 o = a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])
                 at = time.monotonic()
@@ -199,13 +201,31 @@ def run(t):
                         miss[x] += at - last
                         whole = at
                 last = at
+                if at - seen >= 0.2:
+                    # 现场:内核里有没有、去哪;我方表里选中谁的;写内核还欠多少
+                    seen = at
+                    k = next((y.split("192.0.2.103")[1].split(" metric")[0].strip() for y in o.split("\n") if "192.0.2.103" in y), "没有")
+                    q = d("show route 192.0.2.103/32 primary").text
+                    best = (re.search(r"\[(\w+) ", q) or [0, "没有"])[1]
+                    owe = re.sub(r"\s+", " ", " ".join(re.findall(r"synced|behind.*|failed.*", d("show status kernel").text))) if WHO == "rbird" else ""
+                    now_ = (k, {"o": "OSPF", "fb": "静态"}.get(best, best), owe[:80])
+                    if not scene or scene[-1][1] != now_:
+                        scene.append((round(at - t0, 1), now_))
                 time.sleep(0.02)
             for x in three:
                 out[x].append(miss[x])
                 firsts[x].append(first.get(x, 70.0))
             log = d.log()[n:]
+            if miss["192.0.2.103/32"] > 2:
+                # 表里有而内核没有才是写内核的事;表里也没有,是协议自己还没重新送
+                part = lambda who: sum(b[0] - a[0] for a, b in zip(scene, scene[1:] + [(last - t0, None)]) if a[1][0] == "没有" and a[1][1] == who)
+                why = {"内核没有,表里是 OSPF": part("OSPF"), "内核没有,表里是静态": part("静态"), "表里也没有": part("没有")}
+                print(f"  {WHO} {name} 第 {_} 次兜底那条缺 {miss['192.0.2.103/32']:.1f} 秒;{ {x: round(y, 1) for x, y in why.items()} };现场(秒, 内核, 表里选中, 欠) {scene[:14]}", flush=True)
+                for ln in log.split("\n")[:60]:
+                    print("    | " + ln[11:150], flush=True)
             print(f"  {WHO} {name}:OSPF 邻居变化 {len(re.findall('changed state', log))} 次,重算 {log.count('Starting routing table')} 次", flush=True)
             time.sleep(0.4 * _ % 1.7)
         for x, what in three.items():
+            print("原始 " + repr((WHO, name, what, [round(y, 3) for y in out[x]])), flush=True)
             print(f"{WHO} {name}:{what} /32,口恢复后总共缺 {say(out[x])};第一次补上 {say(firsts[x])}", flush=True)
     d.stop()
