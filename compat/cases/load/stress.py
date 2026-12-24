@@ -128,6 +128,7 @@ def main():
     ap.add_argument("--back", type=int, default=10, help="压力撤掉后多少秒内必须补全;官方实测 ≤ 6.7 秒(含用例自己等停稳的 5 秒)")
     ap.add_argument("--room", type=int, default=60)
     ap.add_argument("--once", action="store_true", help="抢内存的程序被杀一次就不再起;缺省一直补,压力不断,但杀的次数多了被测迟早也会被挑中")
+    ap.add_argument("--brim", action="store_true", help="抢内存的程序要满剩余的空间;缺省要 95%%,被测自己不涨就顶不到上限")
     ap.add_argument("--cap", type=int, help="--squeeze 的上限直接给多少 MB,不按已用加 --room 算:几份程序要在同一上限下比时用")
     ap.add_argument("--kernel", action="store_true", help="整张表写进内核")
     ap.add_argument("--quota", type=float, default=0, help="另用 cpu.max 限住被测进程那个组,单位是核;0 是不限,只绑核")
@@ -189,6 +190,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             for _ in range(o.cpus):
                 a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
         state = f"{f.dir}/inj"
+        if o.kernel:
+            # 等内核写完的这段先别改:对端一灌完就不停地改,谁写内核慢谁就得多收几十秒的改动,看着像灌表多烧 CPU
+            with open(state + ".cmd", "w") as fh:
+                fh.write("quiet")
         f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), "192.0.2.6", "64501", "192.0.2.5", str(o.routes), state], cwd="/", output=f"{f.dir}/err")
         lat, stop, dead = {i: [] for i in range(len(PROBES))}, threading.Event(), []
 
@@ -243,7 +248,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 peak = max(peak, d.rss_kb())
             except (OSError, TypeError):  # 正在退出:下一轮就看得到没了
                 continue
-            if loaded is None and inj().get("phase") == "churn":
+            if loaded is None and inj().get("phase") == ("quiet" if o.kernel else "churn"):
                 if o.kernel:
                     # 内核里的路由也记在这个组的账上,没写完就限等于上限定低了
                     end = time.monotonic() + 300
@@ -255,9 +260,12 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                     # 剩下的是自己在歇:没活干,或到了自己的限额
                     fill = {k: {"CPU": round(c, 1), "等核": round(w, 1), "歇着": round(max(loaded - c - w, 0), 1)} for k, (c, w) in sorted(sched().items(), key=lambda x: -x[1][0]) if c >= 0.1}
                 if o.fill:
-                    print("灌表", json.dumps({"实现": o.impl, "秒": round(loaded, 1), "CPU 合计": fill and round(sum(x["CPU"] for x in fill.values()), 1), "各线程": fill}, ensure_ascii=False), flush=True)
+                    print("灌表", json.dumps({"实现": o.impl, "秒": round(loaded, 1), "对端宣告过": inj().get("ann"), "CPU 合计": fill and round(sum(x["CPU"] for x in fill.values()), 1), "各线程": fill}, ensure_ascii=False), flush=True)
                     l.close()
                     os._exit(0)
+                if o.kernel:
+                    with open(state + ".cmd", "w") as fh:
+                        fh.write("churn")
                 if o.squeeze:
                     with open(f"{cg}/memory.current") as fh:
                         used = int(fh.read()) >> 20
@@ -265,7 +273,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                     room = max(lim - used, 20)
                     with open(f"{cg}/memory.max", "w") as fh:
                         fh.write(f"{lim}M")
-                    a.ask(op="spawn", argv=["python3", "-c", MEMHOG, cg, str(int(room * 0.95)), *(["once"] if o.once else [])], cwd="/", output=f"{a.dir}/errhog")
+                    a.ask(op="spawn", argv=["python3", "-c", MEMHOG, cg, str(int(room * (1 if o.brim else 0.95))), *(["once"] if o.once else [])], cwd="/", output=f"{a.dir}/errhog")
             if (loaded and time.monotonic() - t0 > loaded + o.secs) or time.monotonic() - t0 > 900:
                 break
         alive, squeezed = d.pid() is not None, {}
@@ -436,7 +444,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             res["压力过后内核逐前缀补齐"] = (bool(same), "OVL-024")
         if o.squeeze:
             # 没顶到上限就等于没测
-            res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
+            if o.brim:
+                res["真的有进程因内存不足被杀"] = (squeezed.get("oom_kill", 0) > 0, "OVL-025")
+            else:
+                res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
             if o.quota:
                 res["真的被 cpu.max 限住过"] = (squeezed["被限 CPU 的次数"] > 10, "OVL-025")
         info = {"实现": o.impl, "核": o.cpus, "线程数": nthr, "灌完秒数": loaded and round(loaded, 1), "写完内核秒数": wrote, "灌表段各线程秒数": fill, "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if o.squeeze else {}), "过载记录": [re.sub(r"^\S+ (\S+) .*?Load level", r"\1", x) for x in d.log().split("\n") if "Load level" in x][:40]}

@@ -14,7 +14,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
 from common import head, link  # noqa: E402
-from stress import HOG  # noqa: E402
+
+# 进自己的组,一直算,顺带把缓存写脏
+HOG = """import os, sys
+open(sys.argv[1] + "/cgroup.procs", "w").write(str(os.getpid()))
+b = bytearray(30 << 20)
+while 1:
+    for i in range(0, len(b), 4096): b[i] = 1
+"""
 
 
 def conf(i, e, table):
@@ -41,13 +48,15 @@ def main():
     ap.add_argument("--impl", required=True)
     ap.add_argument("--routes", type=int, default=1000000)
     ap.add_argument("--cpus", type=int, default=2)
-    ap.add_argument("--hog", action="store_true")
+    ap.add_argument("--hog", type=int, nargs="?", const=2, default=0, help="每个核上放几个抢 CPU 的程序,各在自己的 cgroup 里")
     ap.add_argument("--side", type=int, default=0, help="旁边另有一个程序,每秒忙百分之几、其余时间睡着;与被测同一组核")
     ap.add_argument("--import-table", action="store_true")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--mem", help="守护进程的内存上限;4 核给 2G 时 rbird 默认只开一个会话线程和一个分片")
+    ap.add_argument("--only", default="导入,导出,一起", help="只改哪几种")
     ap.add_argument("--json")
     o = ap.parse_args()
+    hogs = []
     out, cg = [], f"/sys/fs/cgroup/compat-refilter-{os.getpid()}"
     with lab.Lab() as l:
         a, f, s = (l.node(x) for x in "afs")
@@ -91,8 +100,13 @@ def main():
         full = lambda i, e: (x := read(got)).get("match") == o.routes and tuple(x["want"]) == (i, e)
         lab.wait_until("首次下发完", lambda: full(1, 1), 300, 0.2)
         if o.hog:
-            for _ in range(o.cpus):
-                a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
+            # 内核先在各组之间平分,再分给组里的进程:都放一个组里,放再多个也只算一份,4 核时单线程的官方照样独占一个核。
+            # 所以一个程序一个组,像各自是一个系统服务;各绑一个核,被测挪到哪个核都一样挤
+            for k in range(o.cpus * o.hog):
+                g = f"{cg}-hog{k}"
+                os.mkdir(g)
+                hogs.append(g)
+                a.ask(op="spawn", argv=["taskset", "-c", str(cpus[k % o.cpus]), "python3", "-c", HOG, g], cwd="/", output="/dev/null")
         if o.side:
             code = f"import time\nwhile 1:\n e=time.monotonic()+{o.side / 100}\n while time.monotonic()<e: pass\n time.sleep({1 - o.side / 100})\n"
             a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", code], cwd="/", output="/dev/null")
@@ -112,7 +126,7 @@ def main():
 
         i = e = 1
         for r in range(o.rounds):
-            for kind in ("导入", "导出", "一起"):
+            for kind in o.only.split(","):
                 i, e = i + (kind != "导出"), e + (kind != "导入")
                 want(i, e)
                 d.write(conf(i, e, o.import_table))
@@ -139,20 +153,24 @@ def main():
                 res = {"改": kind, "第几遍": r + 1, "秒": round(wall, 1) if done else None, "CPU 秒": round(sum(used.values()), 1), "各线程": used, "曲线": curve}
                 if x.get("refresh_at", 0) > w0 - 1:
                     res["对端重发"] = {"第几秒收到请求": round(x["refresh_at"] - w0, 1), "第几秒发完": x.get("resent_at") and round(x["resent_at"] - w0, 1), "MB": x.get("resent_mb")}
+                    # 只列不判:总用时大半在等对端重发,自己变慢了会看不出来
+                    if done and x.get("resent_at"):
+                        res["重发完到收齐"] = round(wall - (x["resent_at"] - w0), 2)
                 out.append(res)
-                print(o.impl, f"{o.cpus} 核", "抢占" if o.hog else f"旁路 {o.side}%" if o.side else "不抢占", kind, res["秒"] if done else "180 秒没完", "秒;CPU", res["CPU 秒"], "秒;", res.get("对端重发", ""), used, flush=True)
+                print(o.impl, f"{o.cpus} 核", f"抢占每核 {o.hog} 个" if o.hog else f"旁路 {o.side}%" if o.side else "不抢占", kind, res["秒"] if done else "180 秒没完", "秒;CPU", res["CPU 秒"], "秒;", res.get("对端重发", ""), "重发完到收齐", res.get("重发完到收齐", "-"), used, flush=True)
                 time.sleep(12)
         levels = [x for x in d.log().split("\n") if "Load level" in x]
         if o.json:
             with open(o.json, "w") as fh:
                 json.dump({"impl": o.impl, "cpus": o.cpus, "hog": o.hog, "side": o.side, "table": o.import_table, "runs": out, "levels": levels}, fh, ensure_ascii=False, indent=1)
         l.close()
-        for _ in range(100):
-            try:
-                os.rmdir(cg)
-                break
-            except OSError:
-                time.sleep(0.1)
+        for g in [cg, *hogs]:
+            for _ in range(100):
+                try:
+                    os.rmdir(g)
+                    break
+                except OSError:
+                    time.sleep(0.1)
         # 环境已经关过,直接退出,别让 with 再关一次
         sys.stdout.flush()
         os._exit(any(x["秒"] is None for x in out))
