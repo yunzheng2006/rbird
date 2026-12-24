@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 228 | 217 | 5 | 221 | 4 |
-| 2 | 105 | 89 | 1 | 92 | 3 |
+| 1 | 228 | 218 | 5 | 223 | 2 |
+| 2 | 105 | 90 | 1 | 93 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 84 | 8 | 43 | 61 | 3 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 2 | 1 | 3 | 0 |
-| **1–4 合计(替换前必须全绿)** | 422 | 314 (74%) | 53 | 378 | 10 |
-| 全部 | 848 | 316 (37%) | 54 | 381 | 10 |
+| **1–4 合计(替换前必须全绿)** | 422 | 316 (75%) | 53 | 381 | 8 |
+| 全部 | 848 | 318 (38%) | 54 | 384 | 8 |
 
-用例 90 个已在官方 bird 上跑通且两遍一致,10 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/stopleak、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts、cases/ospf/stopext。
+用例 92 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -213,7 +213,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-054 | 1 | 对端收得慢时,每条路由的每一版最多发一遍,不反复整表重发;表不动之后队列能排空,End-of-RIB 发得出去;撤销一条不丢;对端最后收到的与官方逐条相同 | 实跑发现(整表重发一百多遍) | 用例:慢读的对端,数收到的宣告总数、End-of-RIB,逐前缀比 | bgp, rib | bgp/slowpeer<br>bgp/slowready.only(专有) | 通过 |
 | BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | bgp/igptable | 通过 |
 | BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验 | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 通过 |
-| BGP-057 | 1 | 平滑重启(`graceful restart`)停机时,断开之前不向任何对端撤销路由:从一个会话学来、发给另一个会话的,对端收到的撤销为 0,对端照样替我们保留;内核协议学来的同样。会话分在几个线程上也一样 | 官方单线程,停机时先断开后清表 | 用例:两个以上会话、多线程,旁听另一侧对端收到的撤销;先用没修的程序证明判得出来 | bgp, daemon | — | 不一致 |
+| BGP-057 | 1 | 平滑重启(`graceful restart`)停机时,断开之前不向任何对端撤销路由:从一个会话学来、发给另一个会话的,对端收到的撤销为 0,对端照样替我们保留;内核协议学来的同样。会话分在几个线程上也一样 | 官方单线程,停机时先断开后清表 | 用例:两个以上会话、多线程,旁听另一侧对端收到的撤销;先用没修的程序证明判得出来 | bgp, daemon | bgp/stopleak | 通过 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 通过 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 通过 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 通过 |
@@ -264,13 +264,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-009 | 2 | 学到的路由来源区分 `OSPF / OSPF-IA / OSPF-E1 / OSPF-E2`,preference 150,度量与 `show route` 的写法 `(150/20)`、`E1` | 上层系统;B/proto/ospf/ospf.c:568 | 用例 | ospf, cli | ospf/basic | 通过 |
 | OSPF-010 | 2 | 等价多路径:默认开,上限 16,写进内核多下一跳 | 上层系统;B/proto/ospf/config.Y | 用例 | ospf, sys | ospf/basic | 通过 |
 | OSPF-011 | 2 | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | B/proto/ospf/lsupd.c、topology.c | 用例:重启节点 | ospf | ospf/restart | 通过 |
-| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart | 通过 |
+| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart<br>ospf/stopext | 通过 |
 | OSPF-013 | 2 | 改 cost 只重发 LSA 不断邻居;加删接口不影响其余邻居 | 上层系统;B/proto/ospf/ospf.c:675 | 用例(RCF-*) | ospf | ospf/change | 通过 |
 | OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic | 通过 |
 | OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 通过 |
 | OSPF-016 | 2 | v3 使用 link-local 下一跳;`show route` `via fe80::… on if` | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 通过 |
-| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同 | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | — | 未测 |
+| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同 | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 通过 |
 
 ## 6. BFD
 
@@ -441,7 +441,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-021 | 3 | 等待的结果能靠退出码区分:写完 0032;到时没写完 8012 并给出 `pending N`;写完但内核拒绝了一些 8013 并给出 `failed N`;同时等待的太多 8014 | 主线定:上层推送后立刻核对内核路由 | 用例:各一 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-022 | 3 | 等待不挡别的客户端;断开即取消;可同时等多个;受限模式下可用;对端持续猛发时也能返回 | 主线定:上层推送后立刻核对内核路由 | 用例 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | kernel/backup | 通过 |
-| KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 不一致 |
+| KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 通过 |
 | KRN-025 | 4 | 别的进程占住内核路由锁时,转发停顿不超过 100 毫秒:用默认写法(交给写入线程),三档各 3 遍,实测占锁分别不少于 0.7、1.8、10 秒,没占到就是没测到,不算过;量转发最长停多久,会话与带 BFD 的邻居不断。结果写实测的占锁时间。前两档已测:占 0.73–0.79 秒停 1 毫秒,占 1.82–2.00 秒最长停 3 毫秒;差占满 10 秒的一档。主循环里当场写内核(`kernel-direct-time`)不管省多少 CPU 都默认关,只作选项保留:它会把几十毫秒的停顿变成停满全程;CPU 是否达标不看它 | 协调方定 | 占锁用例,与官方对照;默认值要核对 | sys | kernel/stall.only(专有) | 未测 |
 | KRN-026 | 1 | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得先改写成别的下一跳再改回来:BGP 路由的下一跳靠 OSPF 解析、另有静态兜底时,要等 OSPF 首次算出来的结果和下一跳重算都落定再放开写内核。允许晚放开,等待有上限;等待期间旧路由原样留着 | 换装演练发现(v6 前缀先写成走静态兜底,59–154 毫秒后改回;原因还没坐实) | 用例:大表,兜底与 OSPF 指向不同接口,旁听内核看放开前后写过的下一跳;官方接官方作对照,各跑多遍 | sys, rib, daemon | — | 未测 |
 

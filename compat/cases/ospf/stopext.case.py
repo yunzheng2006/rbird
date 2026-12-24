@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 from ospfnet import full, ospf  # noqa: E402
 
-COVERS = ["OSPF-012"]
+COVERS = ["OSPF-012", "OSPF-018"]
 MUTATE = ("route 198.51.100.0/24 unreachable;", "route 198.51.101.0/24 unreachable;")
 N = int(os.environ.get("STOP_N", 600))
 PTP = "type ptp; cost 10;"
