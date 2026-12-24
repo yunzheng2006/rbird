@@ -282,6 +282,7 @@
   "cases/static/order": "pass",
   "cases/static/pin": "pass",
   "cases/static/tables": "pass",
-  "cases/static/tie.only": "pass"
+  "cases/static/tie.only": "pass",
+  "cases/kernel/stall.only": "pass"
  }
 }
