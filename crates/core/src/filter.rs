@@ -1,6 +1,7 @@
 //! 过滤器的执行接口。实现放在 rbird-filter,路由表和协议只依赖这里。
 
-use crate::attrs::RtsSource;
+use crate::attrs::{AttrCode, RtsSource};
+use crate::ext::{AttrRef, ExtAttrs};
 use crate::ids::{IfIndex, ProtoId, RouterId, TableId};
 use crate::iface::Iface;
 use crate::net::Net;
@@ -68,9 +69,72 @@ pub trait RouteFilter: Send + Sync {
     fn roa_tables(&self) -> &[TableId] {
         &[]
     }
+    /// 路由至少要中其中一条才可能被收下;一条都不中的必定被拒绝,而且过程中不写日志、不会出错,
+    /// 与下一跳、度量、ROA 都无关。空的表示什么都不收。说不准时答 `None`。
+    /// `v6`:只用在 IPv6 路由上,否则只用在 IPv4 上。
+    fn clues(&self, _v6: bool) -> Option<Vec<Clue>> {
+        None
+    }
     /// 只凭 `source` 是 `s` 就能断定必被拒绝,而且过程中不写日志、不会出错。
     /// 宁可答假:答假只是慢一点,答错会少宣告路由。
     fn rejects_source(&self, _s: RtsSource) -> bool {
         false
+    }
+}
+
+/// 前缀集合。
+pub trait ClueSet: Send + Sync {
+    fn has(&self, n: &Net) -> bool;
+}
+
+/// 见 [`RouteFilter::clues`]。
+#[derive(Clone)]
+pub enum Clue {
+    /// 属性里有这个团体。
+    Community(AttrCode, u32),
+    Ext(AttrCode, u64),
+    Large(AttrCode, [u32; 3]),
+    /// 前缀在集合里。
+    Set(Arc<dyn ClueSet>),
+    Net(Net),
+}
+impl Clue {
+    pub fn same(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Self::Community(a, x), Self::Community(b, y)) => (a, x) == (b, y),
+            (Self::Ext(a, x), Self::Ext(b, y)) => (a, x) == (b, y),
+            (Self::Large(a, x), Self::Large(b, y)) => (a, x) == (b, y),
+            // 只认同一块内存,不逐项比
+            (Self::Set(a), Self::Set(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+            (Self::Net(a), Self::Net(b)) => a == b,
+            _ => false,
+        }
+    }
+    /// 路由中了没有。
+    pub fn hits(&self, n: &Net, a: &ExtAttrs) -> bool {
+        match self {
+            Self::Community(c, x) => {
+                matches!(a.get(*c), Some(AttrRef::Clist(l)) if l.contains(x))
+            }
+            Self::Ext(c, x) => {
+                matches!(a.get(*c), Some(AttrRef::Eclist(l)) if l.iter().any(|y| y == *x))
+            }
+            Self::Large(c, x) => {
+                matches!(a.get(*c), Some(AttrRef::Lclist(l)) if l.contains(x))
+            }
+            Self::Set(s) => s.has(n),
+            Self::Net(x) => x == n,
+        }
+    }
+}
+impl std::fmt::Debug for Clue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Community(_, x) => write!(f, "({},{})", x >> 16, x & 0xffff),
+            Self::Ext(_, x) => write!(f, "ec {x:x}"),
+            Self::Large(_, [a, b, c]) => write!(f, "({a},{b},{c})"),
+            Self::Set(s) => write!(f, "net in {:p}", Arc::as_ptr(s)),
+            Self::Net(n) => write!(f, "net {n}"),
+        }
     }
 }

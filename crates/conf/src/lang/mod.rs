@@ -1,5 +1,6 @@
 //! 过滤器语言:值、集合、语法树、字节码、执行。解析期求值和运行时用的是同一套。
 
+mod clue;
 pub mod env;
 pub mod exec;
 pub mod flow;
