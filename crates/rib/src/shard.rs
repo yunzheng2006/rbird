@@ -1027,15 +1027,23 @@ impl Shard {
 
     /// 完整下发一类的活放慢几倍,1 是不放慢。
     ///
-    /// 内存看稳过的级别。CPU 看此刻的:排队只高一瞬就只慢一瞬,稳过的要多等十秒才降下来。
+    /// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
+    /// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
+    /// 自己却在本来就分不到 CPU 的时候又慢几倍。
     fn slowdown(&self) -> u32 {
         let p = &self.rib.pressure;
-        match p.parts().0.max(p.now().1) {
+        let memory = match p.parts().0 {
             PressureLevel::Normal => 1,
             PressureLevel::Elevated => 2,
             PressureLevel::High => 4,
             PressureLevel::Critical => 10,
-        }
+        };
+        let cpu = if p.now().1 >= PressureLevel::High {
+            2
+        } else {
+            1
+        };
+        memory.max(cpu)
     }
     /// 有没有正轮到的完整下发一类的活。
     fn has_bulk(&self) -> bool {
