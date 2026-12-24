@@ -8,7 +8,7 @@
 共用的宿主上同一个程序每段能差两倍,先跑完一个再跑另一个,比出来的多半是宿主的忙闲。
 
   --plan 500:A8*5,60:A12*3,0:A12*3,500:C4*3     每秒多少条:量什么、几秒 * 几段
-     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数,P 不挂计数器只量 CPU 时间(挂着时 perf 在线程切换上的开销会算进去);L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
+     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数,P 不挂计数器只量 CPU 时间(挂着时 perf 在线程切换上的开销会算进去);L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;W 旁听内核:每条变化写了内核几次、探针从对端发出到进内核几毫秒(旁听会让写内核变贵,别拿这段的 CPU 去比);I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
   --cpus 2        各程序都只用前两个核;对端和本脚本用其余的
   --rec 前缀      采样写到 <前缀>.<名字>.<I|J>;同名 .txt 是按函数的占比
 
@@ -194,15 +194,25 @@ def pages(rigs):
 
 def collapse(rigs):
     """真机跑久了,后台早把能合的大页合好了;默认每 10 秒只扫 16 MiB,四份要扫十几分钟。先临时调快,合到不再变,再恢复默认才计时。"""
-    fast = {"pages_to_scan": "262144", "scan_sleep_millisecs": "200"}
+    # 要不到整块内存时后台默认歇 60 秒,看着像合完了,所以也调短;并先把零碎内存归整
+    fast = {"pages_to_scan": "262144", "scan_sleep_millisecs": "200", "alloc_sleep_millisecs": "200"}
+
+    def level():
+        """能用大页的几份:都占常驻七成以上,彼此相差不超过 32 MiB。"""
+        v = [(x["大页"], x["常驻"]) for x in pages(rigs).values() if x["可用大页"]]
+        return bool(v) and all(h >= 0.7 * t for h, t in v) and max(v)[0] - min(v)[0] <= 32
     show = lambda: {k: open(THP + k).read().strip() for k in ("enabled", "defrag", *("khugepaged/" + x for x in ("max_ptes_none", *fast)))}
     was, before = {k: open(THP + "khugepaged/" + k).read() for k in fast}, pages(rigs)
     try:
         for k, v in fast.items():
             with open(THP + "khugepaged/" + k, "w") as f:
                 f.write(v)
-        last, still, end = None, 0, time.monotonic() + 180
-        while still < 4 and time.monotonic() < end:
+        last, still, end, tick = None, 0, time.monotonic() + 600, 0
+        while (still < 4 or not level()) and time.monotonic() < end:
+            if tick % 6 == 0:
+                with open("/proc/sys/vm/compact_memory", "w") as f:
+                    f.write("1")
+            tick += 1
             time.sleep(5)
             now = [x["大页"] for x in pages(rigs).values()]
             still, last = still + 1 if now == last else 0, now
@@ -210,7 +220,9 @@ def collapse(rigs):
         for k, v in was.items():
             with open(THP + "khugepaged/" + k, "w") as f:
                 f.write(v)
-    print(json.dumps({"大页设置": show(), "合成前": before, "合成后": pages(rigs), "合稳了": still >= 4}, ensure_ascii=False), flush=True)
+    print(json.dumps({"大页设置": show(), "合成前": before, "合成后": pages(rigs), "合稳了": still >= 4 and level()}, ensure_ascii=False), flush=True)
+    if not level():
+        sys.exit("大页没合到位,这场不跑")
 
 
 def finish(rigs, first):
@@ -225,6 +237,7 @@ def finish(rigs, first):
 
 
 MINE = set()  # 被测独占的核,`main` 填
+PROBE = ""  # 探针的地址,`main` 填
 
 
 def taken():
@@ -233,9 +246,44 @@ def taken():
         return sum(int(x[8]) for x in map(str.split, f) if x and x[0] in MINE) * 1e6 / os.sysconf("SC_CLK_TCK")
 
 
+def writes(r, rate, secs):
+    """旁听内核量一段:写了几次、探针走了多久。只在这一段里听,免得别的段也替通知付钱。"""
+    sent = lambda: sum(r.feeds[k].count()[2] for k, _ in r.src)
+    src = next(r.feeds[k] for k, _ in r.src if r.c.bgp[k]["af"] == "4")
+    krt = shape.Krt(r.net.d, PROBE, 0x440)
+    krt.start()
+    r.rate(rate)
+    time.sleep(3)
+    n, w, ms, lost, end = sent(), dict(krt.n), [], 0, time.monotonic() + secs
+    while time.monotonic() < end:
+        src.cmd(f"probe {PROBE}")
+        _, on, at = src.want("probe")
+        q, stop = krt.at[24 if on == "1" else 25], time.monotonic() + 5
+        while not (q and q[-1] >= float(at)) and time.monotonic() < stop:
+            time.sleep(0.002)
+        hit = [x for x in q if x >= float(at)]
+        ms += [(hit[0] - float(at)) * 1000] if hit else []
+        lost += not hit
+        time.sleep(0.4)
+    n, w = sent() - n, {k: krt.n[k] - w[k] for k in (24, 25)}
+    krt.go = False  # 下一条通知到了就退,套接字随之关掉
+    src.cmd(f"probe {PROBE}")
+    src.want("probe")
+    krt.join(5)
+    if krt.is_alive():
+        sys.exit("旁听没停下来,后面的段会替它付钱")
+    r.rate(0)
+    time.sleep(0.5)
+    if krt.lost or not n or not ms:
+        sys.exit(f"旁听丢了 {krt.lost} 次通知,发了 {n} 条,探针到了 {len(ms)} 个:这段不算数")
+    return {"每条写入": w[24] / n, "每条删除": w[25] / n, "探针中位毫秒": statistics.median(ms), "探针最长毫秒": max(ms), "探针个数": len(ms), "探针没到": lost, "by": {}}
+
+
 def step(r, rate, g, secs, rec):
     """让一个程序干一段活,返回每条变化(没有变化时每秒)的各项开销。"""
     sent = lambda: sum(r.feeds[k].count()[2] for k, _ in r.src)
+    if g == "W":
+        return writes(r, rate, secs)
     r.rate(rate)
     time.sleep(3 if rate else 1)
     if g == "L":
@@ -309,7 +357,9 @@ def main():
     p.add_argument("--vs", default="", help="另外对这一份也算逐轮倍数")
     p.add_argument("--noise", default="", help="和 --vs 是同一程序的另一份,拿它们之差当波动;中位超出波动、而且至少四分之三的轮次更高,才算变差")
     a = p.parse_args()
-    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKNLPS])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
+    global PROBE
+    PROBE = shape.spare(a.data)
+    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKNLPSW])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
     if any(g in SAMPLE for _, g, _, _ in plan) and not a.rec:
         sys.exit("采样要写 --rec")
     cores = sorted(os.sched_getaffinity(0))
