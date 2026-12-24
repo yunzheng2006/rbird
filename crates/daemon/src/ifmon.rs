@@ -73,13 +73,18 @@ pub fn spawn(
                         r.timers.cancel(SCAN);
                     }
                 }
-                let n = m.table.flush();
-                if !n.is_empty()
-                    && main
-                        .send_wait(Lane::Control, Msg::Ifaces(m.table.snapshot(), n))
-                        .is_err()
-                {
-                    return;
+                for fallen in [true, false] {
+                    let n = match fallen {
+                        true => m.table.flush_fallen(),
+                        false => m.table.flush(),
+                    };
+                    if n.is_empty() {
+                        continue;
+                    }
+                    let m = Msg::Ifaces(m.table.snapshot(), n);
+                    if main.send_wait(Lane::Control, m).is_err() {
+                        return;
+                    }
                 }
             }
         },

@@ -220,7 +220,7 @@ impl Daemon {
 
     /// BIRD 是同步的:`configure`、`disable` 答完,马上 `show route` 看到的就是新结果。
     /// 这里主线程的改动要分片去做,查询又走加急道会越过它们,所以改动之后的第一次查询
-    /// 先等一等。等待在别的线程里,主线程照常工作;分片忙不过来时最多等两秒。
+    /// 先等一等,等到那些改动都进了表。等待在别的线程里,主线程照常工作;最多等两秒。
     fn hold(&mut self, id: u64, c: Command) {
         let change = self.changed;
         if let Some(x) = self.clients.list.get_mut(&id) {
@@ -233,11 +233,13 @@ impl Daemon {
         }
         // 等同一次改动的合用一个线程
         if self.settling != change {
-            let (rib, mb) = (self.rib.clone(), self.r.mailbox());
+            // 只等此刻之前提交的和它们引出的后果。不能等分片全闲下来:会话一重开就要给它完整下发
+            // 整张表(`export none` 也要走一遍来计数),与查什么无关,却要多等一两秒
+            let (fence, mb) = (self.rib.fence(), self.r.mailbox());
             let r = std::thread::Builder::new()
                 .name("settle".into())
                 .spawn(move || {
-                    rib.settle();
+                    while !fence.wait(std::time::Duration::from_secs(10)) {}
                     let m = crate::msg::Msg::Settled(change);
                     let _ = mb.send_wait(rbird_sys::Lane::Control, m);
                 });

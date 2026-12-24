@@ -28,7 +28,7 @@ def split(line):
 
 def covers(f):
     for n in ast.parse(f.read_text()).body:
-        if isinstance(n, ast.Assign) and n.targets[0].id == "COVERS":
+        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "COVERS":
             return ast.literal_eval(n.value)
     sys.exit(f"{f}: 没有写 COVERS")
 

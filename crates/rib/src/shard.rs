@@ -7,6 +7,7 @@
 
 use crate::api::*;
 use crate::channel::ChannelShared;
+use crate::clue::{Clues, Seen, Want};
 use crate::export::{Batch, NetState, Pass, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
 use crate::host::{AuxMsg, Countdown, Cover, Host, HostState};
@@ -389,6 +390,13 @@ impl Rtes {
     }
 }
 
+/// 见 [`Shard::entrant`]。
+struct Entrant<'a> {
+    r: u32,
+    /// (优先级, 协议类别, 依据);无效的没有。
+    brief: Option<(u64, ProtoClass, Brief<'a>)>,
+}
+
 struct Table {
     cfg: Arc<TableConfig>,
     nets: NetTab,
@@ -428,6 +436,8 @@ struct Chan {
     raw: Option<Raw>,
     /// 因内存压力没收或丢掉、现在还缺着的。只有打开了拒收或丢弃才会有。接收上限把它们也数进去。
     missing: Missing,
+    /// 是 pipe 的一侧时,见 [`Gate::want`]。
+    want: Option<Want>,
 }
 
 /// `import table`:过滤前的路由。和主表共用路由条目和属性的存放处,没被过滤器改过的
@@ -457,27 +467,62 @@ enum Done {
     Moved,
 }
 
+/// 有变化的前缀排哪一条队。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lane {
+    /// 去邻居、去下一跳的路:不是从 BGP 对端学来的,以及默认路由。平常只有几十到几千条,
+    /// 别的路由却都指望它;整表补写时等在后面,隧道、会话就跟着断。
+    ///
+    /// 按来源分,不按主机路由分:主机路由对端想发多少有多少。
+    Vital,
+    /// 前缀没了,或下一跳变了:晚了会把流量送进黑洞。
+    First,
+    Rest,
+}
+impl Lane {
+    const ALL: [Lane; 3] = [Lane::Vital, Lane::First, Lane::Rest];
+    /// 第 `turn` 个名额依次问哪几条队,取头一条不空的。
+    ///
+    /// 每十六个里 `First` 十二个、`Rest` 三个、`Vital` 一个,`Vital` 那个是从 `Rest` 里出的:
+    /// 去邻居的路再多(内核里学来整张表),撤销最多慢十五分之一,`Rest` 也总有三个。
+    fn order(turn: u8) -> [Lane; 3] {
+        use Lane::*;
+        match turn % 16 {
+            0 => [Vital, Rest, First],
+            4 | 8 | 12 => [Rest, First, Vital],
+            _ => [First, Vital, Rest],
+        }
+    }
+}
+
+/// 一条待发的队。
+#[derive(Default)]
+struct Line {
+    q: VecDeque<u32>,
+    /// 在 `q` 里的。`Rest` 不用:头一次进待发集合才放。
+    has: PagedBits,
+    /// 一共取出过多少个;和 `marks` 里记的比。
+    popped: u64,
+}
+
 struct Sub {
     q: Arc<SubQueue>,
     gen: u32,
     table: TableId,
     mode: ExportMode,
     pending: PagedBits,
-    /// 已放进 `first` 的。
-    pending_first: PagedBits,
-    changed: VecDeque<u32>,
-    /// 上次查看以来,`first`、`changed` 合起来最长有过多少,见 [`Shard::rest`]。
+    /// 按 [`Lane`] 分的几条队。
+    lines: [Line; 3],
+    /// 轮到第几个名额。跨批接着数:零散变化一批只有一两条,每批重数就总轮不到后面的。
+    turn: u8,
+    /// 上次查看以来,几条队合起来最长有过多少,见 [`Shard::rest`]。
     peak: usize,
-    /// `first`、`changed` 一共取出过多少个;和 `marks` 里记的比。
-    popped: [u64; 2],
     marks: VecDeque<Mark>,
     /// 待发的前缀里哪几个来源的路由改过。只有逐条导出的(`Any`)用:同前缀里没改过的要跟着重过
     /// 一遍过滤器,但不再计数。
     news: HashMap<u32, News, ahash::RandomState>,
     /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
     gone: u32,
-    /// 优先发的:前缀没了,或下一跳变了。晚了会把流量送进黑洞。
-    first: VecDeque<u32>,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
@@ -490,28 +535,45 @@ struct Sub {
 }
 impl Sub {
     fn roomy(&self) -> bool {
-        self.first.capacity().max(self.changed.capacity()) > ROOMY
+        self.lines.iter().any(|l| l.q.capacity() > ROOMY)
+    }
+    /// 几条队里一共排着多少。
+    fn queued(&self) -> usize {
+        self.lines.iter().map(|l| l.q.len()).sum()
+    }
+    /// 取下一个要发的。
+    fn next(&mut self) -> Option<u32> {
+        self.turn = self.turn.wrapping_add(1);
+        for lane in Lane::order(self.turn) {
+            let l = &mut self.lines[lane as usize];
+            if let Some(n) = l.q.pop_front() {
+                l.popped += 1;
+                l.has.clear(n);
+                return Some(n);
+            }
+        }
+        None
     }
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
-    /// `first`:前缀没了或下一跳变了,要优先发。返回真:新记的,前缀要多占一个引用。
+    /// 已经排在别的队里、后来又要紧了的,再排进要紧的队,先轮到哪边就由哪边发。
+    /// 返回真:新记的,前缀要多占一个引用。
     fn mark(
         &mut self,
         me: usize,
         ready: &mut VecDeque<u32>,
         id: u32,
         net: u32,
-        first: bool,
+        lane: Lane,
     ) -> bool {
         let fresh = self.pending.set(net);
-        if first {
-            if self.pending_first.set(net) {
-                self.first.push_back(net);
-            }
-        } else if fresh {
-            self.changed.push_back(net);
+        let l = &mut self.lines[lane as usize];
+        if match lane {
+            Lane::Rest => fresh,
+            _ => l.has.set(net),
+        } {
+            l.q.push_back(net);
         }
-        self.q
-            .set_waiting(me, self.first.len() + self.changed.len());
+        self.q.set_waiting(me, self.queued());
         Shard::enqueue(ready, self, id);
         fresh
     }
@@ -573,6 +635,8 @@ struct Gate {
     policy: Arc<dyn ExportPolicy>,
     /// 协议只看来历,而且过滤器必拒 BGP 来的(OSPF 只引入本机地址时就是这样)。
     no_bgp: bool,
+    /// 过滤器只可能收下中了这几条线索之一的;`None` 是说不准。
+    want: Option<Want>,
     /// 上一次问 [`ExportPolicy::never`] 的结果:相邻的路由多半同一来历。
     memo: RefCell<Option<(ProtoId, Option<PeerRef>, bool)>>,
 }
@@ -585,12 +649,27 @@ struct Origin<'a> {
     attr: u32,
 }
 impl Gate {
-    fn blocks(&self, o: Origin<'_>, attrs: &AttrTab) -> Pass {
+    /// `seen`:这条路由查过的线索,各订阅接着用。
+    fn blocks(
+        &self,
+        o: Origin<'_>,
+        attrs: &AttrTab,
+        clues: &Clues,
+        net: impl FnOnce() -> Net,
+        seen: &mut Seen,
+    ) -> Pass {
         if self.never(o) {
             Pass::Rejected
         // 直接看路由自己的来源,不从有没有对端去推
         } else if self.no_bgp && attrs.arc(o.attr).source == RtsSource::Bgp {
             Pass::Filtered
+        } else if let Some(want) = self.want {
+            let a = attrs.arc(o.attr);
+            // 协议检查过不了的要另外计数,交给那边去判
+            match !seen.any(clues, want, &net(), &a.ext) && self.policy.passes(o.src, a) {
+                true => Pass::Filtered,
+                false => Pass::Unknown,
+            }
         } else {
             Pass::Unknown
         }
@@ -608,10 +687,49 @@ impl Gate {
     }
 }
 
-/// 放标记时排着的到哪里为止:两条队列各要取到第几个,完整下发要走到哪。
+/// 有压力时,完整下发一类的活按用时放慢:做一小段,歇它的若干倍。
+///
+/// 不按固定的条数和间隔:一小批只要几十微秒,隔十毫秒才做一批就慢了上百倍,一百万条要走几分钟。
+/// 照用时算,最坏慢几倍是写定的。也不完全停住:压力可能长期偏高,停住的话新会话永远收不到路由。
+#[derive(Default)]
+struct BulkPace {
+    /// 这一段已经做了多久。
+    spent: Duration,
+    /// 歇到什么时候。
+    until: Option<Instant>,
+}
+impl BulkPace {
+    /// 一段做多久。太短的话时间都花在睡下、醒来上。
+    const RUN: Duration = Duration::from_millis(1);
+
+    /// 还要歇多久;`None` 表示现在可以做。
+    fn wait(&mut self, slow: u32, now: impl FnOnce() -> Instant) -> Option<Duration> {
+        if slow <= 1 {
+            *self = Self::default();
+            return None;
+        }
+        let left = self.until?.checked_duration_since(now());
+        let left = left.filter(|d| !d.is_zero());
+        if left.is_none() {
+            self.until = None;
+        }
+        left
+    }
+    /// 做了 `took`。零散变化夹在同一步里的也算进去,所以变化多时这类活让得更多。
+    fn spend(&mut self, slow: u32, now: Instant, took: Duration) {
+        self.spent += took;
+        if self.spent >= Self::RUN {
+            // 这线程自己被抢走很久的那种,不照倍数歇那么久
+            let run = std::mem::take(&mut self.spent).min(5 * Self::RUN);
+            self.until = Some(now + run * (slow - 1));
+        }
+    }
+}
+
+/// 放标记时排着的到哪里为止:几条队各要取到第几个,完整下发要走到哪。
 struct Mark {
     id: u64,
-    due: [u64; 2],
+    due: [u64; 3],
     feed: Option<u32>,
 }
 
@@ -662,12 +780,17 @@ enum JobKind {
 ///
 /// 编号的先后就是对端当初发来的先后,很可能是地址从小到大;照着删,内核删 IPv4 路由时每条都要
 /// 扫过前面已经空出来的一大段(设计文档 5.7)。跳着走,任何时候剩下的都均匀铺开。
-/// 块内仍然连着,不多费缓存。
-fn scatter(at: u32, span: u32) -> u32 {
+/// 块内仍然连着,不多费缓存。`step` 是 [`stride`] 的值,走之前算一次就够。
+fn scatter(at: u32, span: u32, step: u32) -> u32 {
     let (blocks, block) = (span >> 10, at >> 10);
     if block >= blocks {
         return at; // 末尾不满一块的
     }
+    ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
+}
+/// 一次跳过几块。
+fn stride(span: u32) -> u32 {
+    let blocks = span >> 10;
     let gcd = |mut a: u32, mut b: u32| {
         while b != 0 {
             (a, b) = (b, a % b);
@@ -679,7 +802,7 @@ fn scatter(at: u32, span: u32) -> u32 {
     while gcd(step, blocks) != 1 {
         step -= 1;
     }
-    ((block as u64 * step as u64 % blocks as u64) as u32) << 10 | at & 1023
+    step
 }
 
 /// 走一份"下一跳 → 前缀"的列表,只走到开始时的长度。
@@ -731,6 +854,7 @@ pub(crate) struct Shard {
     attrs: AttrTab,
     srcs: SrcTab,
     hosts: Vec<HostSlot>,
+    clues: Clues,
     ops: Arc<OpsTable>,
     jobs: VecDeque<Job>,
     nhu: Option<Nhu>,
@@ -761,7 +885,7 @@ pub(crate) struct Shard {
     regroup: Option<(usize, u32)>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
-    next_bulk: Option<Instant>,
+    bulk: BulkPace,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
     /// 表还没建好时收到的跟踪请求。
@@ -815,6 +939,7 @@ impl Shard {
             attrs: AttrTab::default(),
             srcs: SrcTab::new(seeds),
             hosts: Vec::new(),
+            clues: Clues::default(),
             ops: rib.ops(),
             jobs: VecDeque::new(),
             nhu: None,
@@ -833,7 +958,7 @@ impl Shard {
             at_tail: false,
             regroup: None,
             last_out: NONE,
-            next_bulk: None,
+            bulk: BulkPace::default(),
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
@@ -868,7 +993,10 @@ impl Shard {
             self.nhu_step(quantum * 4);
             left += 1;
         }
-        let bulk = self.bulk_wait();
+        let slow = self.slowdown();
+        let bulk = self.bulk.wait(slow, Instant::now);
+        // 放慢时才计时
+        let from = (slow > 1 && bulk.is_none() && self.has_bulk()).then(Instant::now);
         let waiting = self.drain(bulk.is_none());
         left += waiting.0 as u32;
         let mut lazy = waiting.1;
@@ -886,6 +1014,10 @@ impl Shard {
             if let Some(j) = self.job(j, quantum) {
                 self.jobs.push_back(j);
             }
+        }
+        if let Some(t) = from {
+            let now = Instant::now();
+            self.bulk.spend(slow, now, now - t);
         }
         self.cause.clear();
         if self.now >= self.pin_next {
@@ -915,27 +1047,34 @@ impl Shard {
         }
     }
 
-    /// 有压力时完整下发一类的活隔一阵才做一小步。返回还要等多久;`None` 表示现在可以做。
+    /// 完整下发一类的活放慢几倍,1 是不放慢。
     ///
-    /// 不是完全停住:压力可能长期偏高,停住的话新会话永远收不到路由。
-    fn bulk_wait(&mut self) -> Option<Duration> {
-        let gap = match self.rib.pressure.level() {
-            PressureLevel::Normal => {
-                self.next_bulk = None;
-                return None;
-            }
+    /// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
+    /// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
+    /// 自己却在本来就分不到 CPU 的时候又慢几倍。
+    fn slowdown(&self) -> u32 {
+        let p = &self.rib.pressure;
+        let memory = match p.parts().0 {
+            PressureLevel::Normal => 1,
             PressureLevel::Elevated => 2,
-            PressureLevel::High => 10,
-            PressureLevel::Critical => 50,
+            PressureLevel::High => 4,
+            PressureLevel::Critical => 10,
         };
-        let now = Instant::now();
-        match self.next_bulk {
-            Some(t) if t > now => Some(t - now),
-            _ => {
-                self.next_bulk = Some(now + Duration::from_millis(gap));
-                None
-            }
-        }
+        let cpu = if p.now().1 >= PressureLevel::High {
+            2
+        } else {
+            1
+        };
+        memory.max(cpu)
+    }
+    /// 有没有正轮到的完整下发一类的活。
+    fn has_bulk(&self) -> bool {
+        let feeding = |id: &u32| {
+            let s = self.subs.get(*id as usize).and_then(Option::as_ref);
+            s.is_some_and(|s| s.feed.is_some())
+        };
+        let piped = |j: &Job| matches!(j.kind, JobKind::PipeFeed { .. });
+        self.ready.iter().any(feeding) || self.jobs.iter().any(piped)
     }
 
     // ---- 消息 ----
@@ -1039,6 +1178,7 @@ impl Shard {
                     begins: 0,
                     raw,
                     missing: Missing::new(self.rib.tuning.max_missing),
+                    want: None,
                 }));
             }
             Msg::Refresh(ch) => self.refresh_cfg(ch),
@@ -1057,6 +1197,7 @@ impl Shard {
                 for (x, y, done) in [(a, b, da), (b, a, db)] {
                     if let Some(t) = self.table_of(x) {
                         self.tab_mut(t).pipes.push((x, y));
+                        self.pipe_want(x);
                         self.add_job(x, JobKind::PipeFeed { to: y, done });
                     }
                 }
@@ -1071,10 +1212,10 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
                     s.marks.push_back(Mark {
                         id,
-                        due: [
-                            s.popped[0] + s.first.len() as u64,
-                            s.popped[1] + s.changed.len() as u64,
-                        ],
+                        due: Lane::ALL.map(|l| {
+                            let l = &s.lines[l as usize];
+                            l.popped + l.q.len() as u64
+                        }),
                         feed: top,
                     });
                     Self::enqueue(&mut self.ready, s, sub);
@@ -1125,8 +1266,9 @@ impl Shard {
                 }
                 // 前缀不在表里也要答复:内核里可能多出一条
                 if let Some(n) = self.tab_mut(t).nets.get_or_insert(&net) {
-                    let first = !self.valid(self.tab(t).nets.head(n));
-                    self.mark(sub, t, n, first);
+                    let r = self.tab(t).nets.head(n);
+                    let lane = self.lane(t, n, if self.valid(r) { r } else { NONE }, NONE);
+                    self.mark(sub, t, n, lane);
                     self.reap(t, n);
                 }
             }
@@ -1372,6 +1514,7 @@ impl Shard {
             *was = on;
         }
         self.set_gate(sub);
+        self.pipe_want(ch);
     }
 
     // ---- 取用 ----
@@ -1453,54 +1596,62 @@ impl Shard {
 
     /// `rte_better()`:`new` 不比 `old` 差。
     fn better(&self, new: u32, old: u32) -> bool {
-        if !self.valid(old) {
-            return true;
-        }
-        if !self.valid(new) {
-            return false;
-        }
-        let brief = |r: u32| {
+        self.beats(&self.entrant(new), &self.entrant(old))
+    }
+    /// 参加比较的一条路由,连同不看属性就能拿到的依据。整组选的时候擂主的只取一次。
+    #[inline(always)]
+    fn entrant(&self, r: u32) -> Entrant<'_> {
+        let of = || {
             let e = self.rtes.get(r);
             let a = self.attrs.ents.get(e.attr);
-            let dest = match self.host_state(a.host, false) {
-                Some(s) => &s.dest,
-                None => &self.attrs.arc(e.attr).dest,
-            };
-            Brief {
-                rank: a.rank,
+            let s = self.srcs.ents.get(self.src_id(r, e));
+            // 没有解析结果的,下一跳和度量在属性里,`rank` 已经替它们看过
+            let (unreachable, igp_metric) = self
+                .host_state(a.host, false)
+                .map_or((false, 0), |s| (s.dest == Dest::Unreachable, s.igp_metric));
+            let b = Brief {
+                rank: a.rank & ((1 << 48) - 1),
                 pflags: e.pflags(),
-                unreachable: *dest == Dest::Unreachable,
-            }
+                unreachable,
+                igp_metric,
+                peer: s.peer.as_ref().map(|p| &*p.0),
+            };
+            (a.rank >> 48, s.class, b)
         };
-        let (mut n, mut o) = (brief(new), brief(old));
-        let pref = |b: &mut Brief| {
-            let p = b.rank >> 48;
-            b.rank &= (1 << 48) - 1;
-            p
+        Entrant {
+            r,
+            brief: self.valid(r).then(of),
+        }
+    }
+    fn beats(&self, new: &Entrant<'_>, old: &Entrant<'_>) -> bool {
+        let Some((op, oc, bo)) = &old.brief else {
+            return true;
         };
-        let (np, op) = (pref(&mut n), pref(&mut o));
+        let Some((np, nc, bn)) = &new.brief else {
+            return false;
+        };
         if np != op {
             return np > op;
         }
-        let (nc, oc) = (self.src(new).class, self.src(old).class);
         if nc != oc {
             return nc.rank() > oc.rank();
         }
-        let Some(f) = self.ops.get(nc) else {
+        let Some(f) = self.ops.get(*nc) else {
             return false;
         };
-        let quick = f.quick(n, o);
-        if let (Some(v), false) = (quick, cfg!(debug_assertions)) {
+        if let Some(v) = f.quick(bn, bo) {
+            debug_assert_eq!(v, f.better(&self.view(new.r), &self.view(old.r)));
             return v;
         }
-        let (n, o) = (self.view(new), self.view(old));
-        debug_assert!(quick.is_none_or(|v| v == f.better(&n, &o)));
-        if f.better(&n, &o) {
+        let (n, o) = (self.view(new.r), self.view(old.r));
+        let win = f.settle(&n, &o, bn, bo);
+        debug_assert_eq!(win, f.better(&n, &o));
+        if win {
             return true;
         }
         // 平局本来是先到先得。启动时谁先到要看线程快慢,改按协议的声明次序,每次都一样;
         // 之后维持先到先得(与 BIRD 相同),已经选定的不会因此变动
-        nc == ProtoClass::Static
+        *nc == ProtoClass::Static
             && self.rib.starting.load(Relaxed)
             && !f.better(&o, &n)
             && (n.src.proto.0, n.src.private) < (o.src.proto.0, o.src.private)
@@ -2142,15 +2293,17 @@ impl Shard {
         if head == NONE {
             return;
         }
-        let (mut best, mut best_prev) = (head, NONE);
+        let (mut best, mut best_prev) = (self.entrant(head), NONE);
         let (mut prev, mut r) = (head, self.rtes.next(head));
         while r != NONE {
-            if self.better(r, best) {
-                (best, best_prev) = (r, prev);
+            let e = self.entrant(r);
+            if self.beats(&e, &best) {
+                (best, best_prev) = (e, prev);
             }
             prev = r;
             r = self.rtes.next(r);
         }
+        let best = best.r;
         if best_prev != NONE {
             let best = self.own_tail(t, net, best);
             self.unlink_after(t, net, best_prev, best);
@@ -2516,9 +2669,12 @@ impl Shard {
             self.report_cover(t, net);
         }
         let gone = new == NONE && old != NONE;
-        let first = self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net));
         let every = self.tab(t).every > 0;
         let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        let lane = match self.tab(t).subs.is_empty() || !(best_moved || every) {
+            true => Lane::Rest,
+            false => self.lane(t, net, nb, ob),
+        };
         // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
         let me = self.id;
         let (tables, subs, ready) = (&mut self.tables, &mut self.subs, &mut self.ready);
@@ -2534,7 +2690,7 @@ impl Shard {
                 attr: self.rtes.get(nb).attr,
             }
         });
-        let attrs = &self.attrs;
+        let (attrs, clues, mut seen) = (&self.attrs, &self.clues, Seen::default());
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every) {
             for &id in &tab.subs {
@@ -2543,7 +2699,9 @@ impl Shard {
                 };
                 let hit = match s.mode {
                     ExportMode::Optimal => {
-                        let blocked = |g: &Gate| origin.map(|o| g.blocks(o, attrs));
+                        let net_of = || tab.nets.net(net);
+                        let blocked =
+                            |g: &Gate| Some(g.blocks(origin?, attrs, clues, net_of, &mut seen));
                         best_moved && !s.skip(me, net, blocked, false)
                     }
                     ExportMode::Any => {
@@ -2567,7 +2725,7 @@ impl Shard {
                         best_moved || (one.is_none() && best.is_some()) || near
                     }
                 };
-                if hit && s.mark(me, ready, id, net, first) {
+                if hit && s.mark(me, ready, id, net, lane) {
                     tab.nets.add_ref(net);
                 }
             }
@@ -2659,7 +2817,7 @@ impl Shard {
         let (Some(Some(fc)), Some(dst)) = (self.chans.get(from.index()), self.table_of(to)) else {
             return;
         };
-        let l = fc.l.clone();
+        let (l, want) = (fc.l.clone(), fc.want);
         let (fsh, fcfg) = (&l.sh, &l.cfg);
         let st = &fsh.stats[self.id];
         inc(if new != NONE {
@@ -2677,7 +2835,12 @@ impl Shard {
                     self.trace_pipe(from, "rejected by protocol", &n, new);
                 }
             } else {
-                pass = self.pipe_filter(fcfg, new, n);
+                let o = self.rtes.get(new).attr;
+                let ext = &self.attrs.arc(o).ext;
+                let none = |w| !Seen::default().any(&self.clues, w, &n, ext);
+                if !want.is_some_and(none) {
+                    pass = self.pipe_filter(fcfg, new, n);
+                }
                 if pass.is_none() {
                     inc(&st.exp_updates_filtered);
                     if fcfg.trace_filters {
@@ -2875,14 +3038,12 @@ impl Shard {
             table: t,
             mode,
             pending: PagedBits::default(),
-            pending_first: PagedBits::default(),
-            changed: VecDeque::new(),
+            lines: Default::default(),
+            turn: 0,
             peak: 0,
-            popped: [0; 2],
             marks: VecDeque::new(),
             news: HashMap::default(),
             gone: 0,
-            first: VecDeque::new(),
             feed: Some((feed, 0)),
             stalled: false,
             queued: true,
@@ -2921,17 +3082,30 @@ impl Shard {
         }
     }
 
-    fn mark(&mut self, id: u32, t: TableId, net: u32, first: bool) {
+    /// 最优路由从 `ob` 变成 `nb`(没有为 `NONE`),要排哪条队。
+    fn lane(&self, t: TableId, net: u32, nb: u32, ob: u32) -> Lane {
+        let own = |r: u32| r != NONE && self.src(r).peer.is_none();
+        if own(nb) || own(ob) || self.tab(t).default == net {
+            Lane::Vital
+        } else if self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net)) {
+            Lane::First
+        } else {
+            Lane::Rest
+        }
+    }
+
+    fn mark(&mut self, id: u32, t: TableId, net: u32, lane: Lane) {
         let Some(Some(s)) = self.subs.get_mut(id as usize) else {
             return;
         };
-        if s.mark(self.id, &mut self.ready, id, net, first) {
+        if s.mark(self.id, &mut self.ready, id, net, lane) {
             self.tab_mut(t).nets.add_ref(net);
         }
     }
 
     /// 通道的配置换了、或刚开始导出:重新看能不能就地挡下。
     fn set_gate(&mut self, sub: u32) {
+        let want = self.sub_want(sub);
         let Some(Some(s)) = self.subs.get_mut(sub as usize) else {
             return;
         };
@@ -2944,8 +3118,55 @@ impl Shard {
                     policy: c.l.cfg.policy.clone(),
                     no_bgp: c.l.cfg.policy.origin_only()
                         && c.l.cfg.out_filter.rejects_source(RtsSource::Bgp),
+                    want,
                     memo: RefCell::default(),
                 });
+    }
+
+    /// 现在有哪几条线索有人用。
+    fn live_clues(&self, but: Option<u32>) -> Want {
+        let subs = self
+            .subs
+            .iter()
+            .enumerate()
+            .filter(|x| Some(x.0 as u32) != but);
+        let gates = subs.filter_map(|x| x.1.as_ref()?.gate.as_ref()?.want);
+        let pipes = self.chans.iter().flatten().filter_map(|c| c.want);
+        gates.chain(pipes).fold(0, |a, w| a | w)
+    }
+    fn sub_want(&mut self, sub: u32) -> Option<Want> {
+        let s = self.subs.get(sub as usize)?.as_ref()?;
+        let c = self.chans.get(s.ch?.index())?.as_ref()?;
+        let v = c.l.cfg.out_filter.clues(self.v6(s.table)?)?;
+        let live = self.live_clues(Some(sub));
+        self.clues.add(v, live)
+    }
+    /// 只装 IPv6、只装 IPv4;别的表为 `None`。
+    fn v6(&self, t: TableId) -> Option<bool> {
+        match self.tables.get(t.index())?.as_ref()?.cfg.net_type {
+            NetType::Ip4 => Some(false),
+            NetType::Ip6 => Some(true),
+            _ => None,
+        }
+    }
+    /// pipe 送出方向的线索。
+    fn pipe_want(&mut self, ch: ChannelId) {
+        let get = |s: &mut Self| {
+            let c = s.chans.get(ch.index())?.as_ref()?;
+            let (t, cfg) = (c.table, &c.l.cfg);
+            let on = s.tab(t).pipes.iter().any(|p| p.0 == ch) && !cfg.trace_filters;
+            let v = cfg.out_filter.clues(s.v6(t).filter(|_| on)?)?;
+            let live = s.live_clues(None);
+            s.clues.add(v, live)
+        };
+        // 先放掉旧的
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.want = None;
+        }
+        let want = get(self);
+        if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
+            c.want = want;
+        }
     }
 
     /// `r` 是有效的路由或 `NONE`。
@@ -2967,12 +3188,15 @@ impl Shard {
         let g = s.gate.as_ref()?;
         let r = self.tab(s.table).nets.head(net);
         let o = self.origin(if self.valid(r) { r } else { NONE })?;
-        Some(g.blocks(o, &self.attrs))
+        let net_of = || self.tab(s.table).nets.net(net);
+        Some(g.blocks(o, &self.attrs, &self.clues, net_of, &mut Seen::default()))
     }
 
     /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
     fn drain(&mut self, bulk: bool) -> (bool, bool) {
         let mut lazy = false;
+        // 在途的每条都带着填好的属性。内存紧时只留两批:快慢另由 `BulkPace` 管,对方照样接得上
+        let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
         for _ in 0..self.ready.len() {
             let Some(id) = self.ready.pop_front() else {
                 break;
@@ -2981,7 +3205,7 @@ impl Shard {
                 continue;
             };
             s.queued = false;
-            if !s.q.credit(self.id) {
+            if !s.q.credit(self.id, tight) {
                 s.stalled = true;
                 self.subs[id as usize] = Some(s);
                 continue;
@@ -3002,7 +3226,7 @@ impl Shard {
         let busy = self.ready.iter().any(|id| {
             self.subs[*id as usize]
                 .as_ref()
-                .is_some_and(|s| bulk || !s.changed.is_empty() || !s.first.is_empty())
+                .is_some_and(|s| bulk || s.queued() > 0)
         });
         (busy, lazy)
     }
@@ -3010,7 +3234,7 @@ impl Shard {
     /// 组一批发出去。返回还有没有(现在就能发的)。
     fn fill(&mut self, s: &mut Sub, bulk: bool) -> bool {
         // 只在这里取出,所以取之前就是最长的时候
-        s.peak = s.peak.max(s.first.len() + s.changed.len());
+        s.peak = s.peak.max(s.queued());
         let max = self.rib.tuning.export_batch;
         let mut b = Batch {
             gen: s.gen,
@@ -3023,28 +3247,21 @@ impl Shard {
         // 有几条就一次要够,不逐次翻倍
         let due = match s.feed {
             Some(_) if bulk => max,
-            _ => s.first.len() + s.changed.len(),
+            _ => s.queued(),
         };
         if due > 1 {
             b.items.reserve(due.min(max));
         }
         self.last_out = NONE;
-        let mut turn = 0u32;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
             Some(_) if bulk => max - (max / 4).max(1),
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            // 要紧的优先,但每四个里留一个给别的,免得一直轮不到
-            turn += 1;
-            let other = turn.is_multiple_of(4) && !s.changed.is_empty() || s.first.is_empty();
-            let line = if other { &mut s.changed } else { &mut s.first };
-            let Some(n) = line.pop_front() else {
+            let Some(n) = s.next() else {
                 break;
             };
-            s.popped[other as usize] += 1;
-            s.pending_first.clear(n);
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
                 if !s.skip(self.id, n, |_| blocked, false) {
@@ -3056,33 +3273,30 @@ impl Shard {
                 self.reap(s.table, n);
             }
         }
-        // 前缀来回变时 `changed` 里会留下作废的编号,别让它一直长
-        if s.changed.len() > 1024 && s.changed.len() > 2 * self.tab(s.table).nets.len() {
+        // 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另两条里一个前缀最多一个
+        const REST: usize = Lane::Rest as usize;
+        let rest = &mut s.lines[REST];
+        if rest.q.len() > 1024 && rest.q.len() > 2 * self.tab(s.table).nets.len() {
             let mut seen = PagedBits::default();
             let p = &s.pending;
             // 标记记的是"取到第几个",抽掉的要扣去
-            let (base, mut at, mut kept) = (s.popped[1], 0u64, 0u64);
+            let (base, mut at, mut kept) = (rest.popped, 0u64, 0u64);
             let mut due = s.marks.iter_mut().peekable();
-            s.changed.retain(|n| {
-                while let Some(m) = due.next_if(|m| m.due[1] <= base + at) {
-                    m.due[1] = base + kept;
+            rest.q.retain(|n| {
+                while let Some(m) = due.next_if(|m| m.due[REST] <= base + at) {
+                    m.due[REST] = base + kept;
                 }
                 at += 1;
                 let keep = p.test(*n) && seen.set(*n);
                 kept += keep as u64;
                 keep
             });
-            due.for_each(|m| m.due[1] = base + kept);
+            due.for_each(|m| m.due[REST] = base + kept);
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
-            let step = if self.rib.pressure.level() == PressureLevel::Normal {
-                usize::MAX
-            } else {
-                64
-            };
             let mut look = self.rib.tuning.quantum.max(max) * 2;
             let top = self.tab(s.table).nets.top();
-            while at < top && b.items.len() < max.min(step.max(1)) && look > 0 {
+            while at < top && b.items.len() < max && look > 0 {
                 look -= 1;
                 let n = at;
                 at += 1;
@@ -3112,19 +3326,19 @@ impl Shard {
         }
         while let Some(m) = s.marks.front() {
             let fed = m.feed.is_none_or(|top| s.feed.is_none_or(|f| f.1 >= top));
-            if !fed || s.popped[0] < m.due[0] || s.popped[1] < m.due[1] {
+            if !fed || s.lines.iter().zip(m.due).any(|(l, d)| l.popped < d) {
                 break;
             }
             b.mark = Some(m.id);
             s.marks.pop_front();
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
-        s.q.set_waiting(self.id, s.first.len() + s.changed.len() + feed);
+        s.q.set_waiting(self.id, s.queued() + feed);
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
             s.q.push(self.id, b);
         }
-        !s.changed.is_empty() || !s.first.is_empty() || (bulk && s.feed.is_some())
+        s.queued() > 0 || (bulk && s.feed.is_some())
     }
 
     fn snapshot(
@@ -3370,13 +3584,14 @@ impl Shard {
                 (j.span, j.left) = (top, top);
             }
             let mut look = quantum;
+            let step = stride(j.span);
             while j.left > 0 && look > 0 {
                 if j.at >= j.span {
                     j.at = 0;
                 }
                 let n = match j.kind {
                     JobKind::ModifyStale | JobKind::PipeFeed { .. } => j.at,
-                    _ => scatter(j.at, j.span),
+                    _ => scatter(j.at, j.span, step),
                 };
                 j.at += 1;
                 j.left -= 1;
@@ -3514,16 +3729,16 @@ impl Shard {
         // 按"距现在几轮"比:清理途中又开始新一轮也不会错
         let max_age = cur.wrapping_sub(keep);
         let old = |e: &Rte| cur.wrapping_sub(e.epoch()) > max_age;
-        if self.of_channel(ch, t, net, old).is_empty() {
+        let gone = self.of_channel(ch, t, net, old);
+        // 记来源,不记编号:删一条时链尾可能换编号
+        let gone: SmallVec<[RouteSrc; 4]> = gone.iter().map(|&r| self.src(r).src).collect();
+        if gone.is_empty() {
             return;
         }
-        // 下面拿着编号,中途不能换
-        self.unshare(t, net);
-        for r in self.of_channel(ch, t, net, old) {
-            let src = self.src(r).src;
-            self.recalc_open(ch, t, net, NONE, src);
+        // 与逐条撤销一样,共用的链尾碰到了才拆,也不马上合:断开的对端多半很快又把整表送来
+        for src in gone {
+            self.recalc(ch, t, net, NONE, src);
         }
-        self.reshare(t, net);
         self.reap(t, net);
     }
 
@@ -3672,6 +3887,15 @@ impl Shard {
         }
     }
 
+    /// `r` 经 pipe 送到了对端表,`to` 是 pipe 在那一侧的通道。同一前缀在两张表里归同一个分片。
+    fn went_through(&self, to: ChannelId, net: &Net, r: u32) -> bool {
+        let there = self.table_of(to).and_then(|t| {
+            let n = self.tab(t).nets.find(net)?;
+            self.find_src(t, n, self.src(r).src)
+        });
+        there.is_some_and(|(_, x)| self.src(x).sender == to)
+    }
+
     fn scan_net(&mut self, s: &Scan, i: u32, out: &mut ScanReply) {
         let head = self.scan_nets(s).head(i);
         let net = self.scan_nets(s).net(i);
@@ -3687,7 +3911,8 @@ impl Shard {
             let e = *self.rtes.get(r);
             if e.filtered() == s.filtered {
                 v.total += 1;
-                let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p);
+                let mine = s.proto.is_none_or(|p| self.src(r).src.proto == p)
+                    && s.piped.is_none_or(|to| self.went_through(to, &net, r));
                 if mine {
                     out.shown += 1;
                     if !s.count_only {
@@ -3797,8 +4022,8 @@ impl Shard {
         }
         let mut left = false;
         for s in self.subs.iter_mut().flatten() {
-            let used = s.peak.max(s.first.len() + s.changed.len());
-            for q in [&mut s.first, &mut s.changed] {
+            let used = s.peak.max(s.queued());
+            for q in s.lines.iter_mut().map(|l| &mut l.q) {
                 if q.capacity() > ROOMY && q.capacity() > 8 * used {
                     q.shrink_to(2 * used);
                 }
@@ -3822,6 +4047,34 @@ mod tests {
     use crate::rib::RibConfig;
     use smallvec::smallvec;
 
+    /// 压力下完整下发占的时间不低于写定的份额,也不高;压力一过立刻全速。
+    #[test]
+    fn bulk_work_slows_by_a_fixed_factor() {
+        let us = Duration::from_micros;
+        for slow in [2, 4, 10] {
+            for one in [30, 700, 3000] {
+                let (mut p, mut now) = (BulkPace::default(), Instant::now());
+                let (from, mut worked) = (now, Duration::ZERO);
+                for _ in 0..1000 {
+                    if let Some(d) = p.wait(slow, || now) {
+                        now += d;
+                    }
+                    assert_eq!(p.wait(slow, || now), None);
+                    now += us(one);
+                    worked += us(one);
+                    p.spend(slow, now, us(one));
+                }
+                let times = (now - from).as_secs_f64() / worked.as_secs_f64();
+                assert!((times - slow as f64).abs() < 0.3, "{slow} {one} {times}");
+            }
+        }
+        let (mut p, now) = (BulkPace::default(), Instant::now());
+        p.spend(10, now, us(60_000));
+        assert_eq!(p.wait(10, || now), Some(us(45_000)));
+        assert_eq!(p.wait(1, || now), None);
+        assert_eq!(p.wait(10, || now), None);
+    }
+
     /// 撑大的待发队列闲够了才缩;窗口里用得多的不缩,缩过之后用量不变也不再动。
     #[test]
     fn roomy_queues_shrink_only_after_a_quiet_window() {
@@ -3837,29 +4090,29 @@ mod tests {
         }
         let now = |s: &Shard, secs: i64| BTime(s.now.0 + secs * 1_000_000);
         assert_eq!(s.rest(now(&s, 100)), None);
-        sub!().changed.reserve(1 << 20);
+        sub!().lines[Lane::Rest as usize].q.reserve(1 << 20);
         s.account();
         // 没到时候
         assert!(s.rest(now(&s, 9)).is_some_and(|d| d.as_secs() == 1));
-        assert!(sub!().changed.capacity() >= 1 << 20);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() >= 1 << 20);
         // 窗口里用到过四分之一:不缩,接着看
         sub!().peak = 1 << 18;
         assert!(s.rest(now(&s, 10)).is_some());
-        assert!(sub!().changed.capacity() >= 1 << 20);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() >= 1 << 20);
         // 整个窗口最多用了 3 万:缩,但留一倍
         sub!().peak = 30_000;
         s.rest(now(&s, 20));
-        let c = sub!().changed.capacity();
+        let c = sub!().lines[Lane::Rest as usize].q.capacity();
         assert!((60_000..=130_000).contains(&c), "{c}");
         // 用量照旧,就不再动
         for k in 3..9 {
             sub!().peak = 30_000;
             s.rest(now(&s, k * 10));
-            assert_eq!(sub!().changed.capacity(), c);
+            assert_eq!(sub!().lines[Lane::Rest as usize].q.capacity(), c);
         }
         // 彻底闲了:缩到底,也不用再醒
         assert_eq!(s.rest(now(&s, 100)), None);
-        assert!(sub!().changed.capacity() <= ROOMY);
+        assert!(sub!().lines[Lane::Rest as usize].q.capacity() <= ROOMY);
         assert_eq!(s.rest(now(&s, 200)), None);
     }
 
@@ -3868,7 +4121,7 @@ mod tests {
     fn bulk_delete_order_is_scattered() {
         for blocks in [0, 1, 2, 3, 7, 64, 100, 997, 1000] {
             let span = blocks * 1024 + 5;
-            let v: Vec<u32> = (0..span).map(|i| scatter(i, span)).collect();
+            let v: Vec<u32> = (0..span).map(|i| scatter(i, span, stride(span))).collect();
             let mut s = v.clone();
             s.sort_unstable();
             assert!(s.into_iter().eq(0..span), "{blocks}");

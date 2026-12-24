@@ -182,6 +182,7 @@ fn one_channel(rib: &Arc<Inner>, t: &Trial, deadline: BTime) -> TrialResult {
                 filtered: false,
                 count_only: false,
                 store: Store::Table,
+                piped: None,
                 base: false,
                 to,
             }));

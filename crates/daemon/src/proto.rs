@@ -93,8 +93,8 @@ pub enum Driver {
     Device,
     Direct(Direct),
     Static(Static),
-    /// 参数是唤醒标志位。
-    Kernel(Option<u32>),
+    /// 在跑的才有参数。
+    Kernel(Option<crate::krt::Handle>),
     Pipe,
     Bgp,
     Ospf,

@@ -7,14 +7,10 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from igpnet import GW, OSPF, Watch, dut, kern, start, wrong  # noqa: E402
+from igpnet import B, C, ONLY_B, OSPF, Watch, dut, kern, start, wrong  # noqa: E402
 from ospfnet import LO4, LO6, full, settle  # noqa: E402
 
 COVERS = []
-B, C = ({GW[4][n], GW[6][n]} for n in "bc")
-# 101 只有 b 宣告:b 不在 OSPF 里时用配置里写的兜底,仍指向 b。b 退出时先断的可能是 a、b 之间,这时经 c 还到得了 b,
-# 所以途中经 c 也算对(官方就这样写过)。102 的下一跳哪里都解析不出
-ONLY_B = ("198.51.101.0/24", "2001:db8:101::/48")
 MUTATE = ("gw = 192.0.2.6;", "gw = 192.0.2.10;")
 
 

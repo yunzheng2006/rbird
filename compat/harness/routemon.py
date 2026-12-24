@@ -16,7 +16,8 @@
 怎么核对:先开始听,再拍一张内核全表;结束时收干净再拍一张。拿记到的通知从第一张推下去,必须与第二张逐条相同。
 
 内核有些删除本来就不发通知:接口关掉或删掉时随它消失的路由。用例会动接口时写 `Mon(node, links=True)`,这种不算
-错,放在 `r.silent` 里(只知道没了,不知道什么时候);不动接口的用例不要写,免得把真丢的放过去。
+错,放在 `r.silent` 里(只知道没了,不知道什么时候);不动接口的用例不要写,免得把真丢的放过去。接口断了又通又断时,内核自己的 fe80::/64 之类还会不声不响地冒出来:
+再写上 `table=3100`,多出来的只核对这张表。
 """
 import collections
 import os
@@ -202,10 +203,10 @@ class Result:
 
 
 class Mon:
-    def __init__(self, node, links=False, buf=256 << 20):
+    def __init__(self, node, links=False, buf=256 << 20, table=None):
         import lab
 
-        self.links = links
+        self.links, self.table = links, table
         self.dir = tempfile.TemporaryDirectory()
         self.path = f"{self.dir.name}/raw"
         self.p = subprocess.Popen(["nsenter", "-t", str(node.p.pid), "-n", "python3", "-c", _CHILD, str(buf), self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -250,7 +251,7 @@ class Mon:
         for e in events:
             _apply(st, e.op, (e.af, e.table, e.net, e.metric), e.hops)
         silent = {k for k in st if k not in after}
-        extra = {k for k in after if k not in st}
+        extra = {k for k in after if k not in st and self.table in (None, k[1])}
         # 只比有没有这条;下一跳的写法(比如自动选的接口)通知和全表偶尔不同,不当成漏听
         if extra or (silent and not self.links):
             show = lambda v: [f"表{k[1]} {k[2]} metric {k[3]}" for k in sorted(v, key=str)[:5]]

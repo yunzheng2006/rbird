@@ -395,6 +395,19 @@ fn pipe_both_ways_no_loop() {
         ..Query::all(T0)
     });
     assert_eq!((n.shown, n.routes, n.networks), (1, 3, 3));
+    // `show route exported pipe1`:真送过去的,别的协议放在对端表里的、反方向来的都不算
+    let went = |table, from| {
+        let q = Query {
+            export: Some((ChannelId(from), ExportView::Exported)),
+            bird_order: true,
+            ..Query::all(table)
+        };
+        let mut v: Vec<_> = rib.query(q).unwrap().map(|n| n.net.to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(went(T0, 10), ["10.0.0.0/24", "10.0.2.0/24"]);
+    assert_eq!(went(T1, 11), ["10.0.1.0/24"]);
     // 同一来源再从另一条 pipe 进来:报冲突,不覆盖
     rib.add_proto(ProtoId(8), "pipe2", ProtoClass::Pipe);
     rib.open_pipe(PipeConfig {
@@ -426,6 +439,14 @@ fn pipe_both_ways_no_loop() {
     rib.settle();
     assert_eq!(dump(&rib, T1).len(), 1);
     assert_eq!(dump(&rib, T0).len(), 3);
+    // 被过滤器拒掉的没有送过去,哪怕之前送过
+    let none: Vec<String> = Vec::new();
+    assert_eq!(went(T0, 10), none);
+    send(&mut a, "10.0.3.0/24", Some(attrs(100, "198.51.100.1")));
+    rib.settle();
+    assert_eq!(went(T0, 10), none);
+    assert_eq!(went(T1, 11), ["10.0.1.0/24"]);
+    send(&mut a, "10.0.3.0/24", None);
     rib.close_pipe(ProtoId(9)).unwrap();
     until("pipe1 清空", || log.flushed.lock().unwrap().len() == 4);
     assert_eq!((dump(&rib, T0).len(), dump(&rib, T1).len()), (2, 1));
@@ -1122,6 +1143,38 @@ fn fence_covers_whole_recursive_chain() {
     });
 }
 
+/// 完整下发没走完,栅栏也放行,之前提交的都查得到:`show route` 靠它,不该等着给别的会话发整张表。
+#[test]
+fn fence_does_not_wait_for_a_full_feed() {
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(2, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..1000 {
+        let n = format!("10.{}.{}.0/24", k / 200, k % 200);
+        send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+    }
+    rib.settle();
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    for k in 0..50 {
+        let n = format!("192.0.2.{k}/32");
+        send(&mut i, &n, Some(attrs(100, "198.51.100.1")));
+        assert!(rib.fence().wait(Duration::from_secs(5)));
+        let q = Query {
+            pick: Pick::Exact(net(&n)),
+            ..Query::all(T0)
+        };
+        assert_eq!(rib.query(q).unwrap().count(), 1, "{n}");
+    }
+    // 没人取,下发一定还没完
+    assert!(e.is_feeding());
+}
+
 /// 标记只管放下那一刻已经在排的;停过之后不再等。
 #[test]
 fn marks_bound_the_wait() {
@@ -1256,6 +1309,7 @@ fn next_hop_changes_go_first() {
     let mut i = chan(&rib, 2, T0, |_| {}).importer();
     send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.1")));
     let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+    a.bgp = Some(some_peer(1));
     a.recursive = Some(Arc::new(Recursive {
         table: T1,
         via: "203.0.113.7".parse().unwrap(),
@@ -1269,11 +1323,7 @@ fn next_hop_changes_go_first() {
     p.apply(collect(&rib, &mut e));
     // 不取的时候来了一批新前缀,然后 IGP 换了下一跳
     for k in 0..100 {
-        send(
-            &mut i,
-            &format!("10.0.{k}.0/24"),
-            Some(attrs(100, "198.51.100.1")),
-        );
+        send(&mut i, &format!("10.0.{k}.0/24"), Some(learnt(100)));
     }
     rib.settle();
     send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.2")));
@@ -1285,6 +1335,85 @@ fn next_hop_changes_go_first() {
     // 前面只有停取之前已经排好的那一批
     assert!(at.is_some_and(|n| n <= 4), "{at:?}");
     assert_eq!(ev.len(), 101);
+}
+
+fn learnt(pref: u16) -> RouteAttrs {
+    let mut a = attrs(pref, "198.51.100.1");
+    a.source = RtsSource::Bgp;
+    a.bgp = Some(some_peer(1));
+    a
+}
+
+/// 去邻居的路(不是从 BGP 对端学来的)和默认路由不排在整表后面;再多也不把撤销挤慢,
+/// 普通变化也不会一直轮不到。
+#[test]
+fn routes_to_neighbours_do_not_wait_behind_a_full_table() {
+    const N: usize = 1600;
+    let t = Tuning {
+        export_window: 1,
+        export_batch: 4,
+        ..Default::default()
+    };
+    let (rib, _) = rib(1, t);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut own = chan(&rib, 1, T0, |_| {}).importer();
+    let mut bgp = chan(&rib, 2, T0, |_| {}).importer();
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
+    e.start();
+    let nth = |a: u32, k: usize| format!("{a}.{}.{}.0/24", k >> 8, k & 255);
+    let class = |x: &ExportEvent| match x {
+        ExportEvent::Route(RouteChange {
+            net: Net::Ip4(p), ..
+        }) => p.bits() >> 24,
+        _ => 0,
+    };
+    let route = |a: u32| (a != 11).then(|| learnt(100));
+    (0..N).for_each(|k| send(&mut bgp, &nth(11, k), Some(learnt(100))));
+    assert_eq!(
+        collect(&rib, &mut e)
+            .iter()
+            .filter(|x| class(x) == 11)
+            .count(),
+        N
+    );
+
+    // 整表在补(12)、整表在撤(11):这时各来一条
+    for a in [12, 11] {
+        (0..N).for_each(|k| send(&mut bgp, &nth(a, k), route(a)));
+        send(&mut own, "192.0.2.1/32", Some(attrs(200, "198.51.100.1")));
+        send(&mut bgp, "0.0.0.0/0", Some(learnt(100 + a as u16)));
+        let ev = collect(&rib, &mut e);
+        for what in ["192.0.2.1/32", "0.0.0.0/0"] {
+            let at = |x: &ExportEvent| matches!(x, ExportEvent::Route(c) if c.net == net(what));
+            let at = ev.iter().position(at);
+            // 停取之前排好的一批,加上最多两轮名额
+            assert!(at.is_some_and(|n| n < 4 + 32), "{a} {what} {at:?}");
+        }
+        assert_eq!(ev.iter().filter(|x| class(x) == a).count(), N);
+        send(&mut own, "192.0.2.1/32", None);
+        collect(&rib, &mut e);
+    }
+
+    // 三样一起压满:撤 12、新增 13、去邻居的 10
+    for k in 0..N {
+        send(&mut bgp, &nth(12, k), None);
+        send(&mut bgp, &nth(13, k), Some(learnt(100)));
+        send(&mut own, &nth(10, k), Some(attrs(200, "198.51.100.1")));
+    }
+    let ev: Vec<_> = collect(&rib, &mut e).iter().map(class).collect();
+    assert_eq!(ev.len(), 3 * N);
+    let count = |v: &[u32], a| v.iter().filter(|x| **x == a).count();
+    let near = |n: usize, want: usize| n.abs_diff(want) <= 5;
+    let full = &ev[4..][..N];
+    let got = [12, 13, 10].map(|a| count(full, a));
+    assert!(
+        near(got[0], N * 12 / 16) && near(got[1], N * 3 / 16),
+        "{got:?}"
+    );
+    // 撤完之后去邻居的占大头,普通的还是有它那一份
+    let end = ev.iter().rposition(|a| *a == 12).unwrap() + 1;
+    let got = [13, 10].map(|a| count(&ev[end..][..800], a));
+    assert!(near(got[0], 150) && near(got[1], 650), "{got:?}");
 }
 
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
@@ -2327,5 +2456,42 @@ fn pipe_reports_when_fed() {
         rib.settle();
         assert_eq!(take(), []);
         assert_eq!(dump(&rib, T1).len(), 0);
+    }
+}
+
+/// 守护进程里的样子:路由先在,pipe 后开,一条也没放行过。
+#[test]
+fn a_pipe_that_never_passed_anything_exported_nothing() {
+    for (peer, shards) in [(ChannelId(11), 4), (ChannelId(10 | 1 << 14), 1)] {
+        let (rib, _) = rib(shards, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        table(&rib, T1, "other", NetType::Ip4);
+        let mut a = chan(&rib, 1, T0, |_| {}).importer();
+        send(&mut a, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+        rib.settle();
+        rib.add_proto(ProtoId(9), "pp", ProtoClass::Pipe);
+        rib.open_pipe(PipeConfig {
+            proto: ProtoId(9),
+            router_id: RouterId(1),
+            primary: ChannelId(10),
+            primary_table: T0,
+            peer,
+            peer_table: T1,
+            import: FilterSpec::Reject,
+            export: filter("no", |_, _| false),
+            import_limit: None,
+            export_limit: None,
+            trace_routes: false,
+            trace_filters: false,
+        })
+        .unwrap();
+        rib.settle();
+        let q = Query {
+            export: Some((ChannelId(10), ExportView::Exported)),
+            bird_order: true,
+            ..Query::all(T0)
+        };
+        assert_eq!(rib.query_count(q.clone()).shown, 0, "{peer:?}");
+        assert_eq!(rib.query(q).unwrap().count(), 0, "{peer:?}");
     }
 }

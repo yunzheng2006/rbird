@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 226 | 217 | 5 | 222 | 1 |
-| 2 | 102 | 89 | 1 | 92 | 2 |
+| 1 | 229 | 218 | 5 | 226 | 1 |
+| 2 | 105 | 90 | 1 | 97 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 83 | 8 | 43 | 62 | 2 |
+| 4 | 88 | 8 | 46 | 69 | 7 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
-| 6 | 424 | 2 | 1 | 3 | 0 |
-| **1–4 合计(替换前必须全绿)** | 416 | 314 (75%) | 53 | 380 | 5 |
-| 全部 | 842 | 316 (38%) | 54 | 383 | 5 |
+| 6 | 424 | 116 | 1 | 117 | 0 |
+| **1–4 合计(替换前必须全绿)** | 427 | 316 (74%) | 56 | 396 | 10 |
+| 全部 | 853 | 432 (51%) | 57 | 513 | 10 |
 
-用例 90 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
+用例 98 个已在官方 bird 上跑通且两遍一致,5 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -158,7 +158,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | FLT-023 | 1 | `bgp_path.len / .first / .last / .last_nonaggregated`;空路径时的值 | 上层系统 | 用例:空路径、AS_SET 结尾 | filter | filter/eval<br>ix/rs | 通过 |
 | FLT-024 | 1 | `bgp_path.prepend(N)` 与 `bgp_path.prepend(bgp_path.first)` 连续多次;对空路径 prepend | 上层系统 | 用例 | filter, bgp | filter/eval | 通过 |
 | FLT-025 | 1 | `bgp_local_pref` 读、写、相减;没有该属性时读到的值(eBGP 导入时) | 上层系统 | 用例 | filter | bgp/ebgp | 通过 |
-| FLT-026 | 1 | `bgp_next_hop` 比较与赋值;在导出过滤器里赋值后覆盖 `next hop self/keep` 的结果 | 上层系统 | 用例:对端收到的下一跳 | filter, bgp | rib/select | 通过 |
+| FLT-026 | 1 | `bgp_next_hop` 比较与赋值;在导出过滤器里赋值后覆盖 `next hop self/keep` 的结果 | 上层系统 | 用例:对端收到的下一跳 | filter, bgp | rib/reject<br>rib/select | 通过 |
 | FLT-027 | 1 | `bgp_origin = ORIGIN_IGP;` | 上层系统 | 用例 | filter | bgp/ebgp | 通过 |
 | FLT-028 | 2 | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | 上层系统 | 用例:maxlen、多条 ROA、AS0 | filter, rib | rpki/rtr | 通过 |
 | FLT-029 | 1 | `net.type = NET_IP4 && !(net ~ 集合)` | 上层系统 | 用例 | filter | conf/lang | 通过 |
@@ -179,8 +179,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-004 | 1 | 递归下一跳(BGP `gateway recursive`):按 IGP 表最长匹配;IGP 度量参与选路;IGP 变化后所有依赖路由更新 | 上层系统;B/nest/rt-table.c:3632-3740 | 用例:切换与恢复 | rib | bgp/ibgp | 通过 |
 | RIB-005 | 1 | 下一跳不可解析的 BGP 路由:留在表里但 `unreachable`,不参与选优的规则与 bird 相同 | B/nest/rt-table.c:709-735 | 用例 | rib | bgp/ibgp | 通过 |
 | RIB-006 | 1 | 协议停用 / 会话断开时撤掉它的全部路由,别的协议同前缀的次优立即顶上,内核不出现空档 | 上层系统 | 用例:旁听内核通知看先后 | rib, sys | kernel/restart | 通过 |
-| RIB-007 | 1 | 导出过滤器把已导出的路由从"接受"变"拒绝"时发撤销 | B/nest/rt-table.c:850-1000 | 用例 | rib | rib/select | 通过 |
-| RIB-008 | 2 | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | 上层系统;DESIGN 3 | 性能用例 | rib | — | 待核 |
+| RIB-007 | 1 | 导出过滤器把已导出的路由从"接受"变"拒绝"时发撤销 | B/nest/rt-table.c:850-1000 | 用例 | rib | rib/reject<br>rib/select | 通过 |
+| RIB-008 | 2 | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | 上层系统;DESIGN 3 | 性能用例 | rib | — | 通过 |
 | RIB-009 | 2 | `show route` 边走边让出,客户端断开后立即停止遍历 | 上层系统 | 用例:杀掉 birdc 后 CPU 回落 | cli, rib | — | 通过 |
 | RIB-010 | 2 | 无效路由(前缀如 127/8 长度错误、组播等)`Ignoring bogus prefix … received via …` | B/nest/rt-table.c:1223-1262 | 用例 | rib | rib/bogus | 通过 |
 | RIB-011 | 1 | **低优先,不挡替换。** `show route` 不同前缀之间的**输出**次序与 bird 相同(按 32 位前缀哈希升序,同哈希后插入的在前;`show route in` 按前缀次序)。只约束输出,内部用什么哈希不管。结果不超过 4096 个前缀时要排;超过时可以直接流式输出、任意次序,但同一前缀的多条路由必须连在一起、同一张表不得拆开。`count` 不涉及次序 | 上层系统;B/lib/net.h | 用例:不排序直接比(450 条) | rib, cli | cli/order | 通过 |
@@ -193,6 +193,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-018 | 1 | 表内**总条数(含落选的)与每条路由的全部属性**,和官方逐条一致:来源协议与对端、优先级、下一跳、属性、哪条最优。对所有存储格式都适用,任何改存储格式的提交进主干前都要过:小表随机增改撤之后,以及现网形状的全量表灌完停稳后;**压缩存储另加一项:** 按句柄查属性的近邻缓存过期(句柄释放后被复用)时,属性、下一跳不得取错,多分片跑,并有故意改坏的一轮 | 协调方定 | `bgp/pick`(含同一前缀内的先后);全量表:`compat/bench/alldiff.py` 自己灌数据,`compat/allroutes.py` 接在现成的守护进程上 | rib | bgp/pick | 通过 |
 | RIB-019 | 1 | 另开一张表经管道只收 OSPF 的主机路由:`peer table X; import none; export where net.len = 32 && ( source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] );`(v6 为 128),过滤器可再加 `\|\| proto = "…"`;改这个过滤器不重置任何会话,结果与官方同 | 上层系统 | 用例:单独的表里只有主机路由,改过滤器前后会话起来的次数不变 | rib, ospf | bgp/igptable | 通过 |
 | RIB-020 | 1 | X 里没有那条主机路由时,BGP 路由留在表里变不可达、不撤;OSPF 路由回来后恢复解析;对端失联时切到另一条;过程中没有一条丢失或停在旧下一跳 | 上层系统 | 用例:对端失联、OSPF 重启、来回切,逐条比 | rib, ospf | kernel/backup | 通过 |
+| RIB-021 | 2 | 整表变化的收敛时间不差于官方:一路、两路、五路全表对端,分别做整表换属性、断线重连。终点是内核和对端都与源头一致。同场各 3 遍,中位数 ≤ 官方的 1.1 倍 | 协调方定;实跑 | 用例:六种情形,与官方同场,从动作开始计到内核和对端逐条与源头相同 | rib, bgp, sys, conf | — | 待核 |
+| RIB-022 | 2 | 三家来源不同的真实全表同时在时,与官方逐条相同:每个前缀的全部路由(含落选的)及全部属性、内核、发给对端的内容;v4、v6 都比,1 分片和 4 分片各一遍;断开其中一路后、接回后各再比一次。同时记三路停稳的内存是官方几倍 | 业主提出;协调方定 | 用例:全表对拍扩成三路,故意改坏一条落选路由必须报得出来 | rib, bgp, sys | — | 通过 |
 
 ## 4. BGP
 
@@ -211,6 +213,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-054 | 1 | 对端收得慢时,每条路由的每一版最多发一遍,不反复整表重发;表不动之后队列能排空,End-of-RIB 发得出去;撤销一条不丢;对端最后收到的与官方逐条相同 | 实跑发现(整表重发一百多遍) | 用例:慢读的对端,数收到的宣告总数、End-of-RIB,逐前缀比 | bgp, rib | bgp/slowpeer<br>bgp/slowready.only(专有) | 通过 |
 | BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | bgp/igptable | 通过 |
 | BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验 | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 通过 |
+| BGP-057 | 1 | 平滑重启(`graceful restart`)停机时,断开之前不向任何对端撤销路由:从一个会话学来、发给另一个会话的,对端收到的撤销为 0,对端照样替我们保留;内核协议学来的同样。会话分在几个线程上也一样 | 官方单线程,停机时先断开后清表 | 用例:两个以上会话、多线程,旁听另一侧对端收到的撤销;先用没修的程序证明判得出来 | bgp, daemon | bgp/stopleak | 通过 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 通过 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 通过 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 通过 |
@@ -243,7 +246,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-042 | 1 | 恰好等于上限不触发,多一条才触发;被导入过滤器拒绝的不计入 import limit | B/nest/proto.c:1893 | 用例 | rib | bgp/limit | 通过 |
 | BGP-043 | 2 | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost` | B/proto/bgp/bgp.c:1815-1870 | 用例 | bgp, sys | bgp/session | 通过 |
 | BGP-044 | 1 | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | B/proto/bgp/bgp.c:1690 | 用例:杀对端 | bgp | bgp/session | 通过 |
-| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | — | 未测 |
+| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | — | 通过 |
 | BGP-046 | 2 | `send hold time`(RFC 9687):对端不收时断开 | B/proto/bgp/bgp.c | 用例:对端停读 | bgp | bgp/session | 通过 |
 
 ## 5. OSPF
@@ -261,12 +264,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-009 | 2 | 学到的路由来源区分 `OSPF / OSPF-IA / OSPF-E1 / OSPF-E2`,preference 150,度量与 `show route` 的写法 `(150/20)`、`E1` | 上层系统;B/proto/ospf/ospf.c:568 | 用例 | ospf, cli | ospf/basic | 通过 |
 | OSPF-010 | 2 | 等价多路径:默认开,上限 16,写进内核多下一跳 | 上层系统;B/proto/ospf/config.Y | 用例 | ospf, sys | ospf/basic | 通过 |
 | OSPF-011 | 2 | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | B/proto/ospf/lsupd.c、topology.c | 用例:重启节点 | ospf | ospf/restart | 通过 |
-| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart | 通过 |
+| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart<br>ospf/stopext | 通过 |
 | OSPF-013 | 2 | 改 cost 只重发 LSA 不断邻居;加删接口不影响其余邻居 | 上层系统;B/proto/ospf/ospf.c:675 | 用例(RCF-*) | ospf | ospf/change | 通过 |
 | OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic | 通过 |
 | OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 通过 |
 | OSPF-016 | 2 | v3 使用 link-local 下一跳;`show route` `via fe80::… on if` | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 通过 |
+| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同 | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 通过 |
 
 ## 6. BFD
 
@@ -370,7 +374,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 通过 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 通过 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 通过 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 通过 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 通过 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 通过 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 
@@ -386,6 +390,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-085 | 2 | 协议名、表名恰好是命令里的关键字(如 `all`、`out`、`table`、`off`)时:同一位置上名字与关键字都说得通的,**只认名字**,与官方逐字一致;尤其会改状态的命令(`disable all`、`reload in` 等)绝不能扩大成"全部"。官方因此报错的写法,rbird 也报错 | B/conf/cf-lex.l | 用例:名为 all / table / out / soft | cli, sys | cli/names<br>cli/shadow | 通过 |
 | CMD-086 | 4 | **有意差异(协调方定):** 官方从不因客户端收得慢而断开。rbird 只在查询名额全部占满、且确有查询因此排队时才断;只要名额有空,停在分页器里多久都不断。受限口有自己的名额(12 个):它占满、且受限口有查询在排队时,断一个受限口的,这种情况不得断管理口的。先断受限口的,再断管理口的;同类里先断累计拖得最久的。断开前尽量给客户端一行说明,日志记一条;写进兼容说明 | 协调方定 | 用例:单个停住的分页器;正常速度读完整张大表;名额占满时断最久的、排队的随后完成;受限口优先;受限口自己占满 | cli, daemon | cli/slow.only(专有) | 通过 |
 | CMD-087 | 4 | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 `invalid command`(官方写整条命令,而日志能经 `echo` 转给只读会话);`disable` 等附带的说明里控制字符换成空格 | 安全要求;B/nest/cli.c:258 | 用例 | cli, daemon | cli/verbatim.only(专有) | 通过 |
+| CMD-088 | 1 | `show route exported 协议`(以及 `export`、`noexport`、`preexport`)对管道协议也列出实际的路由,与官方逐条相同 | 实跑:官方列得出,本程序总是空的,只影响显示 | 用例:`rib/reject` 全部一致(613 项,候选 `5f96c518` 只有这条命令的 5 项不同) | cli, rib | — | 通过 |
+| CMD-089 | 4 | 会话重开、整表正在下发时,`show route`、`show route count`、`show protocols all` 不得空等:从敲下到答完,中位与官方差不超过 0.1 秒,最长不超过 0.5 秒;而且敲命令之前已经收下的路由必须查得到 | 验收方定;同场实测 | 用例:五路各 50 万条同时重连,会话一建立就反复敲;反证用第四批程序,必须不过 | rib, cli | — | 不一致 |
 
 ## 9. 重配置
 
@@ -437,8 +443,10 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-022 | 3 | 等待不挡别的客户端;断开即取消;可同时等多个;受限模式下可用;对端持续猛发时也能返回 | 主线定:上层推送后立刻核对内核路由 | 用例 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | kernel/backup | 通过 |
 | KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 通过 |
-| KRN-025 | 4 | 别的进程占住内核路由锁时,转发停顿不超过 100 毫秒:用默认写法(交给写入线程),三档各 3 遍,实测占锁分别不少于 0.7、1.8、10 秒,没占到就是没测到,不算过;量转发最长停多久,会话与带 BFD 的邻居不断。结果写实测的占锁时间。前两档已测:占 0.73–0.79 秒停 1 毫秒,占 1.82–2.00 秒最长停 3 毫秒;差占满 10 秒的一档。主循环里当场写内核(`kernel-direct-time`)不管省多少 CPU 都默认关,只作选项保留:它会把几十毫秒的停顿变成停满全程;CPU 是否达标不看它 | 协调方定 | 占锁用例,与官方对照;默认值要核对 | sys | kernel/stall.only(专有) | 未测 |
-| KRN-026 | 1 | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得先改写成别的下一跳再改回来:BGP 路由的下一跳靠 OSPF 解析、另有静态兜底时,要等 OSPF 首次算出来的结果和下一跳重算都落定再放开写内核。允许晚放开,等待有上限;等待期间旧路由原样留着 | 换装演练发现(v6 前缀先写成走静态兜底,59–154 毫秒后改回;原因还没坐实) | 用例:大表,兜底与 OSPF 指向不同接口,旁听内核看放开前后写过的下一跳;官方接官方作对照,各跑多遍 | sys, rib, daemon | — | 未测 |
+| KRN-025 | 4 | 别的进程占住内核路由锁时,转发停顿不超过 100 毫秒:用默认写法(交给写入线程),三档各 3 遍,实测占锁分别不少于 0.7、1.8、10 秒,没占到就是没测到,不算过;量转发最长停多久,会话与带 BFD 的邻居不断。结果写实测的占锁时间。已测(第五批候选 `874842a4`,三档各 3 遍,独占):占 0.76–0.82 秒最长停 3 毫秒,占 1.84–1.96 秒最长停 1 毫秒,占 10.51–12.12 秒最长停 3 毫秒,会话与带 BFD 的邻居都没断。主循环里当场写内核(`kernel-direct-time`)不管省多少 CPU 都默认关,只作选项保留:它会把几十毫秒的停顿变成停满全程;CPU 是否达标不看它 | 协调方定 | 占锁用例,与官方对照;默认值要核对 | sys | kernel/stall.only(专有) | 通过 |
+| KRN-026 | 1 | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得先改写成别的下一跳再改回来:BGP 路由的下一跳靠 OSPF 解析、另有静态兜底时,要等 OSPF 首次算出来的结果和下一跳重算都落定再放开写内核。允许晚放开,等待有上限;等待期间旧路由原样留着  **协调者定(12-24):降级,不挡换装**,官方也一样;第一台换装前要有自然接手的出现机会数据,本程序高于官方且单侧 Fisher p<0.05 就恢复为挡换装 | 换装演练发现(v6 前缀先写成走静态兜底,59–154 毫秒后改回;原因还没坐实) | 用例:大表,兜底与 OSPF 指向不同接口,旁听内核看放开前后写过的下一跳;官方接官方作对照,各跑多遍 | sys, rib, daemon | — | 未测 |
+| KRN-027 | 1 | 接口断开又恢复后,内核自己删掉的那些路由(尤其去 iBGP 邻居的主机路由)重新写回要多久,不比官方差:平时、整表正在重灌或大批撤销时各测;断 1 秒和瞬断(断开与恢复的通知落在同一轮)都测。整表正在重灌或大批撤销时放出的一条,从放出到写进内核,中位和最长都不超过"1 秒"和"同场官方的 1.5 倍"中较大的那个;重灌途中、撤表途中分开判,两样都要过(协调者定;官方在撤表途中自己也要 1.7–1.9 秒)。瞬断后不得等到平常扫描才补 | 实测复现一次:主机路由缺 6.3 秒,期间对端断开本程序不知道;读代码 | 用例:旁听内核,量每条缺了多久,与官方同场 | sys, ospf, daemon | — | 通过 |
+| KRN-028 | 4 | 带 `-R` 接手后第一轮扫描途中,已扫到的路由再更新或撤销,内核必须当场跟上,不能等下一次定期扫描;新增被内核以"已存在"拒绝时,几秒内要核对一遍:是自己的就改对,是别的程序的不动,不能只等扫描。扫完后 5 秒内,内核与路由表逐条相同 | 验收方定;实跑发现 | 单测;整机:全表规模带 `-R` 起来,扫描途中持续更新和撤销,扫描间隔设 600 秒,不等下一次扫描就逐条比;官方、换装两个方向都做;反证用 `5f96c518` | sys | kernel/takeover.only(专有) | 通过 |
 
 ## 11. 进程、信号、日志、systemd
 
@@ -462,7 +470,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | LIFE-016 | 1 | 启动次序:接口还没出现、上游地址还没配上也能起,之后自动生效 | 上层系统 | 用例 | sys, bgp | daemon/late | 通过 |
 | LIFE-017 | 1 | `down` 期间 `show status` 等命令的应答(`Shutdown in progress`) | B/nest/cmds.c:41 | 用例 | cli, daemon | daemon/closing | 通过 |
 | LIFE-018 | 1 | 关闭耗时:全表时也要在 systemd 默认 90 秒内退出 | 上层系统 | 性能用例 | daemon | — | 通过 |
-| LIFE-019 | 1 | 进程或整机停住(8、60、130 秒)再恢复:断开的会话、删掉的内核路由、恢复用时都不比官方差。规则(有意与官方不同,写进兼容说明):本端停顿 ≥ 该会话检测时间且停之前是 up,给一次宽限,BFD 取检测时间与 3 秒中较大的,OSPF 失联取两个 hello 间隔与 3 秒中较大的且不超过失联时间;到期没回来必须断,对端新发的 Down 不重新计时,AdminDown 立即报;回到 up 并稳定一个检测周期后才有下一次;每次都短于检测时间的停顿不触发。本端没停顿时,真掉线一次不漏,用时不比官方差。许多接口时积压没收完不判失联 | B/proto/bgp/bgp.c bgp_hold_timeout、bgp_bfd_notify;实跑 | `compat/cases/load/freeze.py` | bgp, bfd, ospf, daemon | — | 待核 |
+| LIFE-019 | 1 | 进程或整机停住(8、60、130 秒)再恢复:断开的会话、删掉的内核路由、恢复用时都不比官方差。规则(有意与官方不同,写进兼容说明):本端停顿 ≥ 该会话检测时间且停之前是 up,给一次宽限,BFD 取检测时间与 3 秒中较大的,OSPF 失联取两个 hello 间隔与 3 秒中较大的且不超过失联时间;到期没回来必须断,对端新发的 Down 不重新计时,AdminDown 立即报;回到 up 并稳定一个检测周期后才有下一次;每次都短于检测时间的停顿不触发。本端没停顿时,真掉线一次不漏,用时不比官方差。许多接口时积压没收完不判失联 | B/proto/bgp/bgp.c bgp_hold_timeout、bgp_bfd_notify;实跑 | `compat/cases/load/freeze.py` | bgp, bfd, ospf, daemon | — | 通过 |
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
@@ -484,7 +492,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | EXC-003 | 1 | 接口 down/up、改地址、删接口再建同名 | 上层系统 | 用例 | sys, bgp, ospf | ospf/change | 通过 |
 | EXC-004 | 1 | 本机进程崩溃重启:会话重建、路由对账、与崩溃前一致 | DESIGN 5.4 | 用例 | daemon | bgp/faults | 通过 |
 | EXC-005 | 2 | 一条内部链路断:OSPF 改道,iBGP 下一跳随之更新,会话不断(hold 内) | 上层系统 | 用例:三节点环 | ospf, rib, bgp | cond/announce4 | 通过 |
-| EXC-006 | 2 | 长时间抖动(每 2 秒断一次,持续 10 分钟)后状态正确、内存不涨 | DESIGN 1.5 | 用例 | 全部 | — | 未测 |
+| EXC-006 | 2 | 长时间抖动(每 2 秒断一次,持续 10 分钟)后状态正确、内存不涨 | DESIGN 1.5 | 用例 | 全部 | — | 通过 |
 | EXC-007 | 2 | 对端发乱码、超长报文、半个报文后停住:断会话,进程不受影响 | DESIGN 8 | 用例 + 模糊测试 | bgp, ospf, bfd, rpki | bgp/garbage | 通过 |
 | EXC-008 | 3 | 上层系统自己的集成实验在换成 rbird 后结果不变 | 上层系统 | 里程碑 3 | 全部 | — | 未测 |
 | EXC-009 | 2 | 系统时钟跳变(前跳、后跳):计时器不受影响 | B/lib/timer.c(单调时钟) | 用例:独立时间命名空间 | daemon | daemon/clock | 通过 |
@@ -502,30 +510,33 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-005 | 4 | CPU 压力看排队时延,不看使用率:跑满但不排队不算过载 | DESIGN 5.2 | 用例 | daemon | — | 未测 |
 | OVL-006 | 4 | 四级:升级立即、降级有延时,不来回跳 | DESIGN 5.2 | 单元测试 + 用例 | daemon | — | 未测 |
 | OVL-007 | 4 | "偏高":完整下发 / 重载 / 大查询改成小步慢走,**不完全停**(压力长期偏高时新会话也要能收到路由);归还空闲内存 | DESIGN 5.3 | 用例:一直压在偏高,新建会话最终收全 | daemon, rib | — | 未测 |
-| OVL-008 | 4 | "高":逐会话减速,路由多的先减,keepalive 不受影响,对方不因保持时间断开 | DESIGN 5.3 | 用例 | bgp | — | 未测 |
+| OVL-008 | 4 | "高":每个会话减速。**判据(12-24 协调者改,按效果判)**:发得猛的会话读速降到限速值以内;同时在场的少量更新会话,从收到到下发的时延不超过没压力时的 1.5 倍和 1 秒中较大的那个;全部会话保活不掉。另加一场 20 个以上会话同时猛灌:总用量停在上限内、不被杀,这场不过就按原文字面做改动。备注,原文:"逐会话减速,路由多的先减,keepalive 不受影响,对方不因保持时间断开" | DESIGN 5.3;12-24 协调者改判据 | 用例:三样都写成数判;反证:关掉限速,同场必须判不过 | bgp | — | 不一致 |
 | OVL-009 | 4 | **任何内存级别,缺省都不拒收、不丢弃、不断会话**;告急只放慢读取,保底速率足够及时处理 keepalive 与撤销。撤销优先只能跨前缀:同一前缀严格按收到的先后处理,"撤销后马上重发"最后必须在表里。拒收新前缀、丢弃、断会话三种动作各有开关,缺省关;打开时日志和 `show status` 写明"表不完整" | 协调方定(业主要求一条都不能丢) | `load/stress.py --squeeze`:逐前缀与对端最后发出的比 | conf, bgp, rib | — | 通过 |
 | OVL-010 | 4 | 手工打开丢弃后:只丢 eBGP 收到的,不断会话,不撤我方宣告;没有别的去路就不丢 | DESIGN 5.3、5.5 | 用例 | bgp, rib | — | 未测 |
-| OVL-011 | 4 | 有路由因保护动作没进表的,恢复后自动向对端请求重发,直到逐前缀补齐,与没有压力时一致;对端不支持刷新的要一直显示"表不完整" | DESIGN 5.3;协调方定 | 用例:逐条对照 | bgp, rib | — | 未测 |
-| OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | — | 未测 |
+| OVL-011 | 4 | 有路由因保护动作没进表的,恢复后自动向对端请求重发,直到逐前缀补齐,与没有压力时一致;对端不支持刷新的要一直显示"表不完整" | DESIGN 5.3;协调方定 | 用例:逐条对照 | bgp, rib | load/refused.only(专有) | 通过 |
+| OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | — | 不一致 |
 | OVL-013 | 4 | 慢启动次序:接口、OSPF、BFD → iBGP → eBGP 逐个 | DESIGN 5.4 | 用例:日志次序 | daemon | — | 未测 |
 | OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | — | 未测 |
 | OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 通过 |
 | OVL-016 | 4 | 阈值只在 `rbird.limits` 或命令行;没有该文件时用默认值;bird 配置语法不扩展 | DESIGN 5.5 | 用例 | conf, daemon | daemon/limits.only(专有) | 通过 |
-| OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 未测 |
-| OVL-018 | 4 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;以下按 1、2、4 核各自判定(8 核只作参考);**CPU 低于官方:** 全表在位时同场景比,各档都要过:空闲,CPU 秒与周期都不高于官方;每秒 30、80、500 条零散更新三档,CPU 秒与周期都 ≤ 官方 0.9 倍,两样都判,另加用户态指令 ≤ 0.85 倍(附加条件,光过这一样不算过)。周期含用户态与内核态;2000 条只列出作参考。只认同一台独占机器上交替跑或同场跑出的数。不因绝对值小而放宽(业主要求) | DESIGN 1 | `compat/bench` | 全部 | — | 不一致 |
+| OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 通过 |
+| OVL-018 | 4 | **分两级(业主 12-24 同意):第一台换装,各档位、各核数的 CPU 时间(不挂 perf)和周期(挂 perf)都 ≤ 官方 1.0 倍,常驻内存 ≤ 1.0 倍(含限内存、很多会话同时猛灌);全网铺开之前,仍要达到下面的原线(CPU ≤ 0.9、内存 ≤ 0.4)。**原文:全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;以下按 1、2、4 核各自判定(8 核只作参考);**CPU 低于官方:** 全表在位时同场景比,各档都要过:空闲,CPU 秒与周期都不高于官方;每秒 30、80、500 条零散更新三档,CPU 秒与周期都 ≤ 官方 0.9 倍,两样都判,另加用户态指令 ≤ 0.85 倍(附加条件,光过这一样不算过)。周期含用户态与内核态;2000 条只列出作参考。只认同一台独占机器上交替跑或同场跑出的数。**CPU 秒的量法(12-24 协调者定,在 PGO 正式数出来之前,之后不改):以不挂硬件计数工具(perf)那段每条变化的 CPU 时间为准**,门仍是 0.9 倍,因为真机上没有 perf;挂着量的照报,旧正式数保留并注明"挂 perf 量的",不换算。备注:小表试量里这个改法对攒批开的那份更不利(0.92 → 0.96 倍),不是为了过线。周期只能挂着量,照判:CPU 时间(不挂 perf)和周期(挂 perf)两样都要 ≤ 0.9 倍(协调者确认)。不因绝对值小而放宽(业主要求) | DESIGN 1 | `compat/bench` | 全部 | — | 不一致 |
 | OVL-019 | 4 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | DESIGN 5.4 | 用例 | daemon, sys | load/oom | 通过 |
-| OVL-020 | 4 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0)。同组另有进程先被 OOM 杀时,内核会在它的内存还没从账上减掉的空当里再挑一个,组用量明显低于上限也照杀:官方、本程序都碰到过(限 1 核各 5 遍,官方 3 次、本程序 0 次,另有一遍出过 1 次),单独计数,不算本程序超用 | DESIGN 5.6 | 压力用例,单独判定 | daemon, rib | — | 通过 |
+| OVL-020 | 4 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0)。同组另有进程先被 OOM 杀时,内核会在它的内存还没从账上减掉的空当里再挑一个,组用量明显低于上限也照杀:官方、本程序都碰到过(限 1 核各 5 遍,官方 3 次、本程序 0 次,另有一遍出过 1 次),单独计数;同一核数下本程序不比官方多才算不是本程序的问题,不同核数的次数不能互相顶。限 1 核、限 2 核各自判,2 核两边各至少 10 遍有效(碰上限超过 100 次),交替跑,另报被杀后能否自己恢复 | DESIGN 5.6 | 压力用例,单独判定 | daemon, rib | — | 待核 |
 | OVL-021 | 4 | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | DESIGN 5.6 | 压力用例,单独判定 | bfd, ospf | — | 通过 |
 | OVL-022 | 4 | 同样压力下,BGP 会话全程不断(对端看到的建立次数不变) | DESIGN 5.6 | 压力用例,单独判定 | bgp | — | 通过 |
 | OVL-023 | 4 | 同样压力下,对外宣告不变:对端收到的我方前缀没有撤销、没有属性变化 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 通过 |
 | OVL-024 | 4 | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 通过 |
-| OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 未测 |
-| OVL-026 | 4 | 小内存机器(总内存 2 GB,官方在跑时可用只剩约 150 MB)能完成替换与启动灌表:从启动到收敛的**峰值**内存 ≤ 官方同一时刻常驻 + 150 MB,目标不高于官方;不被 OOM 杀,会话不断,不靠换页 | 上层系统的小机器;实跑 | 整机基准放进限额 cgroup | 全部 | — | 未测 |
+| OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 待核 |
+| OVL-026 | 4 | 小内存机器(总内存 2 GB,官方在跑时可用只剩约 150 MB)能完成替换与启动灌表:从启动到收敛的**峰值**内存 ≤ 官方同一时刻常驻 + 150 MB,目标不高于官方;不被 OOM 杀,会话不断,不靠换页 | 上层系统的小机器;实跑 | 整机基准放进限额 cgroup | 全部 | — | 通过 |
 | OVL-027 | 4 | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长。**40 核未实测**:以 1、2、4、8 核实测加单元测试(默认不按核数开线程)为准,用到更多核的机器替换前在真机上核对线程数 | 上层系统的大机器 | 用例:不同可用核数启动,数线程 | daemon, rib | daemon/threads.only(专有) | 通过 |
-| OVL-028 | 4 | 只要有一条路由因保护动作没进表就看得见:按通道计数、日志、控制口都有,外部程序能据此告警;补齐后自动消失。没有缺时不得误报 | 协调方定 | 用例:打开拒收后告急再恢复,全程对照计数与实际缺的条数 | conf, cli | — | 未测 |
-| OVL-029 | 4 | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | 协调方定 | 用例:`load/stress.py --squeeze` 顶到上限,结局只能是逐前缀完整,或被杀后重启补齐 | daemon, rib | load/ceiling.only(专有) | 待核 |
-| OVL-030 | 4 | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | 协调方定 | 单元测试 `crates/bgp/tests/pair.rs` 的 `a_rate_that_keeps_changing_still_reads`(改回旧写法要失败);整机 `load/share.py`,20 个会话同时灌 | conf, bgp | — | 未测 |
-| OVL-031 | 4 | 内存上限只比稳定占用高约 4% 时,长时间持续改路由不得被 OOM 杀:一直改到属性索引真的翻倍(至少换掉 50 万份属性,或改满 10 分钟),进程没死、会话没断、最后与对端发出的逐条相同。只改十几秒、没换够份数的不算过。限速只能推迟翻倍,长期运行迟早会到 | 协调方定 | `load/steady.py --churn 150 --swaps 500000`,收尾带 OOM 记录;官方同样改 150 秒以上作对照。反证:要有一份会被杀的程序,证明用例抓得到 | rib, conf | — | 未测 |
+| OVL-028 | 4 | 只要有一条路由因保护动作没进表就看得见:按通道计数、日志、控制口都有,外部程序能据此告警;补齐后自动消失。没有缺时不得误报 | 协调方定 | 用例:打开拒收后告急再恢复,全程对照计数与实际缺的条数 | conf, cli | load/refused.only(专有) | 通过 |
+| OVL-029 | 4 | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | 协调方定 | 用例:`load/stress.py --squeeze` 顶到上限,结局只能是逐前缀完整,或被杀后重启补齐 | daemon, rib | load/ceiling.only(专有) | 通过 |
+| OVL-030 | 4 | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | 协调方定 | 单元测试 `crates/bgp/tests/pair.rs` 的 `a_rate_that_keeps_changing_still_reads`(改回旧写法要失败);整机 `load/share.py`,20 个会话同时灌 | conf, bgp | — | 不一致 |
+| OVL-031 | 4 | 内存上限只比稳定占用高约 4% 时,长时间持续改路由不得被 OOM 杀:一直改到属性索引真的翻倍(至少换掉 50 万份属性,或改满 10 分钟),进程没死、会话没断、最后与对端发出的逐条相同。只改十几秒、没换够份数的不算过。限速只能推迟翻倍,长期运行迟早会到。另外,换够 50 万份的途中,属性索引记账的占用一秒里最多涨 1 MB(没做索引分块的程序跳 2.5 MB,上限留的空有 9 MB 多,光看死没死分不出) | 协调方定 | `load/steady.py --churn 150 --swaps 500000`,收尾带 OOM 记录;官方同样改 150 秒以上作对照。反证:要有一份会被杀的程序,证明用例抓得到 | rib, conf | — | 通过 |
+| OVL-032 | 4 | 长时间反复断线、重灌之后,程序自己没释放的内存(分配器记的已分配字节)没有持续上涨的趋势,或能证明有上限、写明上限是多少。与还没归还给系统的空闲内存分开算 | 协调方定;长跑实测 | 用例:数小时长跑,每轮静止后读已分配字节并按大小分档 | rib, bgp, daemon | — | 待核 |
+| OVL-033 | 4 | 反复断线重灌之后,常驻要停在一个水平:至少 20 轮,每轮静止后取数,后 10 轮没有上升趋势(三条都过才算:斜率不到误差的 2 倍;斜率加 2 倍误差推 10 轮不超过均值的 5%;最后 5 轮不超出此前最高值 1% 以上。只有第二条没过的记判不清,加轮数);并给出最高值是官方的几倍。分配器空着没还给系统的内存单独列出(没释放的归 OVL-032) | 协调方定;长跑实测 | 用例:长跑,本程序与官方同场 | conf, daemon | — | 不一致 |
+| OVL-034 | 4 | 负载级别升高时,新会话的整表下发与内核协议的首次写入可以让路,但不能慢到不合用:同场对官方,被抢 CPU 或限内存触发 Elevated、High 时,100 万条从会话建立到对端收齐、到内核写齐 ≤ 官方的 1.5 倍;Critical 时必须一直在前进、有写明的上限,而且会话不断。排队只高一瞬,不得让整次下发慢 2 秒以上 | 验收方定;读代码发现 | 用例:用真实的抢占和限内存触发各级别,日志核对级别确实升过,记对端收齐与内核写齐 | rib, sys | — | 待核 |
 
 ## 14. 配置提交与回退(DESIGN 第 6 节)
 
@@ -620,8 +631,8 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-opt-debug-latency-limit | 6 | `debug latency limit time` | B/doc/bird.sgml:611 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-watchdog-warn | 6 | `watchdog warning time` | B/doc/bird.sgml:615 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-watchdog-timeout | 6 | `watchdog timeout time` | B/doc/bird.sgml:619 | 用例 | conf, daemon | — | 未测 |
-| M6-opt-mrtdump | 6 | `mrtdump "filename"` | B/doc/bird.sgml:624 | 用例 | conf, daemon | — | 未测 |
-| M6-opt-mrtdump-protocols | 6 | `mrtdump protocols all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:628 | 用例 | conf, daemon | — | 未测 |
+| M6-opt-mrtdump | 6 | `mrtdump "filename"` | B/doc/bird.sgml:624 | 用例 | conf, daemon | mrt/dump | 通过 |
+| M6-opt-mrtdump-protocols | 6 | `mrtdump protocols all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:628 | 用例 | conf, daemon | mrt/dump | 通过 |
 | M6-opt-template | 6 | `template rip\|ospf\|bgp\|... [name [from name2]] { protocol options }` | B/doc/bird.sgml:648 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-attribute | 6 | `attribute type name` | B/doc/bird.sgml:663 | 用例 | conf, daemon | — | 未测 |
 | M6-opt-router-id-from | 6 | `router id from [-] [ "mask" ] [ prefix ] [, ...]` | B/doc/bird.sgml:673 | 用例 | conf, daemon | — | 未测 |
@@ -635,7 +646,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-rtable-max-settle-time | 6 | `max settle time time` | B/doc/bird.sgml:784 | 用例 | rib | — | 未测 |
 | M6-rtable-gc-threshold | 6 | `gc threshold number` | B/doc/bird.sgml:792 | 用例 | rib | — | 未测 |
 | M6-rtable-gc-period | 6 | `gc period time` | B/doc/bird.sgml:796 | 用例 | rib | — | 未测 |
-| M6-proto-mrtdump | 6 | `mrtdump all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:841 | 用例 | conf, rib | — | 未测 |
+| M6-proto-mrtdump | 6 | `mrtdump all\|off\|{ states\|messages [, ...] }` | B/doc/bird.sgml:841 | 用例 | conf, rib | mrt/dump | 通过 |
 | M6-proto-router-id | 6 | `router id number \| IPv4 address` | B/doc/bird.sgml:851 | 用例 | conf, rib | — | 未测 |
 | M6-proto-hostname | 6 | `hostname "name"` | B/doc/bird.sgml:855 | 用例 | conf, rib | — | 未测 |
 | M6-proto-vrf | 6 | `vrf "text"\|default` | B/doc/bird.sgml:863 | 用例 | conf, rib | — | 未测 |
@@ -659,7 +670,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-mpls-channel-label-policy | 6 | `label policy static\|prefix\|aggregate\|vrf` | B/doc/bird.sgml:1180 | 用例 | rib | — | 未测 |
 | M6-cli-show-rip-interfaces | 6 | `show rip interfaces [name] ["interface"]` | B/doc/bird.sgml:1325 | 用例 | cli | — | 未测 |
 | M6-cli-show-rip-neighbors | 6 | `show rip neighbors [name] ["interface"]` | B/doc/bird.sgml:1328 | 用例 | cli | — | 未测 |
-| M6-cli-mrt-dump | 6 | `mrt dump table name\|"pattern" to "filename" [filter f\|where c]` | B/doc/bird.sgml:1394 | 用例 | cli | — | 未测 |
+| M6-cli-mrt-dump | 6 | `mrt dump table name\|"pattern" to "filename" [filter f\|where c]` | B/doc/bird.sgml:1394 | 用例 | cli | mrt/dump | 通过 |
 | M6-cli-dump | 6 | `dump resources\|sockets\|ao keys\|events\|interfaces\|neighbors\|attributes\|routes\|proto` | B/doc/bird.sgml:1476 | 用例 | cli | — | 未测 |
 | M6-type-quad | 6 | `quad` | B/doc/bird.sgml:1617 | 用例 | filter | — | 未测 |
 | M6-type-bytestring | 6 | `bytestring` | B/doc/bird.sgml:1632 | 用例 | filter | — | 未测 |
@@ -717,78 +728,78 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-bfd-authentication-simple | 6 | `authentication simple` | B/doc/bird.sgml:2764 | 用例 | bfd | — | 未测 |
 | M6-bfd-authentication-keyed | 6 | `authentication [meticulous] keyed md5\|sha1` | B/doc/bird.sgml:2768 | 用例 | bfd | — | 未测 |
 | M6-bfd-password | 6 | `password "text"` | B/doc/bird.sgml:2780 | 用例 | bfd | — | 未测 |
-| M6-bgp-dynamic-name | 6 | `dynamic name "text"` | B/doc/bird.sgml:3100 | 用例 | bgp | — | 未测 |
-| M6-bgp-dynamic-name-digits | 6 | `dynamic name digits number` | B/doc/bird.sgml:3105 | 用例 | bgp | — | 未测 |
+| M6-bgp-dynamic-name | 6 | `dynamic name "text"` | B/doc/bird.sgml:3100 | 用例 | bgp | bgp/dynamic | 通过 |
+| M6-bgp-dynamic-name-digits | 6 | `dynamic name digits number` | B/doc/bird.sgml:3105 | 用例 | bgp | bgp/dynamic | 通过 |
 | M6-bgp-free-bind | 6 | `free bind switch` | B/doc/bird.sgml:3120 | 用例 | bgp | — | 未测 |
-| M6-bgp-check-link | 6 | `check link switch` | B/doc/bird.sgml:3126 | 用例 | bgp | — | 未测 |
+| M6-bgp-check-link | 6 | `check link switch` | B/doc/bird.sgml:3126 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-bfd | 6 | `bfd switch\|graceful\| { options }` | B/doc/bird.sgml:3133 | 用例 | bgp | — | 未测 |
 | M6-bgp-ttl-security | 6 | `ttl security switch` | B/doc/bird.sgml:3146 | 用例 | bgp | — | 未测 |
 | M6-bgp-setkey | 6 | `setkey switch` | B/doc/bird.sgml:3173 | 用例 | bgp | — | 未测 |
 | M6-bgp-keys | 6 | `keys { key { [...] }; [...] }` | B/doc/bird.sgml:3184 | 用例 | bgp | — | 未测 |
-| M6-bgp-confederation | 6 | `confederation number` | B/doc/bird.sgml:3237 | 用例 | bgp | — | 未测 |
-| M6-bgp-confederation-member | 6 | `confederation member switch` | B/doc/bird.sgml:3246 | 用例 | bgp | — | 未测 |
-| M6-bgp-rr-cluster-id | 6 | `rr cluster id number \| IPv4 address` | B/doc/bird.sgml:3256 | 用例 | bgp | — | 未测 |
-| M6-bgp-allow-local-pref | 6 | `allow bgp_local_pref switch` | B/doc/bird.sgml:3274 | 用例 | bgp | — | 未测 |
-| M6-bgp-allow-med | 6 | `allow bgp_med switch` | B/doc/bird.sgml:3282 | 用例 | bgp | — | 未测 |
+| M6-bgp-confederation | 6 | `confederation number` | B/doc/bird.sgml:3237 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-confederation-member | 6 | `confederation member switch` | B/doc/bird.sgml:3246 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-rr-cluster-id | 6 | `rr cluster id number \| IPv4 address` | B/doc/bird.sgml:3256 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-allow-local-pref | 6 | `allow bgp_local_pref switch` | B/doc/bird.sgml:3274 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-allow-med | 6 | `allow bgp_med switch` | B/doc/bird.sgml:3282 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-allow-as-sets | 6 | `allow as sets switch` | B/doc/bird.sgml:3298 | 用例 | bgp | — | 未测 |
-| M6-bgp-enforce-first-as | 6 | `enforce first as switch` | B/doc/bird.sgml:3308 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-route-refresh | 6 | `enable route refresh switch` | B/doc/bird.sgml:3317 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-route-refresh | 6 | `require route refresh switch` | B/doc/bird.sgml:3329 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-enhanced-route-refresh | 6 | `enable enhanced route refresh switch` | B/doc/bird.sgml:3334 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-enhanced-route-refresh | 6 | `require enhanced route refresh switch` | B/doc/bird.sgml:3341 | 用例 | bgp | — | 未测 |
-| M6-bgp-graceful-restart-time | 6 | `graceful restart time number` | B/doc/bird.sgml:3360 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-graceful-restart-time | 6 | `min graceful restart time number` | B/doc/bird.sgml:3366 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-graceful-restart-time | 6 | `max graceful restart time number` | B/doc/bird.sgml:3371 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-graceful-restart | 6 | `require graceful restart switch` | B/doc/bird.sgml:3376 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-graceful-restart | 6 | `long lived graceful restart switch\|aware` | B/doc/bird.sgml:3381 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-stale-time | 6 | `long lived stale time number` | B/doc/bird.sgml:3393 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-long-lived-stale-time | 6 | `min long lived stale time number` | B/doc/bird.sgml:3400 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-long-lived-stale-time | 6 | `max long lived stale time number` | B/doc/bird.sgml:3405 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-long-lived-graceful-restart | 6 | `require long lived graceful restart switch` | B/doc/bird.sgml:3410 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-as4 | 6 | `enable as4 switch` | B/doc/bird.sgml:3426 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-as4 | 6 | `require as4 switch` | B/doc/bird.sgml:3434 | 用例 | bgp | — | 未测 |
-| M6-bgp-enable-extended-messages | 6 | `enable extended messages switch` | B/doc/bird.sgml:3439 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-extended-messages | 6 | `require extended messages switch` | B/doc/bird.sgml:3444 | 用例 | bgp | — | 未测 |
-| M6-bgp-capabilities | 6 | `capabilities switch` | B/doc/bird.sgml:3449 | 用例 | bgp | — | 未测 |
-| M6-bgp-advertise-hostname | 6 | `advertise hostname switch` | B/doc/bird.sgml:3457 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-hostname | 6 | `require hostname switch` | B/doc/bird.sgml:3460 | 用例 | bgp | — | 未测 |
-| M6-bgp-disable-after-error | 6 | `disable after error switch` | B/doc/bird.sgml:3464 | 用例 | bgp | — | 未测 |
-| M6-bgp-disable-after-cease | 6 | `disable after cease switch\|set-of-flags` | B/doc/bird.sgml:3469 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-hold-time | 6 | `min hold time number` | B/doc/bird.sgml:3490 | 用例 | bgp | — | 未测 |
-| M6-bgp-startup-hold-time | 6 | `startup hold time number` | B/doc/bird.sgml:3495 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-keepalive-time | 6 | `min keepalive time number` | B/doc/bird.sgml:3505 | 用例 | bgp | — | 未测 |
-| M6-bgp-send-hold-time | 6 | `send hold time number` | B/doc/bird.sgml:3510 | 用例 | bgp | — | 未测 |
-| M6-bgp-connect-delay-time | 6 | `connect delay time number` | B/doc/bird.sgml:3526 | 用例 | bgp | — | 未测 |
+| M6-bgp-enforce-first-as | 6 | `enforce first as switch` | B/doc/bird.sgml:3308 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-route-refresh | 6 | `enable route refresh switch` | B/doc/bird.sgml:3317 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-route-refresh | 6 | `require route refresh switch` | B/doc/bird.sgml:3329 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-enhanced-route-refresh | 6 | `enable enhanced route refresh switch` | B/doc/bird.sgml:3334 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-enhanced-route-refresh | 6 | `require enhanced route refresh switch` | B/doc/bird.sgml:3341 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-graceful-restart-time | 6 | `graceful restart time number` | B/doc/bird.sgml:3360 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-graceful-restart-time | 6 | `min graceful restart time number` | B/doc/bird.sgml:3366 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-graceful-restart-time | 6 | `max graceful restart time number` | B/doc/bird.sgml:3371 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-graceful-restart | 6 | `require graceful restart switch` | B/doc/bird.sgml:3376 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-graceful-restart | 6 | `long lived graceful restart switch\|aware` | B/doc/bird.sgml:3381 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-stale-time | 6 | `long lived stale time number` | B/doc/bird.sgml:3393 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-long-lived-stale-time | 6 | `min long lived stale time number` | B/doc/bird.sgml:3400 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-long-lived-stale-time | 6 | `max long lived stale time number` | B/doc/bird.sgml:3405 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-long-lived-graceful-restart | 6 | `require long lived graceful restart switch` | B/doc/bird.sgml:3410 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-as4 | 6 | `enable as4 switch` | B/doc/bird.sgml:3426 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-as4 | 6 | `require as4 switch` | B/doc/bird.sgml:3434 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-enable-extended-messages | 6 | `enable extended messages switch` | B/doc/bird.sgml:3439 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-extended-messages | 6 | `require extended messages switch` | B/doc/bird.sgml:3444 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-capabilities | 6 | `capabilities switch` | B/doc/bird.sgml:3449 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-advertise-hostname | 6 | `advertise hostname switch` | B/doc/bird.sgml:3457 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-hostname | 6 | `require hostname switch` | B/doc/bird.sgml:3460 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-disable-after-error | 6 | `disable after error switch` | B/doc/bird.sgml:3464 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-disable-after-cease | 6 | `disable after cease switch\|set-of-flags` | B/doc/bird.sgml:3469 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-hold-time | 6 | `min hold time number` | B/doc/bird.sgml:3490 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-startup-hold-time | 6 | `startup hold time number` | B/doc/bird.sgml:3495 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-keepalive-time | 6 | `min keepalive time number` | B/doc/bird.sgml:3505 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-send-hold-time | 6 | `send hold time number` | B/doc/bird.sgml:3510 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-connect-delay-time | 6 | `connect delay time number` | B/doc/bird.sgml:3526 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-path-metric | 6 | `path metric switch` | B/doc/bird.sgml:3546 | 用例 | bgp | — | 未测 |
 | M6-bgp-med-metric | 6 | `med metric switch` | B/doc/bird.sgml:3550 | 用例 | bgp | — | 未测 |
 | M6-bgp-deterministic-med | 6 | `deterministic med switch` | B/doc/bird.sgml:3558 | 用例 | bgp | — | 未测 |
 | M6-bgp-igp-metric | 6 | `igp metric switch` | B/doc/bird.sgml:3573 | 用例 | bgp | — | 未测 |
 | M6-bgp-prefer-older | 6 | `prefer older switch` | B/doc/bird.sgml:3577 | 用例 | bgp | — | 未测 |
-| M6-bgp-default-med | 6 | `default bgp_med number` | B/doc/bird.sgml:3582 | 用例 | bgp | — | 未测 |
-| M6-bgp-default-local-pref | 6 | `default bgp_local_pref number` | B/doc/bird.sgml:3586 | 用例 | bgp | — | 未测 |
-| M6-bgp-local-role | 6 | `local role role-name` | B/doc/bird.sgml:3593 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-roles | 6 | `require roles switch` | B/doc/bird.sgml:3610 | 用例 | bgp | — | 未测 |
-| M6-bgp-mandatory | 6 | `mandatory switch` | B/doc/bird.sgml:3664 | 用例 | bgp | — | 未测 |
-| M6-bgp-next-hop-address | 6 | `next hop address ip` | B/doc/bird.sgml:3691 | 用例 | bgp | — | 未测 |
+| M6-bgp-default-med | 6 | `default bgp_med number` | B/doc/bird.sgml:3582 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-default-local-pref | 6 | `default bgp_local_pref number` | B/doc/bird.sgml:3586 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-local-role | 6 | `local role role-name` | B/doc/bird.sgml:3593 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-roles | 6 | `require roles switch` | B/doc/bird.sgml:3610 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-mandatory | 6 | `mandatory switch` | B/doc/bird.sgml:3664 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-next-hop-address | 6 | `next hop address ip` | B/doc/bird.sgml:3691 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-next-hop-prefer | 6 | `next hop prefer global` | B/doc/bird.sgml:3697 | 用例 | bgp | — | 未测 |
 | M6-bgp-link-local-next-hop-format | 6 | `link local next hop format native\|single\|double` | B/doc/bird.sgml:3711 | 用例 | bgp | — | 未测 |
-| M6-bgp-gateway | 6 | `gateway direct\|recursive` | B/doc/bird.sgml:3723 | 用例 | bgp | — | 未测 |
+| M6-bgp-gateway | 6 | `gateway direct\|recursive` | B/doc/bird.sgml:3723 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-igp-table | 6 | `igp table name` | B/doc/bird.sgml:3740 | 用例 | bgp | — | 未测 |
-| M6-bgp-import-table | 6 | `import table switch` | B/doc/bird.sgml:3746 | 用例 | bgp | — | 未测 |
-| M6-bgp-export-table | 6 | `export table switch` | B/doc/bird.sgml:3763 | 用例 | bgp | — | 未测 |
+| M6-bgp-import-table | 6 | `import table switch` | B/doc/bird.sgml:3746 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-export-table | 6 | `export table switch` | B/doc/bird.sgml:3763 | 用例 | bgp | bgp/more | 通过 |
 | M6-bgp-secondary | 6 | `secondary switch` | B/doc/bird.sgml:3773 | 用例 | bgp | — | 未测 |
 | M6-bgp-validate | 6 | `validate switch` | B/doc/bird.sgml:3782 | 用例 | bgp | — | 未测 |
 | M6-bgp-base-table | 6 | `base table name` | B/doc/bird.sgml:3798 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-extended-next-hop | 6 | `require extended next hop switch` | B/doc/bird.sgml:3816 | 用例 | bgp | — | 未测 |
-| M6-bgp-add-paths | 6 | `add paths switch\|rx\|tx` | B/doc/bird.sgml:3823 | 用例 | bgp | — | 未测 |
-| M6-bgp-require-add-paths | 6 | `require add paths switch` | B/doc/bird.sgml:3832 | 用例 | bgp | — | 未测 |
-| M6-bgp-aigp | 6 | `aigp switch\|originate` | B/doc/bird.sgml:3840 | 用例 | bgp | — | 未测 |
-| M6-bgp-cost | 6 | `cost number` | B/doc/bird.sgml:3863 | 用例 | bgp | — | 未测 |
-| M6-bgp-graceful-restart-c | 6 | `graceful restart switch` | B/doc/bird.sgml:3870 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-graceful-restart-c | 6 | `long lived graceful restart switch` | B/doc/bird.sgml:3877 | 用例 | bgp | — | 未测 |
-| M6-bgp-long-lived-stale-time-c | 6 | `long lived stale time number` | B/doc/bird.sgml:3884 | 用例 | bgp | — | 未测 |
-| M6-bgp-min-long-lived-stale-time-c | 6 | `min long lived stale time number` | B/doc/bird.sgml:3890 | 用例 | bgp | — | 未测 |
-| M6-bgp-max-long-lived-stale-time-c | 6 | `max long lived stale time number` | B/doc/bird.sgml:3896 | 用例 | bgp | — | 未测 |
+| M6-bgp-require-extended-next-hop | 6 | `require extended next hop switch` | B/doc/bird.sgml:3816 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-add-paths | 6 | `add paths switch\|rx\|tx` | B/doc/bird.sgml:3823 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-require-add-paths | 6 | `require add paths switch` | B/doc/bird.sgml:3832 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-aigp | 6 | `aigp switch\|originate` | B/doc/bird.sgml:3840 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-cost | 6 | `cost number` | B/doc/bird.sgml:3863 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-graceful-restart-c | 6 | `graceful restart switch` | B/doc/bird.sgml:3870 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-graceful-restart-c | 6 | `long lived graceful restart switch` | B/doc/bird.sgml:3877 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-long-lived-stale-time-c | 6 | `long lived stale time number` | B/doc/bird.sgml:3884 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-min-long-lived-stale-time-c | 6 | `min long lived stale time number` | B/doc/bird.sgml:3890 | 用例 | bgp | bgp/more | 通过 |
+| M6-bgp-max-long-lived-stale-time-c | 6 | `max long lived stale time number` | B/doc/bird.sgml:3896 | 用例 | bgp | bgp/more | 通过 |
 | M6-rta-bgp-med | 6 | `int bgp_med [O]` | B/doc/bird.sgml:4014 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-atomic-aggr | 6 | `void bgp_atomic_aggr [O]` | B/doc/bird.sgml:4038 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-aggregator | 6 | `void bgp_aggregator [O]` | B/doc/bird.sgml:4043 | 用例 | filter | — | 未测 |
@@ -796,7 +807,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-rta-bgp-originator-id | 6 | `quad bgp_originator_id [I, O]` | B/doc/bird.sgml:4074 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-cluster-list | 6 | `clist bgp_cluster_list [I, O]` | B/doc/bird.sgml:4079 | 用例 | filter | — | 未测 |
 | M6-rta-bgp-aigp | 6 | `void bgp_aigp [O]` | B/doc/bird.sgml:4083 | 用例 | filter | — | 未测 |
-| M6-bgp-otc | 6 | `int bgp_otc [O]` | B/doc/bird.sgml:4088 | 用例 | bgp | — | 未测 |
+| M6-bgp-otc | 6 | `int bgp_otc [O]` | B/doc/bird.sgml:4088 | 用例 | bgp | bgp/more | 通过 |
 | M6-bmp-tx-buffer-limit | 6 | `tx buffer limit number` | B/doc/bird.sgml:4179 | 用例 | M6 协议 | — | 未测 |
 | M6-device-preferred | 6 | `preferred ip` | B/doc/bird.sgml:4233 | 用例 | sys | — | 未测 |
 | M6-direct-check-link | 6 | `check link switch` | B/doc/bird.sgml:4291 | 用例 | sys | — | 未测 |
@@ -814,12 +825,12 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-l3vpn-import-target | 6 | `import target ec\|ec-set` | B/doc/bird.sgml:4540 | 用例 | M6 协议 | — | 未测 |
 | M6-l3vpn-export-target | 6 | `export target ec\|ec-set` | B/doc/bird.sgml:4546 | 用例 | M6 协议 | — | 未测 |
 | M6-l3vpn-route-target | 6 | `route target ec\|ec-set` | B/doc/bird.sgml:4551 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-table | 6 | `table name \| "pattern"` | B/doc/bird.sgml:4655 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-filter | 6 | `filter { filter commands }` | B/doc/bird.sgml:4660 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-where | 6 | `where filter expression` | B/doc/bird.sgml:4665 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-filename | 6 | `filename "filename"` | B/doc/bird.sgml:4668 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-period | 6 | `period number` | B/doc/bird.sgml:4675 | 用例 | M6 协议 | — | 未测 |
-| M6-mrt-always-add-path | 6 | `always add path switch` | B/doc/bird.sgml:4679 | 用例 | M6 协议 | — | 未测 |
+| M6-mrt-table | 6 | `table name \| "pattern"` | B/doc/bird.sgml:4655 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-filter | 6 | `filter { filter commands }` | B/doc/bird.sgml:4660 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-where | 6 | `where filter expression` | B/doc/bird.sgml:4665 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-filename | 6 | `filename "filename"` | B/doc/bird.sgml:4668 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-period | 6 | `period number` | B/doc/bird.sgml:4675 | 用例 | M6 协议 | mrt/dump | 通过 |
+| M6-mrt-always-add-path | 6 | `always add path switch` | B/doc/bird.sgml:4679 | 用例 | M6 协议 | mrt/dump | 通过 |
 | M6-ospf-rfc1583compat | 6 | `rfc1583compat switch` | B/doc/bird.sgml:4857 | 用例 | ospf | — | 未测 |
 | M6-ospf-rfc5838 | 6 | `rfc5838 switch` | B/doc/bird.sgml:4861 | 用例 | ospf | — | 未测 |
 | M6-ospf-instance-id | 6 | `instance id number` | B/doc/bird.sgml:4868 | 用例 | ospf | — | 未测 |
@@ -979,13 +990,13 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-cmd-dump-routes | 6 | 命令 `dump routes` | B/nest/config.Y:882 | 用例 | cli | — | 未测 |
 | M6-cmd-dump-protocols | 6 | 命令 `dump protocols` | B/nest/config.Y:884 | 用例 | cli | — | 未测 |
 | M6-cmd-dump-filter-all | 6 | 命令 `dump filter all` | B/nest/config.Y:886 | 用例 | cli | — | 未测 |
-| M6-cmd-mrtdump | 6 | 命令 `mrtdump` | B/nest/config.Y:944 | 用例 | cli | — | 未测 |
+| M6-cmd-mrtdump | 6 | 命令 `mrtdump` | B/nest/config.Y:944 | 用例 | cli | mrt/dump | 通过 |
 | M6-cmd-show-mpls-ranges | 6 | 命令 `show mpls ranges` | B/nest/mpls.Y:194 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-interfaces | 6 | 命令 `show babel interfaces` | B/proto/babel/config.Y:194 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-neighbors | 6 | 命令 `show babel neighbors` | B/proto/babel/config.Y:197 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-entries | 6 | 命令 `show babel entries` | B/proto/babel/config.Y:200 | 用例 | cli | — | 未测 |
 | M6-cmd-show-babel-routes | 6 | 命令 `show babel routes` | B/proto/babel/config.Y:203 | 用例 | cli | — | 未测 |
-| M6-cmd-mrt-dump | 6 | 命令 `mrt dump` | B/proto/mrt/config.Y:53 | 用例 | cli | — | 未测 |
+| M6-cmd-mrt-dump | 6 | 命令 `mrt dump` | B/proto/mrt/config.Y:53 | 用例 | cli | mrt/dump | 通过 |
 | M6-cmd-show-rip-interfaces | 6 | 命令 `show rip interfaces` | B/proto/rip/config.Y:199 | 用例 | cli | — | 未测 |
 | M6-cmd-show-rip-neighbors | 6 | 命令 `show rip neighbors` | B/proto/rip/config.Y:202 | 用例 | cli | — | 未测 |
 | M6-cmd-graceful-restart | 6 | 命令 `graceful restart` | B/sysdep/unix/config.Y:196 | 用例 | cli | — | 未测 |
@@ -994,51 +1005,51 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| M6-fi-multiply | 6 | 过滤器指令 `FI_MULTIPLY` 对应的运算 | B/filter/f-inst.c:296 | 用例 | filter | — | 未测 |
-| M6-fi-divide | 6 | 过滤器指令 `FI_DIVIDE` 对应的运算 | B/filter/f-inst.c:301 | 用例 | filter | — | 未测 |
-| M6-fi-ec-construct | 6 | 过滤器指令 `FI_EC_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:338 | 用例 | filter | — | 未测 |
-| M6-fi-pathmask-construct | 6 | 过滤器指令 `FI_PATHMASK_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:385 | 用例 | filter | — | 未测 |
-| M6-fi-defined | 6 | 过滤器指令 `FI_DEFINED` 对应的运算 | B/filter/f-inst.c:494 | 用例 | filter | — | 未测 |
-| M6-fi-for-loop-start | 6 | 过滤器指令 `FI_FOR_LOOP_START` 对应的运算 | B/filter/f-inst.c:562 | 用例 | filter | — | 未测 |
-| M6-fi-path-for-next | 6 | 过滤器指令 `FI_PATH_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:584 | 用例 | filter | — | 未测 |
-| M6-fi-clist-for-next | 6 | 过滤器指令 `FI_CLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:593 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-for-next | 6 | 过滤器指令 `FI_ECLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:602 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-for-next | 6 | 过滤器指令 `FI_LCLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:611 | 用例 | filter | — | 未测 |
+| M6-fi-multiply | 6 | 过滤器指令 `FI_MULTIPLY` 对应的运算 | B/filter/f-inst.c:296 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-divide | 6 | 过滤器指令 `FI_DIVIDE` 对应的运算 | B/filter/f-inst.c:301 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-ec-construct | 6 | 过滤器指令 `FI_EC_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:338 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-pathmask-construct | 6 | 过滤器指令 `FI_PATHMASK_CONSTRUCT` 对应的运算 | B/filter/f-inst.c:385 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-defined | 6 | 过滤器指令 `FI_DEFINED` 对应的运算 | B/filter/f-inst.c:494 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-for-loop-start | 6 | 过滤器指令 `FI_FOR_LOOP_START` 对应的运算 | B/filter/f-inst.c:562 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-for-next | 6 | 过滤器指令 `FI_PATH_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:584 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-for-next | 6 | 过滤器指令 `FI_CLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:593 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-for-next | 6 | 过滤器指令 `FI_ECLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:602 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-for-next | 6 | 过滤器指令 `FI_LCLIST_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:611 | 用例 | filter | filter/ops | 通过 |
 | M6-fi-routes-block-for-next | 6 | 过滤器指令 `FI_ROUTES_BLOCK_FOR_NEXT` 对应的运算 | B/filter/f-inst.c:620 | 用例 | filter | — | 未测 |
-| M6-fi-print | 6 | 过滤器指令 `FI_PRINT` 对应的运算 | B/filter/f-inst.c:644 | 用例 | filter | — | 未测 |
-| M6-fi-flush | 6 | 过滤器指令 `FI_FLUSH` 对应的运算 | B/filter/f-inst.c:652 | 用例 | filter | — | 未测 |
-| M6-fi-net-src | 6 | 过滤器指令 `FI_NET_SRC` 对应的运算 | B/filter/f-inst.c:1005 | 用例 | filter | — | 未测 |
-| M6-fi-net-dst | 6 | 过滤器指令 `FI_NET_DST` 对应的运算 | B/filter/f-inst.c:1041 | 用例 | filter | — | 未测 |
-| M6-fi-route-distinguisher | 6 | 过滤器指令 `FI_ROUTE_DISTINGUISHER` 对应的运算 | B/filter/f-inst.c:1100 | 用例 | filter | — | 未测 |
-| M6-fi-ip-mask | 6 | 过滤器指令 `FI_IP_MASK` 对应的运算 | B/filter/f-inst.c:1281 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-int | 6 | 过滤器指令 `FI_CLIST_ADD_INT` 对应的运算 | B/filter/f-inst.c:1306 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-ip | 6 | 过滤器指令 `FI_CLIST_ADD_IP` 对应的运算 | B/filter/f-inst.c:1313 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-quad | 6 | 过滤器指令 `FI_CLIST_ADD_QUAD` 对应的运算 | B/filter/f-inst.c:1327 | 用例 | filter | — | 未测 |
-| M6-fi-clist-add-clist | 6 | 过滤器指令 `FI_CLIST_ADD_CLIST` 对应的运算 | B/filter/f-inst.c:1334 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-add-ec | 6 | 过滤器指令 `FI_ECLIST_ADD_EC` 对应的运算 | B/filter/f-inst.c:1341 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-add-eclist | 6 | 过滤器指令 `FI_ECLIST_ADD_ECLIST` 对应的运算 | B/filter/f-inst.c:1348 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-add-lclist | 6 | 过滤器指令 `FI_LCLIST_ADD_LCLIST` 对应的运算 | B/filter/f-inst.c:1362 | 用例 | filter | — | 未测 |
-| M6-fi-path-delete-int | 6 | 过滤器指令 `FI_PATH_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1369 | 用例 | filter | — | 未测 |
-| M6-fi-path-delete-set | 6 | 过滤器指令 `FI_PATH_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1376 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-pair | 6 | 过滤器指令 `FI_CLIST_DELETE_PAIR` 对应的运算 | B/filter/f-inst.c:1388 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-int | 6 | 过滤器指令 `FI_CLIST_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1396 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-ip | 6 | 过滤器指令 `FI_CLIST_DELETE_IP` 对应的运算 | B/filter/f-inst.c:1403 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-quad | 6 | 过滤器指令 `FI_CLIST_DELETE_QUAD` 对应的运算 | B/filter/f-inst.c:1417 | 用例 | filter | — | 未测 |
-| M6-fi-clist-delete-clist | 6 | 过滤器指令 `FI_CLIST_DELETE_CLIST` 对应的运算 | B/filter/f-inst.c:1424 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-ec | 6 | 过滤器指令 `FI_ECLIST_DELETE_EC` 对应的运算 | B/filter/f-inst.c:1442 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-eclist | 6 | 过滤器指令 `FI_ECLIST_DELETE_ECLIST` 对应的运算 | B/filter/f-inst.c:1449 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-delete-set | 6 | 过滤器指令 `FI_ECLIST_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1456 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-delete-lc | 6 | 过滤器指令 `FI_LCLIST_DELETE_LC` 对应的运算 | B/filter/f-inst.c:1467 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-delete-lclist | 6 | 过滤器指令 `FI_LCLIST_DELETE_LCLIST` 对应的运算 | B/filter/f-inst.c:1474 | 用例 | filter | — | 未测 |
-| M6-fi-path-filter-set | 6 | 过滤器指令 `FI_PATH_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1492 | 用例 | filter | — | 未测 |
-| M6-fi-clist-filter-clist | 6 | 过滤器指令 `FI_CLIST_FILTER_CLIST` 对应的运算 | B/filter/f-inst.c:1503 | 用例 | filter | — | 未测 |
-| M6-fi-clist-filter-set | 6 | 过滤器指令 `FI_CLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1510 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-filter-eclist | 6 | 过滤器指令 `FI_ECLIST_FILTER_ECLIST` 对应的运算 | B/filter/f-inst.c:1521 | 用例 | filter | — | 未测 |
-| M6-fi-eclist-filter-set | 6 | 过滤器指令 `FI_ECLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1528 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-filter-lclist | 6 | 过滤器指令 `FI_LCLIST_FILTER_LCLIST` 对应的运算 | B/filter/f-inst.c:1539 | 用例 | filter | — | 未测 |
-| M6-fi-lclist-filter-set | 6 | 过滤器指令 `FI_LCLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1546 | 用例 | filter | — | 未测 |
-| M6-fi-roa-check-implicit | 6 | 过滤器指令 `FI_ROA_CHECK_IMPLICIT` 对应的运算 | B/filter/f-inst.c:1557 | 用例 | filter | — | 未测 |
+| M6-fi-print | 6 | 过滤器指令 `FI_PRINT` 对应的运算 | B/filter/f-inst.c:644 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-flush | 6 | 过滤器指令 `FI_FLUSH` 对应的运算 | B/filter/f-inst.c:652 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-net-src | 6 | 过滤器指令 `FI_NET_SRC` 对应的运算 | B/filter/f-inst.c:1005 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-net-dst | 6 | 过滤器指令 `FI_NET_DST` 对应的运算 | B/filter/f-inst.c:1041 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-route-distinguisher | 6 | 过滤器指令 `FI_ROUTE_DISTINGUISHER` 对应的运算 | B/filter/f-inst.c:1100 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-ip-mask | 6 | 过滤器指令 `FI_IP_MASK` 对应的运算 | B/filter/f-inst.c:1281 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-int | 6 | 过滤器指令 `FI_CLIST_ADD_INT` 对应的运算 | B/filter/f-inst.c:1306 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-ip | 6 | 过滤器指令 `FI_CLIST_ADD_IP` 对应的运算 | B/filter/f-inst.c:1313 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-quad | 6 | 过滤器指令 `FI_CLIST_ADD_QUAD` 对应的运算 | B/filter/f-inst.c:1327 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-add-clist | 6 | 过滤器指令 `FI_CLIST_ADD_CLIST` 对应的运算 | B/filter/f-inst.c:1334 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-add-ec | 6 | 过滤器指令 `FI_ECLIST_ADD_EC` 对应的运算 | B/filter/f-inst.c:1341 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-add-eclist | 6 | 过滤器指令 `FI_ECLIST_ADD_ECLIST` 对应的运算 | B/filter/f-inst.c:1348 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-add-lclist | 6 | 过滤器指令 `FI_LCLIST_ADD_LCLIST` 对应的运算 | B/filter/f-inst.c:1362 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-delete-int | 6 | 过滤器指令 `FI_PATH_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1369 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-delete-set | 6 | 过滤器指令 `FI_PATH_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1376 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-pair | 6 | 过滤器指令 `FI_CLIST_DELETE_PAIR` 对应的运算 | B/filter/f-inst.c:1388 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-int | 6 | 过滤器指令 `FI_CLIST_DELETE_INT` 对应的运算 | B/filter/f-inst.c:1396 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-ip | 6 | 过滤器指令 `FI_CLIST_DELETE_IP` 对应的运算 | B/filter/f-inst.c:1403 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-quad | 6 | 过滤器指令 `FI_CLIST_DELETE_QUAD` 对应的运算 | B/filter/f-inst.c:1417 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-delete-clist | 6 | 过滤器指令 `FI_CLIST_DELETE_CLIST` 对应的运算 | B/filter/f-inst.c:1424 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-ec | 6 | 过滤器指令 `FI_ECLIST_DELETE_EC` 对应的运算 | B/filter/f-inst.c:1442 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-eclist | 6 | 过滤器指令 `FI_ECLIST_DELETE_ECLIST` 对应的运算 | B/filter/f-inst.c:1449 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-delete-set | 6 | 过滤器指令 `FI_ECLIST_DELETE_SET` 对应的运算 | B/filter/f-inst.c:1456 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-delete-lc | 6 | 过滤器指令 `FI_LCLIST_DELETE_LC` 对应的运算 | B/filter/f-inst.c:1467 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-delete-lclist | 6 | 过滤器指令 `FI_LCLIST_DELETE_LCLIST` 对应的运算 | B/filter/f-inst.c:1474 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-path-filter-set | 6 | 过滤器指令 `FI_PATH_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1492 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-filter-clist | 6 | 过滤器指令 `FI_CLIST_FILTER_CLIST` 对应的运算 | B/filter/f-inst.c:1503 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-clist-filter-set | 6 | 过滤器指令 `FI_CLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1510 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-filter-eclist | 6 | 过滤器指令 `FI_ECLIST_FILTER_ECLIST` 对应的运算 | B/filter/f-inst.c:1521 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-eclist-filter-set | 6 | 过滤器指令 `FI_ECLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1528 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-filter-lclist | 6 | 过滤器指令 `FI_LCLIST_FILTER_LCLIST` 对应的运算 | B/filter/f-inst.c:1539 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-lclist-filter-set | 6 | 过滤器指令 `FI_LCLIST_FILTER_SET` 对应的运算 | B/filter/f-inst.c:1546 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-roa-check-implicit | 6 | 过滤器指令 `FI_ROA_CHECK_IMPLICIT` 对应的运算 | B/filter/f-inst.c:1557 | 用例 | filter | filter/ops | 通过 |
 | M6-fi-aspa-check-explicit | 6 | 过滤器指令 `FI_ASPA_CHECK_EXPLICIT` 对应的运算 | B/filter/f-inst.c:1609 | 用例 | filter | — | 未测 |
-| M6-fi-from-hex | 6 | 过滤器指令 `FI_FROM_HEX` 对应的运算 | B/filter/f-inst.c:1625 | 用例 | filter | — | 未测 |
-| M6-fi-format | 6 | 过滤器指令 `FI_FORMAT` 对应的运算 | B/filter/f-inst.c:1640 | 用例 | filter | — | 未测 |
-| M6-fi-assert | 6 | 过滤器指令 `FI_ASSERT` 对应的运算 | B/filter/f-inst.c:1645 | 用例 | filter | — | 未测 |
+| M6-fi-from-hex | 6 | 过滤器指令 `FI_FROM_HEX` 对应的运算 | B/filter/f-inst.c:1625 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-format | 6 | 过滤器指令 `FI_FORMAT` 对应的运算 | B/filter/f-inst.c:1640 | 用例 | filter | filter/ops | 通过 |
+| M6-fi-assert | 6 | 过滤器指令 `FI_ASSERT` 对应的运算 | B/filter/f-inst.c:1645 | 用例 | filter | filter/ops | 通过 |

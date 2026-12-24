@@ -1,0 +1,35 @@
+# 结果会随内核版本变的检查。目前全部只在 Linux 6.12 上跑过,6.1 上没有任何记录。
+# 换装 6.1 内核的机器之前,下面每一条都要在 6.1 上补跑一遍;换装 6.12 的机器不受影响。以后遇到别的内核大版本,照样加一列。
+# 规矩:
+#   - 官方 bird 2.17.5 在同一个 6.1 内核上同跑作对照。先看官方自己在 6.1 与 6.12 上有没有不同,再判本程序。
+#   - 可以用嵌套的小虚拟机。装不下全表时用同形态缩小的表,只判行为,不拿来报内存倍数、停顿毫秒数和 CPU。
+#   - 6.12 上还没过的,先在 6.12 上过,再补 6.1;6.12 的结论看 docs/REQUIREMENTS.md。
+#   - 跑完把"未验"改成"通过 日期 程序 sha256 前 12 位",没过的写"不过"和原因。
+# 组 | 编号 | 用例 | 为什么会随内核变 | 6.1
+
+# 一、写内核
+写 | KRN-001 KRN-002 KRN-013 | static/nexthop | 路由各字段的回读、多下一跳、接口关掉时内核自己删哪些 | 未验
+写 | KRN-003 KRN-008 KRN-016 | kernel/restart、kernel/relearn | v6 替换与并存规则、重启对账、拒绝时的错误码 | 未验
+写 | KRN-004 KRN-005 KRN-006 KRN-007 KRN-014 KRN-015 | kernel/foreign | 只动自己的、补回、清掉、表不存在时直接写 | 未验
+写 | KRN-009 KRN-018 | kernel/swap | 两个程序互换,首次扫描前不动内核 | 未验
+写 | KRN-010 | kernel/trouble | 写入失败的错误码与重试 | 未验
+写 | KRN-019 KRN-020 KRN-021 KRN-022 | kernel/settled.only | 等写完要靠内核的应答 | 未验
+写 | KRN-023 | kernel/backup、kernel/backupecmp | 兜底改写、等价多路径的替换 | 未验
+写 | KRN-024 | kernel/bgprestart | 被杀后重启,内核里的路由怎么变 | 未验
+写 | KRN-026 | 待写 | 接手放开那一刻不得先改错再改回;6.12 上还没过 | 未验
+写 | BGP-056 | bgp/recover、bgp/handover.only | 带 -R 接手,内核里的路由保留 | 未验
+写 | OVL-019 OVL-029 | load/oom、load/ceiling.only | 被 OOM 杀后内核路由保留;内核挑谁杀、内存怎么记账 | 未验
+
+# 二、扫描与监听内核
+扫 | KRN-012 | kernel/follow | 严格检查、按表导出 | 未验
+扫 | KRN-011 | kernel/overrun | 通知缓冲溢出后重新同步 | 未验
+扫 | LIFE-016 EXC-003 | daemon/late、ospf/change | 接口与地址的通知次序 | 未验
+扫 | — | smoke/routemon.only | 数删除用的监听工具自身可靠不可靠,它不过则上面数删除的都不算数 | 未验
+
+# 三、占锁与停顿
+锁 | KRN-025 | kernel/stall.only、smoke/kernellock.only | 别人占路由锁时转发停多久;占锁多久由内核版本决定,要重新调到三档实测值 | 未验
+锁 | LIFE-019 | load/freeze、load/holdstat | 停住再恢复:计时器、套接字缓冲和内核路由 | 未验
+
+# 四、内存与压力(不写内核,但读数由内核给)
+存 | OVL-026 | 开大页、关大页各一遍 | 归还后的内存会不会被后台合成的大页填回来。6.12 对照证实并决定加开关之后再补;换装 6.1 机器的必过条件 | 未验
+存 | OVL-020 OVL-021 OVL-022 OVL-023 OVL-024 OVL-025 OVL-031 OVL-011 OVL-028 | load/stress、load/refused.only、smoke/burst.only、smoke/trim.only、smoke/stuck.only | 限额记账、压力读数、回收快慢 | 未验

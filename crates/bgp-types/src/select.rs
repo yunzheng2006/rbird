@@ -60,65 +60,44 @@ fn aigp_total(v: AttrRef<'_>, dest: &Dest, igp_metric: u32) -> Option<u64> {
     Some(base.saturating_add(step)).filter(|m| *m < u64::MAX)
 }
 
-/// 选路要看的属性,一次取完。
+/// 选路要看的属性,一趟走完,只留原始的值,用到才算。
 struct Picked<'a> {
     r: &'a RouteView<'a>,
     peer: Option<&'a BgpPeer>,
-    origin: Option<AttrRef<'a>>,
+    origin: Option<u32>,
     path: Option<&'a [u8]>,
-    med: Option<AttrRef<'a>>,
-    local_pref: Option<AttrRef<'a>>,
-    community: Option<AttrRef<'a>>,
-    aigp: Option<AttrRef<'a>>,
+    local_pref: Option<u32>,
+    community: &'a [u32],
+    aigp: bool,
 }
 
-impl<'a> Picked<'a> {
+/// 起源之后几步要看的。前面打平了才用得上,一次更新要比好几回,所以只看各项的头。
+struct Late<'a> {
+    r: &'a RouteView<'a>,
+    peer: Option<&'a BgpPeer>,
+    med: u32,
+    id: u32,
+    clusters: usize,
+}
+impl<'a> Late<'a> {
+    #[inline(always)]
     fn new(r: &'a RouteView<'a>) -> Self {
-        let [origin, path, med, local_pref, community, aigp] = r.attrs.ext.get_many([
-            AttrCode::BGP_ORIGIN,
-            AttrCode::BGP_AS_PATH,
-            AttrCode::BGP_MED,
-            AttrCode::BGP_LOCAL_PREF,
-            AttrCode::BGP_COMMUNITY,
-            AttrCode::BGP_AIGP,
-        ]);
-        let path = match path {
-            Some(AttrRef::AsPath(p)) => Some(p),
-            _ => None,
-        };
-        Self {
+        const CLUSTERS: AttrCode = code(attr::CLUSTER_LIST);
+        let peer = r.attrs.bgp.as_deref();
+        let mut p = Self {
             r,
-            peer: r.attrs.bgp.as_deref(),
-            origin,
-            path,
-            med,
-            local_pref,
-            community,
-            aigp,
-        }
-    }
-    fn stale(&self) -> bool {
-        matches!(self.community, Some(AttrRef::Clist(l)) if l.contains(&com::LLGR_STALE))
-    }
-    fn local_pref(&self) -> u32 {
-        let v = self.local_pref.and_then(|v| v.as_u32());
-        v.unwrap_or(self.peer.map_or(100, |p| p.default_local_pref))
-    }
-    fn aigp(&self) -> u64 {
-        let m = self
-            .aigp
-            .and_then(|v| aigp_total(v, self.r.dest, self.r.igp_metric));
-        m.unwrap_or(u64::MAX)
-    }
-    fn path_len(&self) -> u32 {
-        self.path.map_or(aspath::MAXLEN, aspath::length)
-    }
-    fn origin(&self) -> u32 {
-        self.origin.and_then(|v| v.as_u32()).unwrap_or(2)
-    }
-    fn med(&self) -> u32 {
-        let v = self.med.and_then(|v| v.as_u32());
-        v.unwrap_or(self.peer.map_or(0, |p| p.default_med))
+            peer,
+            med: peer.map_or(0, |p| p.default_med),
+            id: peer.map_or(0, |p| p.remote_id.0),
+            clusters: 0,
+        };
+        r.attrs.ext.heads(CLUSTERS, |c, v, n| match (c, v) {
+            (AttrCode::BGP_MED, Some(v)) => p.med = v,
+            (AttrCode::BGP_ORIGINATOR_ID, Some(v)) => p.id = v,
+            (CLUSTERS, _) => p.clusters = n,
+            _ => {}
+        });
+        p
     }
     fn interior(&self) -> bool {
         self.peer.is_some_and(|p| p.is_interior)
@@ -132,130 +111,277 @@ impl<'a> Picked<'a> {
     }
 }
 
+impl<'a> Picked<'a> {
+    #[inline]
+    fn new(r: &'a RouteView<'a>) -> Self {
+        let mut p = Self {
+            r,
+            peer: r.attrs.bgp.as_deref(),
+            origin: None,
+            path: None,
+            local_pref: None,
+            community: &[],
+            aigp: false,
+        };
+        for (c, v) in r.attrs.ext.bare() {
+            match (c, v) {
+                (AttrCode::BGP_ORIGIN, Bare::Int(v)) => p.origin = Some(v),
+                (AttrCode::BGP_AS_PATH, Bare::Path(b)) => p.path = Some(b),
+                (AttrCode::BGP_LOCAL_PREF, Bare::Int(v)) => p.local_pref = Some(v),
+                (AttrCode::BGP_COMMUNITY, Bare::List(l)) => p.community = l,
+                (AttrCode::BGP_AIGP, _) => p.aigp = true,
+                // 按编号升序,后面没有选路要看的了
+                _ if c.0 > AttrCode::BGP_AIGP.0 => break,
+                _ => {}
+            }
+        }
+        p
+    }
+    fn stale(&self) -> bool {
+        self.community.contains(&com::LLGR_STALE)
+    }
+    fn local_pref(&self) -> u32 {
+        self.local_pref
+            .unwrap_or(self.peer.map_or(100, |p| p.default_local_pref))
+    }
+    fn aigp(&self) -> u64 {
+        let r = self.r;
+        let m = self.aigp.then(|| total_aigp(r.attrs, r.dest, r.igp_metric));
+        m.flatten().unwrap_or(u64::MAX)
+    }
+    fn path_len(&self) -> u32 {
+        self.path.map_or(aspath::MAXLEN, aspath::length)
+    }
+    fn origin(&self) -> u32 {
+        self.origin.unwrap_or(2)
+    }
+}
+
 /// 两边任一会话打开了某选项。
-fn either(a: &RouteView<'_>, b: &RouteView<'_>, f: fn(&BgpPeer) -> bool) -> bool {
-    [a, b].iter().any(|r| r.attrs.bgp.as_deref().is_some_and(f))
+#[inline(always)]
+fn either(a: Option<&BgpPeer>, b: Option<&BgpPeer>, f: fn(&BgpPeer) -> bool) -> bool {
+    a.is_some_and(f) || b.is_some_and(f)
+}
+
+/// 最先比的两项,不用读属性。
+fn low(r: &RouteView<'_>) -> (bool, bool) {
+    (r.pflags & SUPPRESSED != 0, *r.dest == Dest::Unreachable)
 }
 
 /// 比到 IGP 开销为止(`e)` 步),各项越小越好,分出胜负就不再往下算。
 /// 相等说明只差路由器号之类的末位条件;`mergable` 要求的正是这个。
 /// `with_aigp` 为假时跳过 AIGP(BIRD 的 mergable 不比它)。
 fn compare(a: &RouteView<'_>, b: &RouteView<'_>, with_aigp: bool) -> Ordering {
-    let suppressed = |r: &RouteView<'_>| r.pflags & SUPPRESSED != 0;
-    let unresolvable = |r: &RouteView<'_>| *r.dest == Dest::Unreachable;
-    // 这两项不用读属性
-    let c = suppressed(a)
-        .cmp(&suppressed(b))
-        .then_with(|| unresolvable(a).cmp(&unresolvable(b)));
+    let c = low(a).cmp(&low(b));
     if c.is_ne() {
         return c;
     }
-    let (x, y) = (Picked::new(a), Picked::new(b));
+    compare_early(&Picked::new(a), &Picked::new(b), with_aigp)
+        .then_with(|| compare_late(&Late::new(a), &Late::new(b)))
+}
+/// 到起源为止。
+fn compare_early(x: &Picked<'_>, y: &Picked<'_>, with_aigp: bool) -> Ordering {
     let skip = |on: bool, f: &dyn Fn() -> Ordering| if on { f() } else { Ordering::Equal };
     x.stale()
         .cmp(&y.stale())
         .then_with(|| y.local_pref().cmp(&x.local_pref()))
         .then_with(|| skip(with_aigp, &|| x.aigp().cmp(&y.aigp())))
         .then_with(|| {
-            let on = either(a, b, |p| p.compare_path_lengths);
+            let on = either(x.peer, y.peer, |p| p.compare_path_lengths);
             skip(on, &|| x.path_len().cmp(&y.path_len()))
         })
         .then_with(|| x.origin().cmp(&y.origin()))
-        .then_with(|| {
-            let c = x.med().cmp(&y.med());
-            // 只有同一邻居 AS 的才比;MED 本就相等时不必去查
-            let on = c.is_ne()
-                && (either(a, b, |p| p.med_metric)
-                    || neighbor(x.path, a.attrs) == neighbor(y.path, b.attrs));
-            if on {
-                c
-            } else {
-                Ordering::Equal
-            }
-        })
-        .then_with(|| x.interior().cmp(&y.interior()))
+}
+/// 起源之后的几步。
+#[inline(always)]
+fn compare_late(x: &Late<'_>, y: &Late<'_>) -> Ordering {
+    let med = x.med.cmp(&y.med);
+    // 只有同一邻居 AS 的才比;MED 本就相等时不必去查
+    if med.is_ne()
+        && (either(x.peer, y.peer, |p| p.med_metric)
+            || neighbor_as(x.r.attrs) == neighbor_as(y.r.attrs))
+    {
+        return med;
+    }
+    x.interior()
+        .cmp(&y.interior())
         .then_with(|| x.igp().cmp(&y.igp()))
 }
+/// BIRD 的 ip_addr 把 IPv4 存成映射地址,比大小时也按那个。
+fn mapped(p: &BgpPeer) -> std::net::Ipv6Addr {
+    match p.remote_ip {
+        std::net::IpAddr::V4(a) => a.to_ipv6_mapped(),
+        std::net::IpAddr::V6(a) => a,
+    }
+}
+/// 全都打平之后的末位条件。
+#[inline(always)]
+fn compare_last(x: &Late<'_>, y: &Late<'_>) -> bool {
+    let (n, o) = (x.id, y.id);
+    // RFC 5004:都是外部路由时保留老的
+    let internal = x.peer.is_some_and(|p| p.is_internal);
+    if n != o && !internal && either(x.peer, y.peer, |p| p.prefer_older) {
+        return false;
+    }
+    let ip = |r: &Late<'_>| r.peer.map(mapped);
+    n.cmp(&o)
+        .then_with(|| x.clusters.cmp(&y.clusters))
+        .then_with(|| ip(x).cmp(&ip(y)))
+        .is_lt()
+}
 
-/// 低位:路径长度和起源各几位。
-const TAIL: u32 = 14;
-const LONGEST: u32 = 4095;
+/// 到起源为止都打平了,接着分出胜负。
+fn settled(new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
+    let (x, y) = (Late::new(new), Late::new(old));
+    match compare_late(&x, &y) {
+        Ordering::Equal => compare_last(&x, &y),
+        c => c.is_lt(),
+    }
+}
+
+/// 压好的数,从高到低:不是陈旧的 1 位,本地优先级 20 位,路径短的程度 11 位和起源 2 位,[`ODD`] 1 位,
+/// MED 13 位。前四项大的好,后两项不能直接比大小。
+///
+/// 放不下的一律走逐项比的老路,不截断:本地优先级太大时整个数给 0;路径太长、带 AIGP、会话不比
+/// 路径长度时路径和起源合起来给 0;MED 太大时给 [`BIG`]。
+const MED: u32 = 13;
+const BIG: u64 = (1 << MED) - 1;
+/// 末位条件不能只凭会话算出来:带起源者号或反射簇,或者属性里自带 IGP 开销。
+const ODD: u64 = 1 << MED;
+const LATE: u32 = MED + 1;
+const TAIL: u32 = 13;
+const LONGEST: u32 = 2047;
+const PREFS: u32 = 1 << 20;
+
+fn tail(rank: u64) -> u64 {
+    rank >> LATE & ((1 << TAIL) - 1)
+}
+/// MED 之后的几步,同 [`compare_late`]、[`compare_last`],只凭会话和 IGP 开销:用在没有起源者号、
+/// 没有反射簇的路由上。
+fn by_peer((x, xm): (&BgpPeer, u32), (y, ym): (&BgpPeer, u32)) -> bool {
+    let igp = |p: &BgpPeer, v| if p.igp_metric { v } else { 0 };
+    let c = x.is_interior.cmp(&y.is_interior);
+    let c = c.then_with(|| igp(x, xm).cmp(&igp(y, ym)));
+    if c.is_ne() {
+        return c.is_lt();
+    }
+    let (a, b) = (x.remote_id.0, y.remote_id.0);
+    if a != b {
+        return a < b && (x.is_internal || !(x.prefer_older || y.prefer_older));
+    }
+    mapped(x) < mapped(y)
+}
+/// 到起源为止确实全都相等,不是有哪项没压进去。
+fn tied(n: &Brief<'_>, o: &Brief<'_>) -> bool {
+    n.rank >> LATE == o.rank >> LATE && tail(n.rank) != 0
+}
 
 impl RouteOps for BgpOps {
-    /// 从高到低:有效位、不是陈旧的、本地优先级、路径短的程度、起源。后两项合起来为 0 表示不能
-    /// 只看它们:带 AIGP、会话不比路径长度,或者值超出了范围。
     fn rank(&self, a: &RouteAttrs) -> u64 {
         let p = a.bgp.as_deref();
         let mut stale = false;
         let mut pref = p.map_or(100, |p| p.default_local_pref);
+        let mut med = p.map_or(0, |p| p.default_med);
         let (mut len, mut origin) = (aspath::MAXLEN, 2);
         let mut plain = p.is_some_and(|p| p.compare_path_lengths);
+        let mut odd = p.is_none() || a.igp_metric != 0;
         for (code, v) in a.ext.bare() {
             match (code, v) {
                 (AttrCode::BGP_ORIGIN, Bare::Int(v)) => origin = v,
                 (AttrCode::BGP_LOCAL_PREF, Bare::Int(v)) => pref = v,
+                (AttrCode::BGP_MED, Bare::Int(v)) => med = v,
                 (AttrCode::BGP_AS_PATH, Bare::Path(b)) => len = aspath::length(b),
                 (AttrCode::BGP_COMMUNITY, Bare::List(l)) => stale = l.contains(&com::LLGR_STALE),
                 (AttrCode::BGP_AIGP, _) => plain = false,
+                (AttrCode::BGP_ORIGINATOR_ID | AttrCode::BGP_CLUSTER_LIST, _) => odd = true,
                 _ => {}
             }
         }
-        let head = 2 | !stale as u64;
+        if pref >= PREFS || a.dest == Dest::Unreachable {
+            return 0;
+        }
         plain &= len < LONGEST && origin <= 2;
         let tail = match plain {
             true => (LONGEST - len) << 2 | (2 - origin),
             false => 0,
         };
-        (head << 32 | pref as u64) << TAIL | tail as u64
+        let head = (!stale as u64) << 20 | pref as u64;
+        (head << TAIL | tail as u64) << LATE | (odd as u64 * ODD) | (med as u64).min(BIG)
     }
 
-    fn quick(&self, new: Brief, old: Brief) -> Option<bool> {
-        if new.rank == 0 || old.rank == 0 {
+    #[inline]
+    fn quick(&self, n: &Brief<'_>, o: &Brief<'_>) -> Option<bool> {
+        if n.rank == 0 || o.rank == 0 {
             return None;
         }
-        let low = |b: Brief| (b.pflags & SUPPRESSED != 0, b.unreachable);
-        let tail = |b: Brief| b.rank & ((1 << TAIL) - 1);
-        let (n, o) = (new.rank >> TAIL, old.rank >> TAIL);
-        // 前两项是小的好,后面是大的好
-        let c =
-            low(old)
-                .cmp(&low(new))
-                .then(n.cmp(&o))
-                .then_with(|| match (tail(new), tail(old)) {
-                    (0, _) | (_, 0) => Ordering::Equal,
-                    (n, o) => n.cmp(&o),
-                });
-        c.is_ne().then_some(c.is_gt())
+        let low = |b: &Brief<'_>| (b.pflags & SUPPRESSED != 0, b.unreachable);
+        // 这两项小的好
+        let c = low(o).cmp(&low(n));
+        if c.is_ne() {
+            return Some(c.is_gt());
+        }
+        // 后面大的好
+        let (a, b) = (n.rank >> LATE, o.rank >> LATE);
+        let c = (a >> TAIL).cmp(&(b >> TAIL));
+        if c.is_ne() {
+            return Some(c.is_gt());
+        }
+        if tail(n.rank) == 0 || tail(o.rank) == 0 {
+            return None;
+        }
+        if a != b {
+            return Some(a > b);
+        }
+        let (x, y) = (n.peer?, o.peer?);
+        if (n.rank | o.rank) & ODD != 0 {
+            return None;
+        }
+        let (a, b) = (n.rank & BIG, o.rank & BIG);
+        if a != b && (x.med_metric || y.med_metric) {
+            return Some(a < b);
+        }
+        // 要看邻居 AS 是否相同,或者两边都没压进去
+        if a != b || a == BIG {
+            return None;
+        }
+        Some(by_peer((x, n.igp_metric), (y, o.igp_metric)))
     }
 
     fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
-        let c = compare(new, old, true);
+        let c = low(new).cmp(&low(old));
         if c.is_ne() {
             return c.is_lt();
         }
-        let id = |r: &RouteView<'_>| {
-            r.attrs
-                .get_u32(AttrCode::BGP_ORIGINATOR_ID)
-                .unwrap_or(r.attrs.bgp.as_ref().map_or(0, |p| p.remote_id.0))
-        };
-        let (n, o) = (id(new), id(old));
-        // RFC 5004:都是外部路由时保留老的
-        let internal = new.attrs.bgp.as_ref().is_some_and(|p| p.is_internal);
-        if either(new, old, |p| p.prefer_older) && !internal && n != o {
-            return false;
+        let c = compare_early(&Picked::new(new), &Picked::new(old), true);
+        match c {
+            Ordering::Equal => settled(new, old),
+            c => c.is_lt(),
         }
-        let cl = |r: &RouteView<'_>| clist(r.attrs, attr::CLUSTER_LIST).map_or(0, <[u32]>::len);
-        // BIRD 的 ip_addr 把 IPv4 存成映射地址,比大小时也按那个
-        let ip = |r: &RouteView<'_>| {
-            r.attrs.bgp.as_ref().map(|p| match p.remote_ip {
-                std::net::IpAddr::V4(a) => a.to_ipv6_mapped(),
-                std::net::IpAddr::V6(a) => a,
-            })
-        };
-        n.cmp(&o)
-            .then_with(|| cl(new).cmp(&cl(old)))
-            .then_with(|| ip(new).cmp(&ip(old)))
-            .is_lt()
+    }
+
+    fn settle(
+        &self,
+        new: &RouteView<'_>,
+        old: &RouteView<'_>,
+        n: &Brief<'_>,
+        o: &Brief<'_>,
+    ) -> bool {
+        if !tied(n, o) {
+            return self.better(new, old);
+        }
+        let (a, b) = (n.rank & BIG, o.rank & BIG);
+        match (n.peer, o.peer) {
+            // 多数情况只差一问:MED 不同,邻居 AS 是不是同一个
+            (Some(x), Some(y)) if (n.rank | o.rank) & ODD == 0 && a != b => {
+                // `quick` 见到它就已经答了
+                debug_assert!(!x.med_metric && !y.med_metric);
+                match neighbor_as(new.attrs) == neighbor_as(old.attrs) {
+                    true => a < b,
+                    false => by_peer((x, n.igp_metric), (y, o.igp_metric)),
+                }
+            }
+            _ => settled(new, old),
+        }
     }
 
     fn mergable(&self, pri: &RouteView<'_>, sec: &RouteView<'_>) -> bool {
@@ -406,75 +532,6 @@ mod tests {
         }
     }
 
-    /// 只看压好的数就下结论的,必须和逐项比的一样。
-    #[test]
-    fn quick_agrees_with_full() {
-        let mut x = 7u64;
-        let mut rnd = |n: u64| {
-            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (x >> 33) % n
-        };
-        let mut peers = Vec::new();
-        for k in 0..6 {
-            let mut p = (*peer(k, k % 2 == 0, false).0).clone();
-            p.compare_path_lengths = k != 5;
-            p.default_local_pref = 100 + k / 3;
-            p.prefer_older = k == 4;
-            peers.push(PeerRef(Arc::new(p)));
-        }
-        let mut one = |bare: bool| {
-            let path: Vec<u32> = (0..rnd(4)).map(|_| 64500 + rnd(2) as u32).collect();
-            let mut a = route(&peers[rnd(6) as usize], &path, rnd(2) as u32);
-            let t = AttrFlags(0x40);
-            if rnd(2) == 0 {
-                a.put(
-                    AttrCode::BGP_LOCAL_PREF,
-                    t,
-                    AttrRef::U32(99 + rnd(3) as u32),
-                );
-            }
-            a.put(AttrCode::BGP_ORIGIN, t, AttrRef::U32(rnd(4) as u32));
-            match rnd(12) {
-                0 => a.put(
-                    AttrCode::BGP_COMMUNITY,
-                    t,
-                    AttrRef::Clist(&[1, com::LLGR_STALE]),
-                ),
-                1 => {
-                    let mut b = vec![1, 0, 11];
-                    b.extend(rnd(3).to_be_bytes());
-                    a.put(AttrCode::BGP_AIGP, t, AttrRef::Opaque(&b));
-                }
-                2 => a.dest = Dest::Unreachable,
-                3 => {
-                    let long: Vec<u8> = [[2u8, 255].to_vec(), vec![0; 1020]].concat().repeat(17);
-                    a.put(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&long));
-                }
-                4 if bare => a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100),
-                _ => {}
-            }
-            (a, rnd(5) as u8 / 4)
-        };
-        let (mut sure, mut all) = (0, 0);
-        for _ in 0..200_000 {
-            let ((a, p), (b, q)) = (one(true), one(true));
-            let mut v = [view(&a, 1), view(&b, 2)];
-            (v[0].pflags, v[1].pflags) = (p, q);
-            let [n, o] = v.map(|v| Brief {
-                rank: BgpOps.rank(v.attrs),
-                pflags: v.pflags,
-                unreachable: *v.dest == Dest::Unreachable,
-            });
-            assert!(n.rank >> 48 == 0 && n.rank != 0);
-            all += 1;
-            if let Some(q) = BgpOps.quick(n, o) {
-                sure += 1;
-                assert_eq!(q, BgpOps.better(&v[0], &v[1]), "{v:?}");
-            }
-        }
-        assert!(sure * 2 > all, "{sure} / {all}");
-    }
-
     #[test]
     fn order_of_rules() {
         let (e1, e2, i) = (
@@ -544,7 +601,10 @@ mod tests {
 
     /// 逐项算完再比的直白写法,当参照:取属性的方式和次序怎么改,结果都得与它相同。
     mod plain {
-        use super::super::{either, is_stale, neighbor_as, path, total_aigp, SUPPRESSED};
+        fn either(a: &RouteView<'_>, b: &RouteView<'_>, f: fn(&BgpPeer) -> bool) -> bool {
+            [a, b].iter().any(|r| r.attrs.bgp.as_deref().is_some_and(f))
+        }
+        use super::super::{is_stale, neighbor_as, path, total_aigp, SUPPRESSED};
         use crate::aspath;
         use rbird_core::*;
 
@@ -623,16 +683,57 @@ mod tests {
                 .then(x.interior.cmp(&y.interior))
                 .then(x.igp.cmp(&y.igp))
         }
+        /// 末位条件,`compare` 打平才看。
+        fn last(new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
+            let id = |r: &RouteView<'_>| {
+                r.attrs
+                    .get_u32(AttrCode::BGP_ORIGINATOR_ID)
+                    .unwrap_or(r.attrs.bgp.as_ref().map_or(0, |p| p.remote_id.0))
+            };
+            let (n, o) = (id(new), id(old));
+            let internal = new.attrs.bgp.as_ref().is_some_and(|p| p.is_internal);
+            if either(new, old, |p| p.prefer_older) && !internal && n != o {
+                return false;
+            }
+            let cl = |r: &RouteView<'_>| match r.attrs.get(AttrCode::BGP_CLUSTER_LIST) {
+                Some(AttrRef::Clist(l)) => l.len(),
+                _ => 0,
+            };
+            let ip = |r: &RouteView<'_>| {
+                r.attrs.bgp.as_ref().map(|p| match p.remote_ip {
+                    std::net::IpAddr::V4(a) => a.to_ipv6_mapped(),
+                    std::net::IpAddr::V6(a) => a,
+                })
+            };
+            n.cmp(&o)
+                .then_with(|| cl(new).cmp(&cl(old)))
+                .then_with(|| ip(new).cmp(&ip(old)))
+                .is_lt()
+        }
+        pub fn better(new: &RouteView<'_>, old: &RouteView<'_>) -> bool {
+            match compare(new, old, true) {
+                std::cmp::Ordering::Equal => last(new, old),
+                c => c.is_lt(),
+            }
+        }
         fn with_lengths(a: &RouteView<'_>, b: &RouteView<'_>) -> bool {
             either(a, b, |p| p.compare_path_lengths)
         }
     }
 
-    /// 随机路由两两比较,与直白写法逐一对照;取值范围故意很小,各步都常打平。
+    /// 随机路由两两比较,与直白写法逐一对照;取值范围故意很小,各步都常打平。压好的数放不下的
+    /// (本地优先级、MED、路径长度的临界值)也混在里面。
+    ///
+    /// 改动 `rank`、`quick`、`settle` 时故意改坏过一遍,这里都抓得到,只有两处例外,是因为改了也不影响
+    /// 结果,不是漏测:
+    /// - 只有一边的 MED 压不下(记成 `BIG`)时照样直接比大小:压得下的都小于 `BIG`,压不下的都不小于它,
+    ///   谁大谁小不会错。两边都压不下才分不出,那时要读原值。
+    /// - 路径刚好 `LONGEST` 那么长时压进去也行:路径那一段是 0,起源那两位不为 0 就仍排在更短的后面、
+    ///   彼此按起源分先后;起源也是 0 就等于"没压进去",走老路。
     #[test]
     fn same_as_the_plain_version() {
         let mut r = crate::util::Rng::new(7);
-        let peers: Vec<PeerRef> = (0..24)
+        let peers: Vec<PeerRef> = (0..96)
             .map(|i| {
                 let mut p = (*peer(i, r.below(2) == 0, false).0).clone();
                 p.local_as = 64496 + r.below(2) as u32;
@@ -643,18 +744,40 @@ mod tests {
                 p.compare_path_lengths = r.below(3) > 0;
                 p.med_metric = r.below(3) == 0;
                 p.igp_metric = r.below(3) > 0;
+                p.prefer_older = r.below(4) == 0;
+                p.remote_id = RouterId(r.below(4) as u32);
+                if r.below(4) == 0 {
+                    p.remote_ip = std::net::Ipv6Addr::from(i as u128).into();
+                }
                 PeerRef(Arc::new(p))
             })
             .collect();
-        let routes: Vec<(RouteAttrs, u8)> = (0..1500)
+        type Far = Option<(Dest, u32)>;
+        let routes: Vec<(RouteAttrs, u8, Far)> = (0..1500)
             .map(|_| {
                 let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
                 if r.below(6) == 0 {
                     a.dest = Dest::Unreachable;
                 }
-                a.igp_metric = [0, 1, 5, IGP_METRIC_UNKNOWN][r.below(4) as usize];
+                let igp = [0, 0, 1, 5, IGP_METRIC_UNKNOWN][r.below(5) as usize];
+                // 一半当作递归路由:解析结果不在属性里
+                let far = (r.below(2) == 0).then(|| {
+                    let gone = r.below(6) == 0;
+                    a.dest = Dest::None;
+                    (
+                        if gone {
+                            Dest::Unreachable
+                        } else {
+                            Dest::Blackhole
+                        },
+                        igp,
+                    )
+                });
+                if far.is_none() {
+                    a.igp_metric = igp;
+                }
                 if r.below(8) > 0 {
-                    a.bgp = Some(peers[r.below(24) as usize].clone());
+                    a.bgp = Some(peers[r.below(96) as usize].clone());
                 }
                 let mut put = |c, v: AttrRef<'_>| a.put(c, AttrFlags(0x40), v);
                 if r.below(5) > 0 {
@@ -671,12 +794,21 @@ mod tests {
                     put(AttrCode::BGP_AS_PATH, AttrRef::AsPath(&w));
                 }
                 if r.below(3) > 0 {
-                    put(AttrCode::BGP_MED, AttrRef::U32(r.below(3) as u32));
+                    let v = [0, 1, 2, 8190, 8191, 8192, u32::MAX]
+                        [(r.below(12) as usize).min(6) * (r.below(3) == 0) as usize];
+                    put(
+                        AttrCode::BGP_MED,
+                        AttrRef::U32(if v == 0 { r.below(3) as u32 } else { v }),
+                    );
                 }
                 if r.below(2) == 0 {
                     put(
                         AttrCode::BGP_LOCAL_PREF,
-                        AttrRef::U32(100 + r.below(2) as u32),
+                        AttrRef::U32(match r.below(12) {
+                            0 => (1 << 20) - 1 + r.below(2) as u32,
+                            1 => u32::MAX,
+                            _ => 100 + r.below(2) as u32,
+                        }),
                     );
                 }
                 if r.below(2) == 0 {
@@ -689,17 +821,103 @@ mod tests {
                     b.truncate(if r.below(6) == 0 { 5 } else { 11 });
                     put(AttrCode::BGP_AIGP, AttrRef::Opaque(&b));
                 }
+                if r.below(4) == 0 {
+                    put(
+                        AttrCode::BGP_ORIGINATOR_ID,
+                        AttrRef::RouterId(RouterId(r.below(4) as u32)),
+                    );
+                }
+                if r.below(4) == 0 {
+                    let l = [7, 8, 9];
+                    put(
+                        AttrCode::BGP_CLUSTER_LIST,
+                        AttrRef::Clist(&l[..r.below(4) as usize]),
+                    );
+                }
+                if r.below(20) == 0 {
+                    // 2046、2047 个 AS:刚好放得下、刚好放不下
+                    let n = 2046 + r.below(2) as usize;
+                    let mut w = vec![];
+                    for k in (0..n).step_by(255) {
+                        let m = (n - k).min(255);
+                        w.extend([2, m as u8]);
+                        w.extend([0, 0, 0, 10].repeat(m));
+                    }
+                    put(AttrCode::BGP_AS_PATH, AttrRef::AsPath(&w));
+                }
                 if r.below(10) == 0 {
                     a.unset(AttrCode::BGP_MED);
                 }
-                (a, (r.below(6) == 0) as u8 * SUPPRESSED)
+                if r.below(2) == 0 {
+                    // 一半的路由前几步全都一样,专看后面几步
+                    let t = AttrFlags(0x40);
+                    let path = [2, 1, 0, 0, 0, 10 + r.below(2) as u8];
+                    a.put(AttrCode::BGP_AS_PATH, t, AttrRef::AsPath(&path));
+                    a.put(AttrCode::BGP_ORIGIN, t, AttrRef::U32(0));
+                    a.put(AttrCode::BGP_LOCAL_PREF, t, AttrRef::U32(100));
+                    a.unset(AttrCode::BGP_COMMUNITY);
+                    a.unset(AttrCode::BGP_AIGP);
+                    if r.below(2) == 0 {
+                        // 再一半只差在会话和压不下的 MED 上
+                        match r.below(2) {
+                            0 => a.unset(AttrCode::BGP_MED),
+                            _ => {
+                                let v = [8190, 8191, 8192, u32::MAX][r.below(4) as usize];
+                                a.put(AttrCode::BGP_MED, t, AttrRef::U32(v));
+                            }
+                        }
+                        a.unset(AttrCode::BGP_ORIGINATOR_ID);
+                        a.unset(AttrCode::BGP_CLUSTER_LIST);
+                        a.igp_metric = 0;
+                    }
+                }
+                (a, (r.below(6) == 0) as u8 * SUPPRESSED, far)
             })
             .collect();
         let (mut equal, mut seen) = (0, [0; 3]);
-        for (i, (a, fa)) in routes.iter().enumerate() {
-            for (b, fb) in routes.iter().skip(i % 7).step_by(7) {
+        let (mut all, mut quick, mut late, mut at_once) = (0, 0, 0, 0);
+        for (i, (a, fa, da)) in routes.iter().enumerate() {
+            for (b, fb, db) in routes.iter().skip(i % 7).step_by(7) {
                 let (mut x, mut y) = (view(a, 1), view(b, 2));
                 (x.pflags, y.pflags) = (*fa, *fb);
+                for (v, d) in [(&mut x, da), (&mut y, db)] {
+                    if let Some((d, m)) = d {
+                        (v.dest, v.igp_metric) = (d, *m);
+                    }
+                }
+                let want = plain::better(&x, &y);
+                assert_eq!(BgpOps.better(&x, &y), want, "{x:?}\n{y:?}");
+                let brief = |v: &RouteView<'_>, d: &Far| {
+                    (
+                        BgpOps.rank(v.attrs),
+                        d.as_ref()
+                            .map_or((false, 0), |d| (d.0 == Dest::Unreachable, d.1)),
+                    )
+                };
+                let one = |(rank, (unreachable, igp_metric)), v: &RouteView<'_>| Brief {
+                    rank,
+                    pflags: v.pflags,
+                    unreachable,
+                    igp_metric,
+                    peer: None,
+                };
+                let mut n = one(brief(&x, da), &x);
+                let mut o = one(brief(&y, db), &y);
+                (n.peer, o.peer) = (a.bgp.as_deref(), b.bgp.as_deref());
+                assert!((n.rank | o.rank) >> 48 == 0);
+                all += 1;
+                match BgpOps.quick(&n, &o) {
+                    Some(q) => {
+                        quick += 1;
+                        at_once += tied(&n, &o) as u32;
+                        assert_eq!(q, want, "{n:?} {o:?}\n{x:?}\n{y:?}");
+                    }
+                    None => {
+                        late += tied(&n, &o) as u32;
+                        let q = BgpOps.settle(&x, &y, &n, &o);
+                        assert_eq!(q, want, "{n:?} {o:?}\n{x:?}\n{y:?}");
+                    }
+                }
                 for aigp in [true, false] {
                     let want = plain::compare(&x, &y, aigp);
                     assert_eq!(compare(&x, &y, aigp), want, "{aigp}\n{a:?}\n{b:?}");
@@ -708,6 +926,8 @@ mod tests {
                 }
             }
         }
-        assert!(seen.iter().all(|n| *n > 5_000), "{seen:?} {equal}");
+        assert!(seen.iter().all(|n| *n > 4_000), "{seen:?} {equal}");
+        println!("共 {all},一眼看出 {quick}(其中到起源都打平的 {at_once}),打平后接着比 {late}");
+        assert!(quick * 2 > all && late > 5_000 && at_once > 5_000);
     }
 }

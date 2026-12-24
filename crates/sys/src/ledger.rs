@@ -172,6 +172,7 @@ impl<K: Copy + Ord> Runs<K> {
         after: &mut Option<(K, u8)>,
         q: &mut Quota<'_>,
         net: fn(K, u8) -> Net,
+        mine: impl Fn(K) -> bool,
     ) -> bool {
         let (mut r, mut i) = match *after {
             None => (0, 0),
@@ -187,7 +188,7 @@ impl<K: Copy + Ord> Runs<K> {
                 }
                 q.look -= 1;
                 let l = (*c >> LEN) as u8;
-                if flags(*c) & DIRTY != 0 {
+                if flags(*c) & DIRTY != 0 && mine(*k) {
                     *c = with(*c, flags(*c) & !DIRTY);
                     q.out.push(net(*k, l));
                 }
@@ -198,6 +199,19 @@ impl<K: Copy + Ord> Runs<K> {
         }
         true
     }
+}
+
+/// 分几遍走完,2 的幂。
+///
+/// 按地址从小到大往内核里写,正撞上它的路由树反复撑大同一处:全表补一遍慢一半,同机别的程序改
+/// 一条路由最长要等一秒半。每遍只取散列落在这一份里的,就稀疏地铺满整个地址空间,近似乱序;
+/// 归哪一份由地址定,途中怎么增删都不漏不重。多看的那些条合计几十毫秒。
+const ROUNDS: u32 = 32;
+fn round(k: u64) -> u32 {
+    // 乘一次不够:相邻的地址会隔三四个就落进同一份
+    let h = (k ^ k >> 29).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h = (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (h >> 40) as u32 & (ROUNDS - 1)
 }
 
 /// 一步最多看多少条、取多少条。
@@ -213,7 +227,10 @@ pub(crate) struct Cursor {
     v4: Option<(u32, u8)>,
     v6: Option<(u64, u8)>,
     rest: Option<Net>,
-    stage: u8,
+    /// 第几遍;走到 `ROUNDS` 就剩 `rest` 了。
+    round: u32,
+    /// 这一遍的 v4 走完了。
+    six: bool,
 }
 
 pub(crate) struct Ledger {
@@ -350,6 +367,23 @@ impl Ledger {
         self.v6.each(&mut one);
         self.rest.values_mut().for_each(|e| e.1 = f(e.1));
     }
+    /// 属性编号合条件的,标上 [`DIRTY`]、去掉 [`SYNCED`];返回有几条。
+    pub fn stale_attrs(&mut self, want: impl Fn(u32) -> bool) -> usize {
+        let mut n = 0;
+        let mut one = |c: &mut u32| {
+            if want(*c & ATTRS) {
+                *c = with(*c, (flags(*c) | DIRTY) & !SYNCED);
+                n += 1;
+            }
+        };
+        self.v4.each(&mut one);
+        self.v6.each(&mut one);
+        for e in self.rest.values_mut().filter(|e| want(e.0)) {
+            e.1 = (e.1 | DIRTY) & !SYNCED;
+            n += 1;
+        }
+        n
+    }
     /// 接着上次走,把标了 [`DIRTY`] 的取到 `out` 里、去掉标记;`out` 够 `max` 条或看过 `look` 条就停。
     /// 走完了返回真。途中加进来、改过的由放入的人决定带不带标记。
     pub fn take_dirty(
@@ -360,17 +394,22 @@ impl Ledger {
         out: &mut Vec<Net>,
     ) -> bool {
         let mut q = Quota { look, max, out };
-        if at.stage == 0 {
-            if !self.v4.take_dirty(&mut at.v4, &mut q, net4) {
+        while at.round < ROUNDS {
+            let n = at.round;
+            if !at.six {
+                let mine = |k: u32| round(k as u64) == n;
+                if !self.v4.take_dirty(&mut at.v4, &mut q, net4, mine) {
+                    return false;
+                }
+                at.six = true;
+            }
+            if !self
+                .v6
+                .take_dirty(&mut at.v6, &mut q, net6, |k| round(k) == n)
+            {
                 return false;
             }
-            at.stage = 1;
-        }
-        if at.stage == 1 {
-            if !self.v6.take_dirty(&mut at.v6, &mut q, net6) {
-                return false;
-            }
-            at.stage = 2;
+            (at.v4, at.v6, at.six, at.round) = (None, None, false, n + 1);
         }
         use std::ops::Bound::{Excluded, Unbounded};
         let from = at.rest.map_or(Unbounded, Excluded);
@@ -524,6 +563,45 @@ mod tests {
         }
     }
 
+    /// 给出的次序不能沿着地址走:每一批都要散布在整个范围里,相邻两条也不能挨着。
+    #[test]
+    fn the_walk_is_scattered() {
+        let mut t = Ledger::new();
+        let n = 200_000u32;
+        for k in 0..n {
+            t.put(&net4(0x0100_0000 + (k << 8), 24), 1, 0);
+            t.put(&net6(0x2001_0000_0000_0000 + ((k as u64) << 16), 48), 1, 0);
+        }
+        t.remark(|_| DIRTY);
+        let (mut at, mut all) = (Cursor::default(), Vec::new());
+        let mut out = Vec::new();
+        for _ in 0..1_000_000 {
+            let end = t.take_dirty(&mut at, 1000, 200, &mut out);
+            all.append(&mut out);
+            if end {
+                break;
+            }
+        }
+        assert_eq!(all.len(), 2 * n as usize);
+        let v4 = |x: &[Net]| -> Vec<u32> {
+            let k = x.iter().filter_map(|x| match x {
+                Net::Ip4(p) => Some((p.bits() - 0x0100_0000) >> 8),
+                _ => None,
+            });
+            k.collect()
+        };
+        let all = v4(&all);
+        // 走完一遍(三十二分之一)就已经铺满全程
+        let first = &all[..n as usize / 25];
+        let mut seen = [false; 100];
+        first
+            .iter()
+            .for_each(|k| seen[*k as usize * 100 / n as usize] = true);
+        assert!(seen.iter().all(|x| *x));
+        let close = all.windows(2).filter(|w| w[0].abs_diff(w[1]) < 4).count();
+        assert!(close * 4 < all.len(), "{close}");
+    }
+
     /// 真全表的条数:v4 每条不超过 10 字节、v6 14 字节,不管按什么次序放进来。
     #[test]
     fn full_table_is_small() {
@@ -557,6 +635,14 @@ mod tests {
             let from = std::time::Instant::now();
             t.remark(|_| DIRTY);
             println!("  逐条换一遍标志 {:?}", from.elapsed());
+            let from = std::time::Instant::now();
+            let (mut at, mut out, mut got) = (Cursor::default(), Vec::new(), 0);
+            while !t.take_dirty(&mut at, 20_000, 512, &mut out) {
+                got += out.len();
+                out.clear();
+            }
+            assert_eq!(got + out.len(), t.len());
+            println!("  取一遍 {:?}", from.elapsed());
             // 撤掉九成之后不留着
             for k in 0..n4 {
                 if mix(k, n4) % 10 != 0 {

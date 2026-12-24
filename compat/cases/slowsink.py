@@ -1,11 +1,11 @@
 """收得慢的 BGP 对端:每秒只读这么多字节。数每个 /24 收到几遍宣告、几遍撤销,有没有 End-of-RIB。只为压力用例。
 
-slowsink.py 本地地址 本地AS 对端地址 每秒字节 状态文件 [paths]
+slowsink.py 本地地址 本地AS 对端地址 每秒字节 状态文件 [paths] [gr]
 状态文件(JSON,每 0.5 秒):累计宣告、撤销、End-of-RIB 次数、最后一次收到 UPDATE 的时刻。
 往 状态文件 + ".dump" 写任意内容:把每个前缀现在的末尾 AS(没有路由是 null)写进 状态文件 + ".table"。
 往 状态文件 + ".rate" 写数字:改成每秒读这么多;0 是先不读(KEEPALIVE 照发)。hist:每 0.05 秒记一次 [时刻, 累计宣告]。bytes:收到的 UPDATE 共多少字节。
 eors:每次收到 End-of-RIB 时的 [时刻, 累计宣告, 收到过多少条不同的路由]。
-写了 paths 就用 add-path 收,每个前缀给出它各条路径的末尾 AS,从小到大。
+写了 paths 就用 add-path 收,每个前缀给出它各条路径的末尾 AS,从小到大。写了 gr 就声明会平滑重启。
 """
 import json
 import os
@@ -69,6 +69,8 @@ def main():
     s.bind((LOCAL, 0))
     s.connect((PEER, 179))
     caps = b"\x01\x04\x00\x01\x00\x01" + b"\x02\x00" + b"\x41\x04" + struct.pack("!I", ASN)
+    if "gr" in sys.argv[6:]:
+        caps += b"\x40\x06\x00\x78\x00\x01\x01\x00"
     if PATHS:
         caps += b"\x45\x04\x00\x01\x01\x01"
     s.sendall(msg(1, struct.pack("!BHH", 4, ASN, 240) + socket.inet_aton(LOCAL) + bytes([len(caps) + 2, 2, len(caps)]) + caps))
@@ -104,7 +106,10 @@ def main():
             continue
         if not select.select([s], [], [], 0.1)[0]:
             continue
-        d = s.recv(16 << 10)
+        try:
+            d = s.recv(16 << 10)
+        except ConnectionError:  # 对方没读完我方发的就关,到这边是 RST
+            d = b""
         if not d:
             st["closed"] = True
             write(STATE, st)

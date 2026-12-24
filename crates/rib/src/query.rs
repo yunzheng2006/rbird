@@ -136,6 +136,8 @@ pub(crate) struct Scan {
     pub filtered: bool,
     pub count_only: bool,
     pub store: Store,
+    /// 只要经这条 pipe 送到了对端表的:(pipe 在那一侧的通道)。
+    pub piped: Option<ChannelId>,
     /// 给出存着的那份属性(没填递归解析结果),重放用。
     pub base: bool,
     pub to: Sender<ScanReply>,
@@ -184,6 +186,8 @@ pub struct QueryIter {
     q: Query,
     env: RibEnv,
     export: Option<(Arc<ChannelShared>, Arc<ChannelConfig>, ExportView)>,
+    /// `exported` 问的是 pipe:它不记宣告过什么,看对端表里有没有。
+    piped: Option<ChannelId>,
     shard: usize,
     at: u32,
     ready: VecDeque<NetView>,
@@ -257,7 +261,12 @@ impl QueryIter {
             && rib
                 .table(q.table)
                 .is_some_and(|t| t.trie && matches!(t.net_type, NetType::Ip4 | NetType::Ip6));
+        let piped = match &export {
+            Some((c, _, ExportView::Exported)) => rib.pipe_other_side(c.id),
+            _ => None,
+        };
         Self {
+            piped,
             sort,
             by_prefix,
             since: None,
@@ -295,6 +304,7 @@ impl QueryIter {
             filtered: self.q.filtered,
             count_only,
             store: self.q.store,
+            piped: self.piped,
             base: false,
             to,
         }))
@@ -463,6 +473,7 @@ impl QueryIter {
                     silent: true,
                 };
                 match view {
+                    ExportView::Exported if self.piped.is_some() => {}
                     ExportView::Exported => {
                         if !lock(&ch.sent).has(cfg.mode, n.shard, n.id, r.src, f.best) {
                             continue;

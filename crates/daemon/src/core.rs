@@ -322,6 +322,9 @@ fn rib_channel(p: &Conf, c: &rbird_conf::ChannelConfig, rid: RouterId) -> rbird_
     o
 }
 
+/// 停机时最多等 OSPF 多久。它只要发出空的 hello、关掉套接字。
+const OSPF_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Daemon {
     pub fn new(p: Parts) -> Self {
         let now = BTime::now();
@@ -1176,6 +1179,7 @@ impl Daemon {
         }
     }
 
+    /// 次序:内核协议、OSPF(路由先留着)、BGP、放开 OSPF 的路由、其余的按配置里的先后。
     pub fn shutdown(&mut self, graceful: bool) {
         if self.shutting_down {
             return;
@@ -1189,6 +1193,8 @@ impl Daemon {
         self.gr_down = graceful;
         self.configuring = true;
         self.r.timers.cancel(T_UNDO);
+        // 要在停任何协议之前:先停的一撤路由,后停的会话就会把撤销发给对端
+        self.bgp.halt();
         let why = if graceful {
             Down::Graceful
         } else {
@@ -1197,6 +1203,22 @@ impl Daemon {
         // 内核协议最先停:否则别的协议停下时的撤销会一条条写进内核,`persist` 也就没用了
         for k in self.ids(|p| matches!(p.driver, Driver::Kernel(_))) {
             self.replace(k, None, why);
+        }
+        // OSPF 接着停,并等它停好。官方是一口气停完全部协议才清路由表,OSPF 看不到清出来的撤销;
+        // 放在 BGP 后面的话,邻居会先收到一条条外部 LSA 被冲掉,会话多时还要很久才知道我们停了。
+        // 它算出来的路由先留着:这时就清,撤销会赶在断开之前发给 BGP 对端
+        let igp = self.ids(|p| matches!(p.driver, Driver::Ospf));
+        for o in &igp {
+            self.replace(*o, None, why);
+        }
+        self.drain();
+        if !igp.is_empty() {
+            let (tx, rx) = channel();
+            self.send_ospf(OspfMsg::Status(Vec::new(), tx));
+            // 平常几毫秒。它要是卡住了就不等了,接着停别的:邻居晚一点知道,好过整机停不下来
+            if rx.recv_timeout(OSPF_STOP_WAIT).is_err() {
+                log!(Warn, "OSPF is slow to shut down, not waiting for it");
+            }
         }
         // 会话接着停,并等它们处理完。别的协议先停的话:撤销会赶在断开之前发给对端,平滑重启时
         // 对端就不替我们留路由了;device 一停,会话又会以为是邻居没了,报错的原因就不对
@@ -1209,6 +1231,7 @@ impl Daemon {
             .broadcast(|| BgpMsg::Status(Vec::new(), tx.clone()));
         drop(tx);
         while rx.recv().is_ok() {}
+        self.send_ospf(OspfMsg::Release);
         for p in self.ids(|p| p.reconfiguring.as_ref().is_none_or(Option::is_some)) {
             self.replace(p, None, why);
         }
@@ -1857,6 +1880,7 @@ impl Daemon {
                 Some((known, ch.importer()))
             }
         };
+        let handle = crate::krt::Handle::new(slot as u32);
         let (tx, rx) = channel();
         let af = if c.net_type == NetType::Ip4 {
             AddrFamily::V4
@@ -1872,7 +1896,7 @@ impl Daemon {
             },
             metric: k.metric,
             scan_time: k.scan_time,
-            slot: slot as u32,
+            handle: handle.clone(),
             debug: conf.debug,
             exporter,
             // 恢复结束才往内核写:在那之前表里还不全,对账会把旧路由删掉
@@ -1886,7 +1910,7 @@ impl Daemon {
                 self.slots[slot] = true;
                 self.sync.insert(c.table, (id, st));
                 if let Some(p) = self.proto(id) {
-                    p.driver = Driver::Kernel(Some(slot as u32));
+                    p.driver = Driver::Kernel(Some(handle));
                     p.waiting = true;
                     if let Some(x) = p.chan(c.id) {
                         x.state = ChannelState::Up;
@@ -1943,7 +1967,10 @@ impl Daemon {
                 }
                 p.stopping = true;
                 match p.driver {
-                    Driver::Ospf => self.send_ospf(OspfMsg::Stop(id)),
+                    Driver::Ospf => self.send_ospf(OspfMsg::Stop {
+                        proto: id,
+                        hold: self.shutting_down,
+                    }),
                     Driver::Bfd => self.hub.stop(id),
                     _ => {
                         let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
@@ -1954,21 +1981,15 @@ impl Daemon {
                 self.set_state(id, ProtoState::Down);
                 return;
             }
-            Driver::Kernel(slot) => {
-                if slot.is_some() {
+            Driver::Kernel(h) => {
+                if let Some(h) = h {
                     for c in &mut p.chans {
                         c.state = ChannelState::Flushing;
                     }
                     let persist = matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.persist);
                     let flush = !persist && why != Down::Graceful;
-                    let _ = self.krt.send_wait(
-                        Lane::Control,
-                        KrtMsg::Stop {
-                            proto: id,
-                            flush,
-                            hurry: matches!(why, Down::CmdShutdown),
-                        },
-                    );
+                    let hurry = matches!(why, Down::CmdShutdown);
+                    h.stop(&self.krt, id, flush, hurry);
                 }
             }
             Driver::Pipe => {
@@ -2135,12 +2156,22 @@ impl Daemon {
         };
         let up = |v: &Snapshot, i| v.iter().any(|x| x.index == i && x.flags.up);
         let down = self.ifaces.iter().any(|i| i.flags.up && !up(&s, i.index));
+        // 刚出现的不算:没有路由经过它
+        let was = |i| self.ifaces.iter().any(|x| x.index == i && !x.flags.up);
+        let back: Vec<_> = s
+            .iter()
+            .filter(|i| i.flags.up && was(i.index))
+            .map(|i| i.index)
+            .collect();
         self.ifaces = s.clone();
         if down && self.protos.iter().any(learns) {
             let _ = self.krt.send_wait(Lane::Control, KrtMsg::IfaceDown);
         }
         for e in &ev {
             self.rib.iface_event(e);
+        }
+        for i in back {
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::IfaceBack(i));
         }
         self.bgp.broadcast(|| BgpMsg::Ifaces(s.clone()));
         self.hub.ifaces(s.clone());
@@ -2374,7 +2405,7 @@ impl Daemon {
                     // 学来的路由要等路由表报告清完
                     self.igp_flushing(id);
                 }
-                if let Some(s) = free.and_then(|s| self.slots.get_mut(s as usize)) {
+                if let Some(s) = free.and_then(|h| self.slots.get_mut(h.slot as usize)) {
                     *s = false;
                 }
                 self.sync.retain(|_, v| v.0 != id);
