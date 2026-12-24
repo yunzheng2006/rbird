@@ -3529,16 +3529,16 @@ impl Shard {
         // 按"距现在几轮"比:清理途中又开始新一轮也不会错
         let max_age = cur.wrapping_sub(keep);
         let old = |e: &Rte| cur.wrapping_sub(e.epoch()) > max_age;
-        if self.of_channel(ch, t, net, old).is_empty() {
+        let gone = self.of_channel(ch, t, net, old);
+        // 记来源,不记编号:删一条时链尾可能换编号
+        let gone: SmallVec<[RouteSrc; 4]> = gone.iter().map(|&r| self.src(r).src).collect();
+        if gone.is_empty() {
             return;
         }
-        // 下面拿着编号,中途不能换
-        self.unshare(t, net);
-        for r in self.of_channel(ch, t, net, old) {
-            let src = self.src(r).src;
-            self.recalc_open(ch, t, net, NONE, src);
+        // 与逐条撤销一样,共用的链尾碰到了才拆,也不马上合:断开的对端多半很快又把整表送来
+        for src in gone {
+            self.recalc(ch, t, net, NONE, src);
         }
-        self.reshare(t, net);
         self.reap(t, net);
     }
 
