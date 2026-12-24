@@ -1,4 +1,4 @@
-"""内核对账:强杀后路由留着,重起后相同的不动、多余的删、缺的补,全程用 ip monitor 看有没有空档;v6 替换;写入失败与重试;重配置不闪断。"""
+"""内核对账:强杀后路由留着,重起后相同的不动、多余的删、缺的补,全程旁听内核通知看有没有空档;v6 替换;写入失败与重试;重配置不闪断。"""
 import os
 import re
 import sys
@@ -23,6 +23,7 @@ protocol kernel k6 {{ ipv6 {{ export all; }}; kernel table 3100; scan time 3; }}
 
 def run(t):
     import lab
+    import routemon
 
     a = t.lab.node("a")
     a.dummy("eth0", "192.0.2.1/24", "2001:db8::1/64")
@@ -31,25 +32,19 @@ def run(t):
     lab.wait_until("写进内核", lambda: "198.18.1.0/24" in kern() and "2001:db8:1::/48" in kern())
     time.sleep(1)
     t.rec("开始", kern())
-    a.ask(op="spawn", argv=["ip", "monitor", "route"], cwd="/", output=f"{a.dir}/mon")
-    time.sleep(0.5)
 
     def seen(w, f, wait=2.5):
         """f 期间内核路由的变动,逐条按先后;不同前缀之间的先后不比。"""
-        n = os.path.getsize(f"{a.dir}/mon")
-        six = lambda: {re.sub(r"\s+", " ", y).strip() for y in a.sh(["ip", "-6", "route", "show", "table", "3100"]).split("\n") if y.strip()}
-        was = six()
+        m = routemon.Mon(a)
         f()
         time.sleep(wait)
-        with open(f"{a.dir}/mon") as fh:
-            fh.seek(n)
-            x = [re.sub(r"\s+", " ", y).strip() for y in fh if "table 3100" in y or "table 0xc1c" in y]
+        r = m.stop()  # 听漏了就抛错,这次不算
+        x = r.pick(table=3100)
         # 重起时没变过的 v6 路由,bird 会重写一遍(黑洞还先删后加,有空档),rbird 不动它,更合要求(KRN-008):这种重写不比
-        same = {y.split(" dev ")[0].split(" metric ")[0] for y in was & six()}
-        rewritten = lambda y: "2001:" in y and y.removeprefix("Deleted ").split(" dev ")[0] in same
+        same = {k[2] for k, v in r.before.items() if k[0] == 6 and k[1] == 3100 and r.after.get(k) == v}
         if "强杀" in w:
-            x = [y for y in x if not rewritten(y)]
-        t.rec(w + ":变动", "\n".join(sorted(x, key=lambda y: re.search(r"\d+\.\d+\.\d+\.\d+/\d+|2001:db8:\d+::/\d+", y)[0])))
+            x = [e for e in x if e.net not in same]
+        t.rec(w + ":变动", "\n".join(f"{e.op} {e.net} metric {e.metric} proto {e.proto} {sorted(e.hops)}" for e in sorted(x, key=lambda e: e.net)))
         t.rec(w + ":之后", kern())
 
     def crash(new=None, between=None):

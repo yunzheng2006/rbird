@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 225 | 214 | 4 | 215 | 2 |
-| 2 | 102 | 89 | 1 | 86 | 3 |
+| 1 | 225 | 214 | 4 | 218 | 2 |
+| 2 | 102 | 89 | 1 | 88 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 83 | 7 | 41 | 60 | 2 |
+| 4 | 83 | 8 | 41 | 61 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 310 (75%) | 50 | 365 | 7 |
-| 全部 | 841 | 311 (37%) | 51 | 367 | 7 |
+| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 50 | 371 | 7 |
+| 全部 | 841 | 312 (37%) | 51 | 373 | 7 |
 
-用例 81 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/load/oom、cases/ospf/stubarea、cases/pipe/log。
+用例 82 个已在官方 bird 上跑通且两遍一致,6 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -178,7 +178,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-003 | 1 | 路由更新替换旧路由(同来源),相同则忽略并计入 ignored | B/nest/rt-table.c:1290-1420 | 用例:计数 | rib | bgp/pick<br>rib/select | 通过 |
 | RIB-004 | 1 | 递归下一跳(BGP `gateway recursive`):按 IGP 表最长匹配;IGP 度量参与选路;IGP 变化后所有依赖路由更新 | 上层系统;B/nest/rt-table.c:3632-3740 | 用例:切换与恢复 | rib | bgp/ibgp | 通过 |
 | RIB-005 | 1 | 下一跳不可解析的 BGP 路由:留在表里但 `unreachable`,不参与选优的规则与 bird 相同 | B/nest/rt-table.c:709-735 | 用例 | rib | bgp/ibgp | 通过 |
-| RIB-006 | 1 | 协议停用 / 会话断开时撤掉它的全部路由,别的协议同前缀的次优立即顶上,内核不出现空档 | 上层系统 | 用例:旁听内核通知看先后 | rib, sys | kernel/restart | 待重验 |
+| RIB-006 | 1 | 协议停用 / 会话断开时撤掉它的全部路由,别的协议同前缀的次优立即顶上,内核不出现空档 | 上层系统 | 用例:旁听内核通知看先后 | rib, sys | kernel/restart | 通过 |
 | RIB-007 | 1 | 导出过滤器把已导出的路由从"接受"变"拒绝"时发撤销 | B/nest/rt-table.c:850-1000 | 用例 | rib | rib/select | 通过 |
 | RIB-008 | 2 | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | 上层系统;DESIGN 3 | 性能用例 | rib | — | 待核 |
 | RIB-009 | 2 | `show route` 边走边让出,客户端断开后立即停止遍历 | 上层系统 | 用例:杀掉 birdc 后 CPU 回落 | cli, rib | — | 通过 |
@@ -406,7 +406,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RCF-015 | 1 | 重配置进行中再来一次:排队,只保留最后一次;`undo` 取消排队的 | B/conf/conf.c:376-400、462-480 | 用例 | daemon | reconf/queue | 通过 |
 | RCF-016 | 1 | 增删 `table`:有协议用着的表随协议一起处理,不泄漏 | B/nest/rt-table.c:3033 | 用例:来回切 20 次看内存 | rib | reconf/queue | 通过 |
 | RCF-017 | 1 | 反复重配置 100 次:内存不涨、描述符不涨 | DESIGN 1.5 | 用例 | 全部 | reconf/queue | 通过 |
-| RCF-018 | 2 | 从旧配置到新配置,内核里没有变化的路由不闪断 | 上层系统 | 用例:旁听内核通知 | sys, rib | kernel/restart | 待重验 |
+| RCF-018 | 2 | 从旧配置到新配置,内核里没有变化的路由不闪断 | 上层系统 | 用例:旁听内核通知 | sys, rib | kernel/restart | 通过 |
 | RCF-019 | 1 | 通道增删(单族变双栈):BGP 是否重启与 bird 相同 | B/nest/proto.c:925-960 | 用例 | bgp | reconf/rules | 通过 |
 
 ## 10. 内核路由
@@ -415,12 +415,12 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | KRN-001 | 1 | 写入的路由:`proto bird`(12)、指定 `metric`、指定表、直连写 `scope link`、经网关写 `scope global` | 上层系统;实跑 | 用例:`ip -N -d route` | sys | static/nexthop | 通过 |
 | KRN-002 | 1 | `src`(prefsrc)、`onlink`、多下一跳(`nexthop … weight`)、`unreachable/blackhole/prohibit` 类型 | 上层系统 | 用例 | sys | static/nexthop | 通过 |
-| KRN-003 | 1 | v6:替换用"先加后删"还是 replace、metric 相同的并存规则,与 bird 的可见结果一致(不出现重复、不丢) | B/sysdep/linux/netlink.c:1515-1560 | 用例 | sys | kernel/restart | 待重验 |
+| KRN-003 | 1 | v6:替换用"先加后删"还是 replace、metric 相同的并存规则,与 bird 的可见结果一致(不出现重复、不丢) | B/sysdep/linux/netlink.c:1515-1560 | 用例 | sys | kernel/restart | 通过 |
 | KRN-004 | 1 | **只动自己的**:同表里 `proto boot/static` 的 throw、unreachable 默认(大 metric)、metric 100 的静态默认,任何时候都不删不改;同前缀不同 metric 并存 | 上层系统 | 用例:预先放好这些路由,跑完整个生命周期再比 | sys | kernel/foreign | 通过 |
 | KRN-005 | 1 | 别的程序删了自己的路由:下一次扫描(按 `scan time`)补回;补回之前不告警不崩 | 上层系统 | 用例:scan time 2 | sys | kernel/foreign | 通过 |
 | KRN-006 | 1 | 表里多出 `proto bird` 但自己没有的路由:扫描时删掉 | B/sysdep/unix/krt.c:633-720 | 用例 | sys | kernel/foreign | 通过 |
 | KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 通过 |
-| KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/restart | 待重验 |
+| KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/restart<br>load/oom | 通过 |
 | KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 通过 |
 | KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/trouble | 通过 |
 | KRN-011 | 2 | netlink 通知丢失(缓冲溢出):`Kernel dropped some netlink messages, will resync on next scan.`,之后状态正确 | B/sysdep/linux/netlink.c:2009 | 用例:大量外部改动 | sys | kernel/overrun | 通过 |
@@ -486,7 +486,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | EXC-006 | 2 | 长时间抖动(每 2 秒断一次,持续 10 分钟)后状态正确、内存不涨 | DESIGN 1.5 | 用例 | 全部 | — | 未测 |
 | EXC-007 | 2 | 对端发乱码、超长报文、半个报文后停住:断会话,进程不受影响 | DESIGN 8 | 用例 + 模糊测试 | bgp, ospf, bfd, rpki | bgp/garbage | 待核 |
 | EXC-008 | 3 | 上层系统自己的集成实验在换成 rbird 后结果不变 | 上层系统 | 里程碑 3 | 全部 | — | 未测 |
-| EXC-009 | 2 | 系统时钟跳变(前跳、后跳):计时器不受影响 | B/lib/timer.c(单调时钟) | 用例:独立时间命名空间 | daemon | daemon/clock | 待核 |
+| EXC-009 | 2 | 系统时钟跳变(前跳、后跳):计时器不受影响 | B/lib/timer.c(单调时钟) | 用例:独立时间命名空间 | daemon | daemon/clock | 通过 |
 
 ## 13. 过载与内存保护(DESIGN 第 5 节)
 
@@ -512,7 +512,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-016 | 4 | 阈值只在 `rbird.limits` 或命令行;没有该文件时用默认值;bird 配置语法不扩展 | DESIGN 5.5 | 用例 | conf, daemon | daemon/limits.only(专有) | 通过 |
 | OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 未测 |
 | OVL-018 | 4 | 全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;以下按 1、2、4 核各自判定(8 核只作参考);**CPU 低于官方:** 全表在位时同场景比,各档都要过:空闲,CPU 秒与周期都不高于官方;每秒 30、80、500 条零散更新三档,CPU 秒与周期都 ≤ 官方 0.9 倍,两样都判,另加用户态指令 ≤ 0.85 倍(附加条件,光过这一样不算过)。周期含用户态与内核态;2000 条只列出作参考。只认同一台独占机器上交替跑或同场跑出的数。不因绝对值小而放宽(业主要求) | DESIGN 1 | `compat/bench` | 全部 | — | 不一致 |
-| OVL-019 | 4 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | DESIGN 5.4 | 用例 | daemon, sys | — | 通过 |
+| OVL-019 | 4 | 模拟崩溃 / 被 OOM 杀死后:内核路由保留,重启对账(KRN-008) | DESIGN 5.4 | 用例 | daemon, sys | load/oom | 通过 |
 | OVL-020 | 4 | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0)。同组另有进程先被 OOM 杀时,内核会在它的内存还没从账上减掉的空当里再挑一个,组用量明显低于上限也照杀:官方、本程序都碰到过(限 1 核各 5 遍,官方 3 次、本程序 0 次,另有一遍出过 1 次),单独计数,不算本程序超用 | DESIGN 5.6 | 压力用例,单独判定 | daemon, rib | — | 通过 |
 | OVL-021 | 4 | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | DESIGN 5.6 | 压力用例,单独判定 | bfd, ospf | — | 通过 |
 | OVL-022 | 4 | 同样压力下,BGP 会话全程不断(对端看到的建立次数不变) | DESIGN 5.6 | 压力用例,单独判定 | bgp | — | 通过 |
@@ -520,7 +520,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-024 | 4 | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | DESIGN 5.6 | 压力用例,单独判定 | bgp, rib | — | 通过 |
 | OVL-025 | 4 | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | DESIGN 5.6 | 压力用例,单独判定 | 全部 | — | 未测 |
 | OVL-026 | 4 | 小内存机器(总内存 2 GB,官方在跑时可用只剩约 150 MB)能完成替换与启动灌表:从启动到收敛的**峰值**内存 ≤ 官方同一时刻常驻 + 150 MB,目标不高于官方;不被 OOM 杀,会话不断,不靠换页 | 上层系统的小机器;实跑 | 整机基准放进限额 cgroup | 全部 | — | 未测 |
-| OVL-027 | 4 | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长。**40 核未实测**:以 1、2、4、8 核实测加单元测试(默认不按核数开线程)为准,用到更多核的机器替换前在真机上核对线程数 | 上层系统的大机器 | 用例:不同可用核数启动,数线程 | daemon, rib | daemon/threads.only(专有) | 未测 |
+| OVL-027 | 4 | 核数很多(40 核)时默认设置不开出一堆闲线程:线程数有上限,空闲 CPU 与内存不随核数增长。**40 核未实测**:以 1、2、4、8 核实测加单元测试(默认不按核数开线程)为准,用到更多核的机器替换前在真机上核对线程数 | 上层系统的大机器 | 用例:不同可用核数启动,数线程 | daemon, rib | daemon/threads.only(专有) | 通过 |
 | OVL-028 | 4 | 只要有一条路由因保护动作没进表就看得见:按通道计数、日志、控制口都有,外部程序能据此告警;补齐后自动消失。没有缺时不得误报 | 协调方定 | 用例:打开拒收后告急再恢复,全程对照计数与实际缺的条数 | conf, cli | — | 未测 |
 | OVL-029 | 4 | 内存真到上限:宁可进程被杀后重启(被杀期间内核路由原样保留,OVL-019;重启后的空档见 KRN-024),不得静默缺路由后继续运行 | 协调方定 | 用例:`load/stress.py --squeeze` 顶到上限,结局只能是逐前缀完整,或被杀后重启补齐 | daemon, rib | load/ceiling.only(专有) | 待核 |
 | OVL-030 | 4 | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | 协调方定 | 单元测试 `crates/bgp/tests/pair.rs` 的 `a_rate_that_keeps_changing_still_reads`(改回旧写法要失败);整机 `load/share.py`,20 个会话同时灌 | conf, bgp | — | 未测 |
