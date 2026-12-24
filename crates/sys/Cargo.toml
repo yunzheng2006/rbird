@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 rbird-core.workspace = true
+ahash.workspace = true
 libc.workspace = true
 smallvec.workspace = true
