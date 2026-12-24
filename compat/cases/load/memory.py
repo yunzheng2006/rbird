@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -69,7 +70,7 @@ class Boxed(lab.Daemon):
     def inside(self, g):
         self.wrap = f"{self.dir}/start.sh"
         with open(self.wrap, "w") as f:
-            f.write(f'#!/bin/sh\necho $$ > {g.path}/cgroup.procs\nexec {os.path.abspath(lab.rbird_path())} "$@"\n')
+            f.write(f'#!/bin/sh\necho $$ > {g.path}/cgroup.procs\nexec {os.path.abspath(lab.BIRD if self.impl == "bird" else lab.rbird_path())} "$@"\n')
         os.chmod(self.wrap, 0o755)
 
     bin = property(lambda self: self.wrap)
@@ -81,6 +82,7 @@ class Group:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
             f.write("+memory +cpu")
         os.mkdir(self.path)
+        self.since = time.time()
 
     def set(self, k, v):
         with open(f"{self.path}/{k}", "w") as f:
@@ -89,6 +91,9 @@ class Group:
     def get(self, k):
         with open(f"{self.path}/{k}") as f:
             return f.read()
+
+    def report(self):
+        return lab.oom_report(self.path, self.since)
 
     def events(self):
         return {k: int(v) for k, v in (x.split() for x in self.get("memory.events").splitlines())}
@@ -163,6 +168,12 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             now = time.monotonic() - t0
             if loaded is None and inj().get("phase") == "churn":
                 loaded = now
+            if limit and o.freeze and loaded and now > loaded + 2:
+                # 反证:把进程停住几秒,OSPF、BFD 那条必须判得出来
+                os.kill(d.pid(), signal.SIGSTOP)
+                time.sleep(o.freeze)
+                os.kill(d.pid(), signal.SIGCONT)
+                o.freeze = 0
             if loaded and back is None and now > loaded + min(20, o.secs / 3):
                 back = rollback(d) if limit else {}
             if loaded is None and limit and int(now) % 10 == 0:
@@ -195,12 +206,19 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         stop.set()
         i = inj()
         lp, ls = dp.log()[marks[0]:], ds.log()[marks[1]:]
+        # 各出现几次,都看对端的日志。平时必须全是 0;反证里要看到它们真的会出现,否则"没有"不说明什么
+        seen = info["对端日志里"] = {
+            "OSPF 离开 Full": lp.count("changed state from Full"),
+            "BFD 离开 Up": len(re.findall(r"Session to \S+ changed state from Up", lp)),
+            "普通会话停下": ls.count("a: State changed to stop"),
+            "普通会话的路由没了": ls.count("a.ipv4 > removed"),
+        }
         ok = {
             "进程没死、没有被 OOM 杀": (alive and not ev.get("oom_kill"), "OVL-020"),
-            "OSPF、BFD 没断": (alive and "changed state from Full" not in lp and "Session to" not in ls, "OVL-021"),
+            "OSPF、BFD 没断": (alive and not seen["OSPF 离开 Full"] and not seen["BFD 离开 Up"], "OVL-021"),
             "灌表会话没断": (i.get("drops") == 0 and i.get("notify") is None, "OVL-022"),
-            "普通会话没断": (alive and "State changed to stop" not in ls and "session closed" not in ls, "OVL-022"),
-            "对外宣告没变": (alive and "a.ipv4 > removed" not in ls and i.get("withdraws_in") == 0, "OVL-023"),
+            "普通会话没断": (alive and not seen["普通会话停下"], "OVL-022"),
+            "对外宣告没变": (alive and not seen["普通会话的路由没了"] and i.get("withdraws_in") == 0, "OVL-023"),
             "补全": (n == o.routes, "OVL-024"),
         }
         if limit:
@@ -212,6 +230,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         info["条数"], info["摘要"] = n, sig
         if d.pid():
             d.stop(timeout=120)
+        info["收尾"] = g.report()
     os.rmdir(g.path)
     return info, ok
 
@@ -246,6 +265,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=1000000)
     ap.add_argument("--room", type=int, default=8)
+    ap.add_argument("--freeze", type=int, default=0, help="反证用:限内存那遍灌完后把进程停住这么多秒")
     ap.add_argument("--cpus", type=int, default=0)
     ap.add_argument("--secs", type=int, default=120)
     ap.add_argument("--json")
