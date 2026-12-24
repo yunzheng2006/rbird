@@ -11,9 +11,11 @@
 //! - `mrt_feed peer <监听地址:端口> <AS> <4|6|46> <下一跳 v4> <下一跳 v6> [选项 …]`
 //!   等被测来连。选项:`file=<目录>/<编号>`、`max=条数`(只取前若干条)、`first=AS`(路径最前面加一段)、
 //!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、
+//!   `gr=1`(声明平滑重启能力,整表后发 End-of-RIB)、
+//!   `gr=120`(同上,并声明重启时限 120 秒、各地址族保留转发:它断开时被测会替它留着路由)、
 //!   `churn=1`(限了 `max` 也照样能按 `rate` 重放更新)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -323,6 +325,8 @@ impl Opts {
         }
         let mut w = Vec::new();
         let mut large = self.large.clone();
+        // 数据里自带下一跳的(编号 3,4 或 16 字节)照它,用来演反射路由;公开表整理时已去掉这一项
+        let mut own: Option<&[u8]> = None;
         if round != 0 {
             [64511, 0, round].iter().for_each(|x: &u32| large.extend(x.to_be_bytes()));
         }
@@ -343,6 +347,7 @@ impl Opts {
                     put(&mut w, f, c, &p);
                 }
                 (32, _) => large.extend(v),
+                (3, _) => own = Some(v),
                 _ => put(&mut w, f, c, v),
             }
         }
@@ -354,12 +359,12 @@ impl Opts {
         }
         if v6 {
             let mut v = vec![0, 2, 1, 16];
-            v.extend(self.nh6.octets());
+            v.extend(own.unwrap_or(&self.nh6.octets()));
             v.push(0);
             v.extend(n);
             put(&mut w, 0x80, 14, &v);
         } else {
-            put(&mut w, 0x40, 3, &self.nh4.octets());
+            put(&mut w, 0x40, 3, own.unwrap_or(&self.nh4.octets()));
         }
         body.extend([0, 0]);
         body.extend((w.len() as u16).to_be_bytes());
@@ -382,6 +387,8 @@ fn wall() -> f64 {
 /// 命令(做完各回一行):
 /// - `announce` / `withdraw`:整表。
 /// - `rate N`:每秒改 N 条前缀,用这个对端的真实更新循环放,每圈属性都不同;0 停。不等做完。
+/// - `churn N`:每秒改 N 条,把整张表从头到尾循环地改属性,每次改出来的都是以前没出现过的;五分之一的条目先撤、约一秒后再宣告。0 停,回 `churn 0 <共改了几条>`。
+/// - `renew`:以后宣告的整表换成从没出现过的属性。`reset`:直接断 TCP;`cease`:先发 NOTIFICATION 再断。
 /// - `probe <v4 网段>`:轮流宣告、撤销这个 /24,回 `probe <1 宣告|0 撤销> <发出的墙上时间>`。
 /// - `count`:回 `count <收到的 UPDATE> <其中的前缀> <已按 rate 发出的前缀>`。
 /// - `dump <文件>`:此刻被测向它宣告着的全部路由,一行一条:前缀、下一跳、按编号排好的属性(都是十六进制)。
@@ -441,13 +448,31 @@ fn peer(a: &[String]) {
     for v6 in &af {
         caps.extend([1, 4, 0, if *v6 { 2 } else { 1 }, 0, 1]);
     }
+    // gr=1:像官方缺省的 aware 那样声明平滑重启能力,整表发完后发 End-of-RIB
+    let gr = o.contains_key("gr");
+    if gr {
+        let t: u16 = o["gr"].parse().unwrap();
+        let full: &[bool] = if t > 1 { &af } else { &[] };
+        caps.extend([64, 2 + 4 * full.len() as u8]);
+        caps.extend(if t > 1 { t } else { 0 }.to_be_bytes());
+        full.iter().for_each(|v6| caps.extend([0, if *v6 { 2 } else { 1 }, 1, 0x80]));
+    }
     open.extend([caps.len() as u8 + 2, 2, caps.len() as u8]);
     open.extend(caps);
 
+    let mut end = Vec::new();
+    for v6 in &af {
+        if gr && !*v6 {
+            message(&mut end, 2, &[0; 4]);
+        } else if gr {
+            message(&mut end, 2, &[0, 0, 0, 6, 0x80, 15, 3, 0, 2, 1]);
+        }
+    }
     let listener = TcpListener::bind(local).unwrap_or_else(|e| panic!("{local}: {e}"));
     // 第几条连接、连接本身:断开前后可能两条并存,先连的不许盖掉后连的
     let conn: Conn = Arc::default();
     let held: Held = Arc::default();
+    let marked: Marked = Arc::default();
     let keep = o.contains_key("keep");
     let seen: Arc<[AtomicU64; 3]> = Arc::default();
     let rate: Arc<AtomicU64> = Arc::default();
@@ -494,6 +519,7 @@ fn peer(a: &[String]) {
     }
     {
         let (conn, seen, held) = (conn.clone(), seen.clone(), held.clone());
+        let marked = marked.clone();
         std::thread::spawn(move || {
             for (id, s) in listener.incoming().enumerate() {
                 let Ok(mut s) = s else { continue };
@@ -506,21 +532,78 @@ fn peer(a: &[String]) {
                 }
                 let (c, conn, seen) = (s.try_clone().unwrap(), conn.clone(), seen.clone());
                 let held = keep.then(|| held.clone());
-                std::thread::spawn(move || reader(s, (id, c), conn, seen, held));
+                let marked = marked.clone();
+                std::thread::spawn(move || reader(s, (id, c), conn, seen, held, marked));
             }
         });
     }
     println!("ready {total}");
     let mut probe = false;
+    let (churn, churned): (Arc<AtomicU64>, Arc<AtomicU64>) = Default::default();
+    let mut first = 1 << 20; // 每次 churn 的圈号从没用过的开始
     for l in std::io::stdin().lock().lines() {
         let l = l.unwrap();
         let w: Vec<&str> = l.split_whitespace().collect();
         match w[..] {
-            ["announce"] => println!("sent {}", send(&up)),
+            ["announce"] => println!("sent {}", send(&up) && send(&end)),
             ["withdraw"] => println!("sent {}", send(&down)),
             ["rate", n] => {
                 rate.store(n.parse().unwrap(), Relaxed);
                 println!("rate {n}");
+            }
+            ["churn", n] => {
+                let n: u64 = n.parse().unwrap();
+                churn.store(n, Relaxed);
+                if n == 0 {
+                    println!("churn 0 {}", churned.swap(0, Relaxed));
+                    continue;
+                }
+                println!("churn {n}");
+                // 表这时才再读一遍:平时不多占内存
+                let mut table = vec![];
+                for (v6, f) in af.iter().filter_map(|v6| Some((*v6, o.get("file")?))) {
+                    let mut n = 0;
+                    for (a, l) in load(&format!("{f}.{}", if v6 { 6 } else { 4 })) {
+                        if n >= max {
+                            break;
+                        }
+                        n += nets(&l).len();
+                        table.push((v6, a, l));
+                    }
+                }
+                first += 1 << 10;
+                let first = first;
+                let (send, opt, churn, churned) = (send.clone(), opt.clone(), churn.clone(), churned.clone());
+                std::thread::spawn(move || {
+                    let (t0, len, mut i, mut n) = (Instant::now(), table.len(), 0, 0);
+                    // 先撤的那些提前这么多个报文撤
+                    let ahead = (churn.load(Relaxed) as usize / 4).clamp(1, 2000).min(len / 2);
+                    while len > 0 && churn.load(Relaxed) > 0 {
+                        if n as f64 > t0.elapsed().as_secs_f64() * churn.load(Relaxed) as f64 {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        let (mut b, soon) = (vec![], (i + ahead) % len);
+                        if soon % 5 == 0 {
+                            b.extend(opt.update(table[soon].0, &[], &table[soon].2, 0));
+                        }
+                        let (v6, a, l) = &table[i % len];
+                        b.extend(opt.update(*v6, a, l, (i / len) as u32 + first));
+                        if !send(&b) {
+                            return;
+                        }
+                        n += nets(l).len();
+                        churned.store(n as u64, Relaxed);
+                        i += 1;
+                    }
+                    // 收尾:提前撤掉、还没补宣告的补上
+                    for k in i..i + ahead {
+                        let (v6, a, l) = &table[k % len];
+                        if len > 0 && k % len % 5 == 0 {
+                            send(&opt.update(*v6, a, l, (k / len) as u32 + first));
+                        }
+                    }
+                });
             }
             ["probe", ip] => {
                 probe = !probe;
@@ -549,6 +632,39 @@ fn peer(a: &[String]) {
                 }
                 println!("dumped {}", g.len());
             }
+            // 记下手上的前缀:下次重连后全部收回来时报 `back 条数`;收到 End-of-RIB 报 `eor 4|6 还差几条`
+            ["mark"] => {
+                let k: BTreeSet<_> = held.lock().unwrap().keys().cloned().collect();
+                println!("marked {}", k.len());
+                *marked.lock().unwrap() = k;
+            }
+            ["renew"] => {
+                first += 1 << 10;
+                let mut fresh = vec![];
+                for (v6, f) in af.iter().filter_map(|v6| Some((*v6, o.get("file")?))) {
+                    let mut n = 0;
+                    for (a, l) in load(&format!("{f}.{}", if v6 { 6 } else { 4 })) {
+                        if n >= max {
+                            break;
+                        }
+                        n += nets(&l).len();
+                        fresh.extend(opt.update(v6, &a, &l, first));
+                    }
+                }
+                up = fresh;
+                println!("renewed");
+            }
+            ["reset" | "cease"] => {
+                if w[0] == "cease" {
+                    let mut m = Vec::new();
+                    message(&mut m, 3, &[6, 4]);
+                    send(&m);
+                }
+                if let Some(c) = conn.lock().unwrap().take() {
+                    let _ = c.1.shutdown(std::net::Shutdown::Both);
+                }
+                println!("reset");
+            }
             ["drop"] => {
                 // 读的线程也拿着一份,只放手关不掉
                 if let Some(c) = conn.lock().unwrap().take() {
@@ -564,8 +680,12 @@ fn peer(a: &[String]) {
 /// 收到、还没撤的路由:(是不是 v6, 前缀) -> 写好的属性。
 type Held = Arc<Mutex<BTreeMap<(bool, Vec<u8>), Arc<str>>>>;
 
+/// `mark` 时手上有的前缀。
+type Marked = Arc<Mutex<BTreeSet<(bool, Vec<u8>)>>>;
+
 /// 把一个 UPDATE 记进去。属性按编号排,不计长度字段的写法。
-fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
+/// lost:上次 `mark` 记下、重连后还没收回来的前缀;收到一条划掉一条。
+fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, lost: &mut BTreeSet<(bool, Vec<u8>)>, b: &[u8]) -> Option<()> {
     let mut x = Rd(b);
     let l = x.n(2)?;
     for n in nets(x.take(l)?) {
@@ -598,7 +718,9 @@ fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
     let text: Arc<str> = text.into();
     for (v6, b) in new {
         for n in nets(b) {
-            h.insert((v6, n.to_vec()), text.clone());
+            let k = (v6, n.to_vec());
+            lost.remove(&k);
+            h.insert(k, text.clone());
         }
     }
     Some(())
@@ -606,7 +728,16 @@ fn hold(h: &mut BTreeMap<(bool, Vec<u8>), Arc<str>>, b: &[u8]) -> Option<()> {
 
 type Conn = Arc<Mutex<Option<(usize, TcpStream)>>>;
 
-fn reader(s: TcpStream, (id, c): (usize, TcpStream), conn: Conn, seen: Arc<[AtomicU64; 3]>, held: Option<Held>) {
+fn reader(
+    s: TcpStream,
+    (id, c): (usize, TcpStream),
+    conn: Conn,
+    seen: Arc<[AtomicU64; 3]>,
+    held: Option<Held>,
+    marked: Marked,
+) {
+    let mut lost = marked.lock().unwrap().clone();
+    let mut wait = !lost.is_empty();
     // 重连后从头算
     if let Some(h) = &held {
         h.lock().unwrap().clear();
@@ -631,7 +762,16 @@ fn reader(s: TcpStream, (id, c): (usize, TcpStream), conn: Conn, seen: Arc<[Atom
             }
             2 => {
                 if let Some(h) = &held {
-                    hold(&mut h.lock().unwrap(), &b);
+                    hold(&mut h.lock().unwrap(), &mut lost, &b);
+                    if wait && lost.is_empty() {
+                        wait = false;
+                        println!("back {}", h.lock().unwrap().len());
+                    }
+                }
+                match b[..] {
+                    [0, 0, 0, 0] => println!("eor 4 {}", lost.len()),
+                    [0, 0, 0, 6, _, 15, 3, 0, 2, 1] | [0, 0, 0, 7, _, 15, 0, 3, 0, 2, 1] => println!("eor 6 {}", lost.len()),
+                    _ => {}
                 }
                 let mut x = Rd(&b);
                 let mut n = 0;
