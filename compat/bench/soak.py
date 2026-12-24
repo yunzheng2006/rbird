@@ -50,6 +50,9 @@ def sample(r, live):
         x = open(live).read().strip().split("\n")[-1].split("|")
         if len(x) == 2 and len(x[0].split()) == 7:
             d["calls"], d["live"], d["blocks"], d["free"], d["heap"], d["mapped"] = map(int, x[0].split()[1:])
+            # 常驻着却没分配出去的。free(mallinfo 的 fordblks)把已经还给系统的页也算空着,偏大,只留作参考。
+            # 自己映射内存、不走 malloc 的程序(官方就是)这个数没有意义
+            d["idle"] = d["anon"] * 1024 - d["live"]
             d["grew"] = x[1].split()[:60]
     return d, fds
 
@@ -92,7 +95,7 @@ def verdict(calm, peaks, per_round):
     month = 30 * 86400 * 30 / per_round
     bad, out = [], {"month_rounds": round(month)}
     n = min(len(calm), len(peaks))
-    series = {k: [s[k] for s in calm[1:n]] for k in ("rss", "live", "free") if k in calm[0]} | {"peak": peaks[1:n]}
+    series = {k: [s[k] for s in calm[1:n]] for k in ("rss", "live", "idle") if k in calm[0]} | {"peak": peaks[1:n]}
     if n < 7:
         return out, [f"只有 {n} 轮,判不了"]
     for k, y in series.items():
@@ -103,8 +106,8 @@ def verdict(calm, peaks, per_round):
         t = f.slope / err if err else 0.0 if not f.slope else 99.0
         grow = 100 * f.slope * month / statistics.mean(y)
         out[k] = {"slope": round(f.slope, 1), "err": round(err, 1), "t": round(t, 2), "month%": round(grow, 1), "swing": round(max(y) - min(y))}
-        # 空着的只列数,看常驻涨在哪里;判不判看常驻
-        if t >= 2 and grow > 5 and k != "free":
+        # 没还的只列数,看常驻涨在哪里;判不判看常驻
+        if t >= 2 and grow > 5 and k != "idle":
             bad.append(f"{k}:斜率是误差的 {t:.1f} 倍,外推一个月涨 {grow:.0f}%")
     rows = [dict(v.split(":") for v in s.get("grew") or []) for s in calm[2:n]]
     for k in sorted({k for r in rows for k in r}, key=int):
@@ -231,7 +234,7 @@ def main():
             say(h=hours(), cycle=cycle, peak=peaks[-1])
             cycle += 1
         num, no = verdict([s for _, s in calm], peaks, a.rate * a.phase)
-        say(verdict=num, unit="rss、peak 是 KiB,live、free(堆里空着的)是字节,斜率按轮", failed=no)
+        say(verdict=num, unit="rss、peak 是 KiB,live、idle(常驻着却没分配出去的)是字节,斜率按轮", failed=no)
         bad += no
         log = open(r.log).read()
         say(cycles=cycle, bug=len(re.findall("<(?:BUG|FATAL)>", log)), log_bytes=len(log), bad=bad)
