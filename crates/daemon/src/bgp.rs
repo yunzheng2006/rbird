@@ -90,6 +90,9 @@ impl ExportPolicy for Rules {
     fn never(&self, src: ProtoId, peer: Option<&PeerRef>) -> bool {
         self.0.never(src, peer)
     }
+    fn passes(&self, src: ProtoId, attrs: &RouteAttrs) -> bool {
+        self.0.passes(src, attrs)
+    }
 }
 
 struct Conn {
