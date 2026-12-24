@@ -65,12 +65,19 @@ def sender(k, n4, n6, state):
             s.settimeout(20)
             s.connect(("192.0.2.1", 179))
             s.sendall(msg(1, struct.pack("!BHH", 4, 23456, 240) + socket.inet_aton(me) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
-            got = b""
-            while got.count(b"\xff" * 16) < 2:
-                d = s.recv(4096)
-                if not d:
-                    raise OSError("closed")
-                got += d
+            for _ in range(2):
+                hdr = b""
+                while len(hdr) < 19:
+                    d = s.recv(19 - len(hdr))
+                    if not d:
+                        raise OSError("closed")
+                    hdr += d
+                need = struct.unpack_from("!H", hdr, 16)[0]
+                while len(hdr) < need:
+                    d = s.recv(need - len(hdr))
+                    if not d:
+                        raise OSError("closed")
+                    hdr += d
         except OSError:
             time.sleep(0.02)
             continue

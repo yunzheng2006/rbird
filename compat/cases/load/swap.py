@@ -96,6 +96,19 @@ def save(path, x):
     os.rename(path + ".new", path)
 
 
+def _recv_msg(s):
+    """Read exactly one BGP message from the socket.  Return the type byte."""
+    b, need = b"", 19
+    while len(b) < need:
+        d = s.recv(need - len(b))
+        if not d:
+            raise OSError("closed")
+        b += d
+        if len(b) >= 19 and need == 19:
+            need = struct.unpack_from("!H", b, 16)[0]
+    return b[18]
+
+
 def dial(local, asn, peer, v6=False):
     s = socket.socket()
     s.bind((local, 0))
@@ -103,12 +116,9 @@ def dial(local, asn, peer, v6=False):
     s.connect((peer, 179))
     caps = b"\x01\x04\x00\x01\x00\x01" + b"\x01\x04\x00\x02\x00\x01" * v6 + b"\x41\x04" + struct.pack("!I", asn)
     s.sendall(msg(1, struct.pack("!BHH", 4, 23456, 240) + socket.inet_aton(local) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
-    got = b""
-    while got.count(b"\xff" * 16) < 2:
-        d = s.recv(4096)
-        if not d:
-            raise OSError("closed")
-        got += d
+    t_open, t_ka = _recv_msg(s), _recv_msg(s)
+    if (t_open, t_ka) != (1, 4):
+        raise OSError(f"handshake: expected OPEN+KEEPALIVE, got types {t_open},{t_ka}")
     s.settimeout(None)
     s.setblocking(False)
     return s

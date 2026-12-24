@@ -32,11 +32,17 @@ def connect():
         try:
             s = socket.create_connection(("192.0.2.1", 179), 5, ("192.0.2.2", 0))
             s.sendall(msg(1, struct.pack("!BHH", 4, 64501, 240) + socket.inet_aton("192.0.2.2") + b"\x0e\x02\x0c\x01\x04\0\x01\0\x01\x41\x04" + struct.pack("!I", 64501)) + msg(4))
-            b = b""
-            while b.count(b"\xff" * 16) < 2:
-                x = s.recv(4096)
-                if not x: raise OSError
-                b += x
+            for _ in range(2):
+                hdr = b""
+                while len(hdr) < 19:
+                    x = s.recv(19 - len(hdr))
+                    if not x: raise OSError
+                    hdr += x
+                need = struct.unpack_from("!H", hdr, 16)[0]
+                while len(hdr) < need:
+                    x = s.recv(need - len(hdr))
+                    if not x: raise OSError
+                    hdr += x
             s.setblocking(False)
             return s
         except OSError:

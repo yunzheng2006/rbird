@@ -30,8 +30,11 @@ add = b"".join(map(ann, range(KEEP, N))); first = b"".join(map(ann, range(KEEP))
 rm = b"".join(wd(i, min(N, i + 500)) for i in range(KEEP, N, 500))
 s = socket.create_connection(("192.0.2.1", 179), 20, ("192.0.2.2", 0))
 s.sendall(msg(1, struct.pack("!BHH", 4, 64501, 240) + socket.inet_aton("192.0.2.2") + b"\x0e\x02\x0c\x01\x04\0\x01\0\x01\x41\x04" + struct.pack("!I", 64501)) + msg(4))
-b = b""
-while b.count(b"\xff" * 16) < 2: b += s.recv(4096)
+for _ in range(2):
+    hdr = b""
+    while len(hdr) < 19: hdr += s.recv(19 - len(hdr))
+    need = struct.unpack_from("!H", hdr, 16)[0]
+    while len(hdr) < need: hdr += s.recv(need - len(hdr))
 s.sendall(first); print("up", flush=True)
 for l in sys.stdin:
     s.sendall(add if l.strip() == "add" else rm); print("ok", flush=True)

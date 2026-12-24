@@ -63,12 +63,19 @@ def feeder(n, ctl):
         caps = b"\x01\x04\0\x01\0\x01" + b"\x41\x04" + struct.pack("!I", 64501) + b"\x40\x06\x00\x78\0\x01\x01\x80"  # 不能说自己也在重启:那样被测不等我们,表还空着就去对账
         try:
             s.sendall(msg(1, struct.pack("!BHH", 4, 64501, 240) + socket.inet_aton("192.0.2.2") + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
-            got = b""
-            while got.count(b"\xff" * 16) < 2:
-                x = s.recv(4096)
-                if not x:
-                    raise OSError
-                got += x
+            for _ in range(2):
+                hdr = b""
+                while len(hdr) < 19:
+                    x = s.recv(19 - len(hdr))
+                    if not x:
+                        raise OSError
+                    hdr += x
+                need = struct.unpack_from("!H", hdr, 16)[0]
+                while len(hdr) < need:
+                    x = s.recv(need - len(hdr))
+                    if not x:
+                        raise OSError
+                    hdr += x
             by = collections.defaultdict(list)
             for k, h in have.items():
                 by[h].append(k)
