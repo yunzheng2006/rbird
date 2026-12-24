@@ -52,6 +52,7 @@ import norm  # noqa: E402
 
 STEPS = ("steady", "down", "back", "reconf")
 H = lambda b: blake2b(b, digest_size=8).hexdigest()
+ROA = re.compile(rb"AS\d+ ")
 STAMP = re.compile(rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?")
 
 
@@ -93,6 +94,9 @@ def index_routes(raw, idx):
                     table = ln.split()[1].rstrip(b":")
                 elif ln.strip():
                     key, _, rest = ln.partition(b" ")
+                    if ROA.match(rest):  # 同一前缀可以有好几个起源,各算各的
+                        origin, _, rest = rest.partition(b" ")
+                        key += b" " + origin
                     start, parts = pos, [STAMP.sub(b"<t>", rest.strip()) + b"\n"]
                     n += 1
             pos += len(ln)
@@ -861,6 +865,8 @@ def run(a):
             for k, f in feeds.items():
                 f.cmd(f"dump {d}/to-{k}")
                 f.want("dumped", 300)
+            if a.pack:  # 全量表时每个时刻几个 GB;比的时候再逐个解开
+                subprocess.run(["zstd", "-q", "-T0", "--rm", *(f"{d}/to-{k}" for k in feeds)], check=True)
             alive()
             down = {k: info(k) for k in c.bgp if not info(k).startswith("Established")}
             say(f"{step}:已存,{time.monotonic() - t0:.0f} 秒;没建立的会话 {down};OSPF Full {near()}/{total};存之前", json.dumps(use), "存之后", json.dumps({**shape.rss(pid), "drops": drops()}))
@@ -1079,10 +1085,18 @@ def diff(a):
             diff_routes(r, step + " 被拒", x + "/filtered", y + "/filtered")
         diff_lines(r, f"{step} 内核 ", x + "/kernel.idx", y + "/kernel.idx", lambda k: "v%s 表 %s" % tuple(k.decode().split("|")[:2]))
         for f in sorted(z for z in os.listdir(x) if z.startswith("to-")):
+            if f.endswith(".idx"):
+                continue
+            pack, f = f.endswith(".zst"), f.removesuffix(".zst")
             for d in (x, y):
-                index_lines(f"{d}/{f}", f"{d}/{f}.idx", lambda ln: b" ".join(ln.split(b" ", 2)[:2])) if not f.endswith(".idx") else None
-            if not f.endswith(".idx"):
-                diff_lines(r, f"{step} 发给 {f[3:]}", f"{x}/{f}.idx", f"{y}/{f}.idx")
+                if pack:
+                    subprocess.run(["zstd", "-q", "-d", "-f", f"{d}/{f}.zst", "-o", f"{d}/{f}"], check=True)
+                index_lines(f"{d}/{f}", f"{d}/{f}.idx", lambda ln: b" ".join(ln.split(b" ", 2)[:2]))
+            diff_lines(r, f"{step} 发给 {f[3:]}", f"{x}/{f}.idx", f"{y}/{f}.idx")
+            if pack:
+                for d in (x, y):
+                    os.unlink(f"{d}/{f}")
+                    os.unlink(f"{d}/{f}.idx")
         with open(x + "/state.json") as f, open(y + "/state.json") as g:
             p, q = json.load(f), json.load(g)
         r.line(f"{step} 会话与邻居状态", 1, {"不同": 1} if p != q else {}, [f"- {p}\n+ {q}"])
@@ -1106,6 +1120,7 @@ q.add_argument("--flap")
 q.add_argument("--edit", action="append", default=[])
 q.add_argument("--max", type=int, default=0)
 q.add_argument("--filtered", action="store_true")
+q.add_argument("--pack", action="store_true", help="发给各对端的内容压缩存放,全量表时用")
 q.add_argument("--tamper", action="store_true")
 q = s.add_parser("swap")
 for k in ("conf", "feed", "data", "dut", "new", "out"):
