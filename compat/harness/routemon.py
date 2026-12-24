@@ -64,14 +64,14 @@ def dump(tag):
         rec.extend((tag, time.time(), b) for b in got)
 def drain():
     global seen
-    # 平常每 20 毫秒至少转一圈;隔久了是自己没轮上跑,这期间到的都记晚了
-    now = time.time(); from_ = seen if now - seen > 0.1 else now
+    # 一律从上次收空算起:自己没轮上跑的那段,到的也都记晚了。平常每 10 毫秒至少转一圈,最多偏大这么多
+    now = time.time(); from_ = seen
     try:
         while True:
             # 一条通知不过几百字节。缓冲给大了每次都要向系统现要现还,一秒只收得了五万来条
             b = s.recv(1 << 14); now = time.time(); rec.append((b"E", now, b))
     except BlockingIOError:
-        if now - from_ > 0.02: rec.append((b"S", from_, struct.pack("=d", now)))
+        if now - from_ > 0.03: rec.append((b"S", from_, struct.pack("=d", now)))
         seen = now
     except OSError as e:
         if e.errno != 105: raise
@@ -81,7 +81,7 @@ s = sock(int(sys.argv[1])); s.bind((0, 0x40 | 0x400)); s.setblocking(False)
 dump(b"B")
 seen = time.time(); drain(); print("on", flush=True)
 while True:
-    r = select.select([s, 0], [], [], 0.02)[0]
+    r = select.select([s, 0], [], [], 0.01)[0]
     if s in r or not r: drain()
     elif 0 in r:
         if not os.read(0, 1): break
