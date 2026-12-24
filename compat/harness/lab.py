@@ -48,19 +48,23 @@ class Timeout(Fail):
 
 def oom_report(path, since):
     """限内存的用例收尾时调:本组的 memory.events,连同内核记下的 OOM(谁触发、上限、匿名内存、套接字、slab 各多少)。
-    `since` 是用例开始的时间戳;内核里 anon、sock、slab 按字节记,这里都换成 MB。"""
+    `since` 是用例开始的时间戳;内核里 anon、sock、slab 按字节记,这里都换成 MB。
+    每次杀进程各一条,带进程号和时刻。杀得太密时内核不再逐次写用量,那几条只有"杀了、进程号、时刻",不能拿前一条的用量当它的。"""
     out = {}
     try:
         with open(f"{path}/memory.events") as f:
             out["memory.events"] = {k: int(v) for k, v in (x.split() for x in f)}
     except OSError as e:
         out["memory.events"] = str(e)
-    r = subprocess.run(["journalctl", "-k", "-o", "cat", "--no-pager", "--since", f"@{int(since) - 1}"], capture_output=True, text=True)
+    r = subprocess.run(["journalctl", "-k", "-o", "short-unix", "--no-pager", "--since", f"@{int(since) - 1}"], capture_output=True, text=True)
     if r.returncode:
         out["内核日志"] = "取不到:" + r.stderr.strip()[:200]
         return out
     kills, cur, mine = [], {}, False
     for x in r.stdout.splitlines():
+        if not (m := re.match(r"([\d.]+) \S+ kernel: (.*)", x)):
+            continue
+        at, x = float(m[1]), m[2]
         if m := re.match(r"(.+) invoked oom-killer", x):
             cur, mine = {"谁触发": m[1]}, False
         elif m := re.match(r"memory: usage (\d+)kB, limit (\d+)kB", x):
@@ -71,8 +75,13 @@ def oom_report(path, since):
                 kills.append(cur)
         elif mine and (m := re.match(r"(anon|file|kernel|sock|slab|pagetables|kernel_stack) (\d+)$", x)):
             cur[m[1] + " MB"] = round(int(m[2]) / 1e6, 1)
-        elif mine and (m := re.search(r"Killed process \d+ \((.+?)\)", x)):
-            cur["杀了"] = m[1]
+        elif m := re.search(r"Killed process (\d+) \((.+?)\)", x):
+            if mine and "杀了" in cur:
+                # 没有新的用量记录:另记一条
+                cur = {}
+                kills.append(cur)
+            if mine:
+                cur.update({"杀了": m[2], "进程号": int(m[1]), "时刻": at})
     out["OOM"] = kills
     return out
 
