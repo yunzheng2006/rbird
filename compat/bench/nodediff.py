@@ -191,11 +191,16 @@ class Flow:
         d.sh("true" + "".join(f"; ip -{v} rule add iif {i} lookup 1000 pref 91" for i in (port, uplink) for v in "46"))
         ways = []
         for v in "46":
-            by = {}  # 按下一跳分,一个上游一组
+            by, inner = {}, {}  # 按下一跳分,一个上游一组;走骨干口的按口分
             for x in d.sh(f"ip -{v} route show table 1000").splitlines():
                 w = x.split()
                 if f"dev {uplink}" in x and "via" in w and "/" in w[0]:
                     by.setdefault(w[w.index("via") + 1], []).append(w[0])
+                elif "via" in w and "/" in w[0] and w[w.index("dev") + 1] in net.near:
+                    inner.setdefault(w[w.index("dev") + 1], []).append(w[0])
+            for i, far in sorted(inner.items()):
+                far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)]][:40]
+                ways.append((f"v{v} 上游进、骨干 {i} 出(全表目的地)", net.up, uplink, net.near[i][0], far))
             for k, (via, far) in enumerate(sorted(by.items(), key=lambda x: -len(x[1]))[:6]):
                 far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)]][:40]
                 ways.append((f"v{v} 骨干进、上游{k + 1}出", near, port, net.up, far))
