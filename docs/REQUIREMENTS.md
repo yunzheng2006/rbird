@@ -6,15 +6,15 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
 | 1 | 229 | 218 | 5 | 224 | 3 |
-| 2 | 105 | 90 | 1 | 96 | 2 |
+| 2 | 105 | 90 | 1 | 97 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 88 | 8 | 46 | 69 | 7 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 116 | 1 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 427 | 316 (74%) | 56 | 393 | 12 |
-| 全部 | 853 | 432 (51%) | 57 | 510 | 12 |
+| **1–4 合计(替换前必须全绿)** | 427 | 316 (74%) | 56 | 394 | 12 |
+| 全部 | 853 | 432 (51%) | 57 | 511 | 12 |
 
-用例 97 个已在官方 bird 上跑通且两遍一致,5 个还没有:cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts、cases/rib/reject。
+用例 97 个已在官方 bird 上跑通且两遍一致,6 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts、cases/rib/reject。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -246,7 +246,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-042 | 1 | 恰好等于上限不触发,多一条才触发;被导入过滤器拒绝的不计入 import limit | B/nest/proto.c:1893 | 用例 | rib | bgp/limit | 通过 |
 | BGP-043 | 2 | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost` | B/proto/bgp/bgp.c:1815-1870 | 用例 | bgp, sys | bgp/session | 通过 |
 | BGP-044 | 1 | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | B/proto/bgp/bgp.c:1690 | 用例:杀对端 | bgp | bgp/session | 通过 |
-| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | — | 未测 |
+| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | — | 通过 |
 | BGP-046 | 2 | `send hold time`(RFC 9687):对端不收时断开 | B/proto/bgp/bgp.c | 用例:对端停读 | bgp | bgp/session | 通过 |
 
 ## 5. OSPF
