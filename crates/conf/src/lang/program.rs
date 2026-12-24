@@ -194,6 +194,11 @@ impl Program {
         let f = self.filters.get(id.0.checked_sub(RESERVED)? as usize)?;
         Some((f, &**self.units.get(f.unit as usize)?))
     }
+    /// 见 `RouteFilter::clues`。每次都要分析一遍代码,调用方自己记下结果。
+    pub fn clues(&self, id: FilterId, v6: bool) -> Option<Vec<rbird_core::Clue>> {
+        let (_, u) = self.filter(id)?;
+        super::clue::find(u.by_kind[v6 as usize].as_deref().unwrap_or(u))
+    }
     /// 见 `RouteFilter::rejects_source`。每次都要整理一遍代码,调用方自己记下结果。
     pub fn rejects_source(&self, id: FilterId, s: rbird_core::RtsSource) -> bool {
         self.filter(id)
