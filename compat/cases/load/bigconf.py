@@ -30,7 +30,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=5)
     o = ap.parse_args()
-    got = {"bird": {}, "rbird": {}}
+    got, back = {"bird": {}, "rbird": {}}, []
     for _ in range(o.rounds):
         for impl in got:
             put = lambda k, v: got[impl].setdefault(k, []).append(v)
@@ -52,13 +52,18 @@ def main():
                     lab.wait_until("重配置", lambda: d("configure status").text.startswith("Daemon is up"), 60, 0.005)
                     put(f"configure({w}) 秒", time.monotonic() - t)
                     time.sleep(0.5)
+                # 空出来的内存平静几秒后才还
+                time.sleep(9)
                 put("重配置四次后内存 MB", d.rss_kb() / 1024)
+                if impl == "rbird":
+                    back.append(d("show status load").text.split("Memory returned:")[-1].split("\n")[0].strip())
     bad = 0
     for k in got["bird"]:
         x, y = (statistics.median(got[i][k]) for i in ("bird", "rbird"))
         ok = y <= x + (0.05 if "秒" in k else 0)
         bad += not ok
         print(f"{'达标' if ok else '不达标'} {k}:官方 {x:.3f},rbird {y:.3f}(各 {o.rounds} 次:{[round(v, 3) for v in got['bird'][k]]} / {[round(v, 3) for v in got['rbird'][k]]})")
+    print("归还:", back)
     sys.exit(bool(bad))
 
 

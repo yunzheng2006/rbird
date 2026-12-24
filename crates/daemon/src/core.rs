@@ -1173,6 +1173,8 @@ impl Daemon {
         }
         if !self.configuring {
             self.start_waits();
+            // 解析新配置用过的、旧配置占过的都空出来了
+            crate::overload::tidy(&self.pressure);
         }
     }
 

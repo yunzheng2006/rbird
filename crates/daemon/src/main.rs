@@ -28,6 +28,7 @@ mod msg;
 mod ospfd;
 mod overload;
 mod proto;
+mod reclaim;
 mod route;
 mod rpkid;
 mod settled;

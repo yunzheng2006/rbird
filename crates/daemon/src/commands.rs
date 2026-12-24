@@ -758,6 +758,19 @@ impl Daemon {
                 us => format!("{} ms ({}) since last asked", us / 1000, stall.1),
             },
         );
+        let t = crate::reclaim::tally();
+        row(
+            "Memory returned:",
+            match t.times {
+                0 => "none".into(),
+                n => format!(
+                    "{} MB in {n} times, longest {} us (looking {} us)",
+                    t.bytes >> 20,
+                    t.longest,
+                    t.look
+                ),
+            },
+        );
         row(
             "Kernel backlog:",
             match self.backlog.age(BTime::now()) {
