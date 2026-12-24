@@ -6,6 +6,7 @@
 被测进程 a:一个 OSPFv2 邻居带 BFD(对端官方 bird)、一条灌全表并不停变动的 eBGP、一条普通 eBGP(看我方宣告变没变)。
 不写内核。--hog 另起抢 CPU 与内存的程序。--squeeze:灌完后把被测进程和一个反复申请内存的程序关进同一个 cgroup,
 上限只比被测进程当时的用量多 --room MB,不许换页;看进程死没死、cgroup 里被测进程有没有被 OOM 杀掉。
+--squeeze --hog --quota 核数:内存顶到上限、CPU 被 cgroup 限住、旁边还有程序抢核,三样同时来(OVL-025)。
 """
 import argparse
 import json
@@ -108,10 +109,13 @@ def main():
     ap.add_argument("--squeeze", action="store_true")
     ap.add_argument("--back", type=int, default=10, help="压力撤掉后多少秒内必须补全;官方实测 ≤ 6.7 秒(含用例自己等停稳的 5 秒)")
     ap.add_argument("--room", type=int, default=60)
+    ap.add_argument("--quota", type=float, default=0, help="另用 cpu.max 限住被测进程那个组,单位是核;0 是不限,只绑核")
     ap.add_argument("--late-pin", action="store_true", help="启动后才绑核(旧测法,线程数按整机核数定),只为和旧数对照")
     ap.add_argument("--shared", action="store_true", help="与抢占程序同在一个 cgroup;默认守护进程自己一个组,与 systemd 服务一样")
     ap.add_argument("--import-table", action="store_true", help="灌表通道开 import table:改导入过滤器时在本地重放,不请对端重发")
     o = ap.parse_args()
+    if o.quota and o.shared:
+        ap.error("--quota 要自己一个组")
     dut = DUT.replace("import filter imp;", "import table on; import filter imp;") if o.import_table else DUT
     began = time.time()
     with lab.Lab() as l:
@@ -136,7 +140,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             os.mkdir(cg)
             with open(f"/proc/{a.p.pid}/cgroup") as fh:
                 home = "/sys/fs/cgroup" + fh.read().strip().split("::", 1)[1]
-            for k, v in ((f"{cg}/memory.swap.max", "0"), (f"{cg}/memory.max", "1G" if o.cpus < 3 else "6G"), (f"{cg}/cgroup.procs", str(a.p.pid))):
+            for k, v in ((f"{cg}/memory.swap.max", "0"), (f"{cg}/memory.max", "1G" if o.cpus < 3 else "6G"), (f"{cg}/cgroup.procs", str(a.p.pid)), *([(f"{cg}/cpu.max", f"{int(o.quota * 100000)} 100000")] if o.quota else [])):
                 with open(k, "w") as fh:
                     fh.write(v)
         cpus = sorted(os.sched_getaffinity(0))[: o.cpus]
@@ -216,6 +220,9 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             print("OOM 记录:", json.dumps(lab.oom_report(cg, began), ensure_ascii=False), flush=True)
             with open(f"{cg}/memory.events") as fh:
                 squeezed = {k: int(v) for k, v in (x.split() for x in fh)}
+            with open(f"{cg}/cpu.stat") as fh:
+                stat = dict(x.split() for x in fh)
+            squeezed["被限 CPU 的次数"], squeezed["被限的秒数"] = int(stat.get("nr_throttled", 0)), round(int(stat.get("throttled_usec", 0)) / 1e6, 1)
             with open(f"{cg}/memory.peak") as fh:
                 squeezed["峰值 MB"] = int(fh.read()) >> 20
             squeezed["上限 MB"], squeezed["开始限时已用 MB"] = lim, used
@@ -330,6 +337,8 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         if o.squeeze:
             # 没顶到上限就等于没测
             res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
+            if o.quota:
+                res["真的被 cpu.max 限住过"] = (squeezed["被限 CPU 的次数"] > 10, "OVL-025")
         info = {"实现": o.impl, "核": o.cpus, "线程数": nthr, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if o.squeeze else {}), "过载记录": [re.sub(r"^\S+ (\S+) .*?Load level", r"\1", x) for x in d.log().split("\n") if "Load level" in x][:40]}
         for k, (cmd, lim, _, rid) in enumerate(PROBES):
             v = lat[k]
