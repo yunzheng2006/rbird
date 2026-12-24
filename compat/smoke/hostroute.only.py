@@ -107,6 +107,7 @@ def run(t):
                     break
             lab.wait_until("又灌完", lambda: count() >= N + 2 + len(sent), 120, 0.5)
             r = mon.stop()
+            print(f"  {WHO} 旁听最多落后 {r.late():.2f} 秒", flush=True)
             at_ = {e.net: e.at for e in reversed(r.events) if e.op != "del" and e.table == 3100}
             gone, back = ([e.at for e in r.events if e.net.startswith("20.") and (e.op == "del") == x] for x in (True, False))
             took.append((round(gone[-1] - gone[0], 1), round(back[-1] - back[0], 1)))
@@ -153,6 +154,7 @@ def run(t):
                 time.sleep(1)
                 print(f"  {WHO} 第 {k} 遍 {kind}:负载级别 {lv.since(t0, time.time())}", flush=True)
                 r = mon.stop()
+                print(f"  {WHO} 旁听最多落后 {r.late():.2f} 秒", flush=True)
                 gone = [e.at for e in r.events if e.op == "del" and e.net.startswith("20.")]
                 add = {e.net: e.at for e in reversed(r.events) if e.op != "del"}
                 assert len(gone) == N, f"撤了 {len(gone)} 条,应是 {N}"
