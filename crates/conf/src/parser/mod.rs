@@ -741,3 +741,129 @@ impl Parser<'_> {
         self.prog.units.len() as u32 - 1
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 前缀集的快速读取关掉与不关,整份配置解析出来的集合一样;写错了,报的话和位置也一样。
+    #[test]
+    fn prefix_sets_parse_the_same_either_way() {
+        let good = [
+            "10.0.0.0/8",
+            "10.1.2.0/24+",
+            "10.1.0.0/16-",
+            "192.0.2.1/32",
+            "0.0.0.0/0",
+            "10.1.4.0/22{22,24}",
+            "10.1.4.0/22{ 22 , 24 }",
+            "010.0.0.0/8",
+            "10.0.0.0/08",
+            "198.51.100.0/24 +",
+            "10.1.4.0/22{0,32}",
+        ];
+        let good6 = [
+            "2001:db8::/32+",
+            "2001:db8:1::/48{48,64}",
+            "::/0",
+            "2001:DB8::/33-",
+            "2001:db8:0:0:0:0:0:0/32",
+            "::ffff:192.0.2.0/128",
+            "ff00::/8{8,128}",
+        ];
+        let bad = [
+            "10.0.0.1/8",
+            "10.0.0.0/33",
+            "256.0.0.0/8",
+            "10.0.0/8",
+            "10.0.0.0/8{24,20}",
+            "10.0.0.0/8{8,33}",
+            "10.0.0.0/8{8}",
+            "2001:db8::1/32",
+            "2001:db8::/129",
+            "2001:db8::/32{32,129}",
+            "10.0.0.0",
+            "7",
+            "",
+            "10.0.0.0/8 max 24",
+            "10.0.0.0/8++",
+            "10.0.0.0/8{8,9999}",
+            "x",
+            "10.0.0.0/",
+            "\"a\"",
+            "@",
+            "2001:db8:::/32",
+            "10.0.0.0/99999999999",
+        ];
+        let seps = [
+            ",",
+            ", ",
+            ",\n",
+            " ,\n\t",
+            ", # 注释, 10.0.0.0/8,\n",
+            ", /* a,\n b */ ",
+            ",\r\n",
+            ",\ninclude \"more\";\n",
+            ",\n\n  ",
+        ];
+        let mut seed = 11u64;
+        let mut rnd = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut ok, mut wrong, mut differ) = (0, 0, 0);
+        let mut last: Option<Arc<Program>> = None;
+        for round in 0..20_000 {
+            let set = if round % 3 == 0 { &good6[..] } else { &good };
+            let mut t = String::from("router id 192.0.2.1;\nprotocol device {}\ndefine A = [ ");
+            for i in 0..1 + rnd(8) {
+                if i > 0 {
+                    t += seps[rnd(seps.len())];
+                }
+                t += match rnd(24) {
+                    0 => bad[rnd(bad.len())],
+                    1 => good[rnd(good.len())],
+                    _ => set[rnd(set.len())],
+                };
+            }
+            t +=
+                [" ];\n", "];\n", "\n];\n", ", ];\n", ""][if rnd(9) > 0 { rnd(3) } else { rnd(5) }];
+            t += "filter f { if net ~ A then accept; reject; }\n";
+            t += ["", "", "oops;\n"][rnd(3)];
+            let more = [
+                "10.9.0.0/16, 10.8.0.0/16+,\n",
+                "2001:db8:9::/48,",
+                "10.9.0.1/16,\n",
+            ][rnd(3)];
+            let run = |slow| {
+                let mut files = Files::disk(Path::new("t"));
+                files.put(Path::new("./more"), more.as_bytes().into());
+                let mut p = Parser::new("t", t.as_bytes().into(), files, None, false);
+                p.lex.no_plain = slow;
+                p.config().map(|c| c.program)
+            };
+            let f = rbird_core::FilterId(2);
+            match (run(false), run(true)) {
+                (Ok(a), Ok(b)) => {
+                    assert!(a.filter_same(f, &b, f), "{t}");
+                    // 比较本身要分得出不同的集合
+                    differ += usize::from(last.is_some_and(|l| !a.filter_same(f, &l, f)));
+                    last = Some(a);
+                    ok += 1;
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a, b, "{t}");
+                    assert!(a.line > 0);
+                    wrong += 1;
+                }
+                (a, b) => panic!("{:?} / {:?}: {t}", a.err(), b.err()),
+            }
+        }
+        assert!(
+            ok > 3_000 && wrong > 3_000 && differ > ok * 9 / 10,
+            "{ok} 份对,{wrong} 份错,{differ}"
+        );
+    }
+}
