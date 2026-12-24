@@ -6,10 +6,10 @@
 //! 数一遍、还一次都要逐个锁住各分配区,这期间要分配内存的线程会被挡一下,所以:
 //! - 平静了才看:记账连着 [`QUIET`] 没大动,没有排队,CPU 不紧;
 //! - 上次看过之后有过大动静(灌表、断线重连、换配置)才值得看,没有就隔很久才看;
-//! - 两次至少隔 [`GAP`]。还了却拿不回多少,下次就再晚一倍,最多一小时。拿得回多少就按原来的间隔:
-//!   隔一阵断线重连一次的,每次都会空出来,那是该还的。
+//! - 两次至少隔 [`GAP`]。还了却拿不回多少,下次就再晚一倍,最多一小时;数了不值得还的也晚一倍,最多十分钟。
+//!   拿得回多少就按原来的间隔:隔一阵断线重连一次的,每次都会空出来,那是该还的。
 //!
-//! 内存偏高时不等"有过大动静":也许就是空着的太多才显得高,读取还因此放慢着。
+//! 内存偏高时不等"有过大动静",也最多隔五分钟:也许就是空着的太多才显得高,读取还因此放慢着。
 
 use rbird_core::BTime;
 use rbird_sys::log;
@@ -20,6 +20,8 @@ const SEC: i64 = 1_000_000;
 const QUIET: i64 = 5 * SEC;
 const GAP: i64 = 60 * SEC;
 const MOST: i64 = 3600 * SEC;
+const IDLE_MOST: i64 = 600 * SEC;
+const TIGHT_MOST: i64 = 300 * SEC;
 /// 没有大动静时也隔这么久看一眼:有的内存不记在路由表账上。
 const SELDOM: i64 = 1800 * SEC;
 /// 记账动这么多算大动静;平静时上下不超过它的八分之一。
@@ -83,12 +85,13 @@ impl Reclaim {
         self.moved = self.moved.saturating_add(x.booked.abs_diff(self.last));
         self.last = x.booked;
         let since = now.0.saturating_sub(self.looked.0);
-        let due = self.moved >= STIR || x.tight || since >= SELDOM.max(self.gap);
+        let gap = self.gap.min(if x.tight { TIGHT_MOST } else { MOST });
+        let due = self.moved >= STIR || x.tight || since >= SELDOM.max(gap);
         if x.busy || self.calm.is_some_and(|c| c.1.abs_diff(x.booked) > STIR / 8) {
             self.calm = None;
         }
         let calm = self.calm.get_or_insert((now, x.booked)).0;
-        if !due || since < self.gap {
+        if !due || since < gap {
             return Say::No;
         }
         if x.busy || now.0 - calm.0 < QUIET {
@@ -101,27 +104,31 @@ impl Reclaim {
         self.kept
     }
 
-    /// 看过了。`back`:还了的话,新空出来的有多少、实际拿回多少、还剩多少没在用。
-    pub fn done(&mut self, now: BTime, back: Option<Back>) {
+    /// 看过了。
+    pub fn done(&mut self, now: BTime, l: Seen) {
         self.looked = now;
         self.moved = 0;
-        self.gap = match back {
+        self.gap = match l.back {
             // 碎在各页里、整页腾不出来的还不回去,再试也一样
-            Some(b) if b.got < (b.spare / 4).max(FLOOR / 2) => (self.gap * 2).min(MOST),
+            Some((spare, got)) if got < (spare / 4).max(FLOOR / 2) => (self.gap * 2).min(MOST),
             Some(_) => GAP,
-            None => self.gap,
+            None => self.gap.max((self.gap * 2).min(IDLE_MOST)),
         };
-        if let Some(b) = back {
-            self.kept = b.left;
-        }
+        // 没去还也要跟着往下调:表又长大,把那些碎块填上了,之后再空出来的就是新的
+        self.kept = match l.back {
+            Some(_) => l.left,
+            None => self.kept.min(l.left),
+        };
     }
 }
 
+/// 看了一次的结果。
 #[derive(Clone, Copy, Debug)]
-pub struct Back {
-    pub spare: u64,
-    pub got: u64,
+pub struct Seen {
+    /// 现在占着没在用的一共多少;还了的话是还过之后的。
     pub left: u64,
+    /// 还了的话:新空出来的有多少、实际拿回多少。
+    pub back: Option<(u64, u64)>,
 }
 
 /// 还过几次、一共拿回多少、最久的一次(微秒),给 `show status load`。
@@ -144,44 +151,43 @@ pub fn tally() -> Tally {
 }
 
 /// 数一遍,值得就还。
-pub fn give_back(tight: bool, kept: u64) -> Option<Back> {
+pub fn look(tight: bool, kept: u64) -> Option<Seen> {
     let t0 = BTime::now();
     let (resident, live) = heap_use()?;
     let t1 = BTime::now();
+    let mut seen = Seen {
+        left: resident.saturating_sub(live),
+        back: None,
+    };
     let spare = worth(resident, live, kept, tight);
-    if spare.is_some() {
+    if let Some(spare) = spare {
         trim_heap();
-    }
-    let t2 = BTime::now();
-    let after = spare.and_then(|_| heap_use());
-    let back = spare.zip(after).map(|(spare, (r, l))| Back {
-        spare,
-        got: resident.saturating_sub(r),
-        left: r.saturating_sub(l),
-    });
-    let mut t = TALLY.lock().unwrap_or_else(PoisonError::into_inner);
-    t.look = t.look.max(t1.0 - t0.0);
-    if let Some(b) = back {
+        let took = BTime::now().0 - t1.0;
+        let (r, l) = heap_use()?;
+        let got = resident.saturating_sub(r);
+        seen = Seen {
+            left: r.saturating_sub(l),
+            back: Some((spare, got)),
+        };
+        let mut t = TALLY.lock().unwrap_or_else(PoisonError::into_inner);
         t.times += 1;
-        t.bytes += b.got;
-        t.longest = t.longest.max(t2.0 - t1.0);
-        if t2.0 - t1.0 > 100_000 {
+        t.bytes += got;
+        t.longest = t.longest.max(took);
+        if took > 100_000 {
             // 期间要分配内存的线程都可能被挡住
-            log!(
-                Warn,
-                "Returning unused memory took {} ms",
-                (t2.0 - t1.0) / 1000
-            );
+            log!(Warn, "Returning unused memory took {} ms", took / 1000);
         }
     }
-    back
+    let mut t = TALLY.lock().unwrap_or_else(PoisonError::into_inner);
+    t.look = t.look.max(t1.0 - t0.0);
+    Some(seen)
 }
 
 /// 占着 `resident`、用着 `live`,差的那些比上次剩下的多出来多少,值不值得去还。
 /// 内存已经偏高时有一块就还。
 fn worth(resident: u64, live: u64, kept: u64, tight: bool) -> Option<u64> {
     let spare = resident.saturating_sub(live).saturating_sub(kept);
-    let share = if tight { 0 } else { resident / 4 };
+    let share = if tight { 0 } else { resident / 8 };
     (spare > FLOOR.max(share)).then_some(spare)
 }
 
@@ -198,7 +204,8 @@ mod tests {
             if r.step(now, f(k / 5)) == Say::Look {
                 at.push(k / 5);
                 let left = spare - got;
-                r.done(now, Some(Back { spare, got, left }));
+                let back = Some((spare, got));
+                r.done(now, Seen { left, back });
             }
         }
         at
@@ -271,7 +278,8 @@ mod tests {
     fn small_leftovers_are_kept() {
         assert_eq!(worth(36 * MB, 18 * MB, 0, false), Some(18 * MB));
         assert_eq!(worth(20 * MB, 12 * MB, 0, false), None);
-        assert_eq!(worth(260 * MB, 210 * MB, 0, false), None);
+        assert_eq!(worth(217 * MB, 165 * MB, 0, false), Some(52 * MB));
+        assert_eq!(worth(260 * MB, 230 * MB, 0, false), None);
         assert_eq!(worth(260 * MB, 210 * MB, 0, true), Some(50 * MB));
         assert_eq!(worth(260 * MB, 180 * MB, 0, false), Some(80 * MB));
         // 上次就还不回去的不再算
@@ -289,9 +297,91 @@ mod tests {
         drop(v);
         let (r, l) = heap_use().unwrap();
         assert!(r - l > 30 * MB, "{r} {l}");
-        let b = give_back(true, 0).unwrap();
-        assert!(b.got > 25 * MB, "{b:?}");
-        assert!(give_back(true, b.left).is_none(), "还过了不该再算空着");
+        let b = look(true, 0).unwrap();
+        assert!(b.back.unwrap().1 > 25 * MB, "{b:?}");
+        let again = look(true, b.left).unwrap();
+        assert!(again.back.is_none(), "还过了不该再算空着:{again:?}");
         assert!(tally().times >= 1 && end[0] == 1);
+    }
+
+    /// 到了该看的时候,却是被叫醒的:平静从头数,不当场就还。
+    #[test]
+    fn being_woken_restarts_the_calm() {
+        let mut r = Reclaim::default();
+        assert_eq!(run(&mut r, 100, 80 * MB, 60 * MB, |_| still(200)).len(), 1);
+        // 睡了半个多小时,记账一直没动
+        let late = |s: i64| BTime((2000 + s) * SEC);
+        let woken = Now {
+            busy: true,
+            tight: true,
+            ..still(200)
+        };
+        assert_eq!(r.step(late(0), woken), Say::Wait);
+        assert_eq!(r.step(late(4), still(200)), Say::Wait);
+        assert_eq!(r.step(late(5), still(200)), Say::Look);
+    }
+
+    /// 还不回去的后来被填上了,再空出来的要重新算。
+    #[test]
+    fn what_was_kept_can_shrink() {
+        let mut r = Reclaim::default();
+        let at = |s: i64| BTime(s * SEC);
+        let back = Some((90 * MB, 30 * MB));
+        r.done(
+            at(0),
+            Seen {
+                left: 60 * MB,
+                back,
+            },
+        );
+        assert_eq!(r.kept(), 60 * MB);
+        assert_eq!(worth(300 * MB, 240 * MB, r.kept(), false), None);
+        // 表长大,空着的只剩 5 MB
+        let filled = Seen {
+            left: 5 * MB,
+            back: None,
+        };
+        r.done(at(100), filled);
+        assert_eq!(r.kept(), 5 * MB);
+        assert!(worth(300 * MB, 240 * MB, r.kept(), false).is_some());
+        // 之后空得再多,没还过就不往上调
+        r.done(
+            at(200),
+            Seen {
+                left: 40 * MB,
+                back: None,
+            },
+        );
+        assert_eq!(r.kept(), 5 * MB);
+    }
+
+    /// 数了不值得还的越数越少,但最多十分钟;内存偏高时最多五分钟。
+    #[test]
+    fn looking_in_vain_gets_rarer() {
+        let count = |tight: bool| {
+            let mut r = Reclaim::default();
+            let (mut n, mut last) = (0, 0);
+            for s in 0..7200 {
+                let x = Now {
+                    tight,
+                    ..still(if s % 20 < 2 { 100 } else { 200 })
+                };
+                if r.step(BTime(s * SEC), x) == Say::Look {
+                    r.done(
+                        BTime(s * SEC),
+                        Seen {
+                            left: MB,
+                            back: None,
+                        },
+                    );
+                    assert!(s - last < if tight { 330 } else { 630 });
+                    (n, last) = (n + 1, s);
+                }
+            }
+            n
+        };
+        let (loose, tight) = (count(false), count(true));
+        assert!((10..=16).contains(&loose), "{loose}");
+        assert!((22..=28).contains(&tight), "{tight}");
     }
 }

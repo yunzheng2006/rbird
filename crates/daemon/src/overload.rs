@@ -62,8 +62,8 @@ pub fn monitor(
         let (mut mem, mut cpu) = (Hysteresis::default(), Hysteresis::default());
         let mut unsent = false;
         let mut heap = Reclaim::default();
-        // 上一轮看到的排队时延
-        let mut queued = 0;
+        // 上一轮看到的排队时延;这一轮是不是被叫醒的(有人排队、内存停顿、大批改动),不是到点自己醒
+        let (mut queued, mut woken) = (0, false);
         let mut next = lag;
         let (mut pace, mut frozen) = (Pace::default(), Frozen::default());
         let mut stall = false;
@@ -84,13 +84,17 @@ pub fn monitor(
                 now,
                 reclaim::Now {
                     booked,
-                    busy: queued >= early.into() || cpu.level > Level::Normal,
+                    // 被叫醒时 `queued` 还是睡前的,平静要从头数起,别正撞在忙的时候还
+                    busy: std::mem::take(&mut woken)
+                        || queued >= early.into()
+                        || cpu.level > Level::Normal,
                     tight: mem.level > Level::Normal,
                 },
             );
             if look == Say::Look {
-                let back = reclaim::give_back(mem.level > Level::Normal, heap.kept());
-                heap.done(BTime::now(), back);
+                if let Some(l) = reclaim::look(mem.level > Level::Normal, heap.kept()) {
+                    heap.done(BTime::now(), l);
+                }
             }
             starved.since();
             let mut x = s.sample(now, frozen.fix(now, delays(now)));
@@ -134,6 +138,7 @@ pub fn monitor(
             // 睡下之前再看一遍:叫人只在睡下之后有用
             let d = delays(BTime::now());
             if d >= early.into() || alarm.has_moved() || TIDY.load(Relaxed) {
+                woken = true;
                 // 刚取走的要还回去,不然下一轮看不到
                 p.report_delay(d.clamp(0, u32::MAX.into()) as u32);
                 pace.stir(now);
@@ -149,6 +154,7 @@ pub fn monitor(
                 frozen.woke(now, plan, now.0 - from.0, || starved.since());
                 stall = why == Woke::Stall && bell.own;
                 if why != Woke::Timeout {
+                    woken = true;
                     // 排队的时延原样留着,醒来第一轮就判
                     pace.stir(now);
                     break;
