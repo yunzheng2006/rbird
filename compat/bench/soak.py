@@ -10,7 +10,7 @@
 - flap:每 3 秒弄坏一样再恢复:断一个 OSPF 口的线、断一个 BGP 会话,轮着来
 - 复原:全部会话断开重连、重新灌一遍,停稳。这时的状态应当与第一轮完全一样
 
-到 --hours 之后,最近 5 轮的峰值都没创新高才停,最多跑到 --most 小时。
+到 --hours、并且跑够 --rounds 轮之后,最近 5 轮的峰值都没创新高才停,最多跑到 --most 小时。
 每 30 秒输出一行采样,每轮给一次本轮峰值(轮初把 VmHWM 清零)。每轮复原后存一份路由表、内核、各对端手里的路由,与第一轮逐条比;不同就记下来。
 `--limit` 限每个对端的条数:要的是跑得久、断得多,不是表大。
 `--live` 给一个预加载库(写 MEMLIVE 指定的文件),直接数没释放的字节,不受分配器缓存影响。
@@ -20,6 +20,8 @@
    一个月 7776 万条,除一下就是多少轮;断线真机少得多,不用它折(每轮断几十次,只会高估)。
 2. 按大小分的各档没有一直只涨不跌的;有就列出来,由人查清是什么、到哪里为止。
 3. 峰值最近 5 轮没有创新高。
+另按 plateau.py 判常驻停不停得住(OVL-033),要 20 轮以上,只列结果,不影响返回值。
+
 返回 1:进程没了、有会话恢复不了、句柄或线程数变了、复原后与第一轮不同,或上面三条有没过的。
 """
 import argparse
@@ -35,7 +37,22 @@ import sys
 import tempfile
 import time
 
+import plateau
+
 import shape  # 导入时就换进独立的网络命名空间,不是专用实验机直接退出
+
+
+def own_group(dut, out):
+    """让被测独占一个控制组:起它之前先进组,之后记的账才算在组上。返回替它启动的脚本。"""
+    g = f"/sys/fs/cgroup/soak-{os.getpid()}"
+    os.mkdir(g)
+    if not os.path.exists(g + "/memory.current"):
+        os.rmdir(g)
+        return dut
+    with open(out + "/dut", "w") as f:
+        f.write(f'#!/bin/sh\necho $$ > {g}/cgroup.procs || exit 1\nexec {os.path.abspath(dut)} "$@"\n')
+    os.chmod(out + "/dut", 0o755)
+    return out + "/dut"
 
 
 def sample(r, live):
@@ -48,6 +65,12 @@ def sample(r, live):
     d |= {"rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
     # 透明大页(KiB):内核合成大页时会把已经还给系统的零头一起占上,常驻自己涨,与没释放的对不上时先看它
     d["huge"] = int(re.search(r"AnonHugePages:\s+(\d+)", open(f"/proc/{pid}/smaps_rollup").read())[1])
+    # 控制组账上的占用(字节):大页还掉一部分后,整块要等内核拆开才销账,进程的常驻里看不出来
+    g = open(f"/proc/{pid}/cgroup").read().strip().rpartition("::")[2]
+    if g.startswith("/soak-"):
+        g = "/sys/fs/cgroup" + g
+        stat = dict(x.split() for x in open(g + "/memory.stat"))
+        d |= {"cg": int(open(g + "/memory.current").read()), "cg_anon": int(stat["anon"]), "cg_file": int(stat["file"]), "cg_kernel": int(stat.get("kernel", 0))}
     if live and os.path.exists(live):
         x = open(live).read().strip().split("\n")[-1].split("|")
         if len(x) == 2 and len(x[0].split()) == 7:
@@ -73,6 +96,22 @@ def settle(r, t=300):
     shape.until("OSPF 恢复", r.full, t)
     shape.until("BGP 恢复", lambda: not r.down(), t)
     shape.quiet(r.pid)
+
+
+def joined(r, say, t=120):
+    """全部断开之后,等每个对端自己说连上了。只看我方显示已建立不够:断开的报文可能正好丢在断路的那几秒里,
+    我方那条是旧连接,要等到下一次保活才发现(官方也这样),这时对端手里没有连接,表送不出去。等了多久记下来。"""
+    t0, late = time.monotonic(), {}
+    for k, f in r.feeds.items():
+        was = time.monotonic()
+        with f.cv:
+            f.cv.wait_for(lambda: any(l[:1] == ["connected"] for l in f.lines), max(0, t0 + t - time.monotonic()))
+            if not any(l[:1] == ["connected"] for l in f.lines):
+                raise SystemExit(f"{k}:全部断开后 {t} 秒没连回来")
+        if time.monotonic() - was > 1:  # 真等过它的才记
+            late[k] = round(time.monotonic() - t0)
+    if late:
+        say(late=late, unit="全部断开 5 秒之后又过了几秒才连回来")
 
 
 def feed(r, say, only=None):
@@ -131,6 +170,7 @@ def main():
     p.add_argument("dut")
     p.add_argument("--hours", type=float, default=4)
     p.add_argument("--most", type=float, default=0, help="最多跑几小时,缺省是 --hours 的 1.5 倍")
+    p.add_argument("--rounds", type=int, default=0, help="至少跑多少轮,不受 --most 限制")
     p.add_argument("--phase", type=float, default=300)
     p.add_argument("--limit", type=int, default=100000)
     p.add_argument("--rate", type=int, default=500)
@@ -148,6 +188,7 @@ def main():
             os.environ["MEMLIVE_TRACE"] = a.trace
         # 只给被测本身装上,别的子进程不带
         env = (("LD_PRELOAD", a.live), ("MEMLIVE", live), ("MEMLIVE_SECS", "10"), ("MEMLIVE_BASE", str(int(3 * a.phase))))
+    a.dut = own_group(a.dut, out)
     r = shape.Rig(a, limit=a.limit, env=env)
     say = lambda **x: print(json.dumps(x, ensure_ascii=False), flush=True)
     bad, calm, first, rnd = [], [], None, random.Random(3)
@@ -161,7 +202,7 @@ def main():
         ports = sorted(r.c.ospf)
         peaks = []
         climbing = lambda: len(peaks) < 7 or max(peaks[-5:]) > max(peaks[:-5])
-        while hours() < a.hours or climbing() and hours() < (a.most or 1.5 * a.hours):
+        while hours() < a.hours or cycle < a.rounds or climbing() and hours() < (a.most or 1.5 * a.hours):
             with open(f"/proc/{r.pid}/clear_refs", "w") as f:
                 f.write("5")
             for phase in ("calm", "churn", "flap"):
@@ -213,9 +254,12 @@ def main():
             r.rate(0)
             settle(r)
             for f in r.feeds.values():
+                with f.cv:
+                    f.lines.clear()
                 f.cmd("drop")
                 f.want("dropped")
             time.sleep(5)
+            joined(r, say)
             settle(r)
             feed(r, say)
             settle(r)
@@ -243,10 +287,13 @@ def main():
         num, no = verdict([s for _, s in calm], peaks, a.rate * a.phase)
         say(verdict=num, unit="rss、peak 是 KiB,live、idle(常驻着却没分配出去的)是字节,斜率按轮", failed=no)
         bad += no
+        say(plateau=plateau.judge([s["rss"] / 1024 for _, s in calm]), unit="MiB,每轮静止末尾的常驻,判法见 plateau.py")
         log = open(r.log).read()
         say(cycles=cycle, bug=len(re.findall("<(?:BUG|FATAL)>", log)), log_bytes=len(log), bad=bad)
     finally:
         r.close()
+        for g in glob.glob(f"/sys/fs/cgroup/soak-{os.getpid()}"):
+            os.rmdir(g)
     sys.exit(bool(bad))
 
 
