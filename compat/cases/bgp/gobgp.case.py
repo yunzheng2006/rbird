@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link, wait_from  # noqa: E402
 
-COVERS = []
+COVERS = ["BGP-045"]
 MUTATE = ("bgp_large_community.add((64500, 1, 1));", "bgp_large_community.add((64500, 1, 2));")
 BIN = os.environ.get("GOBGP_DIR", "/root/lab/bin")
 AS = 4200000001
