@@ -176,22 +176,32 @@ def run(t):
     # 二
     three = {"192.0.2.102/32": "OSPF 学来的", "192.0.2.202/32": "静态的", "192.0.2.103/32": "OSPF 优先、静态兜底的"}
     for name, gap, times in (("瞬断", "", 30), ("断 1 秒", "sleep 1;", 30))[slice(None) if "GAP" not in os.environ else slice(int(os.environ["GAP"]), int(os.environ["GAP"]) + 1)]:
-        out = {x: [] for x in three}
+        out, firsts = {x: [] for x in three}, {x: [] for x in three}
         for _ in range(times):
             have = lambda: all(x[:-3] in o for o in [a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])] for x in three)
             lab.wait_until("都在", have, 70, 0.2)
             n = len(d.log())
             a.sh(["sh", "-c", f"ip link set eth0 down; {gap} ip link set eth0 up"])
-            t0 = time.monotonic()
-            while time.monotonic() < t0 + 70 and len([1 for x in three if out[x] and out[x][-1][0] == t0]) < len(three):
+            # 缺着的时间全加起来:先补上、随后又被撤掉的也算。都在了 5 秒、且至少看了 9 秒才停
+            t0 = last = time.monotonic()
+            miss, first, whole = dict.fromkeys(three, 0.0), {}, t0
+            while (now := time.monotonic()) < t0 + 70 and not (now - whole > 5 and now - t0 > 9):
                 o = a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])
+                at = time.monotonic()
                 for x in three:
-                    if x[:-3] in o and not (out[x] and out[x][-1][0] == t0):
-                        out[x].append((t0, time.monotonic() - t0))
-                time.sleep(0.05)
+                    if x[:-3] in o:
+                        first.setdefault(x, at - t0)
+                    else:
+                        miss[x] += at - last
+                        whole = at
+                last = at
+                time.sleep(0.02)
+            for x in three:
+                out[x].append(miss[x])
+                firsts[x].append(first.get(x, 70.0))
             log = d.log()[n:]
             print(f"  {WHO} {name}:OSPF 邻居变化 {len(re.findall('changed state', log))} 次,重算 {log.count('Starting routing table')} 次", flush=True)
-            time.sleep(1 + 2.3 * _ % 3)
+            time.sleep(0.4 * _ % 1.7)
         for x, what in three.items():
-            print(f"{WHO} {name}:{what} /32 恢复后还缺 {say([y for _, y in out[x]])}", flush=True)
+            print(f"{WHO} {name}:{what} /32,口恢复后总共缺 {say(out[x])};第一次补上 {say(firsts[x])}", flush=True)
     d.stop()
