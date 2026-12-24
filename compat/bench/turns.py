@@ -280,7 +280,7 @@ def counted(r, rate, secs):
     time.sleep(3)
     hw = shape.spawn(["perf", "stat", "-x", ",", "-e", ",".join("rbench:" + k for k in CALLS), "-p", str(r.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     time.sleep(0.4)
-    n, w, ms, lost, end = sent(), dict(krt.n), [], 0, time.monotonic() + secs
+    n, w, ms, each, lost, end = sent(), dict(krt.n), [], [], 0, time.monotonic() + secs
     while time.monotonic() < end:
         src.cmd(f"probe {PROBE}")
         _, on, at = src.want("probe")
@@ -288,7 +288,9 @@ def counted(r, rate, secs):
         while not (q and q[-1] >= float(at)) and time.monotonic() < stop:
             time.sleep(0.002)
         hit = [x for x in q if x >= float(at)]
-        ms += [(hit[0] - float(at)) * 1000] if hit else []
+        if hit:
+            ms.append((hit[0] - float(at)) * 1000)
+            each.append([on, round(ms[-1], 2)])
         lost += not hit
         time.sleep(0.4)
     n, w = sent() - n, sum(krt.n[k] - w[k] for k in (24, 25))
@@ -304,9 +306,10 @@ def counted(r, rate, secs):
         sys.exit("旁听没停下来,后面的段会替它付钱")
     r.rate(0)
     time.sleep(0.5)
-    if krt.lost or not n or not ms:
+    if krt.lost or rate and not n or not ms:
         sys.exit(f"旁听丢了 {krt.lost} 次通知,发了 {n} 条,探针到了 {len(ms)} 个:这段不算数")
-    return {"每条写入": (c["new4"] + c["new6"]) / n, "每条删除": (c["del4"] + c["del6"]) / n, "内核真变": w / n, "探针中位毫秒": statistics.median(ms), "探针最长毫秒": max(ms), "探针个数": len(ms), "探针没到": lost, "by": {}}
+    n = n or secs
+    return {"每条写入": (c["new4"] + c["new6"]) / n, "每条删除": (c["del4"] + c["del6"]) / n, "内核真变": w / n, "探针中位毫秒": statistics.median(ms), "探针最长毫秒": max(ms), "探针个数": len(ms), "探针没到": lost, "by": {}, "每个探针 1 宣告 0 撤销": each}
 
 
 def step(r, rate, g, secs, rec):
@@ -350,7 +353,7 @@ def table(got, first, vs=(), noise=""):
     for (rate, g, name), v in got.items():
         if g in SAMPLE:
             continue
-        keys = [k for k in v[0] if k != "by"]
+        keys = [k for k in v[0] if k != "by" and not isinstance(v[0][k], list)]
         print(f"{rate}/秒 {name} {len(v)} 段:", ", ".join(f"{k} {med([x[k] for x in v if k in x])}" for k in keys))
         if g in ("A", "P"):
             # 同一轮里挨着跑的两段,宿主忙闲相近:先逐轮求比值再取中位数,比两个中位数相除稳
