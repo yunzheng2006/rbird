@@ -5,8 +5,8 @@
 //
 // malloc_info 把各线程缓存着的已释放内存(同一大小最多 7 块)也算作在用,分不清缓存和泄漏;这里只看分配与释放。
 // 每 MEMLIVE_SECS 秒一行:时刻 分配总次数 没释放的字节 块数 堆里空着的字节 堆总共 单独映射的 | 与第 MEMLIVE_BASE 秒相比有变化的各档(按 16 字节分)的块数差。
-// 哪一档一直涨,再设 MEMLIVE_TRACE=200,1800 MEMLIVE_DUMP=1000 跑一遍:到第 1000 秒把这些大小里还活着的块
-// 连同分配时刻、调用栈(程序内偏移)列出来,用 addr2line 对到代码。
+// 哪一档一直涨,再设 MEMLIVE_TRACE=40,152 跑一遍:每当出现 <文件>.ask,就把这些大小里还活着的块连同分配时刻、
+// 调用栈(程序内偏移)写到 <文件>.1、.2…,写完删掉 .ask。两次相减就是净增的,用 addr2line 对到代码。
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -23,8 +23,8 @@ extern void *__libc_realloc(void *, size_t); extern void *__libc_memalign(size_t
 #define N 4096
 static atomic_long live[N], bytes, blocks, calls;
 // 记调用栈的大小(MEMLIVE_TRACE=200,1800):活着的块各记一条
-#define SLOTS 65536
-#define DEPTH 24
+#define SLOTS (1 << 20)
+#define DEPTH 16
 static struct { void *p; int n, t; void *pc[DEPTH]; } tr[SLOTS];
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static char want[N];
@@ -34,7 +34,7 @@ static void track(void *p, size_t u, int s) {
     if (u / 16 >= N || !want[u / 16] || inside) return;
     inside = 1;
     void *pc[DEPTH]; int n = s > 0 ? backtrace(pc, DEPTH) : 0;
-    size_t h = ((size_t)p >> 4) * 11400714819323198485ull >> 48;
+    size_t h = ((size_t)p >> 4) * 11400714819323198485ull >> 44;
     pthread_mutex_lock(&mu);
     for (int k = 0; k < 64; k++) {
         int i = (h + k) % SLOTS;
@@ -74,8 +74,11 @@ static void *run(void *x) {
         if (t <= base) for (int i = 0; i < N; i++) was[i] = live[i];
         else for (int i = 0; i < N && n < (int)sizeof line - 64; i++) { long d = live[i] - was[i]; if (d) n += snprintf(line + n, sizeof line - n, " %d:%+ld", i * 16 + 8, d); }
         line[n] = 0;
-        char *at = getenv("MEMLIVE_DUMP");
-        if (at && t == atoi(at)) {
+        static char ask[512], to[600]; static int no;
+        snprintf(ask, sizeof ask, "%s.ask", getenv("MEMLIVE"));
+        if (!access(ask, F_OK)) {
+            snprintf(to, sizeof to, "%s.%d", getenv("MEMLIVE"), ++no);
+            FILE *g = f; f = fopen(to, "w");
             inside = 1;
             pthread_mutex_lock(&mu);
             for (int i = 0; i < SLOTS; i++) if (tr[i].p) {
@@ -87,6 +90,7 @@ static void *run(void *x) {
             }
             pthread_mutex_unlock(&mu);
             inside = 0;
+            fclose(f); f = g; unlink(ask);
         }
         struct mallinfo2 m = mallinfo2();
         fprintf(f, "%d %ld %ld %ld %zu %zu %zu |%s\n", t, c, b, k, m.fordblks, m.arena, m.hblkhd, line); fflush(f);

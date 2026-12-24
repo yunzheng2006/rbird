@@ -43,7 +43,9 @@ def sample(r, live):
     st = open(f"/proc/{pid}/status").read()
     g = lambda k: int(re.search(rf"{k}:\s+(\d+)", st)[1])
     fds = collections.Counter(re.sub(r"\d+", "N", os.readlink(p)) for p in glob.glob(f"/proc/{pid}/fd/*") if os.path.islink(p))
-    d = {"rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
+    text = shape.ctl(r.sock, "show memory")
+    d = {k: re.search(rf"{n}:\s+(\S+ +\S+)", text)[1] for k, n in (("tables", "Routing tables"), ("attrs", "Route attributes"))}
+    d |= {"rss": g("VmRSS"), "anon": g("RssAnon"), "hwm": g("VmHWM"), "threads": g("Threads"), "fds": sum(fds.values()), "maps": sum(1 for _ in open(f"/proc/{pid}/maps"))}
     if live and os.path.exists(live):
         x = open(live).read().strip().split("\n")[-1].split("|")
         if len(x) == 2 and len(x[0].split()) == 7:
@@ -128,6 +130,7 @@ def main():
     p.add_argument("--limit", type=int, default=100000)
     p.add_argument("--rate", type=int, default=500)
     p.add_argument("--live", default="")
+    p.add_argument("--trace", default="", help="这些大小的块(逗号分开),每轮复原停稳后各存一份分配位置,见 memlive.c;会拖慢被测、多占内存,只用来查")
     p.add_argument("--set", default="")
     p.add_argument("--keep", default="")
     a = p.parse_args()
@@ -136,6 +139,8 @@ def main():
     live, env = "", ()
     if a.live:
         live = out + "/live"
+        if a.trace:
+            os.environ["MEMLIVE_TRACE"] = a.trace
         # 只给被测本身装上,别的子进程不带
         env = (("LD_PRELOAD", a.live), ("MEMLIVE", live), ("MEMLIVE_SECS", "10"), ("MEMLIVE_BASE", str(int(3 * a.phase))))
     r = shape.Rig(a, limit=a.limit, env=env)
@@ -207,6 +212,10 @@ def main():
             to = f"{out}/{'first' if first is None else 'now'}"
             r.dump(to)
             c = counts(r)
+            if a.trace:
+                open(live + ".ask", "w").close()
+                shape.until("存下分配位置", lambda: not os.path.exists(live + ".ask"), 60)
+                say(cycle=cycle, settled={k: v for k, v in sample(r, live)[0].items() if k != "grew"})
             if first is None:
                 first = c
             else:
