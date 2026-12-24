@@ -3,7 +3,7 @@
 //! 通用规则在路由表里:先比优先级,再比协议类别([`ProtoClass`](crate::ProtoClass) 的
 //! 大小),都相同才用这里的规则。
 
-use crate::attrs::{RouteAttrs, IGP_METRIC_UNKNOWN};
+use crate::attrs::{BgpPeer, RouteAttrs, IGP_METRIC_UNKNOWN};
 use crate::nexthop::Dest;
 use crate::route::RouteSrc;
 
@@ -24,11 +24,15 @@ pub struct RouteView<'a> {
 
 /// 不看属性就能拿到的比较依据,见 [`RouteOps::quick`]。
 #[derive(Clone, Copy, Debug)]
-pub struct Brief {
+pub struct Brief<'a> {
     pub rank: u64,
     pub pflags: u8,
-    /// 下一跳解析不到。
+    /// 下一跳解析不到。递归路由才填;别的路由由 [`RouteOps::rank`] 给 0,不走捷径。
     pub unreachable: bool,
+    /// 解析出来的 IGP 开销。只有递归路由填,别的为 0。
+    pub igp_metric: u32,
+    /// 来自哪个 BGP 会话。
+    pub peer: Option<&'a BgpPeer>,
 }
 
 /// `modify_stale` 的结果。
@@ -46,15 +50,27 @@ pub trait RouteOps: Send + Sync {
     fn better(&self, new: &RouteView<'_>, old: &RouteView<'_>) -> bool;
 
     /// 把选路最先看的几项压成一个数(只用低 48 位),每份属性只算一次,和属性存在一起。
-    /// 0 表示没有。同样的属性必须得到同样的数。
+    /// 0 表示没有。同样的属性必须得到同样的数。不靠递归解析、而下一跳不可达的,必须给 0。
     fn rank(&self, _attrs: &RouteAttrs) -> u64 {
         0
     }
 
     /// 只凭 [`Brief`] 分得出胜负就给出 [`better`](Self::better) 会给的答案,分不出为 `None`。
-    /// 一次更新要比好几回,绝大多数在头几项就分出来了,不必每回把两边的属性都解一遍。
-    fn quick(&self, _new: Brief, _old: Brief) -> Option<bool> {
+    /// 一次更新要比好几回,不必每回把两边的属性都翻出来。
+    fn quick(&self, _new: &Brief<'_>, _old: &Brief<'_>) -> Option<bool> {
         None
+    }
+
+    /// [`quick`](Self::quick) 分不出时接着比,答案与 [`better`](Self::better) 相同。压好的数打平
+    /// 说明前几步都相等,可以从后面接着来。
+    fn settle(
+        &self,
+        new: &RouteView<'_>,
+        old: &RouteView<'_>,
+        _n: &Brief<'_>,
+        _o: &Brief<'_>,
+    ) -> bool {
+        self.better(new, old)
     }
 
     /// 两条能不能合并成多下一跳。

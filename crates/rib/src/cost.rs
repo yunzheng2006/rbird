@@ -315,3 +315,100 @@ fn small_updates() {
         best[0], best[1], best[2]
     );
 }
+
+#[inline(never)]
+fn cost_bulk(rib: &Rib, s: &mut Shard, buf: &mut Taken<Urgent, Msg>) {
+    // 写得与 `cost_table` 不同,编译器才不会把两个并成一个
+    turn(std::hint::black_box(rib), s, buf);
+}
+
+/// 几路对端各送一张大表,只进表不往外发:装入、整表换一遍属性、断开清空、重新送来,各段里
+/// 分片线程每条路由花多少。`NETS`、`PEERS` 改规模;`PHASE` 只让这一段走 `cost_bulk`,给数指令用。
+#[test]
+#[ignore = "测速"]
+fn whole_tables() {
+    let var = |k: &str, d: u32| {
+        let v = std::env::var(k).ok().and_then(|v| v.parse().ok());
+        v.unwrap_or(d)
+    };
+    let (n, peers, only) = (var("NETS", 60_000), var("PEERS", 5), var("PHASE", 99));
+    let (rib, mut s) = Rib::by_hand(RibConfig::new(Arc::new(Quiet)));
+    let mut buf = Taken::default();
+    rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp_types::select::BgpOps));
+    let (main, igp) = (TableId(0), TableId(1));
+    for (t, n) in [(main, "master4"), (igp, "igp4")] {
+        rib.create_table(t, TableConfig::new(n, NetType::Ip4))
+            .unwrap();
+    }
+    let chans: Vec<_> = (1..=peers)
+        .map(|id| {
+            rib.add_proto(ProtoId(id), &format!("b{id}"), ProtoClass::Bgp);
+            let mut c = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv4", main);
+            c.out_filter = FilterSpec::Reject;
+            rib.open_channel(c).unwrap()
+        })
+        .collect();
+    let who: Vec<_> = (1..=peers).map(peer).collect();
+    let mut im: Vec<_> = chans.iter().map(Channel::importer).collect();
+    let direct = |p: &PeerRef, k: u32, med: u32| {
+        let via = Arc::new(Recursive {
+            table: igp,
+            via: std::net::Ipv4Addr::new(203, 0, 113, 1).into(),
+            ll: None,
+            labels: Default::default(),
+        });
+        let mut a = Arc::unwrap_or_clone(attrs(p, &via, 100, k));
+        a.recursive = None;
+        a.dest = Dest::Unicast(smallvec::smallvec![NextHop::new(
+            Some(p.remote_ip),
+            IfIndex(1)
+        )]);
+        a.put(AttrCode::BGP_MED, AttrFlags(0x80), AttrRef::U32(med));
+        Arc::new(a)
+    };
+    let mut out = String::new();
+    let mut step = |rib: &Rib, s: &mut Shard, phase: u32, sum: &mut Duration| {
+        let t = Instant::now();
+        match phase == only {
+            true => cost_bulk(rib, s, &mut buf),
+            false => turn(rib, s, &mut buf),
+        }
+        *sum += t.elapsed();
+    };
+    let steps = ["装入", "换属性", "再换一次", "清空", "重新装入"];
+    for (phase, name) in (0..).zip(steps) {
+        let mut sum = Duration::ZERO;
+        if name == "清空" {
+            for i in &mut im {
+                i.op(ChannelOp::Flush);
+            }
+            step(&rib, &mut s, phase, &mut sum);
+        } else {
+            let mut last = vec![None; peers as usize];
+            let mut at = 0;
+            while at < n {
+                let to = (at + 256).min(n);
+                for ((i, p), last) in im.iter_mut().zip(&who).zip(&mut last) {
+                    let src = i.source(0);
+                    for k in at..to {
+                        // 平均四条前缀一份属性
+                        if last.is_none() || k.wrapping_mul(0x9e37_79b1) >> 30 == 0 {
+                            *last = Some(direct(p, k, phase));
+                        }
+                        i.update(RouteUpdate {
+                            net: net(k),
+                            src,
+                            attrs: last.clone(),
+                        });
+                    }
+                    i.flush();
+                }
+                step(&rib, &mut s, phase, &mut sum);
+                at = to;
+            }
+        }
+        let each = sum.as_nanos() as u64 / (n * peers) as u64;
+        out += &format!("{name} {each} ");
+    }
+    println!("分片线程每条路由(纳秒):{out}");
+}
