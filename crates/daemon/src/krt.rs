@@ -189,6 +189,8 @@ struct Worker<K> {
     waiting: Vec<ProtoId>,
     /// 连续几次写内核出问题,决定隔多久重新对账。
     failures: u32,
+    /// 上次因为"已存在"提前核对的时刻。
+    checked: Option<BTime>,
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
     learned: Vec<Sender<()>>,
     syncing: Vec<Syncing>,
@@ -242,6 +244,7 @@ pub fn spawn(
         pace: Pace::new(share, 20_000),
         waiting: Vec::new(),
         failures: 0,
+        checked: None,
         cache: HashMap::new(),
         learned: Vec::new(),
         syncing: Vec::new(),
@@ -376,6 +379,7 @@ fn kid(p: ProtoId) -> KrtId {
 }
 
 const ENOBUFS: i32 = 105;
+const EEXIST: i32 = 17;
 
 /// 过一会儿再试可能就成的错误。
 fn transient(e: i32) -> bool {
@@ -530,6 +534,19 @@ impl<K: KernelIo> Worker<K> {
                     // 暂时的问题很快再试;配置造成的(比如网关不可达)等平常的扫描
                     resync |= transient(e);
                     log_rl!(RL, Warn, "Netlink: {}", text(e));
+                }
+                Notice::Strays { table, count } => log!(
+                    Warn,
+                    "KRT: Removed {count} routes of ours from kernel table {table} that should not have been there"
+                ),
+                Notice::Taken(_) => {
+                    // 尽快核对一遍,不等平常的扫描(可能是十分钟)。内核和账对不上才会这样,所以不必常来
+                    let now = BTime::now();
+                    if self.checked.is_none_or(|t| now.0 - t.0 > 60_000_000) {
+                        self.checked = Some(now);
+                        resync = true;
+                    }
+                    log_rl!(RL, Warn, "Netlink: {}", text(EEXIST));
                 }
                 Notice::Stuck(_, e) => {
                     resync = true;
@@ -1060,6 +1077,7 @@ mod tests {
                 pace: Pace::new(1000, 20_000),
                 waiting: Vec::new(),
                 failures: 0,
+                checked: None,
                 cache: HashMap::new(),
                 learned: Vec::new(),
                 syncing: Vec::new(),
