@@ -13,6 +13,7 @@
      --cpus 0:被测只用这些核。--avail MB:旧程序稳定后,只再给这么多内存(--swap MB 是另可换出多少,机器要有 swap;--limit MB 是告诉 rbird 的上限,照真机算:物理内存的八成),看新程序的峰值与收齐时间。
      --churn 秒:换上的程序停稳后,让喂全表的对端合计每秒改 --churn-rate 条的属性(五分之一先撤再宣告),记这段的峰值与出现时刻、换页、有没有被杀,停手后再等同样久看回落多少;--churn-rate 可给几档,逗号分开;档写 reset / cease 是喂全表的 eBGP 对端断开(直接断、或先发通知)再连上,整表换成新属性重灌;--back 换回来之后同样来一遍。
      --flow:换的时候真的发包穿过被测,看断没断、断多久,并列出骨干邻居何时掉、何时回来。--hog 30:同一个核上另有一个进程占三成 CPU。
+     --why:查为什么慢、为什么掉:官方主循环里耗时长的事、perf 采样、OSPF hello 与 BFD 实际发出的间隔、换前换后内核路由的写法差在哪、邻居的日志。
      --only:只跑现用的那个,报完条数与内存就停,用来核对数据集。
      --no-gr 指定的会话装作不支持平滑重启。--back 再换回来。结束时存一份,可与 run 的 steady 用 diff 比
 
@@ -30,6 +31,7 @@
   cli      用官方 birdc 执行的查询命令的输出
 """
 import argparse
+import collections
 import ctypes
 import difflib
 import heapq
@@ -183,33 +185,56 @@ class Flow:
         # 后面有 v4 环回地址的骨干口;都没有就用互联地址
         homes = {i: [str(a) for a, n in net.home.items() if n is net.near[i][0] and a.version == 4] for i in sorted(net.near)}
         port = next((i for i in homes if homes[i]), sorted(net.near)[0])
+        homes6 = [str(a) for a, n in net.home.items() if n is net.near[port][0] and a.version == 6 and not a.is_link_local]
         near = net.near[port][0]
         # 骨干口和上联口进来的都查平台那张表,与真机的策略路由一样
-        d.sh("sysctl -qw net.ipv4.ip_forward=1" + "".join(f"; ip rule add iif {i} lookup 1000 pref 91" for i in (port, uplink)))
-        far = [x.split()[0] for x in d.sh("ip -4 route show table 1000").splitlines() if f"dev {uplink}" in x and "via" in x]
-        behind = homes[port] or re.findall(r"inet (\d[\d.]*)/", near.sh("ip -4 -o addr show dev e0"))
-        far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)] if "/" in x][:40]
-        assert far and behind, f"没有可用的目的地 {len(far)} {behind}"
+        d.sh("sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1" + "".join(f"; ip -{v} rule add iif {i} lookup 1000 pref 91" for i in (port, uplink) for v in "46"))
+        ways = []
+        for v in "46":
+            by = {}  # 按下一跳分,一个上游一组
+            for x in d.sh(f"ip -{v} route show table 1000").splitlines():
+                w = x.split()
+                if f"dev {uplink}" in x and "via" in w and "/" in w[0]:
+                    by.setdefault(w[w.index("via") + 1], []).append(w[0])
+            for k, (via, far) in enumerate(sorted(by.items(), key=lambda x: -len(x[1]))[:6]):
+                far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)]][:40]
+                ways.append((f"v{v} 骨干进、上游{k + 1}出", near, port, net.up, far))
+            behind = homes[port] if v == "4" else homes6
+            behind = behind or re.findall(r"inet6? ([\d.a-f:]+)/\d+ (?:brd \S+ )?scope global", near.sh(f"ip -{v} -o addr show dev e0"))
+            assert by, f"v{v} 没有可用的目的地"
+            if behind:
+                ways.append((f"v{v} 上游进、骨干出", net.up, uplink, near, behind))
+            else:
+                say(f"v{v} 上游进、骨干出:骨干后面没有地址可发,这个方向没测")
         self.go, self.sent, self.got = True, {}, {}
-        for name, a, i, b, to in (("骨干进、上游出", near, port, net.up, far), ("上游进、骨干出", net.up, uplink, near, behind)):
+        for name, a, i, b, to in ways:
+            six = ":" in to[0]
             mac = lambda n, x: bytes.fromhex(re.search(r"link/ether (\S+)", n.sh(f"ip -o link show {x}"))[1].replace(":", ""))
-            tx, rx = a.socket(socket.AF_PACKET, socket.SOCK_RAW, 0), b.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x800))
+            tx, rx = a.socket(socket.AF_PACKET, socket.SOCK_RAW, 0), b.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x86DD if six else 0x800))
             # 只要 UDP 目的端口 4009:灌表时这个口上流量很大
             prog = [(0x30, 0, 0, 9), (0x15, 0, 4, 17), (0xB1, 0, 0, 0), (0x48, 0, 0, 2), (0x15, 0, 1, 4009), (6, 0, 0, 200), (6, 0, 0, 0)]
+            if six:
+                prog = [(0x30, 0, 0, 6), (0x15, 0, 3, 17), (0x28, 0, 0, 42), (0x15, 0, 1, 4009), (6, 0, 0, 200), (6, 0, 0, 0)]
             self.keep = getattr(self, "keep", []) + [ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *x) for x in prog))]
             rx.setsockopt(socket.SOL_SOCKET, 26, struct.pack("HL", len(prog), ctypes.addressof(self.keep[-1])))
-            rx.bind(("e0", 0x800))
+            rx.bind(("e0", 0x86DD if six else 0x800))
             rx.settimeout(0.5)
             tx.bind(("e0", 0))
-            head = mac(d, i) + mac(a, "e0") + b"\x08\x00"
+            head = mac(d, i) + mac(a, "e0") + (b"\x86\xdd" if six else b"\x08\x00")
             self.sent[name], self.got[name] = [], set()
             threading.Thread(target=self.send, args=(name, tx, head, to), daemon=True).start()
-            threading.Thread(target=self.recv, args=(name, rx), daemon=True).start()
+            threading.Thread(target=self.recv, args=(name, rx, 48 if six else 28), daemon=True).start()
 
     def send(self, name, tx, head, to):
         k = 0
         while self.go:
             for n, x in enumerate(to):
+                if ":" in x:
+                    ip = struct.pack("!IHBB16s16s", 6 << 28, 16, 17, 60, ipaddress.ip_address("2001:db8:9::9").packed, ipaddress.ip_address(x).packed)
+                    self.sent[name].append((time.monotonic(), n, k))
+                    tx.send(head + ip + struct.pack("!HHHHII", 4009, 4009, 16, 0, k, n))
+                    k += 1
+                    continue
                 ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 36, k & 0xFFFF, 0, 60, 17, 0, bytes([198, 51, 100, 9]), ipaddress.ip_address(x).packed)
                 c = sum(struct.unpack("!10H", ip))
                 c = (c & 0xFFFF) + (c >> 16)
@@ -219,11 +244,11 @@ class Flow:
                 k += 1
             time.sleep(0.1)
 
-    def recv(self, name, rx):
+    def recv(self, name, rx, at):
         while self.go:
             try:
                 p = rx.recv(200)
-                self.got[name].add(struct.unpack("!I", p[28:32])[0])
+                self.got[name].add(struct.unpack("!I", p[at : at + 4])[0])
             except OSError:
                 pass
 
@@ -253,6 +278,7 @@ def swap(a):
     tmp = tempfile.mkdtemp(prefix="nd-")
     feeds, dut, stop, seen = {}, None, threading.Event(), {}
     had, told, top, trace, lost, level = {}, {}, {}, [], [], []
+    perf = None
     cg, box = f"/sys/fs/cgroup/nodediff-{os.getpid()}", []
     if a.cpus or a.avail:
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
@@ -355,6 +381,8 @@ def swap(a):
 
         threading.Thread(target=watch, daemon=True).start()
         sock = tmp + "/dut.ctl"
+        with open(tmp + "/conf/bird.conf") as f:
+            plain = f.read()
         short = []
 
         def refuse():  # 只有 rbird 有这条命令;官方报语法错,不算
@@ -375,11 +403,18 @@ def swap(a):
 
         def up(exe, tag, recover=False):
             note(f"{tag} 起动")
+            if a.why:  # 官方:主循环里每件超过 0.2 秒的事都记下来(带函数地址,用 addr2line 查)
+                more = "" if "rbird" in os.path.basename(exe) else "debug latency on;\ndebug latency limit 200 ms;\nwatchdog warning 1 s;\ndebug protocols { states, events };\n"
+                with open(tmp + "/conf/bird.conf", "w") as f:
+                    f.write(more + plain)
             with open(tmp + "/limits", "w") as f:
                 f.write(f"state-dir = {tmp}/state\n" + (f"memory-limit = {a.limit}M\n" if a.limit else ""))
             extra = ["--limits", tmp + "/limits"] if "rbird" in os.path.basename(exe) else []
             d = shape.spawn([*box, *net.d.pre, exe, "-f", "-c", tmp + "/conf/bird.conf", "-s", sock, "-P", tmp + "/dut.pid", *extra, *(["-R"] if recover else [])], stdout=open(f"{a.out}/{tag}.log", "w"), stderr=subprocess.STDOUT)
             ask = lambda q: shape.ctl(sock, q)
+            if a.why:
+                nonlocal perf
+                perf = shape.spawn(["perf", "record", "-q", "-e", "cpu-clock", "-F", "99", "-g", "-p", str(d.pid), "-o", f"{a.out}/{tag}.perf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             def ready():
                 if d.poll() is not None:
@@ -414,6 +449,24 @@ def swap(a):
                 rss, all_ = shape.rss(d.pid)["VmRSS"], int(mem("memory.current")[0]) / (1 << 20)
                 say(f"{tag}:稳定后常驻 {rss} MB,控制组用量 {all_:.0f} MB(内核 {stat('kernel') >> 20},文件缓存 {stat('file') >> 20});占上限 {lim} MB 的 {rss / lim:.0%} / {all_ / lim:.0%}", "" if "rbird" not in exe else " | ".join(x.strip() for x in ask("show status load").splitlines()[1:4]))
             return d
+
+        def fib():
+            """内核里由被测写的全部路由,一条一行,连标志一起。"""
+            return {x for v in "46" for x in subprocess.run([*net.d.pre, "ip", f"-{v}", "-d", "-o", "route", "show", "table", "all", "proto", "bird"], stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()}
+
+        def pace(tag, wall):
+            """被测实际发出 OSPF hello、BFD 的间隔:隔得久的,列出从第几秒起、隔了多久。"""
+            was, slow = {}, {}
+            with open(f"{a.out}/{tag}.cap") as f:
+                for ln in f:
+                    x = ln.split()
+                    if len(x) < 5 or x[2] != "Out" or not ("Hello" in ln or ".3784:" in ln):
+                        continue
+                    k, t = (x[1], "BFD" if ".3784:" in ln else "OSPF" + ("v3" if x[3] == "IP6" else "v2"), x[4] if ".3784:" in ln else ""), float(x[0]) - wall
+                    if k in was and t - was[k] > (2 if k[1] == "BFD" else 12):
+                        slow.setdefault(k[:2], []).append(f"{was[k]:.1f} 起 {t - was[k]:.1f}")
+                    was[k] = t
+            say(f"{tag}:发包隔得久的(秒):" + (";".join(f"{i} {k} " + "、".join(v) for (i, k), v in sorted(slow.items())) or "没有") + f";共看了 {len(was)} 路")
 
         def down(d, tag):
             note(f"{tag} 开始停({a.how})")
@@ -503,6 +556,9 @@ def swap(a):
             base, at = size[-1][1], time.monotonic() - t0
             mon = open(f"{a.out}/{tag}.mon", "wb")
             m = shape.spawn([*net.d.pre, "ip", "-ts", "-o", "monitor", "route"], stdout=mon)
+            if a.why:
+                old = fib()
+                cap_ = shape.spawn([*net.d.pre, "tcpdump", "-i", "any", "-n", "-tt", "-l", "ip proto 89 or ip6 proto 89 or udp port 3784"], stdout=open(f"{a.out}/{tag}.cap", "w"), stderr=subprocess.DEVNULL)
             time.sleep(1)
             had.clear()
             for f in feeds.values():
@@ -513,6 +569,18 @@ def swap(a):
             down(dut, tag.split("-")[0] + " 之前的")
             dut = up(exe, tag, a.how == "gr")
             time.sleep(1)
+            if a.why:
+                cap_.terminate()
+                cap_.wait()
+                perf.send_signal(2)
+                perf.wait()
+                pace(tag, wall)
+                new = fib()
+                far_ = collections.Counter()
+                a_, b_ = {x.split(" metric")[0].split(" via")[0]: x for x in old - new}, {x.split(" metric")[0].split(" via")[0]: x for x in new - old}
+                for k in a_.keys() & b_.keys():
+                    far_[" ".join(sorted({"-" + y for y in set(a_[k].split()) - set(b_[k].split())} | {"+" + y for y in set(b_[k].split()) - set(a_[k].split())}))] += 1
+                say(f"{tag}:内核路由换前 {len(old)} 条、换后 {len(new)} 条,写法不同 {len(old - new)}/{len(new - old)};差在哪:{far_.most_common(5)}")
             m.terminate()
             m.wait()
             mon.close()
@@ -585,6 +653,10 @@ def swap(a):
         if dut:
             dut.kill()
             dut.wait()
+        if perf and perf.poll() is None:
+            perf.kill()
+        for x in __import__("glob").glob(tmp + "/wg*.log"):  # 邻居自己的日志:掉线的原因写在里面
+            __import__("shutil").copy(x, a.out)
         for f in feeds.values():
             f.p.kill()
         if box:
@@ -968,6 +1040,7 @@ q.add_argument("--churn", type=int, default=0)
 q.add_argument("--flow", action="store_true")
 q.add_argument("--only", action="store_true")
 q.add_argument("--hog", type=int, default=0)
+q.add_argument("--why", action="store_true")
 q.add_argument("--churn-rate", default="500,20000,reset,cease")
 q.add_argument("--limit", type=int, default=0)
 q = s.add_parser("diff")
