@@ -557,11 +557,13 @@ def swap(a):
         for tag, exe in [("2-新", a.new)] + ([("3-换回", a.dut)] if a.back else []):
             base, at = size[-1][1], time.monotonic() - t0
             mon = open(f"{a.out}/{tag}.mon", "wb")
-            m = shape.spawn([*net.d.pre, "ip", "-ts", "-o", "monitor", "route"], stdout=mon)
+            m = shape.spawn([*net.d.pre, "ip", "-ts", "-o", "monitor", "route"], stdout=mon, stderr=open(f"{a.out}/{tag}.mon.err", "w"))
+            probe = lambda k: [net.d.sh(f"ip route {x} blackhole 192.0.2.{k}/32 table 4242") for x in ("add", "del")]
             if a.why:
                 old = fib()
                 cap_ = shape.spawn([*net.d.pre, "tcpdump", "-i", "any", "-n", "-tt", "-l", "ip proto 89 or ip6 proto 89 or udp port 3784"], stdout=open(f"{a.out}/{tag}.cap", "w"), stderr=subprocess.DEVNULL)
             time.sleep(1)
+            probe(77)
             had.clear()
             for f in feeds.values():
                 f.cmd("mark")
@@ -591,9 +593,16 @@ def swap(a):
                 for k in a_.keys() & b_.keys():
                     far_[" ".join(sorted({"-" + y for y in set(a_[k].split()) - set(b_[k].split())} | {"+" + y for y in set(b_[k].split()) - set(a_[k].split())}))] += 1
                 say(f"{tag}:内核路由换前 {len(old)} 条、换后 {len(new)} 条,写法不同 {len(old - new)}/{len(new - old)};差在哪:{far_.most_common(5)}")
+            probe(78)  # 头尾各改一条不相干的路由,旁听必须都听到,否则"没有通知"不可信
+            time.sleep(1)
             m.terminate()
             m.wait()
             mon.close()
+            with open(f"{a.out}/{tag}.mon", "rb") as f:
+                heard = collections.Counter(k.decode() for ln in f for k in (b"192.0.2.77", b"192.0.2.78") if k in ln)
+            with open(f"{a.out}/{tag}.mon.err") as f:
+                err = f.read().strip()
+            say(f"{tag}:旁听内核通知" + ("有效" if list(heard.values()) == [2, 2] and not err else f"无效,下面的通知条数不可信:{dict(heard)} {err[:200]}"))
             worst = 0
             for k in feeds:
                 z = {x: v[0] for x, v in seen.get(k, {}).items()}
