@@ -270,6 +270,55 @@ def fibcount(*gws):
         print(n, total)
 
 
+def fibwatch(state):
+    """旁听这个网络命名空间的路由变更通知,每个下一跳最近一次写进内核是什么时候、一共几条。
+
+    整表倒一遍会和写的抢锁(v6 尤其:表在变时每段都从头走),紧着倒能把写内核拖慢好几倍,所以不能拿它盯着。
+    被测自己也在听同样的通知,多一个听的只多一次引用。
+    """
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+    s.setsockopt(socket.SOL_SOCKET, 33, 1 << 30)  # SO_RCVBUFFORCE
+    s.bind((0, 1 << 6 | 1 << 10))  # v4、v6 的路由变更
+    s.settimeout(0.05)
+    seen, lost, told = {}, 0, 0.0
+    save(state, {"到": time.monotonic(), "丢": 0, "写": {}})
+    pats = {4: (struct.pack("=HH", 8, 5), 4), 6: (struct.pack("=HH", 20, 5), 16)}
+    while True:
+        try:
+            b = s.recv(1 << 16)
+        except TimeoutError:
+            b = b""
+        except OSError:
+            lost += 1
+            continue
+        t = time.monotonic()
+        if len(b) > 32 and b[4] == 24:
+            pat, k = pats[6 if b[16] == socket.AF_INET6 else 4]
+            # 属性从 28 字节处起,四字节对齐;前面是前缀,别把它的内容认成下一跳
+            at = 28
+            while at + 4 <= len(b):
+                ln = b[at] | b[at + 1] << 8
+                if b[at:at + 4] == pat:
+                    g = seen.setdefault(b[at + 4:at + 4 + k], [0, 0.0])
+                    g[0] += 1
+                    g[1] = t
+                    break
+                at += (ln + 3 & ~3) or 4
+        if t - told > 0.1:
+            told = t
+            save(state, {"到": t, "丢": lost, "写": {str(ipaddress.ip_address(g)): v for g, v in seen.items()}})
+
+
+def written(path, gws, since, check):
+    """这些下一跳(每族一个)写完内核的时刻;还没写完是 None。静下来半秒才整表核对一次,核对过才算。"""
+    x = json.load(open(path))
+    last = [x["写"].get(g, [0, 0.0])[1] for g in gws]
+    # 一条都还没写时别去核对;真的什么都不用写的,等 5 秒再认
+    if x["到"] - max([since, *last]) < (0.5 if max(last) > since else 5) or not check():
+        return None
+    return max([since, *last])
+
+
 def switches(pid):
     """各线程主动让出过几次。两个线程轮流等时会比并行时多得多。"""
     out = {}
@@ -340,6 +389,8 @@ def once(o, impl, prog):
         me = os.path.join(HERE, "swap.py")
         states = [f"{f.dir}/s{i}" for i in range(o.peers)]
         load = lambda i: json.load(open(states[i])) if os.path.exists(states[i]) else {"sent": {}, "ups": 0, "drops": 0}
+        if o.kernel:
+            a.ask(op="spawn", argv=["python3", "-B", me, "fibwatch", f"{a.dir}/fib"], cwd="/", output=f"{a.dir}/errfib")
         d.start()
         pid = d.pid()
         if o.out:
@@ -365,12 +416,24 @@ def once(o, impl, prog):
             x = a.sh(["python3", "-B", me, "fibcount", *gws], timeout=60).split()
             return [int(y) for y in x] == [o.routes] * 2 + [o.v6] * 2 * (o.v6 > 0)
 
-        def wait(what, fn, most=240):
+        def kernel(v, since):
+            """等第 v 版写完内核,返回写完的时刻。`since` 以前写的不算。"""
+            gws, t = [hop(ips[0], v)] + [str(hop6(ips[0], v))] * (o.v6 > 0), None
+
+            def look():
+                nonlocal t
+                t = written(f"{a.dir}/fib", gws, since, lambda: fib(v))
+                return t is not None
+
+            wait("写进内核", look, every=0.2)
+            return t
+
+        def wait(what, fn, most=240, every=0.02):
             t = time.monotonic()
             while not fn():
                 if time.monotonic() - t > most:
                     raise lab.Fail(f"{most} 秒还没{what}")
-                time.sleep(0.02)
+                time.sleep(every)
             return time.monotonic()
 
         def rest(v):
@@ -402,7 +465,7 @@ def once(o, impl, prog):
         if o.out:
             wait("收齐", lambda: out(0))
         if o.kernel:
-            wait("写进内核", lambda: fib(0))
+            kernel(0, 0)
         rest(0)
         levels = {level()}
         for v in range(1, o.swaps + 1):
@@ -415,7 +478,7 @@ def once(o, impl, prog):
             t1 = wait("进表", lambda: seen(v))
             levels.add(level())
             t2 = wait("收齐", lambda: out(v)) and out(v) if o.out else None
-            t3 = wait("写进内核", lambda: fib(v)) if o.kernel else None
+            t3 = kernel(v, t0) if o.kernel else None
             c1 = threads(pid)
             sent = max(load(i)["sent"].get(f"v{v}", 0) for i in range(o.peers))
             r = {"发完": round(sent - t0, 2), "进表": round(t1 - t0, 2), "CPU 秒": {k: round(x - c0.get(k, 0), 2) for k, x in sorted(c1.items()) if x - c0.get(k, 0) >= 0.05}}
@@ -471,7 +534,7 @@ def once(o, impl, prog):
             levels.add(level())
             # 重连期间表会先空掉再长回来:等它停下来,全部是这一版才算
             t2 = wait("收齐", lambda: back() and (out(o.swaps) or 0) > t0) and out(o.swaps) if o.out else None
-            t3 = wait("写进内核", lambda: fib(o.swaps)) if o.kernel else None
+            t3 = kernel(o.swaps, t0) if o.kernel else None
             c1 = threads(pid)
             perf.stop()
             sent = max(load(i)["sent"][f"up{ups[i] + 1}"] for i in range(o.peers))
@@ -487,6 +550,8 @@ def once(o, impl, prog):
         info["级别变动"] = [x for _, x in moves]
         info["限速"] = {"内存级别": sorted(levels), "级别变动日志": len(re.findall("Load level", log)), "低内存提示": log.count("Low memory"), "状态": next((x.strip() for x in d("show status load").text.split("\n") if x.startswith("Reading limit")), "没有这一行") if impl == "rbird" else "-"}
         info["常驻 MB"] = round(d.rss_kb() / 1024)
+        if o.kernel:
+            info["旁听丢了几次"] = json.load(open(f"{a.dir}/fib"))["丢"]
         info["会话多断了"] = sum(load(i)["drops"] for i in range(o.peers)) - o.drops * o.peers
         d.stop(timeout=60)
     return info
@@ -533,6 +598,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["fibcount"]:
         fibcount(*sys.argv[2:])
+    elif sys.argv[1:2] == ["fibwatch"]:
+        fibwatch(sys.argv[2])
     elif sys.argv[1:2] in (["sender"], ["receiver"]):
         k, local, asn, peer, n, state = sys.argv[1:7]
         n6 = next((int(x[3:]) for x in sys.argv[7:] if x.startswith("v6=")), 0)

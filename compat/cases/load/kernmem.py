@@ -34,7 +34,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
-from swap import hop, hop6, msg, nets, nets6, save, table  # noqa: E402
+from swap import hop, hop6, msg, nets, nets6, save, table, written as last_write  # noqa: E402
 
 MB = 1e6
 
@@ -185,6 +185,7 @@ def once(o, name, prog, n4, n6, cap):
         for k, s in enumerate(states):
             f.ask(op="spawn", argv=["python3", "-B", os.path.abspath(__file__), "sender", str(k), str(n4), str(n6), s], cwd="/", output=f"{f.dir}/err{k}")
         lab.wait_until("上游备好", lambda: all("ready" in load(k) for k in range(o.peers)), 120)
+        a.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "swap.py"), "fibwatch", f"{a.dir}/fib"], cwd="/", output=f"{a.dir}/errfib")
         d = a.daemon(impl(first), conf, start=False)
         d.write(f"state-dir = {d.dir}/state\n", "rbird.limits")
         d.__class__ = Boxed
@@ -208,8 +209,10 @@ def once(o, name, prog, n4, n6, cap):
                 time.sleep(every)
 
         def settle(v, ups):
+            begun = time.monotonic()
             wait("发完", lambda: all(load(k)["ups"] > ups[k] - 1 and f"{load(k)['ups']}.{v}" in load(k)["sent"] for k in range(o.peers)), every=0.1)
-            wait("写完内核", lambda: written(v))
+            # 旁听通知,静下来才整表核对:紧着倒整张表会把写内核拖慢
+            wait("写完内核", lambda: last_write(f"{a.dir}/fib", [g for g, n in zip(hops(0, v), (n4, n6)) if n], begun, lambda: written(v)) is not None, every=0.2)
             time.sleep(3)
 
         v, asked = 0, 0
