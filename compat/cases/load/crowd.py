@@ -10,11 +10,14 @@
 先不限内存跑一遍,量灌完停稳时控制组的用量;再把上限定成它除以 --fill,从启动起就关在里面重来;给几个就各来一遍。
 0.88 是停稳时就在"高",余量最紧;往下是余量大一些、猛灌时才升上去。返回值按第一档判,后面几档只列。
 每 50 毫秒记一次控制组的账,分成进程自己的、套接字缓冲里还没读走的、内核别的。
-判据:没被杀、碰到上限 0 次、会话一个没断、停手后每条都是最后一版。用量看内核记的 memory.peak。
+客户端收到的字节原样落盘,停手后再逐路解出来核对(灌的时候解会占 CPU、拖慢收的速度):每条都在、都是最后一版、
+属性没有配错前缀。落盘和解析都不在被测的核上。
+判据:没被杀、碰到上限 0 次、会话一个没断、被测自己和每个客户端手里都是最后一版。用量看内核记的 memory.peak。
 不写内核。独占虚拟机。反证:拿限速恒为不限的程序跑,必须不过。
 """
 import argparse
 import json
+import multiprocessing
 import os
 import re
 import sys
@@ -50,6 +53,8 @@ class C:
         b = b""
         while b"\x00\x13\x04" not in b: b += s.s.recv(4096)
         s.s.setblocking(False)
+        s.log = open(f"{OUT}.{k}", "wb", 0) if k >= UPS else None
+        if s.log: s.log.write(b)
 cs = [C(k) for k in range(S)]
 t0, stop, done, beat = time.monotonic(), None, 0, time.monotonic()
 def save(phase):
@@ -70,6 +75,7 @@ while True:
             except BlockingIOError: b = b""
             except OSError as e: b = b""; c.end = str(e)
             if b:
+                if c.log: c.log.write(b)
                 c.gap = max(c.gap, now - c.last); c.last = now
                 if len(b) == 21 and b[18] == 3: c.end = "NOTIFICATION " + b[19:21].hex()
         if c.pos >= 0 and c.s in w and not c.end:
@@ -89,6 +95,61 @@ while True:
                 try: c.s.send(msg(4))
                 except OSError as e: c.end = str(e)
 '''
+
+
+def held(path, each):
+    """照收到的次序解出一个客户端最后手里有什么,返回哪里不对(空的就是全对)。"""
+    with open(path, "rb") as fh:
+        b = fh.read()
+    have, at, i, odd = bytearray(each), 20 << 16, 0, 0
+    u16 = lambda i: b[i] << 8 | b[i + 1]
+    while i + 19 <= len(b):
+        n = u16(i + 16)
+        end = i + n
+        if n < 19 or end > len(b):
+            break
+        if b[i + 18] == 2:
+            p = i + 19
+            w = p + 2 + u16(p)
+            for x in range(p + 2, w, 4):  # 全是 /24
+                have[(b[x + 1] << 16 | b[x + 2] << 8 | b[x + 3]) - at] = 0
+            a, stop, ver, group = w + 2, w + 2 + u16(w), None, None
+            while a < stop:
+                long = b[a] & 16
+                m, v = (u16(a + 2), a + 4) if long else (b[a + 2], a + 3)
+                if b[a + 1] == 8:
+                    for x in range(v, v + m, 4):
+                        k, val = u16(x), u16(x + 2)
+                        if k == 65010:
+                            ver = val
+                        elif k >= 65011:
+                            group = k - 65011 << 16 | val
+                a = v + m
+            for x in range(stop, end, 4):
+                j = (b[x + 1] << 16 | b[x + 2] << 8 | b[x + 3]) - at
+                odd += b[x] != 24 or ver is None or group != j // 5
+                have[j] = 1 + (ver or 0)
+        i = end
+    old = each - have.count(0) - have.count(7)
+    bad = {"缺": have.count(0), "旧版": old, "属性配错": odd, "剩半截": len(b) - i}
+    return {k: v for k, v in bad.items() if v}
+
+
+def clients(o, base):
+    """等每个客户端都不再收到东西,再逐路核对。"""
+    paths = [f"{base}.{k}" for k in range(o.ups, o.sessions)]
+    was, since = None, time.monotonic()
+    end = since + 120
+    while time.monotonic() - since < 5 and time.monotonic() < end:
+        now = [os.path.getsize(p) for p in paths]
+        if now != was:
+            was, since = now, time.monotonic()
+        time.sleep(0.5)
+    if o.cut:  # 反证:砍掉第一路收到的最后一成,必须被核对出来
+        os.truncate(paths[0], was[0] * 9 // 10)
+    cores = sorted(os.sched_getaffinity(0))[o.cpus:]
+    with multiprocessing.Pool(max(1, min(4, len(cores))), lambda c: os.sched_setaffinity(0, c), (cores,)) as p:
+        return dict(zip(range(o.ups, o.sessions), p.starmap(held, [(x, o.each) for x in paths])))
 
 
 def once(o, limit, impl="rbird"):
@@ -156,11 +217,16 @@ def once(o, limit, impl="rbird"):
                 info_out = [int(d(f"show route export p{k} count").text.split()[0]) for k in range(o.ups, o.sessions)]
                 if set(info_out) != {o.each}:
                     n = -2
+        far = clients(o, out) if alive and o.ups and r["阶段"] == "停" else {}
+        for k in range(o.ups, o.sessions):  # 每路一两百 MB,用完就删
+            if os.path.exists(f"{out}.{k}"):
+                os.unlink(f"{out}.{k}")
+        alive = alive and d.pid() is not None
         ev = g.events()
         first = next((x[0] for x in trail if x[1] > trail[0][1] + 1 and x[3] > 0.1), None)  # 开始涨
         full = next((x[0] for x in trail if limit and x[1] > limit / 1e6 * 0.98), None)  # 顶到上限
         gone = trail[-1][0] if not alive else None
-        info = {**r, "开始涨、顶到上限、没了(秒)": [first, full, gone], "进程还在": alive, "级别": levels[:12], "各项最高 MB": {k: round(v / 1e6, 1) for k, v in top.items()}, "缓冲上限中位、最大、积压合计 KB": socks[:4] + socks[4::max(1, len(socks) // 8)], "过程": [x for i, x in enumerate(trail) if x[1] and (i < 24 and i % 3 == 0 or i % max(1, len(trail) // 12) == 0)][:22], "上限 MB": limit and round(limit / 1e6, 1), "最高 MB": round(int(g.get("memory.peak")) / 1e6, 1), "停稳 MB": round(int(g.get("memory.current")) / 1e6, 1), "限额事件": ev, "最后一版条数": n}
+        info = {**r, "开始涨、顶到上限、没了(秒)": [first, full, gone], "进程还在": alive, "级别": levels[:12], "各项最高 MB": {k: round(v / 1e6, 1) for k, v in top.items()}, "缓冲上限中位、最大、积压合计 KB": socks[:4] + socks[4::max(1, len(socks) // 8)], "过程": [x for i, x in enumerate(trail) if x[1] and (i < 24 and i % 3 == 0 or i % max(1, len(trail) // 12) == 0)][:22], "上限 MB": limit and round(limit / 1e6, 1), "最高 MB": round(int(g.get("memory.peak")) / 1e6, 1), "停稳 MB": round(int(g.get("memory.current")) / 1e6, 1), "限额事件": ev, "最后一版条数": n, "客户端核对过几路": len(far), "客户端不对的": {k: v for k, v in far.items() if v}}
         print(impl, "限内存" if limit else "不限", json.dumps(info, ensure_ascii=False), flush=True)
         if alive:
             d.stop(timeout=120)
@@ -177,6 +243,7 @@ def main():
     ap.add_argument("--ups", type=int, default=3)
     ap.add_argument("--slow", action="store_true")
     ap.add_argument("--cpus", type=int, default=0, help="被测只用前几个核")
+    ap.add_argument("--cut", action="store_true", help="反证:砍掉一个客户端收到的一截,必须判不过")
     ap.add_argument("--times", type=int, default=1)
     ap.add_argument("--limits", default="", help="直接给上限 MB,逗号分开,不先量;0 是不限。几种程序对比、反证都要用同一组")
     ap.add_argument("--impl", default="rbird", help="bird、rbird,逗号分开就都跑。官方没有级别,那一条不判")
@@ -194,6 +261,7 @@ def main():
                 "碰到上限 0 次": not r["限额事件"]["max"],
                 "会话一个没断": not r["断开"],
                 "停手后每条都是最后一版": r["最后一版条数"] == (o.ups or o.sessions) * o.each,
+                "每个客户端收到的都对": not o.ups or r["客户端核对过几路"] == o.sessions - o.ups and not r["客户端不对的"],
             }
             if impl == "rbird" and not any(x[1] in ("high", "critical") for x in r["级别"]):
                 print("(没升到过高:余量够,限速没用上)")
