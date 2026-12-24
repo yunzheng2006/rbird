@@ -8,7 +8,7 @@
 共用的宿主上同一个程序每段能差两倍,先跑完一个再跑另一个,比出来的多半是宿主的忙闲。
 
   --plan 500:A8*5,60:A12*3,0:A12*3,500:C4*3     每秒多少条:量什么、几秒 * 几段
-     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数;L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
+     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数,P 不挂计数器只量 CPU 时间(挂着时 perf 在线程切换上的开销会算进去);L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
   --cpus 2        各程序都只用前两个核;对端和本脚本用其余的
   --rec 前缀      采样写到 <前缀>.<名字>.<I|J>;同名 .txt 是按函数的占比
 
@@ -246,12 +246,13 @@ def step(r, rate, g, secs, rec):
         r.rate(0)
         time.sleep(0.5)
         return out
-    c = Count(r.pid, g, rec)
+    # P 段不挂计数器,只读 CPU 时间:perf 每次线程切换都要存取计数器,这份开销会算进被测的 CPU 时间,切换越多加得越多
+    c = Count(r.pid, g, rec) if g != "P" else None
     n, a, s, w = sent(), cpu(r.pid), split(r.pid), taken()
     time.sleep(secs)
     n, b, w = sent() - n, cpu(r.pid), taken() - w
     u, k = (y - x for x, y in zip(s, split(r.pid)))
-    hw = c.stop()
+    hw = c.stop() if c else {}
     r.rate(0)
     time.sleep(0.5)
     if rate and not n:
@@ -273,17 +274,18 @@ def table(got, first, vs=(), noise=""):
             continue
         keys = [k for k in v[0] if k != "by"]
         print(f"{rate}/秒 {name} {len(v)} 段:", ", ".join(f"{k} {med([x[k] for x in v if k in x])}" for k in keys))
-        if g == "A":
+        if g in ("A", "P"):
             # 同一轮里挨着跑的两段,宿主忙闲相近:先逐轮求比值再取中位数,比两个中位数相除稳
             for to in dict.fromkeys([first, *vs]):
                 if name == to:
                     continue
-                cost = {"CPU 时间": lambda x: x["CPU 微秒"], "扣掉被拿走": lambda x: max(x["CPU 微秒"] - x["被拿走"], 1), "周期": lambda x: x["cycles:u"] + x["cycles:k"], "用户态指令": lambda x: x["instructions:u"]}
+                full_cost = {"CPU 时间": lambda x: x["CPU 微秒"], "扣掉被拿走": lambda x: max(x["CPU 微秒"] - x["被拿走"], 1), "周期": lambda x: x["cycles:u"] + x["cycles:k"], "用户态指令": lambda x: x["instructions:u"]}
+                cost = full_cost if g == "A" else dict(list(full_cost.items())[:2])
                 ratio = {k: [f(x) / f(y) for x, y in zip(v, got[rate, g, to])] for k, f in cost.items()}
                 print(f"    逐轮对 {to} 的倍数:", ", ".join(f"{k} {med(x)}" for k, x in ratio.items()))
                 if noise and to in vs and name not in (first, noise):
                     # 同一程序装了两份:它们逐轮之差就是这一场的波动
-                    for k in ("CPU 时间", "周期"):
+                    for k in ("CPU 时间", "周期")[: 2 if g == "A" else 1]:
                         same = [cost[k](x) / cost[k](y) for x, y in zip(got[rate, g, noise], got[rate, g, to])]
                         m, w = statistics.median(ratio[k]), abs(statistics.median(same) - 1)
                         up = sum(x > 1 for x in ratio[k])
@@ -307,7 +309,7 @@ def main():
     p.add_argument("--vs", default="", help="另外对这一份也算逐轮倍数")
     p.add_argument("--noise", default="", help="和 --vs 是同一程序的另一份,拿它们之差当波动;中位超出波动、而且至少四分之三的轮次更高,才算变差")
     a = p.parse_args()
-    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKNLS])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
+    plan = [(int(r), g, float(s), int(n or 1)) for r, g, s, n in (re.fullmatch(r"(\d+):([A-DIJKNLPS])([\d.]+)(?:\*(\d+))?", x).groups() for x in a.plan.split(","))]
     if any(g in SAMPLE for _, g, _, _ in plan) and not a.rec:
         sys.exit("采样要写 --rec")
     cores = sorted(os.sched_getaffinity(0))
