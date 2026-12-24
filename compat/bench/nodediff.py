@@ -179,12 +179,15 @@ class Flow:
         import socket
         import threading
 
-        d, port = net.d, sorted(net.near)[0]
+        d = net.d
+        # 后面有 v4 环回地址的骨干口;都没有就用互联地址
+        homes = {i: [str(a) for a, n in net.home.items() if n is net.near[i][0] and a.version == 4] for i in sorted(net.near)}
+        port = next((i for i in homes if homes[i]), sorted(net.near)[0])
         near = net.near[port][0]
         # 骨干口和上联口进来的都查平台那张表,与真机的策略路由一样
         d.sh("sysctl -qw net.ipv4.ip_forward=1" + "".join(f"; ip rule add iif {i} lookup 1000 pref 91" for i in (port, uplink)))
         far = [x.split()[0] for x in d.sh("ip -4 route show table 1000").splitlines() if f"dev {uplink}" in x and "via" in x]
-        behind = [str(a) for a, n in net.home.items() if n is near and a.version == 4]
+        behind = homes[port] or re.findall(r"inet (\d[\d.]*)/", near.sh("ip -4 -o addr show dev e0"))
         far = [str(ipaddress.ip_network(x)[1]) for x in far[:: max(1, len(far) // 40)] if "/" in x][:40]
         assert far and behind, f"没有可用的目的地 {len(far)} {behind}"
         self.go, self.sent, self.got = True, {}, {}
