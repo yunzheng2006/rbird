@@ -71,6 +71,8 @@ pub struct Builder {
     nodes: Vec<BNode>,
     /// 第 0 张永远是空的。
     kids: Vec<[u32; 16]>,
+    /// 上一次从根走到的各层节点。大集合多半有序,下一条常常只要退一两层。
+    path: Vec<u32>,
 }
 
 impl Default for Builder {
@@ -80,6 +82,7 @@ impl Default for Builder {
             zero: false,
             nodes: vec![BNode::default()],
             kids: vec![[0; 16]],
+            path: vec![0],
         }
     }
 }
@@ -158,8 +161,17 @@ impl Builder {
                 local |= level_mask(1, i);
             }
         }
-        let mut o = 0;
-        let mut n = 0;
+        // 从还罩得住这一条的最深一层开始。跳过的各层都比它短 4 位以上,而 `l` 不短于它,
+        // 所以它们的 `local`、`accept` 本来就不会变。根总是罩得住
+        while let [.., _, last] = self.path[..] {
+            let nd = &self.nodes[last as usize];
+            if nd.plen <= plen.min(l) && paddr & mask(nd.plen) == nd.addr {
+                break;
+            }
+            self.path.pop();
+        }
+        let mut n = self.path.pop().unwrap_or(0) as usize;
+        let mut o = n;
         loop {
             let nd = &self.nodes[n];
             let (naddr, nlen, accept) = (nd.addr, nd.plen, nd.accept);
@@ -174,6 +186,7 @@ impl Builder {
                 self.attach(o, b);
                 self.attach(b, n);
                 self.attach(b, a);
+                self.path.push(b as u32);
                 return;
             }
             if plen < nlen {
@@ -182,6 +195,7 @@ impl Builder {
                 let a = self.push(plen, local, paddr, amask);
                 self.attach(o, a);
                 self.attach(a, n);
+                self.path.push(a as u32);
                 return;
             }
             let extra = if plen == nlen {
@@ -189,6 +203,7 @@ impl Builder {
             } else {
                 amask_to_local(paddr, amask, nlen)
             };
+            self.path.push(n as u32);
             let nd = &mut self.nodes[n];
             nd.local |= extra;
             if plen == nlen {
@@ -208,7 +223,8 @@ impl Builder {
 
     /// 压成紧凑数组:同一个节点的孩子连续存放。
     pub fn finish(self) -> Trie {
-        let mut order = vec![0u32];
+        let mut order = Vec::with_capacity(self.nodes.len());
+        order.push(0u32);
         let mut base = Vec::with_capacity(self.nodes.len());
         let mut i = 0;
         while i < order.len() {
@@ -512,5 +528,58 @@ mod tests {
         b.sum = a.sum;
         assert!(a != b);
         assert!(a == build(28));
+    }
+
+    /// 从上一条停下的地方接着走,建出来的和每条都从根走的完全一样(节点结构也一样)。
+    #[test]
+    fn resuming_the_walk_builds_the_same_tree() {
+        let mut seed = 3u64;
+        let mut rnd = |n: u32| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32 % n
+        };
+        for round in 0..20_000 {
+            let v6 = round % 4 == 0;
+            let max = if v6 { 128 } else { 32 };
+            let mut items: Vec<_> = (0..1 + rnd(12))
+                .map(|_| {
+                    let n = rnd(max + 1);
+                    // 只用很少几种高位和低位,让它们常常互相包含、岔开
+                    let a = [0, 0x0a00_0000, 0x0a01_0000, 0x0a01_0200, 0x8000_0000]
+                        [rnd(5) as usize]
+                        | rnd(4) << rnd(28);
+                    let lo = rnd(max + 1);
+                    let (lo, hi) = match rnd(4) {
+                        0 => (n, max),
+                        1 => (0, n),
+                        2 => (n, n),
+                        _ => (lo, lo + rnd(max + 1 - lo)),
+                    };
+                    let p = if v6 {
+                        let a = u128::from(a) << 96 | u128::from(rnd(9)) << rnd(120);
+                        Px::V6(rbird_core::Prefix6::masked(a.into(), n as u8).unwrap())
+                    } else {
+                        Px::V4(Prefix4::masked(a.into(), n as u8).unwrap())
+                    };
+                    (p, lo, hi)
+                })
+                .collect();
+            if round % 2 == 0 {
+                items.sort();
+            }
+            let build = |root: bool| {
+                let mut b = Builder::default();
+                for (p, lo, hi) in &items {
+                    if root {
+                        b.path = vec![0];
+                    }
+                    assert!(b.add(*p, *lo, *hi));
+                }
+                b.finish()
+            };
+            assert!(build(false) == build(true), "{items:?}");
+        }
     }
 }
