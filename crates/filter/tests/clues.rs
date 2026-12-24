@@ -78,3 +78,28 @@ fn gives_up_when_unsure() {
         assert_eq!(count(f), None, "{f}");
     }
 }
+
+/// 写得再长也很快有答案:线索太多、路太多都直接说不准,不会反复走图。
+#[test]
+fn long_filters_do_not_take_long() {
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    // 几百条各不相同的线索
+    let many = list(800, &|k| format!("if tag({}) then accept; ", 100 + k));
+    // 线索数没超,但每条带着很长的条件:走一遍还行,去掉每条都重走一遍就太久了
+    let mixed = |n: usize, long: usize| {
+        let more = list(long, &|k| format!("net.len != {} && ", k % 30));
+        let v = list(n, &|k| {
+            format!("if {more}(64496, {k}) ~ bgp_community then accept; ")
+        });
+        format!("filter {{ {v} reject; }}")
+    };
+    // 不多不少,正好还答得出
+    let some = list(20, &|k| format!("if tag({k}) then accept; "));
+    let t = std::time::Instant::now();
+    assert_eq!(count(&format!("filter {{ {many} reject; }}")), None);
+    assert_eq!(count(&mixed(2, 200)), Some(2));
+    assert_eq!(count(&mixed(20, 200)), None);
+    assert_eq!(count(&format!("filter {{ {some} reject; }}")), Some(20));
+    println!("三个过滤器连编译共 {:?}", t.elapsed());
+    assert!(t.elapsed().as_millis() < 1500);
+}
