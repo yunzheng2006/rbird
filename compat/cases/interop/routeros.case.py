@@ -62,7 +62,7 @@ SETUP = f"""/ip/address/add address=192.0.2.2/30 interface=ether2
 class Ros:
     """节点里的一台 CHR:ether1 是只能从节点里访问的管理口,ether2、ether3 各桥到 eth0、eth1。"""
 
-    def __init__(self, n):
+    def __init__(self, n, mem=384):
         import lab
 
         self.n = n
@@ -77,7 +77,7 @@ class Ros:
                 n.ip(f"link set {x} up")
             n.ip(f"link set br{i} up")
         n.ask(op="spawn", cwd=n.dir, output=f"{n.dir}/qemu.log", argv=[
-            "qemu-system-x86_64", "-name", "rbird-interop", "-machine", "pc,accel=kvm", "-cpu", "host", "-smp", "1", "-m", "384", "-display", "none", "-serial", f"file:{n.dir}/serial.log",
+            "qemu-system-x86_64", "-name", "rbird-interop", "-machine", "pc,accel=kvm", "-cpu", "host", "-smp", "1", "-m", str(mem), "-display", "none", "-serial", f"file:{n.dir}/serial.log",
             "-drive", f"file={n.dir}/disk.qcow2,if=virtio,format=qcow2",
             "-netdev", "user,id=m,restrict=on,hostfwd=tcp:127.0.0.1:18081-:80", "-device", "virtio-net-pci,netdev=m,mac=52:54:00:00:09:01",
             "-netdev", "tap,id=l,ifname=chr0,script=no,downscript=no", "-device", "virtio-net-pci,netdev=l,mac=52:54:00:00:09:02",
@@ -85,7 +85,8 @@ class Ros:
         lab.wait_until("RouterOS 起来", lambda: '"name"' in self.get("/system/identity"), 120, 1)
 
     def curl(self, *a):
-        return self.n.run(["curl", "-s", "-m", "20", "-u", "admin:", "-H", "content-type: application/json", *a], timeout=30)["out"]
+        # RouterOS 自己最多做 60 秒
+        return self.n.run(["curl", "-s", "-m", "70", "-u", "admin:", "-H", "content-type: application/json", *a], timeout=80)["out"]
 
     def get(self, path):
         return self.curl(f"http://127.0.0.1:18081/rest{path}")
