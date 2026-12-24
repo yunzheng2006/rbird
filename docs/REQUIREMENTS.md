@@ -8,11 +8,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 229 | 218 | 5 | 226 | 1 |
 | 2 | 105 | 90 | 1 | 97 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 88 | 8 | 46 | 69 | 7 |
+| 4 | 88 | 8 | 47 | 69 | 7 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
-| 6 | 424 | 116 | 1 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 427 | 316 (74%) | 56 | 396 | 10 |
-| 全部 | 853 | 432 (51%) | 57 | 513 | 10 |
+| 6 | 424 | 117 | 1 | 118 | 0 |
+| **1–4 合计(替换前必须全绿)** | 427 | 316 (74%) | 57 | 396 | 10 |
+| 全部 | 853 | 433 (51%) | 58 | 514 | 10 |
 
 用例 98 个已在官方 bird 上跑通且两遍一致,5 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -514,7 +514,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-009 | 4 | **任何内存级别,缺省都不拒收、不丢弃、不断会话**;告急只放慢读取,保底速率足够及时处理 keepalive 与撤销。撤销优先只能跨前缀:同一前缀严格按收到的先后处理,"撤销后马上重发"最后必须在表里。拒收新前缀、丢弃、断会话三种动作各有开关,缺省关;打开时日志和 `show status` 写明"表不完整" | 协调方定(业主要求一条都不能丢) | `load/stress.py --squeeze`:逐前缀与对端最后发出的比 | conf, bgp, rib | — | 通过 |
 | OVL-010 | 4 | 手工打开丢弃后:只丢 eBGP 收到的,不断会话,不撤我方宣告;没有别的去路就不丢 | DESIGN 5.3、5.5 | 用例 | bgp, rib | — | 未测 |
 | OVL-011 | 4 | 有路由因保护动作没进表的,恢复后自动向对端请求重发,直到逐前缀补齐,与没有压力时一致;对端不支持刷新的要一直显示"表不完整" | DESIGN 5.3;协调方定 | 用例:逐条对照 | bgp, rib | load/refused.only(专有) | 通过 |
-| OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | — | 不一致 |
+| OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | load/refused.only(专有) | 不一致 |
 | OVL-013 | 4 | 慢启动次序:接口、OSPF、BFD → iBGP → eBGP 逐个 | DESIGN 5.4 | 用例:日志次序 | daemon | — | 未测 |
 | OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | — | 未测 |
 | OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 通过 |
@@ -813,7 +813,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-direct-check-link | 6 | `check link switch` | B/doc/bird.sgml:4291 | 用例 | sys | — | 未测 |
 | M6-krt-persist | 6 | `persist switch` | B/doc/bird.sgml:4348 | 用例 | sys | — | 未测 |
 | M6-krt-learn | 6 | `learn switch\|all` | B/doc/bird.sgml:4356 | 用例 | sys | — | 未测 |
-| M6-krt-graceful-restart | 6 | `graceful restart switch` | B/doc/bird.sgml:4379 | 用例 | sys | — | 未测 |
+| M6-krt-graceful-restart | 6 | `graceful restart switch` | B/doc/bird.sgml:4379 | 用例 | sys | kernel/bgprestart | 通过 |
 | M6-krt-merge-paths | 6 | `merge paths switch [limit number]` | B/doc/bird.sgml:4385 | 用例 | sys | — | 未测 |
 | M6-krt-netlink-rx-buffer | 6 | `netlink rx buffer number` | B/doc/bird.sgml:4397 | 用例 | sys | — | 未测 |
 | M6-rta-krt-source | 6 | `int krt_source` | B/doc/bird.sgml:4412 | 用例 | filter | — | 未测 |
