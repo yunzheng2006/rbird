@@ -92,9 +92,9 @@ pub fn monitor(
                 },
             );
             if look == Say::Look {
-                if let Some(l) = reclaim::look(mem.level > Level::Normal, heap.kept()) {
-                    heap.done(BTime::now(), l);
-                }
+                let seen = reclaim::look(mem.level > Level::Normal, heap.kept());
+                // 数不出来也算看过,照样隔一阵再试,不能每轮都去还
+                heap.done(BTime::now(), seen.unwrap_or(heap.unknown()));
             }
             starved.since();
             let mut x = s.sample(now, frozen.fix(now, delays(now)));
