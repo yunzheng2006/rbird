@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |
 |---|---|---|---|---|---|
-| 1 | 225 | 214 | 4 | 218 | 1 |
+| 1 | 225 | 218 | 4 | 222 | 1 |
 | 2 | 102 | 89 | 1 | 92 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
 | 4 | 83 | 8 | 42 | 61 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 2 | 1 | 3 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 51 | 375 | 5 |
-| 全部 | 841 | 313 (37%) | 52 | 378 | 5 |
+| **1–4 合计(替换前必须全绿)** | 415 | 315 (76%) | 51 | 379 | 5 |
+| 全部 | 841 | 317 (38%) | 52 | 382 | 5 |
 
-用例 87 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
+用例 90 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -191,8 +191,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RIB-016 | 2 | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,与官方同机对比 | 上层系统(推送常会同时改两边) | `compat/cases/load/refilter.py` | rib, bgp, conf, daemon | — | 未测 |
 | RIB-017 | 2 | 开了 `import table` 时改导入过滤器,本地重放完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,与官方同机对比 | 配置语法支持;上层系统目前不用 | `compat/cases/load/refilter.py --import-table` | rib, bgp, conf, daemon | — | 未测 |
 | RIB-018 | 1 | 表内**总条数(含落选的)与每条路由的全部属性**,和官方逐条一致:来源协议与对端、优先级、下一跳、属性、哪条最优。对所有存储格式都适用,任何改存储格式的提交进主干前都要过:小表随机增改撤之后,以及现网形状的全量表灌完停稳后;**压缩存储另加一项:** 按句柄查属性的近邻缓存过期(句柄释放后被复用)时,属性、下一跳不得取错,多分片跑,并有故意改坏的一轮 | 协调方定 | `bgp/pick`(含同一前缀内的先后);全量表:`compat/bench/alldiff.py` 自己灌数据,`compat/allroutes.py` 接在现成的守护进程上 | rib | bgp/pick | 通过 |
-| RIB-019 | 1 | 另开一张表经管道只收 OSPF 的主机路由:`peer table X; import none; export where net.len = 32 && ( source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] );`(v6 为 128),过滤器可再加 ` |  | proto = "…"`;改这个过滤器不重置任何会话,结果与官方同 | 上层系统 | — | 未测 | — | 未测 |
-| RIB-020 | 1 | X 里没有那条主机路由时,BGP 路由留在表里变不可达、不撤;OSPF 路由回来后恢复解析;对端失联时切到另一条;过程中没有一条丢失或停在旧下一跳 | 上层系统 | 用例:对端失联、OSPF 重启、来回切,逐条比 | rib, ospf | — | 未测 |
+| RIB-019 | 1 | 另开一张表经管道只收 OSPF 的主机路由:`peer table X; import none; export where net.len = 32 && ( source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] );`(v6 为 128),过滤器可再加 ` |  | proto = "…"`;改这个过滤器不重置任何会话,结果与官方同 | 上层系统 | bgp/igptable | 通过 | — | 未测 |
+| RIB-020 | 1 | X 里没有那条主机路由时,BGP 路由留在表里变不可达、不撤;OSPF 路由回来后恢复解析;对端失联时切到另一条;过程中没有一条丢失或停在旧下一跳 | 上层系统 | 用例:对端失联、OSPF 重启、来回切,逐条比 | rib, ospf | kernel/backup | 通过 |
 
 ## 4. BGP
 
@@ -209,7 +209,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-052 | 1 | 超限动作(restart、disable)不得丢失:对端一建立就灌过上限时,每一次都必须停会话;receive、import、export 三种上限都算 | 上层系统(防对端误灌全表);B/nest/proto.c channel_verify_limit | 用例:反复许多遍 | sys, rib, bgp | bgp/limitrush | 通过 |
 | BGP-053 | 1 | 超限动作为 disable 时,对端灌超后自己断开也必须停用,不自动重连再灌。超限远早于断开:与官方相同;挤在一起:官方时停时不停,rbird 一律停用(**有意更严**,多一条警告日志,写进兼容说明);人重新启用、重启、换配置后,上一次迟到的通知作废 | B/nest/proto.c proto_schedule_down、proto_do_stop | 用例 | sys, bgp | bgp/limitgone<br>bgp/limitgone.only(专有) | 通过 |
 | BGP-054 | 1 | 对端收得慢时,每条路由的每一版最多发一遍,不反复整表重发;表不动之后队列能排空,End-of-RIB 发得出去;撤销一条不丢;对端最后收到的与官方逐条相同 | 实跑发现(整表重发一百多遍) | 用例:慢读的对端,数收到的宣告总数、End-of-RIB,逐前缀比 | bgp, rib | bgp/slowpeer | 通过 |
-| BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | — | 未测 |
+| BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | bgp/igptable | 通过 |
 | BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验 | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 通过 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 通过 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 通过 |
@@ -435,7 +435,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-020 | 3 | `show status kernel wait [timeout N]`:收到命令那一刻**之前**已收下的变化(应用了的配置、BGP 更新与撤销、OSPF 结果(含已排上或正在算的那一轮)、接口变化,以及经递归下一跳、pipe 的后果)全部写进内核并得到确认后才返回;之后到的不等。重配置没做完就先等它。对端还没发来的路由不在内 | 主线定:上层推送后立刻核对内核路由 | 用例:内核锁被占时反复大批增删,每次返回后立刻核对内核表,不许差一条 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-021 | 3 | 等待的结果能靠退出码区分:写完 0032;到时没写完 8012 并给出 `pending N`;写完但内核拒绝了一些 8013 并给出 `failed N`;同时等待的太多 8014 | 主线定:上层推送后立刻核对内核路由 | 用例:各一 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
 | KRN-022 | 3 | 等待不挡别的客户端;断开即取消;可同时等多个;受限模式下可用;对端持续猛发时也能返回 | 主线定:上层推送后立刻核对内核路由 | 用例 | daemon, sys, rib | kernel/settled.only(专有) | 通过 |
-| KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | — | 未测 |
+| KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | kernel/backup | 通过 |
 | KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 通过 |
 | KRN-025 | 4 | 别的进程占住内核路由锁时,转发停顿不超过 100 毫秒:用默认写法(交给写入线程),占锁 1、3、10 秒三档各 3 遍,量转发最长停多久,会话与带 BFD 的邻居不断。主循环里当场写内核(`kernel-direct-time`)不管省多少 CPU 都默认关,只作选项保留:它会把几十毫秒的停顿变成停满全程;CPU 是否达标不看它 | 协调方定 | 占锁用例,与官方对照;默认值要核对 | sys | — | 未测 |
 
