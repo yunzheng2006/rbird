@@ -224,6 +224,15 @@ def finish(rigs, first):
         sys.exit(f"会话掉过,这场不算数:{drops} {bad}")
 
 
+MINE = set()  # 被测独占的核,`main` 填
+
+
+def taken():
+    """被测那几个核至今被宿主拿走的微秒。内核没开 PARAVIRT_TIME_ACCOUNTING 时,进程的 CPU 时间里含着它。"""
+    with open("/proc/stat") as f:
+        return sum(int(x[8]) for x in map(str.split, f) if x and x[0] in MINE) * 1e6 / os.sysconf("SC_CLK_TCK")
+
+
 def step(r, rate, g, secs, rec):
     """让一个程序干一段活,返回每条变化(没有变化时每秒)的各项开销。"""
     sent = lambda: sum(r.feeds[k].count()[2] for k, _ in r.src)
@@ -238,9 +247,9 @@ def step(r, rate, g, secs, rec):
         time.sleep(0.5)
         return out
     c = Count(r.pid, g, rec)
-    n, a, s = sent(), cpu(r.pid), split(r.pid)
+    n, a, s, w = sent(), cpu(r.pid), split(r.pid), taken()
     time.sleep(secs)
-    n, b = sent() - n, cpu(r.pid)
+    n, b, w = sent() - n, cpu(r.pid), taken() - w
     u, k = (y - x for x, y in zip(s, split(r.pid)))
     hw = c.stop()
     r.rate(0)
@@ -251,7 +260,7 @@ def step(r, rate, g, secs, rec):
     by = {k: (v - a.get(k, 0)) / per for k, v in b.items()}
     all = sum(by.values())
     # 段短时刻度(10 毫秒)偏粗:看多段的中位数
-    return {"CPU 微秒": all, "用户态": all * u / ((u + k) or 1), "内核态": all * k / ((u + k) or 1), **{k: v / per for k, v in hw.items()}, "by": by}
+    return {"CPU 微秒": all, "被拿走": w / per, "用户态": all * u / ((u + k) or 1), "内核态": all * k / ((u + k) or 1), **{k: v / per for k, v in hw.items()}, "by": by}
 
 
 def table(got, first, vs=(), noise=""):
@@ -269,7 +278,7 @@ def table(got, first, vs=(), noise=""):
             for to in dict.fromkeys([first, *vs]):
                 if name == to:
                     continue
-                cost = {"CPU 时间": lambda x: x["CPU 微秒"], "周期": lambda x: x["cycles:u"] + x["cycles:k"], "用户态指令": lambda x: x["instructions:u"]}
+                cost = {"CPU 时间": lambda x: x["CPU 微秒"], "扣掉被拿走": lambda x: max(x["CPU 微秒"] - x["被拿走"], 1), "周期": lambda x: x["cycles:u"] + x["cycles:k"], "用户态指令": lambda x: x["instructions:u"]}
                 ratio = {k: [f(x) / f(y) for x, y in zip(v, got[rate, g, to])] for k, f in cost.items()}
                 print(f"    逐轮对 {to} 的倍数:", ", ".join(f"{k} {med(x)}" for k, x in ratio.items()))
                 if noise and to in vs and name not in (first, noise):
@@ -304,6 +313,7 @@ def main():
     cores = sorted(os.sched_getaffinity(0))
     pre = ["taskset", "-c", ",".join(map(str, cores[: a.cpus]))]
     os.sched_setaffinity(0, cores[a.cpus :])
+    MINE.update(f"cpu{c}" for c in cores[: a.cpus])
     rigs, first = {}, {}
     try:
         for x in a.dut:
