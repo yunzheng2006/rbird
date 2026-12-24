@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 
+import cuts
 import plateau
 
 import shape  # 导入时就换进独立的网络命名空间,不是专用实验机直接退出
@@ -178,6 +179,8 @@ def main():
     p.add_argument("--trace", default="", help="这些大小的块(逗号分开),每轮复原停稳后各存一份分配位置,见 memlive.c;会拖慢被测、多占内存,只用来查")
     p.add_argument("--set", default="")
     p.add_argument("--keep", default="")
+    p.add_argument("--cuts", default="", help="逐次记断开后多久发现、多久连上;几份同场时都给同一个文件,官方把最长值写在里面,见 cuts.py")
+    p.add_argument("--slow", type=float, default=35, help="配合 --cuts:超过官方最长值、又超过这么多秒的,留下抓包和两端日志")
     a = p.parse_args()
     a.dump = "yes"  # 让对端记下收到的每条路由
     out = tempfile.mkdtemp(prefix="soak-")
@@ -188,15 +191,21 @@ def main():
             os.environ["MEMLIVE_TRACE"] = a.trace
         # 只给被测本身装上,别的子进程不带
         env = (("LD_PRELOAD", a.live), ("MEMLIVE", live), ("MEMLIVE_SECS", "10"), ("MEMLIVE_BASE", str(int(3 * a.phase))))
+    bird = os.path.basename(a.dut) == "bird"
     a.dut = own_group(a.dut, out)
     r = shape.Rig(a, limit=a.limit, env=env)
-    say = lambda **x: print(json.dumps(x, ensure_ascii=False), flush=True)
+    # 两个线程都写,一行一次写完
+    say = lambda **x: (sys.stdout.write(json.dumps(x, ensure_ascii=False) + "\n"), sys.stdout.flush())
+    watch = None
     bad, calm, first, rnd = [], [], None, random.Random(3)
     try:
         t0 = time.monotonic()
         hours = lambda: round((time.monotonic() - t0) / 3600, 3)
         feed(r, say)
         settle(r)
+        if a.cuts:
+            watch = cuts.Cuts(r, say, out, a.slow, os.path.abspath(a.cuts), bird)
+            watch.start()
         base_fd = None
         cycle = 0
         ports = sorted(r.c.ospf)
@@ -288,9 +297,13 @@ def main():
         say(verdict=num, unit="rss、peak 是 KiB,live、idle(常驻着却没分配出去的)是字节,斜率按轮", failed=no)
         bad += no
         say(plateau=plateau.judge([s["rss"] / 1024 for _, s in calm]), unit="MiB,每轮静止末尾的常驻,判法见 plateau.py")
+        if watch and watch.failed:
+            bad.append("断开用时没记全:" + watch.failed)
         log = open(r.log).read()
         say(cycles=cycle, bug=len(re.findall("<(?:BUG|FATAL)>", log)), log_bytes=len(log), bad=bad)
     finally:
+        if watch:
+            watch.close()
         r.close()
         for g in glob.glob(f"/sys/fs/cgroup/soak-{os.getpid()}"):
             os.rmdir(g)

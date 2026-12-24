@@ -229,9 +229,19 @@ class Net:
 class Feed(full.Feed):
     def __init__(self, ns, *a):
         self.p = spawn([*ns.pre, *map(str, a)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-        self.lines, self.cv = [], threading.Condition()
+        self.lines, self.cv, self.seen = [], threading.Condition(), []
         threading.Thread(target=self.read, daemon=True).start()
         self.total = int(self.want("ready", 120)[1])
+
+    def read(self):
+        for l in self.p.stdout:
+            w = l.split()
+            # 连上、断开的时刻另记一份:lines 会被清掉
+            if w[:1] in (["connected"], ["closed"]):
+                self.seen.append((time.time(), w[0]))
+            with self.cv:
+                self.lines.append(w)
+                self.cv.notify_all()
 
 
 def ctl(sock, c):
