@@ -26,6 +26,8 @@ pub struct Txn {
     state: State,
     /// 正在运行的版本;存档写不进时没有。
     current: Option<u64>,
+    /// 存成 `current` 的内容;这次运行里没存过就没有。和 `current` 一起换。
+    stored: Option<Sources>,
     /// 每应用一次加一。
     applied: u64,
     plans: Vec<Plan>,
@@ -68,6 +70,7 @@ impl Txn {
             store,
             state,
             current: None,
+            stored: None,
             applied: 0,
             plans: Vec::new(),
             next_plan: 1,
@@ -184,7 +187,10 @@ impl Txn {
         let same = self
             .current
             .filter(|c| confirmed && self.state.confirmed == Some(*c));
-        let same = same.filter(|c| store.load(*c).is_ok_and(|v| v.1 == *s));
+        // 明知不同就不必读旧的;看着相同仍要从盘上读回来核对,确认那一份真的在
+        let same = same
+            .filter(|_| self.stored.as_ref().is_none_or(|v| v == s))
+            .filter(|c| store.load(*c).is_ok_and(|v| v.1 == *s));
         let mut st = self.state.clone();
         let id = match same {
             Some(c) => c,
@@ -204,6 +210,7 @@ impl Txn {
         st.unconfirmed.retain(|u| have.contains(u));
         self.state = st;
         self.current = Some(id);
+        self.stored = Some(s.clone());
         Ok(())
     }
 
@@ -224,6 +231,7 @@ impl Txn {
     /// 存不进去却照样应用了:旧的记录不再说明现在跑的是什么。
     pub fn lost_track(&mut self) {
         self.current = None;
+        self.stored = None;
     }
 
     /// 倒计时中的提交确认了。
@@ -475,6 +483,50 @@ mod tests {
         assert!(t.target(Some("999"), &c2).is_err());
         let h = t.history().unwrap();
         assert!(h.len() <= 4 && h.last().unwrap().2);
+    }
+
+    /// 升级前存下的版本:启动认得,一字不改的 `configure` 不重复存,换了新配置以后还能退回去。
+    #[test]
+    fn rolls_back_to_a_version_stored_before_the_upgrade() {
+        let e = Env::new("old");
+        let c1 = e.cfg(1);
+        let (mut t, ..) = e.boot();
+        assert_eq!(t.current, Some(1));
+        let f = e.dir.join("state/1");
+        let old = crate::versions::encode_old(&c1.sources, 5, "startup");
+        assert_ne!(fs::read(&f).unwrap(), old);
+        fs::write(&f, &old).unwrap();
+        t.record(&c1.sources, "configure", true).unwrap();
+        assert_eq!(t.current, Some(1));
+        assert_eq!(fs::read(&f).unwrap(), old, "旧文件原样留着");
+        let c2 = e.cfg(2);
+        t.record(&c2.sources, "commit", false).unwrap();
+        t.confirmed();
+        let (id, s) = t.target(None, &c2).unwrap();
+        assert!(id == 1 && s == c1.sources);
+        t.rolled_back(&s, "rollback");
+        // 磁盘上还是被退掉的那份,重启用存档
+        assert_eq!((e.boot().1, e.boot().2), (1, true));
+    }
+
+    /// 盘上那份没了或坏了,再来一份相同的配置要重新存,不能只凭内存里记得。
+    #[test]
+    fn stores_again_when_the_file_is_gone_or_damaged() {
+        let e = Env::new("gone");
+        let c1 = e.cfg(1);
+        let (mut t, ..) = e.boot();
+        t.record(&c1.sources, "configure", true).unwrap();
+        for bad in [None, Some("x")] {
+            let was = t.current.unwrap();
+            let f = e.dir.join(format!("state/{was}"));
+            match bad {
+                None => fs::remove_file(&f).unwrap(),
+                Some(b) => fs::write(&f, b).unwrap(),
+            }
+            t.record(&c1.sources, "configure", true).unwrap();
+            let (_, s) = t.store.as_ref().unwrap().load(t.current.unwrap()).unwrap();
+            assert!(s == c1.sources);
+        }
     }
 
     #[test]
