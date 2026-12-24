@@ -78,6 +78,11 @@ OSPF = ("core4", "core6")
 # common.link 定死了 MAC,链路本地地址是固定的
 GW = {4: {"b": "192.0.2.6", "c": "192.0.2.10"}, 6: {"b": "fe80::ff:fe00:102", "c": "fe80::ff:fe00:202"}}
 
+B, C = ({GW[4][n], GW[6][n]} for n in "bc")
+# 101 只有 b 宣告:b 不在 OSPF 里时用配置里写的兜底,仍指向 b。b 退出时先断的可能是 a、b 之间,这时经 c 还到得了 b,
+# 所以途中经 c 也算对(官方就这样写过)。102 的下一跳哪里都解析不出
+ONLY_B = ("198.51.101.0/24", "2001:db8:101::/48")
+
 
 def kern():
     out = ""
@@ -118,7 +123,7 @@ class Watch:
             t.routes(f"{w}:单独的表 v{v}", d(f"show route table hosts{v}").raw)
         t.rec(w + ":内核", self.a.routes(3100))
         # 途中换过哪些首跳、删过哪些;次数与先后取决于两族 OSPF 各自算完的时刻,不比
-        if self.between:
+        if self.between and not allow:
             t.rec(w + ":期间写过的", sorted({str(x[1:]) for x in ev if x[0] != "del"}))
         t.rec(w + ":期间删过的", sorted({str(x[1:]) for x in ev if x[0] == "del"}))
         t.rec(w + ":最多同时缺几条", r.short({k[2] for k in r.before if k[1] == 3100}, 3100)[0])
@@ -130,3 +135,34 @@ class Watch:
             if bad and not t.mutate:
                 raise AssertionError(f"{w}:{bad}")
         self.mon = self.new(self.a)
+
+
+class First:
+    """b 回来时定死它先跟谁建好邻接:另一头先不收 OSPF,等先建的那边通了再放开。
+
+    途中写过什么取决于这个先后:先跟 c 建好,到 b 的路就先经 c,再改回直连。官方自己两种都会出现,不定死比不了。
+    """
+
+    def __init__(self, ns, d, ps, who):
+        self.d, self.ps, self.who = d, ps, who
+        self.shut = ns[{"a": "c", "c": "a"}[who]]
+
+    def __enter__(self):
+        self.shut.sh(["nft", "add table inet x; add chain inet x i { type filter hook input priority 0; }; add rule inet x i iifname to-b meta l4proto ospf drop"])
+
+    def __exit__(self, *exc):
+        import lab
+
+        if exc[0]:
+            return
+        gw = "b" if self.who == "a" else "c"
+        src = "where source ~ [ RTS_OSPF, RTS_OSPF_IA ]"
+        there = lambda: all(GW[v][gw] in self.d(f"show route {lo['b']}/{n} {src}").text for v, lo, n in ((4, LO4, 32), (6, LO6, 128)))
+        lab.wait_until(f"先跟 {self.who} 建好", there, 60, 0.1)
+        time.sleep(3)
+        # 另一头这时必须还没建好,先建的必须建好了;不然先后没定住,后面比的不是想比的
+        for i in OSPF:
+            on = {n: re.search(r"^\s*192\.0\.2\.2\s.*Full/", p(f"show ospf neighbors {i}").text, re.M) is not None for n, p in (("a", self.d), ("c", self.ps["c"]))}
+            if on != {"a": self.who == "a", "c": self.who == "c"}:
+                raise lab.Fail(f"没测到:先后没定住 {i} {on}")
+        self.shut.sh(["nft", "delete table inet x"])

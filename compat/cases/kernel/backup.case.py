@@ -1,16 +1,17 @@
 """下一跳解析不出时内核用兜底首跳:换路、退出 OSPF、OSPF 重启、对端没了,逐步比路由表与内核,全程旁听内核有没有删过。
 
-两条路开销错开:等价时官方自己重起对端那一步 7 次里有 1 次途中写过等价多路径,途中走法比不了。
+两条路开销错开:等价时官方自己重起对端那一步 7 次里有 1 次途中写过等价多路径,途中走法比不了。b 回来、重起时先跟谁建好邻接也决定途中走法,所以两种先后各定死跑一遍。
 等价的情形在 backupecmp,只比停稳之后。
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from igpnet import OSPF, Watch, dut, kern, start  # noqa: E402
+from igpnet import B, C, ONLY_B, OSPF, First, Watch, dut, kern, start  # noqa: E402
 from ospfnet import full, settle  # noqa: E402
 
 COVERS = ["RIB-020", "KRN-023"]
+PAIR = True
 MUTATE = ("gw = 192.0.2.6;", "gw = 192.0.2.10;")
 
 
@@ -27,22 +28,28 @@ def run(t):
     settle(t, d, "恢复", lambda: both(2))
     snap("恢复")
     for i in OSPF:
-        ps["b"]("disable " + i)
-    settle(t, d, "b 退出 OSPF", lambda: both(1))
-    snap("b 退出 OSPF,用兜底")
-    for i in OSPF:
-        ps["b"]("enable " + i)
-    settle(t, d, "b 回来", lambda: both(2))
-    snap("b 回来")
-    for i in OSPF:
         d("restart " + i)
     settle(t, d, "本机重启 OSPF", lambda: both(2))
     snap("本机重启 OSPF")
-    ps["b"].kill()
-    settle(t, d, "b 没了", lambda: both(1) and "Established" not in d("show protocols one").text)
-    snap("b 没了")
-    ps["b"].start()
-    d.wait_proto("one")
-    d.wait_proto("old")
-    settle(t, d, "b 重起", lambda: both(2))
-    snap("b 重起")
+    for who in "ac":
+        w = f"b 先跟 {who} 建邻接,"
+        first = lambda: First(ns, d, ps, who)
+        for i in OSPF:
+            ps["b"]("disable " + i)
+        settle(t, d, "b 退出 OSPF", lambda: both(1))
+        # a、c 谁先知道 b 退出定不住:a 先知道时到 b 会先经 c 再用兜底,官方两种都有。只查没写错、没缺过
+        snap(w + "b 退出 OSPF,用兜底", {"": C} | dict.fromkeys(ONLY_B, B | C))
+        with first():
+            for i in OSPF:
+                ps["b"]("enable " + i)
+        settle(t, d, "b 回来", lambda: both(2))
+        snap(w + "b 回来")
+        ps["b"].kill()
+        settle(t, d, "b 没了", lambda: both(1) and "Established" not in d("show protocols one").text)
+        snap(w + "b 没了")
+        with first():
+            ps["b"].start()
+            d.wait_proto("one")
+            d.wait_proto("old")
+        settle(t, d, "b 重起", lambda: both(2))
+        snap(w + "b 重起")
