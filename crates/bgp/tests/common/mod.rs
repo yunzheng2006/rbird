@@ -333,7 +333,10 @@ impl Pair {
 
     /// 跑 `secs` 秒。
     pub fn run(&mut self, secs: i64) {
-        let end = self.now.0 + secs * 1_000_000;
+        self.run_us(secs * 1_000_000);
+    }
+    pub fn run_us(&mut self, us: i64) {
+        let end = self.now.0 + us;
         loop {
             while self.step() {}
             let next = [A, B]
