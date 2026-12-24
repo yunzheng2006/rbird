@@ -373,6 +373,8 @@ impl RouteOps for BgpOps {
         match (n.peer, o.peer) {
             // 多数情况只差一问:MED 不同,邻居 AS 是不是同一个
             (Some(x), Some(y)) if (n.rank | o.rank) & ODD == 0 && a != b => {
+                // `quick` 见到它就已经答了
+                debug_assert!(!x.med_metric && !y.med_metric);
                 match neighbor_as(new.attrs) == neighbor_as(old.attrs) {
                     true => a < b,
                     false => by_peer((x, n.igp_metric), (y, o.igp_metric)),
