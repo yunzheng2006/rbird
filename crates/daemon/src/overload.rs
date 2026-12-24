@@ -84,7 +84,7 @@ pub fn monitor(
             let strained = x.mem_some > 50 || x.swap_rate > 0;
             let eased = ease.step(now, room(&x), strained);
             meter.eased.store(eased, Relaxed);
-            let least = strict(room(&x), th.gap(x.limit));
+            let least = hard_room(&x).map_or(STRICT, |r| strict(r, th.gap(x.cg_limit)));
             meter.cut.store(STRICT - least, Relaxed);
             if !small && x.limit > 0 && x.limit < MIN_LIMIT {
                 small = true;
@@ -523,6 +523,12 @@ impl Ease {
         self.all.min(u32::MAX.into()) as u32
     }
 }
+/// 离会被杀还有多少;没有控制组上限时不知道。配置里的上限、物理内存的几成都只是自己划的线,
+/// 超了不会怎样:按它们越收越慢的话,线划低了,重启后收全表要几十分钟,对端早就撤了我们的路由。
+fn hard_room(s: &Sample) -> Option<u64> {
+    (s.cg_limit > 0).then(|| s.cg_limit.saturating_sub(s.cg_used))
+}
+
 /// 离上限还有多少:进程自己的和控制组的,取少的。
 fn room(s: &Sample) -> u64 {
     let own = s.limit.saturating_sub(s.used);
@@ -882,6 +888,19 @@ mod tests {
         assert_eq!((strict(0, gap), strict(1, gap)), (LEAST, LEAST));
         // 不知道上限时余量算 0、预留也是 0:照原来的
         assert_eq!(strict(0, 0), STRICT);
+        // 只认控制组的上限
+        let s = Sample {
+            limit: 4 * MB,
+            used: 40 * MB,
+            ..Default::default()
+        };
+        assert_eq!((room(&s), hard_room(&s)), (0, None));
+        let s = Sample {
+            cg_limit: 50 * MB,
+            cg_used: 45 * MB,
+            ..s
+        };
+        assert_eq!(hard_room(&s), Some(5 * MB));
         let one = |room| read_rate(Level::Critical, 0, STRICT - strict(room, gap), 5).unwrap();
         assert!(one(2 * MB) < one(8 * MB) && one(8 * MB) < one(gap));
         // "高"不受影响
