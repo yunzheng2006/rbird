@@ -122,6 +122,7 @@ def run(t):
                 d(f"disable h{i}")
             time.sleep(2)
         for k, v in lag.items():
+            print("原始 " + repr((WHO, "重灌", k, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {k}:放出 /32 到写进内核 {say(v)}", flush=True)
         for x, text in sorted(slow, reverse=True)[:5]:
             print(f"  {WHO} 最慢的:{x:.3f} 秒,{text}", flush=True)
@@ -172,6 +173,7 @@ def run(t):
                 time.sleep(2)
         lv.over = True
         for name, v in out.items():
+            print("原始 " + repr((WHO, "撤表", name, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {name}:中位 {statistics.median(v):.3f} 秒,各遍 {[round(x, 3) for x in v]}", flush=True)
         d.stop()
         return
