@@ -262,14 +262,17 @@ class Flow:
         time.sleep(1)
         out = []
         for name, all_ in self.sent.items():
-            w = [x for x in list(all_) if since <= x[0] < time.monotonic() - 0.8]
+            # 换之前就一个包都没通过的目的地不算进丢包,另外列出条数
+            had = {x[1] for x in list(all_) if x[0] < since and x[2] in self.got[name]}
+            dead = {x[1] for x in list(all_)} - had
+            w = [x for x in list(all_) if since <= x[0] < time.monotonic() - 0.8 and x[1] in had]
             bad = [x for x in w if x[2] not in self.got[name]]
             worst, was = 0, {}
             for t, n, k in w:
                 if k in self.got[name]:
                     was[n] = t
                 worst = max(worst, t - was.get(n, since))
-            out.append(f"{name}:{len({x[1] for x in w})} 个目的地,发 {len(w)} 丢 {len(bad)}" + (f"(第 {bad[0][0] - since:.1f} 到 {bad[-1][0] - since:.1f} 秒)" if bad else "") + f",单个目的地最长断 {worst if bad else 0:.1f} 秒")
+            out.append(f"{name}:{len({x[1] for x in w})} 个目的地,发 {len(w)} 丢 {len(bad)}" + (f"(第 {bad[0][0] - since:.1f} 到 {bad[-1][0] - since:.1f} 秒)" if bad else "") + f",单个目的地最长断 {worst if bad else 0:.1f} 秒" + (f";另有 {len(dead)} 个换之前就不通,没算" if dead else ""))
         return out
 
 
