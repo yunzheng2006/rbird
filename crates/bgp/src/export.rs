@@ -49,12 +49,18 @@ fn both_internal(cf: &BgpConfig, src: &BgpPeer) -> bool {
 }
 
 /// 过滤器之前的检查:返回假就不发(BIRD 的 preexport)。
-pub fn preexport(x: &ExportCtx, cf: &BgpConfig, af: Af, r: &Route, src: Option<&BgpPeer>) -> bool {
-    if never(x, cf, r.src.proto, src) {
+pub fn preexport(
+    x: &ExportCtx,
+    cf: &BgpConfig,
+    af: Af,
+    from: ProtoId,
+    a: &ExtAttrs,
+    src: Option<&BgpPeer>,
+) -> bool {
+    if never(x, cf, from, src) {
         return false;
     }
     let Some(src) = src else { return true };
-    let a = &r.attrs.ext;
     let internal = cf.is_internal();
     if both_internal(cf, src)
         && x.rr_cluster_id != 0
@@ -724,7 +730,7 @@ mod tests {
                 prefer_older: false,
                 deterministic_med: false,
             });
-            preexport(&x, &cf, Af::IPV4, &r, Some(&from))
+            preexport(&x, &cf, Af::IPV4, r.src.proto, &r.attrs.ext, Some(&from))
         };
         let (ebgp, ibgp) = (base(64496, 64497), base(64496, 64496));
         let mut confed = base(64506, 64507);
@@ -1006,7 +1012,14 @@ mod tests {
             let src = r.attrs.bgp.as_deref();
             if never(&x, &cf, from, src) {
                 said += 1;
-                assert!(!preexport(&x, &cf, Af::IPV4, &r, src));
+                assert!(!preexport(
+                    &x,
+                    &cf,
+                    Af::IPV4,
+                    r.src.proto,
+                    &r.attrs.ext,
+                    src
+                ));
             } else {
                 other += 1;
             }

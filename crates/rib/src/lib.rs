@@ -2,6 +2,7 @@
 
 mod api;
 mod channel;
+mod clue;
 #[cfg(all(test, not(loom)))]
 mod cost;
 mod drive;
