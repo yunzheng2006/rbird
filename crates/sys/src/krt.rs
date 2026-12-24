@@ -169,6 +169,59 @@ pub enum Step {
     Rescan(KrtId),
 }
 
+/// 只供测试:每秒往 /tmp/krtstat 记一行累计。
+pub mod tst {
+    /// 只供测试:用环境变量换做法。
+    pub fn knob(k: &str) -> Option<i64> {
+        std::env::var(k).ok()?.parse().ok()
+    }
+    use std::io::Write;
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    static S: [AtomicI64; 9] = [const { AtomicI64::new(0) }; 9];
+    static OWED: AtomicI64 = AtomicI64::new(0);
+    /// 额度用完,要歇到 `until`。重复问的只算没算过的那段。
+    pub fn owe(now: i64, until: i64) {
+        let from = OWED.load(Relaxed).max(now);
+        if until > from {
+            S[8].fetch_add(until - from, Relaxed);
+            OWED.store(until, Relaxed);
+        }
+    }
+    /// (本线程用掉的 CPU 微秒, 主动让出, 被动让出)。时间用线程时钟:`getrusage` 按节拍更新,量不了几毫秒的事。
+    pub fn ru() -> [i64; 3] {
+        // SAFETY: 全零合法,内核填满。
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: 指针有效。
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) };
+        // SAFETY: 全零合法。
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: 指针有效。
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        [t.tv_sec * 1_000_000 + t.tv_nsec / 1000, u.ru_nvcsw, u.ru_nivcsw]
+    }
+    pub fn note(a: [i64; 3], wall: i64, n: usize) {
+        let b = ru();
+        let v = [wall, b[0] - a[0], b[1] - a[1], b[2] - a[2], n as i64, 1];
+        for (s, x) in S.iter().zip(v) {
+            s.fetch_add(x, Relaxed);
+        }
+        S[7].fetch_max(wall, Relaxed);
+        // SAFETY: 全零合法。
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: 指针有效。
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut t) };
+        let ms = t.tv_sec * 1000 + t.tv_nsec / 1_000_000;
+        if ms - S[6].load(Relaxed) >= 250 {
+            S[6].store(ms, Relaxed);
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/tmp/krtstat") {
+                let l: Vec<String> = S.iter().map(|x| x.load(Relaxed).to_string()).collect();
+                let _ = writeln!(f, "{} {}", std::process::id(), l.join(" "));
+            }
+            S[7].store(0, Relaxed);
+        }
+    }
+}
+
 /// 同一小批最多试几次。
 const TRIES: u32 = 10;
 /// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
@@ -194,6 +247,10 @@ pub struct Syncer<K> {
     /// 写内核花掉的时间(微秒),调用者取走后清零。
     spent: i64,
     target: i64,
+    charge: i64,
+    base: i64,
+    asked: i64,
+    most: usize,
 }
 
 enum Work {
@@ -246,10 +303,12 @@ pub struct Pace {
 
 impl Pace {
     pub fn new(share: u32, burst: i64) -> Self {
+        let share = tst::knob("KSHARE").map_or(share, |x| x as u32);
+        let burst = tst::knob("KBURST").unwrap_or(burst);
         Self {
             share: share.clamp(10, 1000),
-            burst: burst.max(1000),
-            tokens: burst.max(1000),
+            burst: burst.max(50),
+            tokens: burst.max(50),
             at: 0,
         }
     }
@@ -271,6 +330,7 @@ impl Pace {
         (self.tokens <= 0).then(|| {
             // 攒回四分之一突发再动手,免得每次只写几条
             let need = self.burst / 4 - self.tokens;
+            tst::owe(now.0, now.0 + need * 1000 / i64::from(self.share) + 1);
             BTime(now.0 + need * 1000 / i64::from(self.share) + 1)
         })
     }
@@ -297,9 +357,13 @@ impl<K: KernelIo> Syncer<K> {
             notices: Vec::new(),
             work: VecDeque::new(),
             scans: 0,
-            batch_msgs: BATCH_MSGS / 4,
+            batch_msgs: tst::knob("KBATCH").map_or(BATCH_MSGS / 4, |x| x as usize),
             spent: 0,
             target: 2000,
+            charge: tst::knob("KCHARGE").unwrap_or(0),
+            base: i64::MAX / 4,
+            asked: 0,
+            most: tst::knob("KBATCH").map_or(BATCH_MSGS, |x| x as usize),
         }
     }
 
@@ -649,10 +713,34 @@ impl<K: KernelIo> Syncer<K> {
         if self.batch.is_empty() {
             return true;
         }
+        let ru0 = tst::ru();
         let from = Instant::now();
         let r = self.io.exec(&self.batch);
-        let us = from.elapsed().as_micros() as i64;
-        self.spent += us;
+        let wall = from.elapsed().as_micros() as i64;
+        let ru1 = tst::ru();
+        tst::note(ru0, wall, self.slots.len());
+        let us = wall;
+        let (cpu, slept) = (ru1[0] - ru0[0], ru1[1] > ru0[1]);
+        self.spent += match self.charge {
+            1 => cpu.min(wall),
+            // 没迹象说明有人在等就不记账:自己睡下过(多半是等锁),或每条用掉的 CPU 明显变多(等锁时原地转)
+            2 => {
+                let per = cpu * 100 / self.slots.len().max(1) as i64;
+                let big = self.slots.len() >= 32;
+                if big && per > 0 {
+                    self.base = self.base.min(per);
+                }
+                match slept || big && per > self.base * 2 {
+                    true => {
+                        self.asked += 1;
+                        wall
+                    }
+                    false => 0,
+                }
+            }
+            3 => 0,
+            _ => wall,
+        };
         // 每批控制在目标耗时上下
         let n = self.slots.len();
         if us > self.target {
@@ -661,6 +749,7 @@ impl<K: KernelIo> Syncer<K> {
         } else if us < self.target / 2 && n >= self.batch_msgs {
             self.batch_msgs = (self.batch_msgs * 2).min(BATCH_MSGS);
         }
+        self.batch_msgs = self.batch_msgs.min(self.most);
         self.batch.clear();
         let slots = std::mem::take(&mut self.slots);
         let base = self.base_seq;
