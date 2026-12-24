@@ -147,7 +147,6 @@
   "OVL-022": "通过",
   "OVL-023": "通过",
   "OVL-024": "通过",
-  "OVL-029": "待核",
   "OVL-030": "不一致",
   "OVL-032": "待核",
   "CMD-089": "不一致",
@@ -256,8 +255,10 @@
   "cases/kernel/relearn": "pass",
   "cases/kernel/restart": "pass",
   "cases/kernel/settled.only": "pass",
+  "cases/kernel/stall.only": "pass",
   "cases/kernel/swap": "pass",
   "cases/kernel/trouble": "pass",
+  "cases/load/ceiling.only": "pass",
   "cases/load/oom": "pass",
   "cases/load/refused.only": "pass",
   "cases/mrt/dump": "pass",
@@ -283,7 +284,6 @@
   "cases/static/order": "pass",
   "cases/static/pin": "pass",
   "cases/static/tables": "pass",
-  "cases/static/tie.only": "pass",
-  "cases/kernel/stall.only": "pass"
+  "cases/static/tie.only": "pass"
  }
 }
