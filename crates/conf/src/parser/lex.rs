@@ -3,9 +3,10 @@
 //! 单词不在这里区分关键字和符号:BIRD 按当时的作用域决定,由解析器在用到时再查。
 
 use super::Pos;
+use crate::lang::net::Px;
 use crate::sources::Files;
 use crate::ConfigError;
-use rbird_core::Net;
+use rbird_core::{Net, Prefix4, Prefix6};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -99,7 +100,7 @@ pub struct Lexer {
     pub span: (usize, usize),
     /// 只走完整的规则,给对照用例用。
     #[cfg(test)]
-    no_plain: bool,
+    pub no_plain: bool,
 }
 
 type LexResult<T> = Result<T, ConfigError>;
@@ -208,6 +209,69 @@ fn parse_ip6(s: &str) -> Option<Ipv6Addr> {
         }
         _ => s.parse().ok(),
     }
+}
+
+/// 不超过 `max` 的数,最多三位;返回它和后面的内容。
+fn small(s: &[u8], max: u32) -> Option<(u32, &[u8])> {
+    let n = run(s, is_digit);
+    if !(1..=3).contains(&n) {
+        return None;
+    }
+    let (d, rest) = s.split_at(n);
+    let v = d.iter().fold(0, |v, c| v * 10 + u32::from(c - b'0'));
+    (v <= max).then_some((v, rest))
+}
+
+/// 开头是不是一条紧凑写法的前缀模式,连同结尾的逗号;给出前缀、长度范围和占的字节数。
+fn prefix_item(s: &[u8]) -> Option<(Px, u32, u32, usize)> {
+    let head = &s[..s.len().min(40)];
+    let n = head.iter().position(|c| *c == b'/')?;
+    let (a, r) = (&s[..n], &s[n + 1..]);
+    let (p, len, max, r) = if a.contains(&b':') {
+        // 没有 `::` 的还可能是别的记号
+        if !a.windows(2).any(|w| w == b"::") || run(a, |c| is_hex(c) || c == b':') != n {
+            return None;
+        }
+        let (len, r) = small(r, 128)?;
+        (
+            Px::V6(Prefix6::new(parse_ip6(str(a))?, len as u8)?),
+            len,
+            128,
+            r,
+        )
+    } else {
+        let (mut v, mut a) = (0, a);
+        for k in 0..4 {
+            let (x, rest) = small(a, 255)?;
+            // 前导零交给完整的规则
+            if a[0] == b'0' && a.len() - rest.len() > 1 {
+                return None;
+            }
+            v = v << 8 | x;
+            a = if k < 3 {
+                rest.strip_prefix(b".")?
+            } else {
+                rest
+            };
+        }
+        if !a.is_empty() {
+            return None;
+        }
+        let (len, r) = small(r, 32)?;
+        (Px::V4(Prefix4::new(v.into(), len as u8)?), len, 32, r)
+    };
+    let (lo, hi, r) = match r.first()? {
+        b'+' => (len, max, &r[1..]),
+        b'-' => (0, len, &r[1..]),
+        b'{' => {
+            let (lo, r) = small(&r[1..], max)?;
+            let (hi, r) = small(r.strip_prefix(b",")?, max)?;
+            (lo, hi, r.strip_prefix(b"}")?)
+        }
+        _ => (len, len, r),
+    };
+    let r = r.strip_prefix(b",")?;
+    (lo <= hi).then_some((p, lo, hi, s.len() - r.len()))
 }
 
 fn parse_rd(s: &str) -> Result<u64, String> {
@@ -488,6 +552,37 @@ impl Lexer {
         self.pos.col = (at - s.bol) as u32 + 1;
         self.span = (at, at + len);
         Some(tok)
+    }
+
+    /// 前缀集里接连的紧凑写法:`地址/长度`,可带 `+`、`-`、`{低,高}`,以逗号结尾,前面只有空白。
+    /// 每认出一条交给 `add`,它不收(返回 `false`)就停在这一条之前。有一点拿不准也停下,
+    /// 由完整的规则接着认(包括报错)。只能在没有预读记号时用。
+    pub fn prefixes(&mut self, mut add: impl FnMut(Px, u32, u32) -> bool) {
+        #[cfg(test)]
+        if self.no_plain {
+            return;
+        }
+        let Some(s) = self.stack.last_mut() else {
+            return;
+        };
+        let (mut at, mut line, mut bol) = (s.at, s.line, s.bol);
+        loop {
+            while let Some(c @ (b' ' | b'\t' | b'\n')) = s.text.get(at) {
+                at += 1;
+                if *c == b'\n' {
+                    line += 1;
+                    bol = at;
+                }
+            }
+            let Some((p, lo, hi, n)) = s.text.get(at..).and_then(prefix_item) else {
+                return;
+            };
+            if !add(p, lo, hi) {
+                return;
+            }
+            at += n;
+            (s.at, s.line, s.bol) = (at, line, bol);
+        }
     }
 
     fn comment(&mut self) -> LexResult<()> {
@@ -796,5 +891,134 @@ mod tests {
             };
             assert_eq!(run(false), run(true), "{text:?}");
         }
+    }
+
+    /// 紧凑写法一次认一条,和逐个记号认出来的一样,停下时的位置也一样。
+    #[test]
+    fn compact_prefixes_read_the_same() {
+        let parts = [
+            "10.0.0.0/8",
+            "10.1.2.0/24",
+            "192.0.2.1/32",
+            "0.0.0.0/0",
+            "10.0.0.1/8",
+            "010.0.0.0/8",
+            "10.0.0/8",
+            "256.0.0.0/8",
+            "10.0.0.0/33",
+            "10.0.0.0/08",
+            "10.0.0.0/0008",
+            "2001:db8::/32",
+            "2001:db8::1/32",
+            "::/0",
+            "::ffff:192.0.2.0/128",
+            "2001:db8:1:2:3:4:5:6/128",
+            "1:2/8",
+            "ab:cd::/128",
+            "2001:DB8::/129",
+            "::",
+            "+",
+            "-",
+            "{24,28}",
+            "{ 24 , 28 }",
+            "{28,24}",
+            "{8,33}",
+            "{8,129}",
+            "{0,8}",
+            "->",
+            "..",
+            ",",
+            ",",
+            ",",
+            ",",
+            ",",
+            ",",
+            ", ",
+            ",\n",
+            ",\n\t",
+            " ",
+            "\r",
+            "\n",
+            "\ninclude",
+            "#x\n",
+            "/*",
+            "*/",
+            "]",
+            "]",
+            "X",
+            "/",
+            "/8",
+        ];
+        let mut seed = 7u64;
+        let mut rnd = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // 逐个记号认一条;不是就给 `None`
+        fn one(l: &mut Lexer) -> Option<(Px, u32, u32)> {
+            let num = |l: &mut Lexer| match l.next() {
+                Ok(Tok::Num(n)) => Some(n),
+                _ => None,
+            };
+            let ch = |l: &mut Lexer, c| (l.next().ok()? == Tok::Ch(c)).then_some(());
+            let a = l.next().ok()?;
+            ch(l, b'/')?;
+            let n = num(l)?;
+            let (p, max) = match a {
+                Tok::Ip4(a) => (Px::V4(Prefix4::new(a, n.try_into().ok()?)?), 32),
+                Tok::Ip6(a) => (Px::V6(Prefix6::new(a, n.try_into().ok()?)?), 128),
+                _ => return None,
+            };
+            let t = l.next().ok()?;
+            let (lo, hi) = match t {
+                Tok::Ch(b',') => return Some((p, n, n)),
+                Tok::Ch(b'+') => (n, max),
+                Tok::Ch(b'-') => (0, n),
+                Tok::Ch(b'{') => {
+                    let lo = num(l)?;
+                    ch(l, b',')?;
+                    let hi = num(l)?;
+                    ch(l, b'}')?;
+                    (lo, hi)
+                }
+                _ => return None,
+            };
+            ch(l, b',')?;
+            (lo <= hi && hi <= max).then_some((p, lo, hi))
+        }
+        let mut seen = 0;
+        for _ in 0..200_000 {
+            let text: String = (0..1 + rnd(14)).map(|_| parts[rnd(parts.len())]).collect();
+            let new = |slow| {
+                let mut l = Lexer::new("t", text.as_bytes().into(), Files::default());
+                l.no_plain = slow;
+                l
+            };
+            let (mut fast, mut slow) = (new(false), new(true));
+            let mut got = Vec::new();
+            fast.prefixes(|p, lo, hi| {
+                got.push((p, lo, hi));
+                true
+            });
+            for g in &got {
+                assert_eq!(Some(*g), one(&mut slow), "{text:?}");
+            }
+            seen += got.len();
+            loop {
+                let (a, b) = (fast.next(), slow.next());
+                let end = !matches!(&a, Ok(t) if *t != Tok::End);
+                let show = |t: LexResult<Tok>| t.map_err(|e| e.to_string());
+                // 出错时 `span` 停在上一个记号,没人看
+                let at = |l: &Lexer| (l.pos.line, l.pos.col, (!end).then_some(l.span));
+                assert_eq!(show(a), show(b), "{text:?}");
+                assert_eq!(at(&fast), at(&slow), "{text:?}");
+                if end {
+                    break;
+                }
+            }
+        }
+        assert!(seen > 5_000, "只认出 {seen} 条");
     }
 }

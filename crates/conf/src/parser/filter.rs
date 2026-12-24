@@ -978,6 +978,7 @@ impl Parser<'_> {
                 break;
             }
             self.expect_ch(b',')?;
+            self.lex.prefixes(|p, lo, hi| b.add(p, lo, hi));
             p = match *self.peek()? {
                 Tok::Ip4(a) => {
                     self.tok = None;
