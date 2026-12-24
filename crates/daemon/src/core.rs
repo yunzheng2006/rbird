@@ -1857,6 +1857,7 @@ impl Daemon {
                 Some((known, ch.importer()))
             }
         };
+        let handle = crate::krt::Handle::new(slot as u32);
         let (tx, rx) = channel();
         let af = if c.net_type == NetType::Ip4 {
             AddrFamily::V4
@@ -1872,7 +1873,7 @@ impl Daemon {
             },
             metric: k.metric,
             scan_time: k.scan_time,
-            slot: slot as u32,
+            handle: handle.clone(),
             debug: conf.debug,
             exporter,
             // 恢复结束才往内核写:在那之前表里还不全,对账会把旧路由删掉
@@ -1886,7 +1887,7 @@ impl Daemon {
                 self.slots[slot] = true;
                 self.sync.insert(c.table, (id, st));
                 if let Some(p) = self.proto(id) {
-                    p.driver = Driver::Kernel(Some(slot as u32));
+                    p.driver = Driver::Kernel(Some(handle));
                     p.waiting = true;
                     if let Some(x) = p.chan(c.id) {
                         x.state = ChannelState::Up;
@@ -1954,21 +1955,15 @@ impl Daemon {
                 self.set_state(id, ProtoState::Down);
                 return;
             }
-            Driver::Kernel(slot) => {
-                if slot.is_some() {
+            Driver::Kernel(h) => {
+                if let Some(h) = h {
                     for c in &mut p.chans {
                         c.state = ChannelState::Flushing;
                     }
                     let persist = matches!(&p.conf.kind, ProtoKind::Kernel(k) if k.persist);
                     let flush = !persist && why != Down::Graceful;
-                    let _ = self.krt.send_wait(
-                        Lane::Control,
-                        KrtMsg::Stop {
-                            proto: id,
-                            flush,
-                            hurry: matches!(why, Down::CmdShutdown),
-                        },
-                    );
+                    let hurry = matches!(why, Down::CmdShutdown);
+                    h.stop(&self.krt, id, flush, hurry);
                 }
             }
             Driver::Pipe => {
@@ -2374,7 +2369,7 @@ impl Daemon {
                     // 学来的路由要等路由表报告清完
                     self.igp_flushing(id);
                 }
-                if let Some(s) = free.and_then(|s| self.slots.get_mut(s as usize)) {
+                if let Some(s) = free.and_then(|h| self.slots.get_mut(h.slot as usize)) {
                     *s = false;
                 }
                 self.sync.retain(|_, v| v.0 != id);

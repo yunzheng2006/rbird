@@ -7,8 +7,8 @@ use crate::settled::{Backlog, Progress};
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
 use rbird_sys::krt::{
-    scan, watch_socket, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step, SyncStatus,
-    Syncer,
+    scan, watch_socket, KernelIo, KrtConfig, KrtId, NetlinkIo, Notice, Pace, ScanRequest, Step,
+    SyncStatus, Syncer,
 };
 use rbird_sys::log::RateLimit;
 use rbird_sys::nl::route::{
@@ -21,6 +21,7 @@ use rbird_sys::{
 };
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ pub struct Start {
     pub metric: u32,
     /// 0 表示只在启动时扫描。
     pub scan_time: u32,
-    pub slot: u32,
+    pub handle: Handle,
     pub debug: u32,
     pub exporter: Exporter,
     /// 平滑重启恢复中,等 [`KrtMsg::GrDone`] 才开始导出。
@@ -77,6 +78,41 @@ pub struct Start {
     pub learn: Option<(Learn, Importer)>,
     /// 表已被别的协议占用时返回它的编号。
     pub reply: Sender<Result<Arc<SyncStatus>, ProtoId>>,
+}
+
+/// 主线程手里的一头:唤醒标志位,和"要停了"的标记。每次启动各有一份。
+#[derive(Clone)]
+pub struct Handle {
+    pub slot: u32,
+    halt: Arc<AtomicBool>,
+}
+
+impl Handle {
+    pub fn new(slot: u32) -> Self {
+        Self {
+            slot,
+            halt: Arc::default(),
+        }
+    }
+
+    /// 停止。返回之后路由表里才发生的变化,一条都不会写进内核:关机时内核协议先停、别的协议后停,
+    /// 那些撤销要是写了进去,平滑重启和 `persist` 要留的路由就没了。
+    ///
+    /// 光靠消息的次序不够:导出的唤醒是标志位,不和消息排队,写内核的线程可能先看到它。
+    /// 也不等那个线程答复:它可能正卡在内核的锁上。
+    pub fn stop(&self, krt: &Mailbox<KrtMsg>, proto: ProtoId, flush: bool, hurry: bool) {
+        self.halt.store(true, Ordering::Release);
+        let m = KrtMsg::Stop {
+            proto,
+            flush,
+            hurry,
+        };
+        let _ = krt.send_wait(Lane::Control, m);
+    }
+
+    fn halted(&self) -> bool {
+        self.halt.load(Ordering::Acquire)
+    }
 }
 
 /// 内核协议的出方向规则(`krt_preexport`)。
@@ -96,7 +132,7 @@ struct Proto {
     name: Arc<str>,
     metric: u32,
     scan_time: u32,
-    slot: u32,
+    handle: Handle,
     debug: u32,
     exporter: Exporter,
     cfg: KrtConfig,
@@ -140,10 +176,10 @@ struct Syncing {
     reply: Sender<Vec<(ProtoId, Progress)>>,
 }
 
-struct Worker {
+struct Worker<K> {
     r: Reactor<KrtMsg>,
     main: Mailbox<Msg>,
-    s: Syncer<NetlinkIo>,
+    s: Syncer<K>,
     scanner: Mailbox<ScanMsg>,
     protos: HashMap<ProtoId, Proto>,
     slots: HashMap<u32, ProtoId>,
@@ -347,7 +383,7 @@ fn transient(e: i32) -> bool {
     matches!(e, 11 | 12 | 16 | ENOBUFS)
 }
 
-impl Worker {
+impl<K: KernelIo> Worker<K> {
     fn run(mut self) {
         let mut ev = Vec::new();
         loop {
@@ -355,38 +391,43 @@ impl Worker {
                 log!(Err, "KRT: {e}");
                 return;
             }
-            self.backlog.begin(BTime::now());
-            for e in ev.drain(..) {
-                match e {
-                    Event::Msg(m) => self.msg(m),
-                    Event::Flag(s) => {
-                        if let Some(p) = self.slots.get(&s) {
-                            self.export(*p);
-                        }
+            self.turn(&mut ev);
+        }
+    }
+
+    /// 处理一轮取到的事件。
+    fn turn(&mut self, ev: &mut Vec<Event<KrtMsg>>) {
+        self.backlog.begin(BTime::now());
+        for e in ev.drain(..) {
+            match e {
+                Event::Msg(m) => self.msg(m),
+                Event::Flag(s) => {
+                    if let Some(p) = self.slots.get(&s) {
+                        self.export(*p);
                     }
-                    Event::Timer(T_PACE) => {
-                        // 逐个来:谁写失败都不影响别的,失败的由重新对账补
-                        for p in std::mem::take(&mut self.waiting) {
-                            self.export(p);
-                        }
-                    }
-                    Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
-                    Event::Io { .. } => {}
                 }
-                // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
-                if let Some(t) = self.rest() {
-                    let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
-                    if self.pace_debt(t) {
-                        std::thread::sleep(std::time::Duration::from_micros(us));
+                Event::Timer(T_PACE) => {
+                    // 逐个来:谁写失败都不影响别的,失败的由重新对账补
+                    for p in std::mem::take(&mut self.waiting) {
+                        self.export(p);
                     }
+                }
+                Event::Timer(t) => self.start_scan(ProtoId(t.0 as u32)),
+                Event::Io { .. } => {}
+            }
+            // 扫描出来的清理不排队,欠多了就在这里歇一下。最多 50 毫秒,主线程可能在等答复
+            if let Some(t) = self.rest() {
+                let us = (t.0 - BTime::now().0).clamp(0, 50_000) as u64;
+                if self.pace_debt(t) {
+                    std::thread::sleep(std::time::Duration::from_micros(us));
                 }
             }
-            self.s.flush();
-            self.work();
-            self.report();
-            self.answer();
-            self.track();
         }
+        self.s.flush();
+        self.work();
+        self.report();
+        self.answer();
+        self.track();
     }
 
     /// 记下落后多少、多久。平常每轮都取空,不用放标记。
@@ -573,18 +614,18 @@ impl Worker {
                 let ok = r.is_ok();
                 let _ = s.reply.send(r);
                 if ok {
-                    self.slots.insert(s.slot, s.proto);
+                    let slot = s.handle.slot;
+                    self.slots.insert(slot, s.proto);
                     let mut p = Proto {
                         name: s.name,
                         metric: s.metric,
                         scan_time: s.scan_time,
-                        slot: s.slot,
+                        handle: s.handle,
                         debug: s.debug,
                         exporter: s.exporter,
                         cfg: s.cfg,
                         learn: s.learn.map(|(known, mut importer)| {
                             let mb = self.r.mailbox();
-                            let slot = s.slot;
                             importer.set_waker(Arc::new(move || mb.set_flag(slot)));
                             let src = importer.source(0);
                             Learning {
@@ -615,7 +656,7 @@ impl Worker {
                 }
                 if let Some(mut p) = self.protos.remove(&proto) {
                     p.exporter.stop();
-                    self.slots.remove(&p.slot);
+                    self.slots.remove(&p.handle.slot);
                     let learn = p.learn.take();
                     // 先释放导出端,主线程随后才能关通道
                     drop(p);
@@ -834,6 +875,11 @@ impl Worker {
         }
         let mut ev = Vec::new();
         let more = p.exporter.poll(512, &mut ev);
+        // 要在取了之后看:停止之后才发生的变化,取到它就一定看得到标记。连同之前的一起丢掉,
+        // 和 `Stop` 清空导出队列一样:要清表的按已写的清,不清表的下次启动对账
+        if p.handle.halted() {
+            return;
+        }
         let mut ready = false;
         for e in ev {
             match e {
@@ -861,7 +907,7 @@ impl Worker {
         }
         if more {
             // 让计时、停止等控制消息有机会先处理
-            self.r.mailbox().set_flag(p.slot);
+            self.r.mailbox().set_flag(p.handle.slot);
         }
         if ready {
             let name = p.name.clone();
@@ -908,5 +954,219 @@ mod tests {
             [Metric::Num(2, 1400), Metric::CcAlgo("bbr".into())]
         );
         assert_eq!(kernel_attrs(&a, 0).metric, 55);
+    }
+
+    /// 假内核:只数写了几条、删了几条。
+    #[derive(Clone, Default)]
+    struct Counts(std::rc::Rc<std::cell::Cell<(usize, usize)>>);
+    impl KernelIo for Counts {
+        fn exec(&mut self, b: &rbird_sys::nl::Builder) -> io::Result<Vec<(u32, i32)>> {
+            const RTM_DELROUTE: u16 = 25;
+            let (mut add, mut del) = self.0.get();
+            for m in Msgs(b.bytes()) {
+                match m.ty {
+                    RTM_DELROUTE => del += 1,
+                    _ => add += 1,
+                }
+            }
+            self.0.set((add, del));
+            Ok(Vec::new())
+        }
+    }
+
+    const N: usize = 512;
+    const KRT: ProtoId = ProtoId(1);
+    const BGP: ProtoId = ProtoId(2);
+
+    /// 写内核线程的一套,放在本线程上一轮一轮地走;`N` 条 BGP 路由已经写进假内核。
+    struct Rig {
+        w: Worker<Counts>,
+        kernel: Counts,
+        handle: Handle,
+        rib: rbird_rib::Rib,
+        bgp: Importer,
+        // 收信的一头要留着
+        _main: Reactor<Msg>,
+        _scan: Reactor<ScanMsg>,
+    }
+
+    fn nets() -> impl Iterator<Item = Net> {
+        let a = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
+        (0..N as u32).map(move |i| Net::Ip4(Prefix4::new((a + (i << 8)).into(), 24).unwrap()))
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            use rbird_rib::*;
+            let (mut main_r, main) = Reactor::new(ReactorSize::default()).unwrap();
+            let (r, mb) = Reactor::new(ReactorSize {
+                queue: 256,
+                flags: 8,
+                preallocate: false,
+            })
+            .unwrap();
+            let (mut scan_r, scanner) = Reactor::new(ReactorSize::default()).unwrap();
+            let mut c = RibConfig::new(Arc::new(crate::msg::Hooks(main.clone())));
+            c.shards = 2;
+            let rib = Rib::new(c);
+            let t = TableId(1);
+            rib.create_table(t, TableConfig::new("master4", NetType::Ip4))
+                .unwrap();
+            rib.add_proto(KRT, "kernel1", ProtoClass::Kernel);
+            rib.add_proto(BGP, "bgp1", ProtoClass::Bgp);
+            let c = ChannelConfig::new(ChannelId(2), BGP, "ipv4", t);
+            let mut bgp = rib.open_channel(c).unwrap().importer();
+            let src = bgp.source(0);
+            let via = Dest::via([192, 0, 2, 1].into(), IfIndex(2));
+            let a = Arc::new(RouteAttrs::new(RtsSource::Bgp, via, 100));
+            for net in nets() {
+                let attrs = Some(a.clone());
+                bgp.update(RouteUpdate { net, src, attrs });
+            }
+            bgp.flush_wait();
+            rib.settle();
+
+            let handle = Handle::new(3);
+            let mut c = ChannelConfig::new(ChannelId(1), KRT, "ipv4", t);
+            c.out_filter = FilterSpec::Accept;
+            c.policy = Arc::new(KrtPolicy(KRT));
+            let wake = mb.clone();
+            let ch = rib.open_channel(c).unwrap();
+            let (reply, up) = std::sync::mpsc::channel();
+            let start = Start {
+                proto: KRT,
+                name: "kernel1".into(),
+                cfg: KrtConfig {
+                    af: AddrFamily::V4,
+                    table: 100,
+                },
+                metric: 32,
+                scan_time: 0,
+                handle: handle.clone(),
+                debug: 0,
+                exporter: ch.exporter(Arc::new(move || wake.set_flag(3))),
+                gr_wait: false,
+                learn: None,
+                reply,
+            };
+            let kernel = Counts::default();
+            let mut w = Worker {
+                r,
+                main,
+                s: Syncer::new(kernel.clone()),
+                scanner,
+                protos: HashMap::new(),
+                slots: HashMap::new(),
+                pace: Pace::new(1000, 20_000),
+                waiting: Vec::new(),
+                failures: 0,
+                cache: HashMap::new(),
+                learned: Vec::new(),
+                syncing: Vec::new(),
+                backlog: Arc::default(),
+                busy_since: None,
+            };
+            let m = KrtMsg::Start(Box::new(start));
+            assert!(mb.send_wait(Lane::Control, m).is_ok());
+            let end = BTime::now().0 + 20_000_000;
+            while kernel.0.get().0 < N {
+                assert!(BTime::now().0 < end, "{:?}", kernel.0.get());
+                let mut ev = events(&mut w.r);
+                w.turn(&mut ev);
+                for e in events(&mut scan_r) {
+                    if let Event::Msg(ScanMsg::Scan(q)) = e {
+                        // 内核里原来是空的
+                        let m = KrtMsg::ScanDone(q, Ok(true));
+                        assert!(mb.send_wait(Lane::Data, m).is_ok());
+                    }
+                }
+                events(&mut main_r);
+            }
+            assert!(up.recv().unwrap().is_ok());
+            assert_eq!(kernel.0.get(), (N, 0));
+            Self {
+                w,
+                kernel,
+                handle,
+                rib,
+                bgp,
+                _main: main_r,
+                _scan: scan_r,
+            }
+        }
+
+        /// 照关机的次序来:先停内核协议,再撤掉 BGP 的路由;写内核的线程这段时间没醒。
+        /// 返回它醒来那一轮取到的事件。
+        fn stop_then_withdraw(&mut self, flush: bool) -> Vec<Event<KrtMsg>> {
+            self.handle.stop(&self.w.r.mailbox(), KRT, flush, false);
+            let src = self.bgp.source(0);
+            for net in nets() {
+                self.bgp.update(RouteUpdate {
+                    net,
+                    src,
+                    attrs: None,
+                });
+            }
+            self.bgp.flush_wait();
+            self.rib.settle();
+            let ev = events(&mut self.w.r);
+            // 确认真的凑成了要测的情形:标志在前,停止在后
+            let flag = ev.iter().position(|e| matches!(e, Event::Flag(3)));
+            let stop = |e: &_| matches!(e, Event::Msg(KrtMsg::Stop { .. }));
+            assert!(flag.unwrap() < ev.iter().position(stop).unwrap());
+            assert!(self.w.protos[&KRT].exporter.has_pending());
+            ev
+        }
+
+        /// 把停止走完,返回从内核里删了几条。
+        fn finish(&mut self) -> usize {
+            while self.w.s.busy() {
+                self.w.turn(&mut Vec::new());
+            }
+            assert!(self.w.protos.is_empty());
+            self.kernel.0.get().1
+        }
+    }
+
+    /// 取一轮,最多等 10 毫秒。
+    fn events<M>(r: &mut Reactor<M>) -> Vec<Event<M>> {
+        const WAKE: TimerId = TimerId(u64::MAX - 1);
+        r.timers.set(WAKE, BTime(BTime::now().0 + 10_000));
+        let mut ev = Vec::new();
+        r.poll(&mut ev).unwrap();
+        r.timers.cancel(WAKE);
+        ev.retain(|e| !matches!(e, Event::Timer(WAKE)));
+        ev
+    }
+
+    #[test]
+    fn a_wakeup_ahead_of_the_stop_does_not_withdraw_kept_routes() {
+        let mut r = Rig::new();
+        let mut ev = r.stop_then_withdraw(false);
+        r.w.turn(&mut ev);
+        assert_eq!(r.finish(), 0);
+    }
+
+    /// 队列的锁正被别人拿着时,这一轮只交标志,停止要到下一轮。
+    #[test]
+    fn a_wakeup_without_the_stop_does_not_withdraw_kept_routes() {
+        let mut r = Rig::new();
+        let ev = r.stop_then_withdraw(false);
+        let (mut later, mut first) = ev
+            .into_iter()
+            .partition::<Vec<_>, _>(|e| matches!(e, Event::Msg(_)));
+        r.w.turn(&mut first);
+        assert_eq!(r.kernel.0.get(), (N, 0));
+        r.w.turn(&mut later);
+        assert_eq!(r.finish(), 0);
+    }
+
+    /// 不留路由的停止:丢掉的撤销不能让清理漏掉,每条正好删一次。
+    #[test]
+    fn a_flushing_stop_still_clears_everything_once() {
+        let mut r = Rig::new();
+        let mut ev = r.stop_then_withdraw(true);
+        r.w.turn(&mut ev);
+        assert_eq!(r.finish(), N);
     }
 }
