@@ -22,17 +22,40 @@ const SLOTS: usize = 64;
 /// 太大的属性不留,免得白占内存。
 const MAX_BYTES: usize = 2048;
 
-/// 一个取决于前缀的提问和当时的答案。集合用"代码下标、常量下标"指明。
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Query {
-    In(u32, u32, bool),
-    Eq(u32, u32, bool),
-    Kind(NetKind),
-    Len(u32),
-    Cmp(Cmp, u32, bool),
-    Roa(TableId, u32, RoaResult),
-}
+/// 一个取决于前缀的提问和当时的答案,压成三个字:每问一次都要在已有的里找重复,按枚举比太贵。
+/// 第一个字从低到高:问的是什么、比较的种类、答案。集合用"代码下标、常量下标"指明。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Query([u32; 3]);
 pub(super) type Trace = SmallVec<[Query; 12]>;
+
+const IN: u32 = 0;
+const EQ: u32 = 1;
+const KIND: u32 = 2;
+const LEN: u32 = 3;
+const CMP: u32 = 4;
+const ROA: u32 = 5;
+
+/// 提问的几种写法。
+impl Query {
+    pub fn within(unit: u32, konst: u32, yes: bool) -> Self {
+        Query([IN | u32::from(yes) << 16, unit, konst])
+    }
+    pub fn eq(unit: u32, konst: u32, yes: bool) -> Self {
+        Query([EQ | u32::from(yes) << 16, unit, konst])
+    }
+    pub fn kind(k: NetKind) -> Self {
+        Query([KIND, k as u32, 0])
+    }
+    pub fn len(n: u32) -> Self {
+        Query([LEN, n, 0])
+    }
+    pub fn cmp(c: Cmp, k: u32, yes: bool) -> Self {
+        Query([CMP | (c as u32) << 8 | u32::from(yes) << 16, k, 0])
+    }
+    pub fn roa(t: TableId, asn: u32, r: RoaResult) -> Self {
+        Query([ROA | (r as u32) << 16, t.0, asn])
+    }
+}
 
 impl Query {
     /// 对这条路由重问,答案是不是还一样。
@@ -42,34 +65,58 @@ impl Query {
             let u = host.prog.units.get(u as usize)?;
             u.consts.get(i as usize)
         };
-        match *self {
-            Query::In(u, i, yes) => match konst(u, i) {
+        let [w, a, b] = self.0;
+        let yes = w >> 16 != 0;
+        match w & 255 {
+            IN => match konst(a, b) {
                 Some(Value::PrefixSet(t)) => t.matches(net) == yes,
                 _ => false,
             },
-            Query::Eq(u, i, yes) => {
-                konst(u, i).is_some_and(|c| Value::Net(R::S(net)).same(c) == yes)
+            EQ => konst(a, b).is_some_and(|c| Value::Net(R::S(net)).same(c) == yes),
+            KIND => net.kind() as u32 == a,
+            LEN => net.plen() == a,
+            CMP => {
+                let c = CMPS.get((w >> 8 & 255) as usize);
+                c.is_some_and(|c| c.test(net.plen(), a) == yes)
             }
-            Query::Kind(k) => net.kind() == k,
-            Query::Len(n) => net.plen() == n,
-            Query::Cmp(c, k, yes) => c.test(net.plen(), k) == yes,
-            Query::Roa(t, asn, r) => match net {
-                FNet::Core(n) => super::exec::roa(host, t, n, asn).is_ok_and(|x| x == r),
+            _ => match net {
+                FNet::Core(n) => {
+                    super::exec::roa(host, TableId(a), n, b).is_ok_and(|x| x as u32 == w >> 16)
+                }
                 _ => false,
             },
         }
     }
 }
+/// 次序同 [`Cmp`]。
+const CMPS: [Cmp; 6] = [Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge, Cmp::Eq, Cmp::Ne];
 
-struct Entry {
+/// 一次执行的结果。盒子一直留在格子里就地改写:连同提问有两三百字节,每次造一份新的再搬进去,
+/// 比执行本身便宜不了多少。
+pub(super) struct Entry {
+    /// 0 是空的:程序的号从 1 起。
     prog: u64,
     id: FilterId,
     proto: ProtoId,
     /// 按内存地址认。自己拿着一份,地址就不会被别的属性占用。
-    input: Arc<RouteAttrs>,
-    trace: Trace,
+    input: Option<Arc<RouteAttrs>>,
+    pub trace: Trace,
     verdict: Verdict,
     out: Option<Arc<RouteAttrs>>,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Entry {
+            prog: 0,
+            id: FilterId(0),
+            proto: ProtoId(0),
+            input: None,
+            trace: Trace::new(),
+            verdict: Verdict::Error,
+            out: None,
+        }
+    }
 }
 
 thread_local! {
@@ -82,63 +129,54 @@ fn slot(prog: &Program, id: FilterId, input: &Arc<RouteAttrs>) -> usize {
     (h >> 32) as usize % SLOTS
 }
 
-/// 有能沿用的结果就用上,给出判定。
+/// 有能沿用的结果就用上,没有就调 `run` 从头执行,把结果记进这一格。
+///
+/// `run` 往给它的盒子里记提问;它返回 `false` 表示结果不能给别的路由用。
 #[inline]
-pub(super) fn reuse(
+pub(super) fn with(
     prog: &Program,
     id: FilterId,
     route: &mut Route,
     ask: impl FnMut(&Query) -> bool,
-) -> Option<Verdict> {
+    run: impl FnOnce(&Route, &mut Trace) -> (Verdict, Option<Arc<RouteAttrs>>, bool),
+) -> Verdict {
     MEMO.with(|m| {
         let cell = &m[slot(prog, id, &route.attrs)];
-        // 取出来再问:问 ROA 会调外面的代码,不能占着
-        let e = cell.take()?;
-        let hit = Arc::ptr_eq(&e.input, &route.attrs)
-            && (e.prog, e.id, e.proto) == (prog.uid.0, id, route.src.proto)
+        // 取出来再用(只搬一个指针):问 ROA 会调外面的代码,不能占着
+        let mut e = cell.take().unwrap_or_default();
+        let hit = (e.prog, e.id, e.proto) == (prog.uid.0, id, route.src.proto)
+            && e.input
+                .as_ref()
+                .is_some_and(|x| Arc::ptr_eq(x, &route.attrs))
             && e.trace.iter().all(ask);
-        let v = hit.then(|| {
+        if hit {
             if let Some(a) = &e.out {
                 route.attrs = a.clone();
             }
-            e.verdict
-        });
-        cell.set(Some(e));
-        v
-    })
-}
-
-pub(super) fn keep(
-    prog: &Program,
-    id: FilterId,
-    route: &Route,
-    trace: Trace,
-    verdict: Verdict,
-    out: Option<Arc<RouteAttrs>>,
-) {
-    let big = |a: &RouteAttrs| a.ext.heap_bytes() > MAX_BYTES;
-    if big(&route.attrs) || out.as_ref().is_some_and(|a| big(a)) {
-        return;
-    }
-    let new = Entry {
-        prog: prog.uid.0,
-        id,
-        proto: route.src.proto,
-        input: route.attrs.clone(),
-        trace,
-        verdict,
-        out,
-    };
-    MEMO.with(|m| {
-        let cell = &m[slot(prog, id, &route.attrs)];
-        // 盒子留着反复用
-        let e = match cell.take() {
-            Some(mut e) => {
-                *e = new;
-                e
+            let v = e.verdict;
+            cell.set(Some(e));
+            return v;
+        }
+        e.trace.clear();
+        let (verdict, out, whole) = run(route, &mut e.trace);
+        let big = |a: &RouteAttrs| a.ext.heap_bytes() > MAX_BYTES;
+        if whole && !big(&route.attrs) && !out.as_ref().is_some_and(|a| big(a)) {
+            e.prog = prog.uid.0;
+            (e.id, e.proto, e.verdict) = (id, route.src.proto, verdict);
+            e.out = out.clone();
+            e.input = Some(match out {
+                Some(a) => std::mem::replace(&mut route.attrs, a),
+                None => route.attrs.clone(),
+            });
+        } else {
+            // 提问已经盖掉了,原来的结果也不能再用;占着的属性一起放掉
+            e.prog = 0;
+            (e.input, e.out) = (None, None);
+            if let Some(a) = out {
+                route.attrs = a;
             }
-            None => Box::new(new),
-        };
+        }
         cell.set(Some(e));
+        verdict
     })
 }
