@@ -337,7 +337,8 @@ def main():
         got = defaultdict(list)
         # 各档也交错开,别让某一档全落在宿主忙的时候
         for k in range(max(n for *_, n in plan)):
-            for rate, g, secs, n in plan:
+            # 各种段也逐轮倒个次序:挂计数器的(A)和不挂的(P)谁先谁后不固定
+            for rate, g, secs, n in plan[:: -1 if k % 2 else 1]:
                 # 每轮换一个打头的,免得先跑后跑的影响总落在同一份上
                 names = list(rigs)[k % len(rigs) :] + list(rigs)[: k % len(rigs)]
                 for name, r in [(x, rigs[x]) for x in names] if k < n else ():
