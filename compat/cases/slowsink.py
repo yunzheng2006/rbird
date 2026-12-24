@@ -3,6 +3,8 @@
 slowsink.py 本地地址 本地AS 对端地址 每秒字节 状态文件 [paths]
 状态文件(JSON,每 0.5 秒):累计宣告、撤销、End-of-RIB 次数、最后一次收到 UPDATE 的时刻。
 往 状态文件 + ".dump" 写任意内容:把每个前缀现在的末尾 AS(没有路由是 null)写进 状态文件 + ".table"。
+往 状态文件 + ".rate" 写数字:改成每秒读这么多;0 是先不读(KEEPALIVE 照发)。hist:每 0.05 秒记一次 [时刻, 累计宣告]。bytes:收到的 UPDATE 共多少字节。
+eors:每次收到 End-of-RIB 时的 [时刻, 累计宣告, 收到过多少条不同的路由]。
 写了 paths 就用 add-path 收,每个前缀给出它各条路径的末尾 AS,从小到大。
 """
 import json
@@ -15,7 +17,7 @@ import time
 
 LOCAL, ASN, PEER, RATE, STATE = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
 PATHS = "paths" in sys.argv[6:]
-st = dict(ann=0, wd=0, eor=0, last=0.0, up=False, most=0)
+st = dict(ann=0, wd=0, eor=0, last=0.0, up=False, most=0, bytes=0, hist=[], eors=[])
 
 
 def msg(t, b=b""):
@@ -71,22 +73,33 @@ def main():
         caps += b"\x45\x04\x00\x01\x01\x01"
     s.sendall(msg(1, struct.pack("!BHH", 4, ASN, 240) + socket.inet_aton(LOCAL) + bytes([len(caps) + 2, 2, len(caps)]) + caps))
     table, times, rx = {}, {}, bytearray()
-    ka = save = 0.0
-    t0, got = time.monotonic(), 0
+    ka = save = seen = 0.0
+    t0, got, rate = time.monotonic(), 0, RATE
     while True:
         now = time.monotonic()
         if st["up"] and now - ka > 20:
             s.sendall(msg(4))
             ka = now
+        if now - seen > 0.05:
+            st["hist"].append([time.time(), st["ann"]])
+            seen = now
         if now - save > 0.5:
             write(STATE, st)
             save = now
+            if os.path.exists(STATE + ".rate"):
+                with open(STATE + ".rate") as f:
+                    new = int(f.read() or rate)
+                if new != rate:
+                    rate, t0, got = new, now, 0
             if os.path.exists(STATE + ".dump"):
                 os.unlink(STATE + ".dump")
                 write(STATE + ".table", now_has(table))
         # 令牌:攒下的额度最多一秒
-        t0 = max(t0, now - got / RATE - 1)
-        if (now - t0) * RATE < got:
+        if not rate and st["up"]:
+            time.sleep(0.05)
+            continue
+        t0 = max(t0, now - got / (rate or RATE) - 1)
+        if (now - t0) * (rate or RATE) < got:
             time.sleep(0.01)
             continue
         if not select.select([s], [], [], 0.1)[0]:
@@ -111,11 +124,13 @@ def main():
                 st["notify"] = [b[0], b[1]]
             elif t == 2:
                 st["last"] = time.time()
+                st["bytes"] += n
                 w = struct.unpack("!H", b[:2])[0]
                 a = struct.unpack("!H", b[2 + w:4 + w])[0]
                 gone, new = nlri(b[2:2 + w]), nlri(b[4 + w + a:])
                 if not w and not a and not new:
                     st["eor"] += 1
+                    st["eors"].append([time.time(), st["ann"], len(times)])
                 for x in gone:
                     table[x] = None
                     st["wd"] += 1
