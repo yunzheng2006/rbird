@@ -84,9 +84,16 @@ impl<B> Queue<B> {
         *lock(&self.waker) = w;
     }
     /// 分片问还能不能放。不能时记下来,有空位了由 [`pop`](Self::pop) 的调用者去叫。
-    pub fn credit(&self, shard: usize) -> bool {
+    /// `tight`:内存紧,少压几批。
+    pub fn credit(&self, shard: usize, tight: bool) -> bool {
         let mut g = lock(&self.inner);
-        let ok = g.out[shard] < self.window;
+        // 不会大于醒来的界线(窗口的一半),所以挡住的一定叫得醒
+        let window = if tight {
+            (self.window / 4).max(1)
+        } else {
+            self.window
+        };
+        let ok = g.out[shard] < window;
         g.stalled[shard] = !ok;
         ok
     }
@@ -896,7 +903,7 @@ mod loom_tests {
             let (p, b) = (q.clone(), bell.clone());
             let t = loom::thread::spawn(move || {
                 for i in 0..2 {
-                    while !p.credit(0) {
+                    while !p.credit(0, false) {
                         let mut g = b.0.lock().unwrap();
                         while !g.1 {
                             g = b.1.wait(g).unwrap();
