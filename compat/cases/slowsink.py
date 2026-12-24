@@ -104,7 +104,10 @@ def main():
             continue
         if not select.select([s], [], [], 0.1)[0]:
             continue
-        d = s.recv(16 << 10)
+        try:
+            d = s.recv(16 << 10)
+        except ConnectionError:  # 对方没读完我方发的就关,到这边是 RST
+            d = b""
         if not d:
             st["closed"] = True
             write(STATE, st)

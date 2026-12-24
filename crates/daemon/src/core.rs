@@ -1193,6 +1193,8 @@ impl Daemon {
         self.gr_down = graceful;
         self.configuring = true;
         self.r.timers.cancel(T_UNDO);
+        // 要在停任何协议之前:先停的一撤路由,后停的会话就会把撤销发给对端
+        self.bgp.halt();
         let why = if graceful {
             Down::Graceful
         } else {

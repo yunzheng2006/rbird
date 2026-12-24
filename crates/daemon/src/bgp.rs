@@ -24,6 +24,7 @@ use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, Timer
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -160,6 +161,8 @@ struct Worker {
     pressure: Arc<Pressure>,
     /// 内存危急时可以拒收新前缀(手工打开的)。
     refuse: bool,
+    /// 整个程序在停,见 [`Pool::halt`]。
+    halt: Arc<AtomicBool>,
     buf: Vec<u8>,
     syncs: Vec<Syncing>,
     /// 这一轮里投给路由表、还没处理的零散更新。
@@ -179,6 +182,7 @@ const TX_CHUNK: usize = 64 * 1024;
 pub struct Pool {
     pub workers: Vec<Mailbox<BgpMsg>>,
     placed: RefCell<Placement>,
+    halt: Arc<AtomicBool>,
 }
 
 /// 哪个会话在哪个线程。按协议编号取余会让两路全表凑巧挤在同一个线程,别的线程却空着。
@@ -219,6 +223,7 @@ impl Pool {
         }
         let workers: Vec<_> = rs.iter().map(|r| r.1.clone()).collect();
         let update_log = Arc::<UpdateLog>::default();
+        let halt = Arc::<AtomicBool>::default();
         for (me, (r, _)) in rs.into_iter().enumerate() {
             let w = Worker {
                 update_log: update_log.clone(),
@@ -236,6 +241,7 @@ impl Pool {
                 ifaces: Arc::new([]),
                 pressure: pressure.clone(),
                 refuse,
+                halt: halt.clone(),
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
                 owed: rib.owed(),
@@ -249,7 +255,14 @@ impl Pool {
         Ok(Self {
             workers,
             placed: RefCell::default(),
+            halt,
         })
+    }
+    /// 整个程序要停了:从现在起各会话不再往外发路由变化,只等着断开。协议是一个一个停的,先停的
+    /// 一清路由,还没停的会话就会把撤销发给对端;平滑重启时对端便不替我们留这些路由了。
+    /// 停机没有反悔,这个标记不会放下。
+    pub fn halt(&self) {
+        self.halt.store(true, Ordering::Release);
     }
     /// 会话在哪个线程;还没建就没有。
     pub fn thread_of(&self, p: ProtoId) -> Option<usize> {
@@ -1012,6 +1025,11 @@ impl Worker {
         let Some(Some(c)) = x.chans.get_mut(i) else {
             return;
         };
+        if self.halt.load(Ordering::Acquire) {
+            c.held.clear();
+            c.pending = false;
+            return;
+        }
         let mut ended = 0;
         // 上次放不下的先交;还是放不下就等 `transmit` 腾出地方
         let mut stuck = false;
@@ -1024,6 +1042,13 @@ impl Worker {
             c.pending = true;
         } else {
             c.pending = c.exporter.poll(room.min(256), &mut self.events);
+            // 取完再看:上面看过之后才开始停的话,取到的可能已经是停机引起的撤销
+            if self.halt.load(Ordering::Acquire) {
+                self.events.clear();
+                c.held.clear();
+                c.pending = false;
+                return;
+            }
             let h = x.s.export(i, &mut c.held, &mut self.events);
             ended += h.ended;
             if h.stuck {
