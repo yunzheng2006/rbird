@@ -13,7 +13,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["OVL-032"]
+# 与 OVL-032 有关,但还不算覆盖:量的是常驻内存,要求是分配器已分配字节、数小时长跑。补齐后再写回编号
+COVERS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 N = 50000
 ROUNDS = 20

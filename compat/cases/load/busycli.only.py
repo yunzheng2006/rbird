@@ -13,7 +13,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["CMD-089"]
+# 与 CMD-089 有关,但还不算覆盖:缺五路各 50 万条、与官方对比、用旧程序做的反证。补齐后再写回编号
+COVERS = []
 N = 100000
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 240;"
 DUT = head() + f"""

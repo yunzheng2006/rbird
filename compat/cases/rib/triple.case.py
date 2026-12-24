@@ -13,7 +13,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["RIB-022"]
+# 与 RIB-022 有关,但还不算覆盖:缺真实全表、v4 和 v6、1 与 4 分片、内存倍数、改坏一条落选路由的反证。补齐后再写回编号
+COVERS = []
 N_UNIQUE = 10000
 N_SHARED = 10000
 MUTATE = ("preference 100;", "preference 200;")

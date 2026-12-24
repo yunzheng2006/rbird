@@ -10,7 +10,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-COVERS = ["RIB-017"]
+# 与 RIB-017 有关,但还不算覆盖:缺与官方同机对比(≤ 1.2 倍)、1 与 4 核、被抢占。补齐后再写回编号
+COVERS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 

@@ -14,7 +14,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | **1–4 合计(替换前必须全绿)** | 427 | 317 (74%) | 58 | 396 | 9 |
 | 全部 | 853 | 434 (51%) | 59 | 514 | 9 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,5 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts。
+用例 98 个已在官方 bird 上跑通且两遍一致,7 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/ospf/areas、cases/ospf/ifopts、cases/rib/triple、cases/rib/yield。
 <!-- 统计结束 -->
 
 ## 怎么读

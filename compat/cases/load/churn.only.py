@@ -11,7 +11,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-COVERS = ["OVL-031"]
+# 与 OVL-031 有关,但还不算覆盖:缺官方对照、一份会被杀的程序做反证。补齐后再写回编号
+COVERS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -54,8 +55,9 @@ def run(t):
     t.rec("100 秒内收齐", ok.get("100 秒内收齐", False))
     t.rec("换够了份数", ok.get("换够了份数", False))
     # OVL-031 关键判据:没被杀、收齐了、逐条相同、换够份数、分片不暴涨
-    # "一次也没碰到上限"在贴着危急跑 50 万份时偶尔不满足,不视为致命
+    # "一次也没碰到上限"只记不判:steady.py 的极端模式写明可以碰到上限,但碰到时限速必须已经生效
     CRITICAL = {"没被杀", "收齐", "会话没断", "逐条与不限时相同", "换够了份数",
-                "分片记账一秒里最多涨 1 MB", "100 秒内收齐", "实测倍数不超过留的 16 倍"}
+                "分片记账一秒里最多涨 1 MB", "100 秒内收齐", "实测倍数不超过留的 16 倍",
+                "限速已经生效", "稳定时落在危急"}
     critical_failed = [k for k in failed if k in CRITICAL]
     assert not critical_failed, f"关键项不达标:{critical_failed}"

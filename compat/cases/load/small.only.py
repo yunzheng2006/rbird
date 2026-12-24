@@ -13,7 +13,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["OVL-026"]
+# 与 OVL-026 有关,但还不算覆盖:缺峰值与官方常驻 + 150 MB 的对比。补齐后再写回编号
+COVERS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 N = 500000
 MIB = 2048  # 2 GB

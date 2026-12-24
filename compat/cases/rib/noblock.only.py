@@ -12,7 +12,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["RIB-008"]
+# 与 RIB-008 有关,但还不算覆盖:只测了 20 万条,要求是百万级。补齐后再写回编号
+COVERS = []
 N = 200000
 DUT = head() + """
 protocol bfd { interface "*" { min rx interval 200 ms; min tx interval 200 ms; multiplier 5; }; }

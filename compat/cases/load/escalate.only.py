@@ -13,7 +13,8 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["OVL-034"]
+# 与 OVL-034 有关,但还不算覆盖:缺 100 万条与官方对比、内核写齐、High 与 Critical。补齐后再写回编号
+COVERS = []
 HERE = os.path.dirname(os.path.abspath(__file__))
 N = 100000
 # 阈值调低让它进入 elevated 和 high
@@ -85,7 +86,7 @@ def run(t):
               cwd="/", output=f"{b.dir}/err2")
 
         def route_count():
-            m = re.search(r"(\d+) of", d("show route count").text)
+            m = re.search(r"(\d+) of", d("show route count protocol s2").text)  # 只数第三路:前两路早已超过 N
             return int(m[1]) if m else 0
 
         t0 = time.monotonic()

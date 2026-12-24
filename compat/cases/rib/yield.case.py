@@ -2,7 +2,6 @@
 客户端中途断开后 CPU 回落,不继续白跑完整张表。"""
 import os
 import re
-import socket
 import sys
 import time
 
@@ -10,8 +9,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head  # noqa: E402
 
 COVERS = ["RIB-009"]
-# 不需要百万条:五万条足以让 show route all 跑到需要让出的程度
-N = 50000
+# 完整读一遍要有零点几秒 CPU,才分得出断开后停没停
+N = 300000
 MUTATE = ("preference 90;", "preference 91;")
 MANY = "\n".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(N))
 DUT = head() + f"protocol static many {{ ipv4 {{ preference 90; }}; {MANY} }}\n"
@@ -39,27 +38,25 @@ def run(t):
     assert dt < 2, f"另一条命令等了 {dt:.1f} 秒"
     c.close()
 
-    # 二、客户端中途断开后 CPU 回落
-    time.sleep(1)
-    cpu0 = d.cpu_seconds()
+    # 二、客户端中途断开后停止遍历:从敲命令算到断开后 3 秒,总 CPU 要远少于完整读完一遍。
+    # 不能只看断开几秒之后的增量:白跑完一张表用不了那么久,那样量不出来
+    time.sleep(3)
+    c0 = d.cpu_seconds()
+    d("show route all")
+    full = d.cpu_seconds() - c0
+    assert full >= 0.2, f"完整读一遍只用 {full:.2f} 秒 CPU,太少,比不出停没停"
+    time.sleep(3)
+    c0 = d.cpu_seconds()
     c = d.ctl()
     c.send("show route all")
-    # 收一小部分
     c.s.settimeout(5)
     c.s.recv(8192)
-    time.sleep(0.3)
-    # 粗暴断开:不读完,直接关套接字
     c.s.close()
-    time.sleep(2)
-    cpu1 = d.cpu_seconds()
-    # 再等一会儿:如果遍历还在跑,CPU 会继续涨
     time.sleep(3)
-    cpu2 = d.cpu_seconds()
-    # 断开后这 3 秒里不应该还在消耗大量 CPU
-    idle_cpu = cpu2 - cpu1
-    t.rec("断开后 3 秒的 CPU 增量", f"{'通过' if idle_cpu < 0.5 else '超标'}")
-    # 允许少量后台活动(device scan 等)
-    assert idle_cpu < 0.5, f"断开后 CPU 还涨了 {idle_cpu:.2f}s:遍历没有停"
+    cut = d.cpu_seconds() - c0
+    print(f"完整读完 {full:.2f} 秒 CPU,中途断开 {cut:.2f} 秒")
+    t.rec("中途断开后停止遍历", cut < full / 3)
+    assert cut < full / 3, f"断开后没有停:用了 {cut:.2f} 秒 CPU,完整读完是 {full:.2f} 秒"
 
     # 三、路由表完整:前缀数正确(用 show route count 确认,不再逐行读全表)
     cnt_text = d("show route count").text
@@ -67,3 +64,5 @@ def run(t):
     nets = int(m[1]) if m else 0
     t.rec("完整读完的前缀数", f"{'通过' if nets == N else f'错误:{nets}'}")
     assert nets == N, f"前缀数不对:{nets} != {N}"
+    # 路由内容也比:--mutate 改的优先级靠这一项比出来
+    t.cmd(d, "show route for 20.0.7.0/24 all")
