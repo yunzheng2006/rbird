@@ -92,6 +92,12 @@ static void *run(void *x) {
             inside = 0;
             fclose(f); f = g; unlink(ask);
         }
+        // 出现 <文件>.info 就把 malloc_info 写到 <文件>.xml<时刻>:空着的是哪个堆的、堆顶整块还是碎块
+        snprintf(ask, sizeof ask, "%s.info", getenv("MEMLIVE"));
+        if (!access(ask, F_OK)) {
+            snprintf(to, sizeof to, "%s.xml%d", getenv("MEMLIVE"), t);
+            FILE *g = fopen(to, "w"); if (g) { malloc_info(0, g); fclose(g); } unlink(ask);
+        }
         struct mallinfo2 m = mallinfo2();
         fprintf(f, "%d %ld %ld %ld %zu %zu %zu |%s\n", t, c, b, k, m.fordblks, m.arena, m.hblkhd, line); fflush(f);
     }

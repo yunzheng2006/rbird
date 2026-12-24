@@ -196,6 +196,11 @@ def main():
                         f.lines.clear()
                 if phase == "calm":
                     s, fds = sample(r, live)
+                    # 空着的在哪里:每轮静止末尾存一份 malloc_info 和 smaps
+                    if live:
+                        open(live + ".info", "w").close()
+                    with open(f"{out}/smaps.{cycle}", "w") as f, open(f"/proc/{r.pid}/smaps") as g:
+                        f.write(g.read())
                     calm.append((hours(), s))
                     now = (s["threads"], dict(fds))
                     if cycle == 1:
