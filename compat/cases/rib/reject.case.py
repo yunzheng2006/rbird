@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import growth, head, link, wait_from  # noqa: E402
 
-COVERS = ["RIB-007", "FLT-026"]
+COVERS = ["RIB-007", "FLT-026", "CMD-088"]
 MUTATE = ("if (65000, 1) ~ bgp_community then accept; reject; }", "if (65000, 3) ~ bgp_community then accept; reject; }")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 TAG = "if (65000, 1) ~ bgp_community then accept;"
