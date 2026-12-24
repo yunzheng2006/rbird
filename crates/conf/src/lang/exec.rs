@@ -100,32 +100,25 @@ impl Eval<'_> {
 pub fn run(host: Host<'_>, id: FilterId, route: &mut Route) -> Verdict {
     let net = FNet::Core(route.net);
     let ask = |q: &Query| q.holds(&host, &net);
-    if let Some(v) = memo::reuse(host.prog, id, route, ask) {
-        return v;
-    }
-    let (verdict, out, trace) = run_once(host, id, route);
-    if let Some(t) = trace {
-        memo::keep(host.prog, id, route, t, verdict, out.clone());
-    }
-    if let Some(a) = out {
-        route.attrs = a;
-    }
-    verdict
+    memo::with(host.prog, id, route, ask, |route, trace| {
+        run_once(host, id, route, &net, trace)
+    })
 }
 
-/// 不管有没有可沿用的结果,都从头执行。`trace` 为 `None` 表示结果不能给别的路由用。
-pub(super) fn run_once(
+/// 不管有没有可沿用的结果,都从头执行。提问记进 `trace`;返回的 `false` 表示结果不能给别的路由用。
+fn run_once(
     host: Host<'_>,
     id: FilterId,
     route: &Route,
-) -> (Verdict, Option<Arc<RouteAttrs>>, Option<Trace>) {
+    net: &FNet,
+    trace: &mut Trace,
+) -> (Verdict, Option<Arc<RouteAttrs>>, bool) {
     let Some((f, unit)) = host.prog.filter(id) else {
-        return (Verdict::Error, None, None);
+        return (Verdict::Error, None, false);
     };
-    let net = FNet::Core(route.net);
-    let mut st = State::new(host, Some((route, &net)));
+    let mut st = State::new(host, Some((route, net)));
     st.at = f.unit;
-    st.trace = Some(Trace::new());
+    st.trace = Some(trace);
     // 有只管这个地址族的版本就用它;用了哪一份取决于前缀,要记下
     let special = match net.kind() {
         NetKind::Ip4 => unit.by_kind[0].as_deref(),
@@ -134,7 +127,7 @@ pub(super) fn run_once(
     };
     let unit = special.unwrap_or(unit);
     if special.is_some() {
-        st.asked(Query::Kind(net.kind()));
+        st.asked(Query::kind(net.kind()));
     }
     let stack = STACK.take();
     let (end, stack) = st.go_with(unit, stack);
@@ -156,11 +149,11 @@ pub(super) fn run_once(
     // 拒绝、出错时也留下此前的改动:`import keep filtered` 存的就是改过的,BIRD 显示的也是
     let changes = st.changes(route);
     // 出错要逐条记日志
-    let trace = st.trace.take().filter(|_| verdict != Verdict::Error);
+    let whole = st.trace.is_some() && verdict != Verdict::Error;
     drop(st);
     recycle(stack);
     let verdict = if f.is_cmds { Verdict::Accept } else { verdict };
-    (verdict, changes, trace)
+    (verdict, changes, whole)
 }
 
 thread_local! {
@@ -205,7 +198,7 @@ struct State<'a> {
     /// 正在执行的代码在 `Program::units` 里的下标。
     at: u32,
     /// 取决于前缀的提问;做了别的事(打印、问接口、把 `net` 整个拿走)就变成 `None`。
-    trace: Option<Trace>,
+    trace: Option<&'a mut Trace>,
 }
 
 /// 改过的扩展属性。团体列表多半要连着改几次,摊开放着就地改,用到整个列表时才变回值。
@@ -384,28 +377,28 @@ impl<'a> State<'a> {
                         return Err("~ applied on unknown type pair".into());
                     };
                     let yes = t.matches(n);
-                    self.asked(Query::In(self.at, i, yes));
+                    self.asked(Query::within(self.at, i, yes));
                     test!(self, u, pc, s, yes);
                 }
                 Op::NetEq(i) => {
                     let (_, n) = self.rte()?;
                     let yes = Value::Net(R::S(n)).same(&u.consts[i as usize]);
-                    self.asked(Query::Eq(self.at, i, yes));
+                    self.asked(Query::eq(self.at, i, yes));
                     test!(self, u, pc, s, yes);
                 }
                 Op::NetKind => {
                     let k = self.rte()?.1.kind();
-                    self.asked(Query::Kind(k));
+                    self.asked(Query::kind(k));
                     s.push(Value::Enum(FType::EnumNetType, k as u32));
                 }
                 Op::NetLen => {
                     let n = self.rte()?.1.plen();
-                    self.asked(Query::Len(n));
+                    self.asked(Query::len(n));
                     s.push(Value::Int(n));
                 }
                 Op::LenCmp(c, k) => {
                     let yes = c.test(self.rte()?.1.plen(), k);
-                    self.asked(Query::Cmp(c, k, yes));
+                    self.asked(Query::cmp(c, k, yes));
                     test!(self, u, pc, s, yes);
                 }
                 Op::EaIn(e, i) => {
@@ -1087,7 +1080,7 @@ impl<'a> State<'a> {
     }
     fn roa_net(&mut self, t: TableId, n: &Net, asn: u32) -> Result<Value<'a>, String> {
         let r = roa(&self.host, t, n, asn)?;
-        self.asked(Query::Roa(t, asn, r));
+        self.asked(Query::roa(t, asn, r));
         Ok(Value::Enum(FType::EnumRoa, r as u32))
     }
     fn ea_set(&mut self, e: Ea, v: Value<'a>) -> Result<(), String> {
