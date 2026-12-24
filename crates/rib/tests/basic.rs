@@ -2458,3 +2458,40 @@ fn pipe_reports_when_fed() {
         assert_eq!(dump(&rib, T1).len(), 0);
     }
 }
+
+/// 守护进程里的样子:路由先在,pipe 后开,一条也没放行过。
+#[test]
+fn a_pipe_that_never_passed_anything_exported_nothing() {
+    for (peer, shards) in [(ChannelId(11), 4), (ChannelId(10 | 1 << 14), 1)] {
+        let (rib, _) = rib(shards, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        table(&rib, T1, "other", NetType::Ip4);
+        let mut a = chan(&rib, 1, T0, |_| {}).importer();
+        send(&mut a, "10.0.0.0/24", Some(attrs(100, "198.51.100.1")));
+        rib.settle();
+        rib.add_proto(ProtoId(9), "pp", ProtoClass::Pipe);
+        rib.open_pipe(PipeConfig {
+            proto: ProtoId(9),
+            router_id: RouterId(1),
+            primary: ChannelId(10),
+            primary_table: T0,
+            peer,
+            peer_table: T1,
+            import: FilterSpec::Reject,
+            export: filter("no", |_, _| false),
+            import_limit: None,
+            export_limit: None,
+            trace_routes: false,
+            trace_filters: false,
+        })
+        .unwrap();
+        rib.settle();
+        let q = Query {
+            export: Some((ChannelId(10), ExportView::Exported)),
+            bird_order: true,
+            ..Query::all(T0)
+        };
+        assert_eq!(rib.query_count(q.clone()).shown, 0, "{peer:?}");
+        assert_eq!(rib.query(q).unwrap().count(), 0, "{peer:?}");
+    }
+}
