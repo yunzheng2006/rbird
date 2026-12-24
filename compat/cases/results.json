@@ -114,6 +114,7 @@
   "cases/kernel/bgprestart": "共用",
   "cases/kernel/relearn": "共用",
   "cases/kernel/swap": "共用",
+  "cases/load/refused.only": "共用",
   "cases/mrt/dump": "共用",
   "cases/ospf/stopext": "共用",
   "cases/ospf/stubarea": "共用",
@@ -159,7 +160,8 @@
   "RIB-014": "不一致",
   "RIB-018": "通过",
   "RIB-021": "待核",
-  "RPKI-010": "不一致"
+  "RPKI-010": "不一致",
+  "OVL-012": "不一致"
  },
  "rbird": {
   "cases/bfd/ospf": "pass",
@@ -251,6 +253,7 @@
   "cases/kernel/swap": "pass",
   "cases/kernel/trouble": "pass",
   "cases/load/oom": "pass",
+  "cases/load/refused.only": "pass",
   "cases/mrt/dump": "pass",
   "cases/ospf/basic": "pass",
   "cases/ospf/broadcast": "pass",

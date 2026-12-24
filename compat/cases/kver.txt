@@ -32,4 +32,4 @@
 
 # 四、内存与压力(不写内核,但读数由内核给)
 存 | OVL-026 | 开大页、关大页各一遍 | 归还后的内存会不会被后台合成的大页填回来。6.12 对照证实并决定加开关之后再补;换装 6.1 机器的必过条件 | 未验
-存 | OVL-020 OVL-021 OVL-022 OVL-023 OVL-024 OVL-025 OVL-031 | load/stress、smoke/burst.only、smoke/trim.only、smoke/stuck.only | 限额记账、压力读数、回收快慢 | 未验
+存 | OVL-020 OVL-021 OVL-022 OVL-023 OVL-024 OVL-025 OVL-031 OVL-011 OVL-028 | load/stress、load/refused.only、smoke/burst.only、smoke/trim.only、smoke/stuck.only | 限额记账、压力读数、回收快慢 | 未验
