@@ -129,9 +129,15 @@ def find(args):
     )
     if not args:
         return every
-    r = []
+    r, miss = [], []
     for a in args:
-        r += [a] if os.path.isfile(a) else [p for p in every if a in p]
+        got = [a] if os.path.isfile(a) else [p for p in every if a in p]
+        r += got
+        if not got:
+            miss.append(a)
+    # 写错一个名字就整场不跑:只要别的还匹配得上就照常退出 0 的话,漏跑了也看不出来
+    if miss:
+        sys.exit("没有匹配的用例:" + " ".join(miss))
     return r
 
 
