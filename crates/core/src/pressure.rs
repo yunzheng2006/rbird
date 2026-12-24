@@ -128,8 +128,8 @@ impl Pressure {
         let g = |a: &AtomicU8| PressureLevel::from_u8(a.load(Relaxed));
         (g(&self.mem), g(&self.cpu))
     }
-    /// 此刻内存和 CPU 各自的级别,压力一过马上就低下来。只给放慢读取用:反复快慢没有代价,
-    /// 而多慢一秒,压着没读的就晚补齐一秒。别的动作看 [`level`](Self::level)。
+    /// 此刻内存和 CPU 各自的级别,压力一过马上就低下来。只给放慢读取、放慢完整下发用:
+    /// 反复快慢没有代价,而多慢一秒,压着没做的就晚补齐一秒。别的动作看 [`level`](Self::level)。
     #[inline]
     pub fn now(&self) -> (PressureLevel, PressureLevel) {
         let v = self.now.load(Relaxed);
