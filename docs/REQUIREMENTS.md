@@ -8,11 +8,11 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 225 | 217 | 5 | 222 | 1 |
 | 2 | 102 | 89 | 1 | 92 | 2 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 83 | 8 | 42 | 61 | 2 |
+| 4 | 83 | 8 | 42 | 62 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 2 | 1 | 3 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 314 (76%) | 52 | 379 | 5 |
-| 全部 | 841 | 316 (38%) | 53 | 382 | 5 |
+| **1–4 合计(替换前必须全绿)** | 415 | 314 (76%) | 52 | 380 | 5 |
+| 全部 | 841 | 316 (38%) | 53 | 383 | 5 |
 
 用例 90 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/bgp/updlog、cases/filter/ops、cases/interop/routeros、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -589,7 +589,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-040 | 4 | 同一时间只有一个未确认的提交;期间两段式的 `commit` 被拒绝,说明在等谁、还剩多久 | DESIGN 6.5 | 用例 | daemon | commit/plan.only(专有) | 通过 |
 | CMT-041 | 4 | 倒计时用单调时钟:系统时间前后跳不影响 | DESIGN 6.5 | 在临时虚拟机里验(沙箱不能改时钟) | daemon | daemon/clock | 通过 |
 | CMT-042 | 4 | 发起提交的连接断开后,倒计时与回退照常 | DESIGN 6.5 | 用例 | daemon | commit/plan.only(专有) | 通过 |
-| CMT-043 | 4 | 过载时回退不推迟 | DESIGN 6.5 | 压力用例 | daemon | — | 未测 |
+| CMT-043 | 4 | 过载时回退不推迟 | DESIGN 6.5 | 压力用例 | daemon | — | 通过 |
 | CMT-044 | 4 | 存档写不进磁盘(满、只读)时:两段式命令与 `strict` 模式拒绝,配置不变;`compat` 下 bird 原有的命令(含 `configure timeout`)照常执行、仍能 `undo`,并写错误日志 | DESIGN 6.5 | 用例:只读与写满各一 | daemon | commit/rollback.only(专有) | 通过 |
 | CMT-045 | 4 | 回退失败时写错误日志并继续运行,不退出进程 | DESIGN 6.5 | 用例:让旧版本里的某个套接字绑不上 | daemon | commit/rollback.only(专有) | 通过 |
 
