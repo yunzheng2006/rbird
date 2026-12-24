@@ -213,7 +213,7 @@
   "cases/ix/rs": "pass",
   "cases/kernel/backup": "pass",
   "cases/kernel/backupecmp": "pass",
-  "cases/kernel/bgprestart": "pass",
+  "cases/kernel/bgprestart": "fail",
   "cases/kernel/follow": "pass",
   "cases/kernel/foreign": "pass",
   "cases/kernel/overrun": "pass",
