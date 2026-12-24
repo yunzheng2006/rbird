@@ -178,6 +178,7 @@ def once(o, limit):
         info["回收与丢包(全程增加)"] = {k: v - (0 if k.endswith("active_file") else before.get(k, 0)) for k, v in taken().items()}
         info["各类内存最多时 MB"] = {k: round(v / 1e6, 1) for k, v in most.items()}
         info["碰到上限(秒, 次, 那时各类 MB, 级别)"] = hits[:20]
+        info["到过高或危急"] = len(re.findall(r"Load level \w+: memory (?:high|critical)", d.log())) + sum(k in ("high", "critical") for k in levels)
         info["各级停留秒数"] = {k: round(v) for k, v in levels.items()}
         st = [json.load(open(s)) for s in states]
         if not alive:
@@ -257,6 +258,8 @@ def main():
     got, ok = once(o, max(free["稳定占用 MB"]) * 1e6 * (1.2 if o.normal else 100 / o.at))
     if o.normal:
         ok["一次也没碰到上限"] = got["碰到上限次数"] == 0
+        # 级别从日志数,0.2 秒一次的采样会漏掉短的
+        ok["限速一次也没触发"] = got["到过高或危急"] == 0
     elif o.impl == "rbird":
         ok["稳定时落在危急"] = "critical" in got.get("稳定时", "")
         # 变化停在对端那里、没有全数读进来,才算真的慢下来了;光看级别说明不了

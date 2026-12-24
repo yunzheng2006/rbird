@@ -12,7 +12,7 @@ use rbird_sys::pressure::{
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -387,8 +387,9 @@ fn read_turn(level: Level) -> usize {
 pub struct Meter {
     /// 还想多收、被限住了的 eBGP 会话,全部会话线程合计。
     hungry: Arc<AtomicU32>,
-    /// 也在收、但没被限住的那些,合计每秒收多少字节。
-    light: Arc<AtomicU32>,
+    /// 也在收、但没被限住的那些:有几个,合计每秒收多少字节。
+    lights: Arc<AtomicU32>,
+    light: Arc<AtomicU64>,
     /// 占用平稳时放宽到合计每秒多少字节;0 是没放宽。监视线程写。
     eased: Arc<AtomicU32>,
     /// 离上限太近时,比 [`STRICT`] 还要少多少(见 [`strict`])。监视线程写。
@@ -397,13 +398,13 @@ pub struct Meter {
 
 /// 限速期间收过东西的一个会话;丢掉就不算了。
 ///
-/// 每 [`Seat::TURN`] 结一次账:这段时间里被限住过的,和别的被限住的平分;没被限住的只扣掉它实际收的,
-/// 剩下的归别人。不能一读空就当它不收了:收得快的会话常常读空一下,几个会话轮流读空,各自都以为只有
+/// 每 [`Seat::TURN`] 结一次账:这段时间里被限住过的,和别的被限住的平分;没被限住的按它实际收的记,
+/// 剩下的归别人(怎么分见 [`Split::rate`])。不能一读空就当它不收了:收得快的会话常常读空一下,几个会话轮流读空,各自都以为只有
 /// 自己在收,就各拿一整份。
 pub struct Seat {
     m: Meter,
     hungry: bool,
-    light: u32,
+    light: u64,
     /// 这段时间里收了多少、被限住过没有。
     got: u64,
     held: bool,
@@ -411,6 +412,7 @@ pub struct Seat {
 
 impl Meter {
     pub fn seat(&self) -> Seat {
+        self.lights.fetch_add(1, Relaxed);
         Seat {
             m: self.clone(),
             hungry: false,
@@ -423,13 +425,50 @@ impl Meter {
     pub fn count(&self) -> u32 {
         self.hungry.load(Relaxed)
     }
-    /// 除了 `me`,被限住的几个、没被限住的合计收多少。
-    fn others(&self, me: Option<&Seat>) -> (u32, u32) {
-        let (h, l) = me.map_or((0, 0), |x| (u32::from(x.hungry), x.light));
-        (
-            self.count().saturating_sub(h),
-            self.light.load(Relaxed).saturating_sub(l),
-        )
+    /// 此刻几个会话怎么分,`me` 是问的那个;它还没开始收就当新来的算上。
+    fn split(&self, me: Option<&Seat>) -> Split {
+        Split {
+            hungry: self.count(),
+            lights: self.lights.load(Relaxed) + u32::from(me.is_none()),
+            light: self.light.load(Relaxed),
+            me: me.map_or(Some(0), |x| (!x.hungry).then_some(x.light)),
+        }
+    }
+}
+
+/// 被限住的几个,没被限住的几个、合计每秒收多少,和问的这个收多少(`None` 是它被限住了)。
+#[derive(Clone, Copy)]
+struct Split {
+    hungry: u32,
+    lights: u32,
+    light: u64,
+    me: Option<u64>,
+}
+
+impl Split {
+    /// 合计 `all` 里批给它多少。各会话批到的加起来不超过 `all`:光让每个会话用"别人剩下的",
+    /// 几个没被限住的会各自以为剩下的都归自己,一起涨起来就超了。
+    ///
+    /// 没被限住的先留下它现在收的,合起来不超过按人头该得的;剩下的主要归被限住的平分,留八分之一给
+    /// 没被限住的涨。涨过了就会被限住,马上变成平分。
+    fn rate(&self, all: u32) -> u32 {
+        let (all, h, n) = (
+            u64::from(all),
+            u64::from(self.hungry),
+            u64::from(self.lights),
+        );
+        let used = self.light.min(all * n / (n + h).max(1));
+        let spare = all - used;
+        let v = match self.me {
+            None if n == 0 => spare / h.max(1),
+            None => spare * 7 / 8 / h.max(1),
+            Some(own) => {
+                let own = u128::from(own.min(self.light)) * u128::from(used)
+                    / u128::from(self.light.max(1));
+                own as u64 + if h == 0 { spare } else { spare / 8 } / n.max(1)
+            }
+        };
+        v.min(all) as u32
     }
 }
 
@@ -453,17 +492,22 @@ impl Seat {
         if held || waiting {
             self.turn_into(true, 0);
         } else {
-            let v = got * 1_000_000 / Self::TURN as u64;
-            self.turn_into(false, v.min(STRICT.into()) as u32);
+            // 如实记,不能按哪一级的总额截:截低了,这部分会再批给别人
+            self.turn_into(false, got.saturating_mul(1_000_000) / Self::TURN as u64);
         }
         held || waiting || got > 0
     }
-    fn turn_into(&mut self, hungry: bool, light: u32) {
-        if hungry && !self.hungry {
-            self.m.hungry.fetch_add(1, Relaxed);
-        } else if !hungry && self.hungry {
-            self.m.hungry.fetch_sub(1, Relaxed);
+    fn turn_into(&mut self, hungry: bool, light: u64) {
+        if hungry != self.hungry {
+            let (to, from) = if hungry {
+                (&self.m.hungry, &self.m.lights)
+            } else {
+                (&self.m.lights, &self.m.hungry)
+            };
+            to.fetch_add(1, Relaxed);
+            from.fetch_sub(1, Relaxed);
         }
+        // 先加后减,别人不会看到减成负的
         self.m.light.fetch_add(light, Relaxed);
         self.m.light.fetch_sub(self.light, Relaxed);
         (self.hungry, self.light) = (hungry, light);
@@ -472,6 +516,7 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         self.turn_into(false, 0);
+        self.m.lights.fetch_sub(1, Relaxed);
     }
 }
 
@@ -483,28 +528,25 @@ pub fn reading(p: &Pressure, internal: bool, m: &Meter, me: Option<&Seat>) -> (u
         None
     } else {
         let cut = m.cut.load(Relaxed);
-        let (n, light) = m.others(me);
-        read_rate(mem, m.eased.load(Relaxed), cut, light, n + 1)
+        read_rate(mem, m.eased.load(Relaxed), cut).map(|all| m.split(me).rate(all))
     };
     (read_turn(mem.max(cpu)), rate)
 }
 
-/// 一个 eBGP 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存。
+/// 全部 eBGP 会话合计的读取速率(字节每秒),`None` 不限。`level` 只看内存。
 ///
-/// 会话再多,合计也不超过一个数:各限各的话,上百个会话一起灌,读得和没限一样快。没被
-/// 限住的会话合计收了 `light`,扣掉以后由被限住的 `sharers` 个(连它在内)平分;只剩一个就全归它。来了新的,
-/// 旧的下次来问额度(八分之一秒内)就让出来。每会话的令牌桶另有保底,低于它按保底算。
+/// 会话再多,合计也不超过一个数:各限各的话,上百个会话一起灌,读得和没限一样快。各会话怎么分见
+/// [`Split::rate`]。每会话的令牌桶另有保底,低于它按保底算。
 ///
 /// 合计的数按"重启后五路全表(约 300 MB)在 100 秒内收齐"定:再慢,对端平滑重启的等待时间(常见 120 秒)
 /// 就过了,会真的撤掉我们的路由。放慢只是拖延,省不下最后要占的内存,所以占用平稳了就放宽(见 [`Ease`])。
-fn read_rate(level: Level, eased: u32, cut: u32, light: u32, sharers: u32) -> Option<u32> {
+fn read_rate(level: Level, eased: u32, cut: u32) -> Option<u32> {
     let all = match level {
         Level::Normal | Level::Elevated => return None,
         Level::High => FAST,
         Level::Critical => STRICT.saturating_sub(cut),
     };
-    let all = eased.max(all);
-    Some(all.saturating_sub(light) / sharers.max(1))
+    Some(eased.max(all))
 }
 /// "高"时合计每秒读多少。
 const FAST: u32 = 32 << 20;
@@ -672,6 +714,16 @@ fn room(s: &Sample) -> u64 {
 mod tests {
     use super::*;
     const S: i64 = 1_000_000;
+    /// `n` 个都被限住,每个分到多少。
+    fn even(all: Option<u32>, n: u32) -> Option<u32> {
+        let one = Split {
+            hungry: n,
+            lights: 0,
+            light: 0,
+            me: None,
+        };
+        all.map(|x| one.rate(x))
+    }
     fn ids(v: &[u16]) -> Vec<ChannelId> {
         v.iter().map(|i| ChannelId(*i as _)).collect()
     }
@@ -879,8 +931,8 @@ mod tests {
             p.set_now(l, Level::Normal);
             assert_eq!(reading(&p, true, &m, None).1, None);
         }
-        assert_eq!(read_rate(Level::Elevated, 0, 0, 0, 1), None);
-        assert!(read_rate(Level::High, 0, 0, 0, 1) > read_rate(Level::Critical, 0, 0, 0, 1));
+        assert_eq!(read_rate(Level::Elevated, 0, 0), None);
+        assert!(read_rate(Level::High, 0, 0) > read_rate(Level::Critical, 0, 0));
     }
 
     /// 不管几个会话在分,合计都不超过一个数;走一个,别的马上多分。
@@ -888,27 +940,27 @@ mod tests {
     fn the_limit_is_shared() {
         for (l, all) in [(Level::High, 32 << 20), (Level::Critical, 4 << 20)] {
             for n in [1, 5, 20, 300] {
-                let each = u64::from(read_rate(l, 0, 0, 0, n).unwrap());
+                let each = u64::from(even(read_rate(l, 0, 0), n).unwrap());
                 assert!(each > 0 && each * u64::from(n) <= all);
             }
             // 五路全表 300 MB,100 秒内收得完
-            let five = u64::from(read_rate(l, 0, 0, 0, 5).unwrap()) * 5;
+            let five = u64::from(even(read_rate(l, 0, 0), 5).unwrap()) * 5;
             assert!(300_000_000 / five < 100);
         }
         // 没人争就全归它
-        assert_eq!(read_rate(Level::Critical, 0, 0, 0, 1), Some(STRICT));
+        assert_eq!(read_rate(Level::Critical, 0, 0), Some(STRICT));
     }
 
-    /// 没被限住的只扣掉它实际收的;被限住的平分剩下的;暂时读空不算退出。
+    /// 被限住的平分没被限住的剩下的;暂时读空不算退出。
     #[test]
     fn spare_goes_to_whoever_wants_more() {
         let (p, m) = (Pressure::default(), Meter::default());
         p.set_now(Level::Critical, Level::Normal);
         let rate = |s: &Seat| reading(&p, false, &m, Some(s)).1.unwrap();
         let (mut a, mut b) = (m.seat(), m.seat());
-        a.took(1 << 20);
         a.hold();
-        assert_eq!(rate(&a), STRICT);
+        // 另一个还没怎么收:几乎全归它
+        assert_eq!(rate(&a), STRICT / 8 * 7);
         // 新来的一被限住,旧的马上让一半
         b.hold();
         assert_eq!((rate(&a), rate(&b)), (STRICT / 2, STRICT / 2));
@@ -919,13 +971,86 @@ mod tests {
         // 之后一整段没被限住:只扣它收的
         b.took(100_000);
         assert!(a.settle(true) && b.settle(false));
-        assert_eq!(rate(&a), STRICT - 200_000);
-        assert_eq!(rate(&b), STRICT / 2);
+        assert!(rate(&a) > STRICT / 5 * 4 && rate(&b) > 200_000);
         // 一整段什么也没收:不算了
         assert!(!b.settle(false));
+        drop(b);
         assert_eq!(rate(&a), STRICT);
-        drop((a, b));
-        assert_eq!((m.count(), m.light.load(Relaxed)), (0, 0));
+        drop(a);
+        let left = (m.count(), m.lights.load(Relaxed), m.light.load(Relaxed));
+        assert_eq!(left, (0, 0, 0));
+    }
+
+    /// 几个会话都收得比 4 MB/秒快、又都没被限住:批出去的合计仍不超过"高"的总额。
+    #[test]
+    fn fast_sessions_are_counted_in_full() {
+        const MIB: u64 = 1 << 20;
+        let (p, m) = (Pressure::default(), Meter::default());
+        p.set_now(Level::High, Level::Normal);
+        let rate = |s: &Seat| u64::from(reading(&p, false, &m, Some(s)).1.unwrap());
+        for each in [5, 6, 8, 20, 5000] {
+            let mut v: Vec<_> = (0..4).map(|_| m.seat()).collect();
+            for s in &mut v {
+                s.took((each * MIB / 2) as usize);
+                assert!(s.settle(false));
+            }
+            assert!(v.iter().all(|s| s.light >= each * MIB - 1), "如实记账");
+            let sum: u64 = v.iter().map(rate).sum();
+            assert!(
+                sum <= FAST.into(),
+                "各收 {each} MB/秒时批了 {} MB/秒",
+                sum / MIB
+            );
+            // 用得住的时候不会被压下来
+            assert!(each * 4 > 32 || v.iter().all(|s| rate(s) >= each * MIB));
+            // 又来一个被限住的:马上有份,合计还是不超
+            let mut late = m.seat();
+            late.hold();
+            let got = rate(&late);
+            assert!(
+                got >= u64::from(FAST) / 5 * 7 / 8 - 1 && sum_with(&v, &rate) + got <= FAST.into()
+            );
+        }
+        fn sum_with(v: &[Seat], rate: &dyn Fn(&Seat) -> u64) -> u64 {
+            v.iter().map(rate).sum()
+        }
+    }
+
+    /// 多少个、谁被限住、各收多少都随便:批出去的合计不超过总额,被限住的都有份。
+    #[test]
+    fn grants_never_exceed_the_total() {
+        let mut x = 1u64;
+        let mut next = |n: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for _ in 0..20_000 {
+            let all = [LEAST, STRICT, FAST, u32::MAX][next(4) as usize];
+            let m = Meter::default();
+            let mut v: Vec<_> = (0..=next(40)).map(|_| m.seat()).collect();
+            for s in &mut v {
+                match next(3) {
+                    0 => s.hold(),
+                    1 => s.took(next(1 << 14) as usize),
+                    _ => s.took(next(1 << 32) as usize),
+                }
+                s.settle(false);
+            }
+            let sum: u64 = v
+                .iter()
+                .map(|s| u64::from(m.split(Some(s)).rate(all)))
+                .sum();
+            assert!(sum <= all.into());
+            let fair = u64::from(all) / v.len() as u64;
+            let least = v
+                .iter()
+                .filter(|s| s.hungry)
+                .map(|s| m.split(Some(s)).rate(all))
+                .min();
+            assert!(least.is_none_or(|r| u64::from(r) + 2 >= fair * 7 / 8));
+        }
     }
 
     const MB: u64 = 1 << 20;
@@ -1027,8 +1152,8 @@ mod tests {
         let v = (0..200).map(|_| e.step(40 * MB, false)).max().unwrap();
         assert!(v < STRICT);
         assert_eq!(
-            read_rate(Level::Critical, v, 0, 0, 1),
-            read_rate(Level::Critical, 0, 0, 0, 1)
+            read_rate(Level::Critical, v, 0),
+            read_rate(Level::Critical, 0, 0)
         );
     }
 
@@ -1060,12 +1185,13 @@ mod tests {
             hard_rooms(&s, &t),
             [Some((5 * MB, 16 * MB)), Some((40 * MB, 64 * MB))]
         );
-        let one = |room| read_rate(Level::Critical, 0, STRICT - strict(room, gap), 0, 5).unwrap();
+        let one =
+            |room| even(read_rate(Level::Critical, 0, STRICT - strict(room, gap)), 5).unwrap();
         assert!(one(2 * MB) < one(8 * MB) && one(8 * MB) < one(gap));
         // "高"不受影响
         assert_eq!(
-            read_rate(Level::High, 0, STRICT - LEAST, 0, 5),
-            read_rate(Level::High, 0, 0, 0, 5)
+            even(read_rate(Level::High, 0, STRICT - LEAST), 5),
+            even(read_rate(Level::High, 0, 0), 5)
         );
     }
 
