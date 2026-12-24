@@ -4,22 +4,23 @@
 //! 内容时给出 `None`,不会拿到别人的数据。
 
 use crate::index::Index;
-use crate::slab::{Slab, Slot};
+use crate::slab::{Slab, Slot, GEN};
 
-/// 编号的低 26 位是格子,高 6 位是那一格的代数:旧编号碰上换过主人的格子能查出来。
+/// 编号的低 26 位是格子,往上 5 位是那一格的代数:旧编号碰上换过主人的格子能查出来。最高位留给
+/// 还没压的(见 `warm`)。
 pub(crate) const INDEX_BITS: u32 = 26;
 const INDEX: u32 = (1 << INDEX_BITS) - 1;
 
 /// 拼出编号。格子数超出范围返回 `None`,由调用者当作放不下处理。
 pub(crate) fn handle(i: u32, gen: u8) -> Option<u32> {
     // 全 1 留给 NONE
-    (i < INDEX).then_some((gen as u32 & 63) << INDEX_BITS | i)
+    (i < INDEX).then_some(((gen & GEN) as u32) << INDEX_BITS | i)
 }
 pub(crate) fn index(h: u32) -> u32 {
     h & INDEX
 }
 pub(crate) fn gen_of(h: u32) -> u8 {
-    (h >> INDEX_BITS) as u8
+    (h >> INDEX_BITS) as u8 & GEN
 }
 
 /// 引用数加一。到顶之后不再变动,那一份就永远留着:宁可漏掉一份内存,不能回绕成提前释放。
@@ -311,7 +312,7 @@ impl Slot for Part {
         self.gen
     }
     fn set_gen(&mut self, g: u8) {
-        self.gen = g & 63
+        self.gen = g & GEN
     }
 }
 

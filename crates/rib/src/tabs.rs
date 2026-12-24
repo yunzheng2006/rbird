@@ -4,7 +4,7 @@ use crate::hash::Seeds;
 use crate::host::{Host, HostState};
 use crate::index::Index;
 use crate::pack::{self, Arena, Parts, Place};
-use crate::slab::{Slab, Slot, NONE};
+use crate::slab::{Slab, Slot, GEN, NONE};
 use crate::sync::{lock, read, write, Mutex};
 use hashbrown::HashTable;
 use rbird_core::*;
@@ -36,7 +36,7 @@ pub(crate) struct AttrEnt {
     /// 选路用:高 16 位是优先级,其余见 [`RouteOps::rank`]。拆成两半,免得为对齐多占 4 字节。
     rank: [u32; 2],
     place: Place,
-    /// 第几个放进这一段的。编号会给别人再用,代数只有 6 位,同样的哈希和下一跳也可能再来一次;
+    /// 第几个放进这一段的。编号会给别人再用,代数只有 5 位,同样的哈希和下一跳也可能再来一次;
     /// 各分片靠它认出手边记着的还是不是这一份。
     serial: u32,
     /// 内容块的字节数。
@@ -68,7 +68,7 @@ impl Slot for AttrEnt {
     fn set_gen(&mut self, g: u8) {
         #[cfg(test)]
         let g = if NO_GENS.get() { 0 } else { g };
-        self.gen = g & 63
+        self.gen = g & GEN
     }
 }
 #[cfg(test)]
@@ -124,7 +124,7 @@ impl Slot for Frame {
         self.gen
     }
     fn set_gen(&mut self, g: u8) {
-        self.gen = g & 63
+        self.gen = g & GEN
     }
 }
 
@@ -743,7 +743,7 @@ struct Near {
     h: u32,
     known: Known,
     base: Option<Arc<RouteAttrs>>,
-    /// 给会话用的那份([`AttrTab::open_with`]),以及填的是哪份解析结果。
+    /// 给会话用的那份([`Cold::open_with`]),以及填的是哪份解析结果。
     full: Option<(Option<Arc<HostState>>, Arc<RouteAttrs>)>,
     /// 手里攥着、还没用掉的引用。
     credit: u32,
@@ -789,12 +789,12 @@ struct Known {
 /// 一次多拿这么多个引用。
 const CREDIT: u32 = 64;
 
-/// 分片看到的属性表。
+/// 分片看到的压过的属性(还没压的在 `warm`,两边合起来是 [`AttrTab`](crate::warm::AttrTab))。
 ///
 /// 引用在本分片里攒着加减:要用时一次多拿一些,放掉的先留在手里,每一步末尾由
 /// [`flush`](Self::flush) 一并结清。路由的属性大多相邻相同,逐条去加减共用的计数,几个分片会来回
 /// 争同一个缓存行。
-pub(crate) struct AttrTab {
+pub(crate) struct Cold {
     store: Arc<Store>,
     /// 第几个分片、共几个:各管几段的整理和记账。
     me: (usize, usize),
@@ -814,7 +814,7 @@ pub(crate) struct AttrTab {
 /// 搬到哪了:(第几段, 段内位置)。
 pub(crate) type Cursor = (usize, u32);
 
-impl AttrTab {
+impl Cold {
     pub fn new(store: Arc<Store>, me: usize, shards: usize) -> Self {
         Self {
             store,
@@ -1106,6 +1106,14 @@ impl AttrTab {
         self.lost.get_mut().clear();
     }
 
+    /// (内容的哈希, 所用下一跳)。
+    pub fn known(&self, h: u32) -> Option<(u32, u32)> {
+        let k = self.near(h, |n| (n.known.hash, n.known.host));
+        k.or_else(|| {
+            let (g, h) = self.store.seg(h);
+            g.ent(h).map(|e| (e.hash, e.host))
+        })
+    }
     /// 选路要看的和所用下一跳的编号。
     #[inline]
     pub fn brief(&self, h: u32) -> (Picked, u32) {
@@ -1822,7 +1830,7 @@ mod tests {
 
     /// 逐字节相同:值、次序、标志位。
     /// 放掉一个引用并当场结清。
-    fn drop_one(t: &mut AttrTab, h: u32) -> (u32, Option<Freed>) {
+    fn drop_one(t: &mut Cold, h: u32) -> (u32, Option<Freed>) {
         let host = t.release(h);
         let mut freed = None;
         t.flush(|f| freed = Some(f));
@@ -1863,7 +1871,7 @@ mod tests {
             let mut size = Vec::new();
             for depth in [0usize, 1, 3, 10] {
                 let store = Arc::new(Store::new(ahash::RandomState::new(), 1));
-                let mut t = AttrTab::new(store.clone(), 0, 1);
+                let mut t = Cold::new(store.clone(), 0, 1);
                 let own = |k: u32| {
                     (0..depth as u32)
                         .map(|d| (k * 7 + d) & 0xf_ffff)
@@ -1887,7 +1895,7 @@ mod tests {
                 assert_eq!(read(&store.segs[0]).frames.ents.len(), 1, "{depth} 层");
                 size.push(t.bytes());
                 store.shared.tighten(true);
-                let mut fresh = AttrTab::new(store.clone(), 0, 1);
+                let mut fresh = Cold::new(store.clone(), 0, 1);
                 for (k, h) in hs.iter().enumerate() {
                     let want = make(k as u32, &own(k as u32), recursive);
                     assert_eq!(*fresh.open(*h).unwrap(), *want);
@@ -1927,7 +1935,7 @@ mod tests {
                 for me in 0..SHARDS {
                     let (store, a) = (store.clone(), &a);
                     s.spawn(move || {
-                        let mut t = AttrTab::new(store, me, SHARDS);
+                        let mut t = Cold::new(store, me, SHARDS);
                         // 属性一直有人用,步与步之间不会收回
                         let (keep, _) = t.intern(a.clone(), hash, host, 0, |_| WORST).unwrap();
                         let sent = t.open_with(keep, hop).unwrap();
@@ -1960,7 +1968,7 @@ mod tests {
                 }
             });
         }
-        assert_eq!(AttrTab::new(store, 0, SHARDS).len(), (0, 0));
+        assert_eq!(Cold::new(store, 0, SHARDS).len(), (0, 0));
     }
 
     #[test]
@@ -1971,7 +1979,7 @@ mod tests {
     /// `n` 个分片轮流动手:一个放进去,由另一个放掉,编号换主人之后谁都不能拿到旧内容。
     fn packed_churn(n: usize) {
         let store = Arc::new(Store::new(ahash::RandomState::new(), n));
-        let mut ts: Vec<AttrTab> = (0..n).map(|k| AttrTab::new(store.clone(), k, n)).collect();
+        let mut ts: Vec<Cold> = (0..n).map(|k| Cold::new(store.clone(), k, n)).collect();
         let mut r = Rnd(11);
         let mut live: Vec<(u32, Arc<RouteAttrs>, usize)> = Vec::new();
         let mut moving = vec![None; n];
@@ -2041,7 +2049,7 @@ mod tests {
         let mut store = Store::new(ahash::RandomState::new(), n);
         store.mask = mask;
         let store = Arc::new(store);
-        let mut ts: Vec<AttrTab> = (0..n).map(|k| AttrTab::new(store.clone(), k, n)).collect();
+        let mut ts: Vec<Cold> = (0..n).map(|k| Cold::new(store.clone(), k, n)).collect();
         let mut r = Rnd(mask as u64 * 31 + n as u64);
         let pool: Vec<_> = (0..6).map(|_| r.attrs()).collect();
         let hops: Vec<_> = (0..4)
@@ -2063,7 +2071,7 @@ mod tests {
         };
         // 对照:(编号, 内容, 下一跳, 归谁)
         type Live = (u32, Arc<RouteAttrs>, u32, usize);
-        let check = |ts: &[AttrTab], x: &Live| {
+        let check = |ts: &[Cold], x: &Live| {
             let (h, a, host, by) = x;
             let t = &ts[*by];
             assert_eq!(t.host(*h), *host, "下一跳");
@@ -2145,7 +2153,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(AttrTab::new(store, 0, n).len(), (0, 0));
+        assert_eq!(Cold::new(store, 0, n).len(), (0, 0));
     }
 
     /// 两个分片只存一份,解开之后是同一个 `Arc`;哈希相同而内容不同的不会混。
@@ -2153,7 +2161,7 @@ mod tests {
     fn shards_share_decoded_attributes() {
         let store = Arc::new(Store::new(ahash::RandomState::new(), 2));
         let sh = &store.shared;
-        let mut t: Vec<AttrTab> = (0..2).map(|k| AttrTab::new(store.clone(), k, 2)).collect();
+        let mut t: Vec<Cold> = (0..2).map(|k| Cold::new(store.clone(), k, 2)).collect();
         let mut r = Rnd(3);
         let a = r.attrs();
         let hash = store.hash(&a);
@@ -2162,7 +2170,7 @@ mod tests {
             .map(|t| t.intern(a.clone(), hash, NONE, 0, |_| WORST).unwrap().0)
             .collect();
         assert_eq!((hs[0], t[0].len().0), (hs[1], 1), "只存一份");
-        let open = |t: &AttrTab, h| t.open_with(h, None).unwrap();
+        let open = |t: &Cold, h| t.open_with(h, None).unwrap();
         let (x, y) = (open(&t[0], hs[0]), open(&t[1], hs[1]));
         assert!(Arc::ptr_eq(&x, &y));
         let st = || {
@@ -2173,7 +2181,7 @@ mod tests {
             })
         };
         let (one, two) = (st(), st());
-        let f = |t: &AttrTab, h, s| t.open_with(h, Some(s)).unwrap();
+        let f = |t: &Cold, h, s| t.open_with(h, Some(s)).unwrap();
         let (p, q) = (f(&t[0], hs[0], &one), f(&t[1], hs[1], &one));
         assert!(Arc::ptr_eq(&p, &q) && p.igp_metric == 7);
         assert!(
@@ -2203,9 +2211,9 @@ mod tests {
     /// 内容坏了、编号作废了,都给不出属性,而不是给出别的东西。
     #[test]
     fn unreadable_attributes_are_never_guessed() {
-        let mut t = AttrTab::new(Arc::new(Store::new(ahash::RandomState::new(), 1)), 0, 1);
+        let mut t = Cold::new(Arc::new(Store::new(ahash::RandomState::new(), 1)), 0, 1);
         let mut r = Rnd(5);
-        let mut add = |t: &mut AttrTab| {
+        let mut add = |t: &mut Cold| {
             let a = r.attrs();
             let hash = t.store.hash(&a);
             (t.intern(a.clone(), hash, NONE, 0, |_| WORST).unwrap().0, a)

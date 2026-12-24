@@ -21,6 +21,10 @@ pub(crate) trait Step<U, M> {
     /// 能不能当场处理:只有更新可以。对整个通道的操作也只按一条计,却可能要做很久。
     fn small(m: &M) -> bool;
     fn step(&mut self, buf: &mut Taken<U, M>) -> Next;
+    /// 攒了些要收拾的,而分片线程可能正睡着没定时:零散更新一直由投递的线程当场处理时,没人会去叫它。
+    fn nudge(&mut self) -> bool {
+        false
+    }
     /// 分片线程闲下来时收拾一下,返回隔多久再来;`None` 表示有事再叫醒。
     fn rest(&mut self) -> Option<Duration> {
         None
@@ -35,6 +39,9 @@ impl Step<Urgent, Msg> for Shard {
     }
     fn rest(&mut self) -> Option<Duration> {
         Shard::rest(self, BTime::now())
+    }
+    fn nudge(&mut self) -> bool {
+        Shard::nudge(self)
     }
 }
 
@@ -112,7 +119,8 @@ impl<S: Step<U, M>, U, M> Driver<S, U, M> {
                         c.next = s.step(&mut c.buf);
                     }
                 }
-                let more = c.next != Next::Idle || !self.mb.is_empty();
+                let nudge = c.shard.as_mut().is_some_and(S::nudge);
+                let more = nudge || c.next != Next::Idle || !self.mb.is_empty();
                 // loom 只在加锁前切换线程。看过队列、还没放锁的这个空当里,别人投递后会拿不到
                 // 锁,要让它走到
                 #[cfg(loom)]

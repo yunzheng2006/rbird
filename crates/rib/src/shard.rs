@@ -17,6 +17,7 @@ use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
+use crate::warm::{is_warm, AttrTab, Due, Fresh, Home};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use smallvec::SmallVec;
@@ -354,6 +355,20 @@ impl Rtes {
         self.all.get_mut(r).next = 1;
         r | TWIN
     }
+    /// 换成内容相同的另一个属性编号;共用的那几份一起换。返回有几份。
+    fn set_attr(&mut self, r: u32, to: u32) -> u32 {
+        let i = r & !TWIN;
+        let was = std::mem::replace(&mut self.all.get_mut(i).attr, to);
+        if r & TWIN == 0 {
+            return 1;
+        }
+        let k = &mut self.recent[was as usize % RECENT];
+        if *k == r {
+            *k = NONE;
+        }
+        self.recent[to as usize % RECENT] = r;
+        self.all.get(i).next
+    }
     /// 换成独有的一份,返回新编号。
     fn unshare(&mut self, r: u32) -> u32 {
         let i = r & !TWIN;
@@ -454,6 +469,11 @@ const TIDY: i64 = 10_000_000;
 /// 补合链尾:一次走这么多个前缀,走一次歇这么久(微秒)。
 const REGROUP: u32 = 2048;
 const REGROUP_GAP: u64 = 1000;
+/// 一次压这么多个前缀的属性:占着分片约半毫秒。
+const COOL: u32 = 512;
+fn secs(t: BTime) -> u32 {
+    (t.0 / 1_000_000) as u32
+}
 
 /// 一次选路做了什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -774,6 +794,9 @@ pub(crate) struct Shard {
     at_tail: bool,
     /// 正在补合,走到(哪张表, 哪个前缀)。
     regroup: Option<(usize, u32)>,
+    /// 等着压属性的前缀;正在整个走一遍时走到哪了(先各张表,再各通道的 `import table`)。
+    fresh: Fresh,
+    cooling: Option<(usize, u32)>,
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     next_bulk: Option<Instant>,
@@ -865,6 +888,8 @@ impl Shard {
             split: false,
             at_tail: false,
             regroup: None,
+            fresh: Fresh::default(),
+            cooling: None,
             last_out: NONE,
             next_bulk: None,
             mem,
@@ -1857,7 +1882,7 @@ impl Shard {
         if new == NONE && old == NONE {
             return false; // 属性表满了,没放进去
         }
-        if new != NONE && old != NONE && self.rtes.get(old).attr == self.rtes.get(new).attr {
+        if new != NONE && old != NONE && self.same_attr(old, new) {
             self.free_rte(new);
             let stale = self.rtes.get(old).epoch() != epoch;
             self.rtes.get_mut(old).set_epoch(epoch);
@@ -1921,6 +1946,9 @@ impl Shard {
         st.raw_routes.store(raw.count, Relaxed);
         if raw.nets.head(n) == NONE {
             raw.nets.remove(n);
+        }
+        if new != NONE {
+            self.warmed(Home::Raw(ch), n, new);
         }
         if old != NONE {
             self.free_rte(old);
@@ -2221,6 +2249,17 @@ impl Shard {
         None
     }
 
+    fn same_attr(&self, x: u32, y: u32) -> bool {
+        self.attrs
+            .equal(self.rtes.get(x).attr, self.rtes.get(y).attr)
+    }
+    /// 刚放进一条路由;属性还没压的,记着过一阵来压。
+    fn warmed(&mut self, home: Home, net: u32, r: u32) {
+        if is_warm(self.rtes.get(r).attr) {
+            self.fresh.add(secs(self.now), home, net);
+        }
+    }
+
     fn link_after(&mut self, t: TableId, net: u32, prev: u32, r: u32) {
         if prev == NONE {
             let h = self.tab(t).nets.head(net);
@@ -2378,7 +2417,7 @@ impl Shard {
             }
             if new != NONE {
                 let (a, b) = (*self.rtes.get(o), *self.rtes.get(new));
-                if a.attr == b.attr
+                if self.attrs.equal(a.attr, b.attr)
                     && self.src_id(o, &a) == self.src_id(new, &b)
                     && a.filtered() == b.filtered()
                 {
@@ -2510,6 +2549,7 @@ impl Shard {
                 *old_best = p;
             }
             s.link_after(t, net, p, new);
+            s.warmed(Home::Table(t), net, new);
             s.at_tail = s.rtes.next(new) == NONE;
         };
         if self.tab(t).cfg.sorted {
@@ -3948,7 +3988,7 @@ impl Shard {
     // ---- 记账 ----
 
     fn account(&mut self) {
-        let mut n = self.rtes.bytes() + self.attrs.bytes();
+        let mut n = self.rtes.bytes() + self.attrs.bytes() + self.fresh.bytes();
         n += self.srcs.ents.bytes();
         for t in self.tables.iter().flatten() {
             n += t.nets.bytes();
@@ -4010,12 +4050,105 @@ impl Shard {
         true
     }
 
+    /// 一条路由的属性压过没有;没有就压,换上压过的编号。
+    fn cool_rte(&mut self, r: u32) {
+        let was = self.rtes.get(r).attr;
+        if !is_warm(was) {
+            return;
+        }
+        // 压不成的(表满了)照原样留着
+        let Some((to, fresh)) = self.attrs.chill(was) else {
+            return;
+        };
+        if let Some(f) = fresh {
+            self.owe(ChannelId(f.owner), f.cost as i64);
+        }
+        let n = self.rtes.set_attr(r, to);
+        self.attrs.take_many(to, n);
+        self.attrs.release_many(was, n);
+    }
+    fn home(&self, home: Home) -> Option<&NetTab> {
+        match home {
+            Home::Table(t) => self.tables.get(t.index())?.as_ref().map(|t| &t.nets),
+            Home::Raw(c) => self.raw(c).map(|r| &r.nets),
+        }
+    }
+    fn cool_net(&mut self, home: Home, net: u32) {
+        let nets = self.home(home).filter(|n| n.live(net));
+        let mut r = nets.map_or(NONE, |n| n.head(net));
+        while r != NONE {
+            self.cool_rte(r);
+            r = self.rtes.next(r);
+        }
+    }
+    /// 压一小批到了时候的属性。返回隔多久再来;`None`:没有等着的。
+    fn cool(&mut self, now: BTime) -> Option<Duration> {
+        let mut look = COOL;
+        while look > 0 {
+            let Some((mut k, mut at)) = self.cooling else {
+                match self.fresh.next(secs(now), self.rib.tuning.pack_after) {
+                    Due::Net(home, net) => {
+                        self.cool_net(home, net);
+                        look -= 1;
+                    }
+                    Due::All => self.cooling = Some((0, 0)),
+                    Due::Wait(s) => {
+                        self.settle_attrs();
+                        return Some(Duration::from_secs(s.into()));
+                    }
+                    Due::Nothing => {
+                        self.settle_attrs();
+                        return None;
+                    }
+                }
+                continue;
+            };
+            let home = match k.checked_sub(self.tables.len()) {
+                None => Home::Table(TableId(k as u32)),
+                Some(i) => match self.live.get(i) {
+                    Some(c) => Home::Raw(*c),
+                    None => {
+                        self.cooling = None;
+                        self.unaccounted = ACCOUNT;
+                        continue;
+                    }
+                },
+            };
+            let top = self.home(home).map_or(0, |n| n.top());
+            let end = top.min(at.saturating_add(look));
+            for net in at..end {
+                self.cool_net(home, net);
+            }
+            look -= end.saturating_sub(at);
+            at = end.max(at);
+            if at >= top {
+                (k, at) = (k + 1, 0);
+            }
+            self.cooling = Some((k, at));
+        }
+        self.settle_attrs();
+        Some(Duration::from_micros(REGROUP_GAP))
+    }
+
+    /// 等着压的又多了一批,该让分片线程定个时了。
+    pub fn nudge(&mut self) -> bool {
+        self.fresh.piled()
+    }
+    /// 分片线程闲下来时调:收拾待发队列和链尾、压属性。返回隔多久再来;`None`:没有要做的。
+    pub fn rest(&mut self, now: BTime) -> Option<Duration> {
+        let gap = Duration::from_micros(REGROUP_GAP);
+        match self.tidy(now) {
+            Some(d) if d <= gap => Some(d),
+            d => d.into_iter().chain(self.cool(now)).min(),
+        }
+    }
+
     /// 把灌表时撑大、之后用不着的待发队列缩回去;拆开了的链尾补合上。分片线程闲下来时调,返回隔多久再来看;
     /// `None`:没有要收拾的。
     ///
     /// 整整 [`TIDY`] 内最多只用到八分之一才缩,而且留一倍余量:要再撑大,得先真的用到那么多,
     /// 所以持续有变化时不会缩了又涨。
-    pub fn rest(&mut self, now: BTime) -> Option<Duration> {
+    fn tidy(&mut self, now: BTime) -> Option<Duration> {
         if self.regroup_step() {
             return Some(Duration::from_micros(REGROUP_GAP));
         }
@@ -4041,6 +4174,17 @@ impl Shard {
             return Some(Duration::from_micros(REGROUP_GAP));
         }
         left.then_some(Duration::from_micros(TIDY as u64))
+    }
+}
+
+#[cfg(test)]
+impl Shard {
+    /// 不等时候,把属性全压了。
+    fn cool_all(&mut self) {
+        self.cooling = Some((0, 0));
+        while self.cooling.is_some() {
+            self.cool(self.now);
+        }
     }
 }
 
@@ -4354,6 +4498,11 @@ mod tests {
         let bad = s
             .rtes
             .get(s.tab(T).nets.head(s.tab(T).nets.find(&net(0)).unwrap()));
+        assert!(is_warm(bad.attr));
+        s.cool_all();
+        let bad = s
+            .rtes
+            .get(s.tab(T).nets.head(s.tab(T).nets.find(&net(0)).unwrap()));
         let bad = bad.attr;
         s.attrs.corrupt(bad);
         // 要解开时才发现(只比选路用的数用不着解);其余前缀由清理走到
@@ -4376,7 +4525,7 @@ mod tests {
         // 全部撤掉,一条不剩
         s.message(Msg::Flush(CH, Arc::new(Countdown::new(1))));
         run(&mut s);
-        assert_eq!((s.rtes.len(), s.attrs.len()), ((0, 0), (0, 0)));
+        assert_eq!((s.rtes.len(), s.attrs.len()), ((0, 0), (0, 0, 0)));
     }
 
     /// 下一跳变了,只重算用着它的前缀;反复换来换去,索引不漏也不无限长。
@@ -4827,7 +4976,7 @@ mod tests {
         }
         idle(&mut s); // 属性的引用到一步末尾才结清
         idle(&mut s);
-        assert_eq!((count(&s), s.attrs.len()), ((0, 0), (0, 0)));
+        assert_eq!((count(&s), s.attrs.len()), ((0, 0), (0, 0, 0)));
         assert_eq!(s.srcs.ents.len(), 0);
     }
 
@@ -4847,7 +4996,8 @@ mod tests {
             let (end, mut now, mut walks) = (s.now.0 + us, s.now, 0);
             while let Some(d) = s.rest(now) {
                 now.0 += d.as_micros() as i64;
-                walks += (d.as_micros() as u64 == REGROUP_GAP) as u32;
+                // 压属性也隔这么久来一次,不能凭间隔认
+                walks += s.regroup.is_some() as u32;
                 if now.0 > end {
                     break;
                 }
@@ -4882,7 +5032,7 @@ mod tests {
             (0..N).for_each(|k| del_from(&mut s, k, src));
         }
         idle(&mut s);
-        assert_eq!((count(&s), s.attrs.len()), ((0, 0), (0, 0)));
+        assert_eq!((count(&s), s.attrs.len()), ((0, 0), (0, 0, 0)));
     }
 
     /// 到时候会自己走一遍,把太久没变的钉住;年轻的不动,别的字段也不动。

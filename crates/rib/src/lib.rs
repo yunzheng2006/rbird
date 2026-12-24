@@ -24,6 +24,7 @@ mod slab;
 mod sync;
 mod tabs;
 mod trial;
+mod warm;
 mod wave;
 
 pub use api::*;

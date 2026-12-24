@@ -238,6 +238,8 @@ fn concurrent_writers() {
         export_batch: 16,
         quantum: 64,
         direct: 8,
+        // 一到就压,与更新、取用交错着来
+        pack_after: 0,
         max_missing: 5,
     };
     let (rib, log) = rib(4, tuning);

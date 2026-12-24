@@ -376,6 +376,8 @@ pub struct Tuning {
     /// 零散更新不超过这么多条、分片又闲着时,由投递的线程当场处理(见 [`Owed`](crate::Owed));
     /// 0 表示一律交给分片线程。
     pub direct: usize,
+    /// 属性原样放多少秒之后才压(分片线程闲着时做)。
+    pub pack_after: u32,
     /// 因内存压力没进表的路由,每个通道每个分片最多逐条记多少;再多只记"至少这么多、明细不全"。
     pub max_missing: usize,
 }
@@ -389,6 +391,7 @@ impl Default for Tuning {
             export_batch: 128,
             quantum: 512,
             direct: 64,
+            pack_after: 10,
             // 散列表正好 4096 格
             max_missing: 3584,
         }

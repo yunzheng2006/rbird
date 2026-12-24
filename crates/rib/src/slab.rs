@@ -2,6 +2,8 @@
 
 pub(crate) const NONE: u32 = u32::MAX;
 const SHIFT: u32 = 10;
+/// 代数的位。
+pub(crate) const GEN: u8 = 31;
 const CHUNK: usize = 1 << SHIFT;
 
 /// 空闲项借自己的一个字段串成空闲链。
@@ -12,7 +14,7 @@ pub(crate) trait Slot: Default {
     fn dead(&self) -> bool;
     /// 有没有下面的代数。
     const GENS: bool = false;
-    /// 这一格换过几次主人(6 位,绕回),给编号防悬空用;不需要的不必实现。
+    /// 这一格换过几次主人(5 位,绕回),给编号防悬空用;不需要的不必实现。
     fn gen(&self) -> u8 {
         0
     }
@@ -83,9 +85,9 @@ impl<T: Slot> Slab<T> {
     fn retire(&mut self, c: usize) {
         if T::GENS {
             let b = self.births[c];
-            let age = |x: &T| x.gen().wrapping_sub(b) & 63;
+            let age = |x: &T| x.gen().wrapping_sub(b) & GEN;
             let old = self.chunks[c].iter().map(age).max().unwrap_or(0);
-            self.births[c] = b.wrapping_add(old) & 63;
+            self.births[c] = b.wrapping_add(old) & GEN;
         }
     }
     fn chunk(&mut self, c: usize) -> Box<[T]> {
@@ -342,7 +344,7 @@ mod tests {
                 self.1
             }
             fn set_gen(&mut self, g: u8) {
-                self.1 = g & 63
+                self.1 = g & GEN
             }
         }
         let mut s = Slab::default();
