@@ -152,6 +152,60 @@ impl Proto {
     }
 }
 
+/// 变化接连不断时攒小批:写完一批歇一会儿,其间到的一起写,免得每条都醒一次。
+/// 歇着时哪些仍然马上叫,见 [`Exporter::rest`]。
+///
+/// 歇一次要多醒一回(定时),攒到的不到一条就是白费,所以只在速率够高时才歇。
+struct Gather {
+    /// 歇多久(微秒);0 是不歇。
+    time: i64,
+    last: BTime,
+    /// 最近大约 [`Gather::SPAN`] 里来了几条(千分之一条)。
+    recent: i64,
+    /// 歇着的协议,以及到什么时候。
+    resting: Vec<ProtoId>,
+    until: Option<BTime>,
+}
+
+impl Gather {
+    const SPAN: i64 = 200_000;
+
+    fn new(time: i64) -> Self {
+        Self {
+            time,
+            last: BTime(0),
+            recent: 0,
+            resting: Vec::new(),
+            until: None,
+        }
+    }
+    /// 取空了一次,取到 `n` 条。返回可以歇到什么时候;`None` 是照常等叫醒。
+    fn took(&mut self, now: BTime, n: usize, p: ProtoId) -> Option<BTime> {
+        if n == 0 || self.time == 0 {
+            return None;
+        }
+        let dt = (now.0 - self.last.0).clamp(0, Self::SPAN);
+        self.last = now;
+        self.recent = self.recent * (Self::SPAN - dt) / Self::SPAN + n.min(1000) as i64 * 1000;
+        // 照这个速率,歇一次平均攒得到一条半以上
+        if self.recent * self.time < 1500 * Self::SPAN {
+            return None;
+        }
+        if !self.resting.contains(&p) {
+            self.resting.push(p);
+        }
+        // 几个协议合用一个钟点,不往后推
+        let at = self.until.filter(|t| *t > now);
+        let at = at.unwrap_or(BTime(now.0 + self.time));
+        self.until = Some(at);
+        Some(at)
+    }
+    fn due(&mut self) -> Vec<ProtoId> {
+        self.until = None;
+        std::mem::take(&mut self.resting)
+    }
+}
+
 struct Learning {
     known: Learn,
     importer: Importer,
@@ -189,6 +243,7 @@ struct Worker<K> {
     pace: Pace,
     /// 额度用完了,等着接着导出的。
     waiting: Vec<ProtoId>,
+    gather: Gather,
     /// 连续几次写内核出问题,决定隔多久重新对账。
     failures: u32,
     /// 上次因为"已存在"提前核对的时刻。
@@ -203,14 +258,17 @@ struct Worker<K> {
 
 /// 节流计时器;其余编号是协议号。
 const T_PACE: TimerId = TimerId(u64::MAX);
+/// 攒小批,到时回来取。
+const T_GATHER: TimerId = TimerId(u64::MAX - 1);
 const CACHE_MAX: usize = 4096;
 
 /// 起两个线程,返回写入线程的邮箱。
-/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时(微秒)。
+/// `share` 是写内核最多占的时间(千分之几),`batch` 是每批的目标耗时,`gather` 是最多攒多久(微秒)。
 pub fn spawn(
     main: Mailbox<Msg>,
     share: u32,
     batch: i64,
+    gather: i64,
     policy: rbird_sys::thread::SchedPolicy,
     backlog: Arc<Backlog>,
 ) -> io::Result<Mailbox<KrtMsg>> {
@@ -245,6 +303,7 @@ pub fn spawn(
         slots: HashMap::new(),
         pace: Pace::new(share, 20_000),
         waiting: Vec::new(),
+        gather: Gather::new(gather),
         failures: 0,
         checked: None,
         cache: HashMap::new(),
@@ -415,6 +474,11 @@ impl<K: KernelIo> Worker<K> {
                 Event::Timer(T_PACE) => {
                     // 逐个来:谁写失败都不影响别的,失败的由重新对账补
                     for p in std::mem::take(&mut self.waiting) {
+                        self.export(p);
+                    }
+                }
+                Event::Timer(T_GATHER) => {
+                    for p in self.gather.due() {
                         self.export(p);
                     }
                 }
@@ -658,6 +722,10 @@ impl<K: KernelIo> Worker<K> {
                         oldest: None,
                     };
                     if !p.gr_wait {
+                        // 不攒时队列的上限也照原样
+                        if self.gather.time > 0 {
+                            p.exporter.gather();
+                        }
                         p.exporter.start();
                     }
                     self.protos.insert(s.proto, p);
@@ -905,6 +973,8 @@ impl<K: KernelIo> Worker<K> {
             return;
         }
         let mut ready = false;
+        let route = |e: &&ExportEvent| matches!(e, ExportEvent::Route(_));
+        let changes = ev.iter().filter(route).count();
         for e in ev {
             match e {
                 ExportEvent::Route(c) => {
@@ -929,6 +999,17 @@ impl<K: KernelIo> Worker<K> {
                 ExportEvent::FeedEnd { .. } => ready = true,
             }
         }
+        // 攒着时没有歇成,是又来了新的
+        let more = more || {
+            let at = self.gather.took(BTime::now(), changes, id);
+            at.is_some_and(|at| match p.exporter.rest() {
+                true => {
+                    self.r.timers.set(T_GATHER, at);
+                    false
+                }
+                false => true,
+            })
+        };
         if more {
             // 让计时、停止等控制消息有机会先处理
             self.r.mailbox().set_flag(p.handle.slot);
@@ -952,6 +1033,86 @@ impl<K: KernelIo> Worker<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 随机到达、速率在门槛(约每秒 60 条)上下来回变:任何时候都不比不攒醒得多。
+    #[test]
+    fn gathering_never_wakes_more_than_plain() {
+        // 每条变化单独来时醒一次。返回攒的时候醒几次对变化条数的千分比
+        let wakes = |rates: &[i64], period: i64| {
+            let mut x = 12345u64;
+            let mut rnd = || {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as f64 / (1u64 << 31) as f64
+            };
+            let (mut at, mut t) = (Vec::new(), 0i64);
+            while t < 60_000_000 {
+                let r = rates[(t / period) as usize % rates.len()];
+                t += (-(1.0 - rnd()).ln() * 1e6 / r as f64) as i64 + 1;
+                at.push(t);
+            }
+            let (mut g, mut i, mut n) = (Gather::new(25_000), 0, 0);
+            while i < at.len() {
+                // 被叫醒,取走这一条
+                let (mut now, mut got) = (at[i], 1);
+                i += 1;
+                n += 1;
+                while let Some(until) = g.took(BTime(now), got, ProtoId(1)) {
+                    // 定时回来,取走其间到的
+                    now = until.0;
+                    g.due();
+                    n += 1;
+                    got = at[i..].iter().take_while(|t| **t <= now).count();
+                    i += got;
+                }
+            }
+            n * 1000 / at.len()
+        };
+        for r in [5, 20, 40, 50, 60, 70, 100, 143, 500] {
+            assert!(wakes(&[r], 1_000_000) <= 1005, "每秒 {r} 条");
+        }
+        for (r, period) in [
+            ([40, 80], 1_000_000),
+            ([40, 80], 100_000),
+            ([20, 100], 200_000),
+            ([10, 200], 100_000),
+            ([55, 65], 500_000),
+        ] {
+            let w = wakes(&r, period);
+            assert!(w <= 1000, "{r:?} 每 {period} 微秒换一次:{w}");
+        }
+        assert!(wakes(&[500], 1_000_000) < 150);
+    }
+
+    #[test]
+    fn steady_changes_are_gathered() {
+        let (a, b) = (ProtoId(1), ProtoId(2));
+        let ms = |t: i64| BTime(1 + t * 1000);
+        // 每 `gap` 毫秒来一条,一秒里歇了几次
+        let rests = |gap: i64| {
+            let mut g = Gather::new(25_000);
+            let n = 1000 / gap;
+            (0..n)
+                .filter(|k| g.took(ms(1000 + k * gap), 1, a).is_some())
+                .count()
+        };
+        // 每秒 1、10、20、40 条:歇了也攒不到,一次都不歇
+        assert_eq!([500, 100, 50, 25].map(rests), [0; 4]);
+        // 每秒 140 条以上:很快就一直歇着
+        assert!(rests(7) > 110 && rests(2) > 480);
+        // 两个协议合用一个钟点;到点发现没有新的,回到照常等叫醒
+        let mut g = Gather::new(25_000);
+        assert_eq!(g.took(ms(500), 100, a), Some(ms(525)));
+        assert_eq!(g.took(ms(510), 1, b), Some(ms(525)));
+        assert_eq!(g.due(), [a, b]);
+        assert_eq!(g.took(ms(525), 0, a), None);
+        assert!(g.due().is_empty());
+        // 停了一阵之后又是孤零零的一条
+        assert_eq!(g.took(ms(900), 1, a), None);
+        let mut off = Gather::new(0);
+        assert_eq!(off.took(ms(1), 500, a), None);
+    }
 
     #[test]
     fn kernel_attributes_come_from_route_attributes() {
@@ -1090,6 +1251,7 @@ mod tests {
                 syncing: Vec::new(),
                 backlog: Arc::default(),
                 busy_since: None,
+                gather: Gather::new(0),
             };
             let m = KrtMsg::Start(Box::new(start));
             assert!(mb.send_wait(Lane::Control, m).is_ok());
@@ -1155,7 +1317,7 @@ mod tests {
 
     /// 取一轮,最多等 10 毫秒。
     fn events<M>(r: &mut Reactor<M>) -> Vec<Event<M>> {
-        const WAKE: TimerId = TimerId(u64::MAX - 1);
+        const WAKE: TimerId = TimerId(u64::MAX - 2);
         r.timers.set(WAKE, BTime(BTime::now().0 + 10_000));
         let mut ev = Vec::new();
         r.poll(&mut ev).unwrap();

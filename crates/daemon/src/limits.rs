@@ -37,6 +37,8 @@ pub struct Limits {
     pub kernel_share: u32,
     /// 每批写内核的目标耗时,微秒。
     pub kernel_batch: i64,
+    /// 变化接连不断时,内核写入最多攒多久(微秒);0 是不攒,默认如此。
+    pub kernel_gather: i64,
     /// 内核写入落后这么久就告警,微秒;之后每翻一倍再告警一次。
     pub kernel_lag: i64,
     /// 不经两次确认就应用配置的途径(脚本里的 `configure`、SIGHUP)一律拒绝。
@@ -69,6 +71,7 @@ impl Default for Limits {
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
             kernel_batch: 2000,
+            kernel_gather: 0,
             kernel_lag: 10_000_000,
             strict: false,
             state_dir: None,
@@ -123,6 +126,8 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "direct-updates" => l.direct = num(v, 0, 1024)? as usize,
         "dynamic-neighbors" => l.dynamic = num(v, 0, 8192)? as usize,
         "kernel-share" => l.kernel_share = percent(v)?.max(10),
+        "kernel-gather-time" if matches!(v, "0" | "0ms") => l.kernel_gather = 0,
+        "kernel-gather-time" => l.kernel_gather = time(v)?.clamp(0, 1_000_000),
         "kernel-batch-time" => l.kernel_batch = time(v)?.clamp(100, 1_000_000),
         "kernel-lag-warning" => l.kernel_lag = time(v)?,
         "config-mode" => {
@@ -197,6 +202,16 @@ fn time(v: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gathering_is_off_unless_asked_for() {
+        assert_eq!(Limits::default().kernel_gather, 0);
+        for (v, want) in [("0", 0), ("0ms", 0), ("5ms", 5000), ("25ms", 25_000)] {
+            let l = parse(&format!("kernel-gather-time = {v}\n")).unwrap();
+            assert_eq!(l.kernel_gather, want, "{v}");
+        }
+        assert!(parse("kernel-gather-time = 5\n").is_err());
+    }
 
     #[test]
     fn one_thread_unless_asked() {

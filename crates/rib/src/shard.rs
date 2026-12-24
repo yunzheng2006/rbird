@@ -542,14 +542,14 @@ impl Sub {
         self.lines.iter().map(|l| l.q.len()).sum()
     }
     /// 取下一个要发的。
-    fn next(&mut self) -> Option<u32> {
+    fn next(&mut self) -> Option<(u32, Lane)> {
         self.turn = self.turn.wrapping_add(1);
         for lane in Lane::order(self.turn) {
             let l = &mut self.lines[lane as usize];
             if let Some(n) = l.q.pop_front() {
                 l.popped += 1;
                 l.has.clear(n);
-                return Some(n);
+                return Some((n, lane));
             }
         }
         None
@@ -2671,9 +2671,15 @@ impl Shard {
         let gone = new == NONE && old != NONE;
         let every = self.tab(t).every > 0;
         let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        // 原来的最优(或并列的一条)被撤、被过滤掉、超了上限:有没有别的顶上都要紧,晚一刻流量
+        // 就多往没人收的地方送一刻。来了更好的、同一来源换了属性,旧的还走得通,不算
+        let lost = gone && (old == ob || near);
         let lane = match self.tab(t).subs.is_empty() || !(best_moved || every) {
             true => Lane::Rest,
-            false => self.lane(t, net, nb, ob),
+            false => match self.lane(t, net, nb, ob) {
+                Lane::Rest if lost => Lane::First,
+                l => l,
+            },
         };
         // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
         let me = self.id;
@@ -3253,13 +3259,14 @@ impl Shard {
             b.items.reserve(due.min(max));
         }
         self.last_out = NONE;
+        let mut urgent = false;
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
             Some(_) if bulk => max - (max / 4).max(1),
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            let Some(n) = s.next() else {
+            let Some((n, lane)) = s.next() else {
                 break;
             };
             if s.pending.clear(n) {
@@ -3267,6 +3274,7 @@ impl Shard {
                 if !s.skip(self.id, n, |_| blocked, false) {
                     let it =
                         self.snapshot(s, n, false, blocked.unwrap_or(Pass::Unknown), &mut b.attrs);
+                    urgent |= lane != Lane::Rest || it.routes.is_empty() || it.net.plen() == 0;
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -3336,7 +3344,9 @@ impl Shard {
         s.q.set_waiting(self.id, s.queued() + feed);
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
-            s.q.push(self.id, b);
+            urgent |= b.feed_end.is_some() || b.mark.is_some();
+            let n = b.items.len();
+            s.q.push(self.id, b, n, urgent);
         }
         s.queued() > 0 || (bulk && s.feed.is_some())
     }
