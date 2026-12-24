@@ -113,6 +113,9 @@ impl Hooks {
 }
 
 impl RibHooks for Hooks {
+    fn thread_started(&self) {
+        rbird_sys::process::hold_heap();
+    }
     fn warn(&self, msg: &str) {
         // BIRD 里 pipe 撞上或成环是错误级
         if msg.starts_with("Pipe ") {

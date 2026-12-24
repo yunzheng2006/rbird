@@ -249,6 +249,8 @@ pub trait RibHooks: Send + Sync {
     fn roa_changed(&self, table: TableId);
     /// `debug routes / filters` 的逐条跟踪。
     fn trace(&self, _t: &Trace<'_>) {}
+    /// 分片线程、解析线程刚起来时在它自己里面调一次。
+    fn thread_started(&self) {}
 }
 
 /// 一行路由跟踪。官方的写法是 `%s.%s %c %s %N %luL %uG %s`:协议、通道、`>` 导入或 `<` 导出、

@@ -10,9 +10,84 @@ use std::os::fd::AsRawFd;
 /// (几百 MB 时几十毫秒),只在大批释放之后调,不要在有时限的线程里调。
 pub fn trim_heap() {
     #[cfg(target_env = "gnu")]
-    // SAFETY: 不涉及内存参数,分配器自己加锁。
-    unsafe {
-        libc::malloc_trim(0);
+    {
+        // SAFETY: 不涉及内存参数,分配器自己加锁。
+        unsafe { libc::malloc_trim(0) };
+        tops::trim();
+    }
+}
+
+/// 起线程时在新线程里调一次,之后 [`trim_heap`] 才缩得了这个线程的堆顶。
+pub fn hold_heap() {
+    #[cfg(target_env = "gnu")]
+    tops::hold();
+}
+
+/// 各线程的堆顶。
+///
+/// `malloc_trim` 还的是夹在中间的空页,除了主线程的堆,别的堆末尾那一整块它不动,一大批释放之后常剩十几到几十 MB。
+/// 那一块只在往这个堆里释放大块时才缩。缩的是被释放的那块所在的堆,由谁来释放都行:所以每个线程起来时留一小块
+/// 当把手,由调的人把它撑大再缩回去,缩下来的那截就是一次大块释放。线程自己不用醒来。
+#[cfg(target_env = "gnu")]
+mod tops {
+    use libc::c_void;
+    use std::sync::{Mutex, PoisonError};
+
+    struct Handle(*mut c_void);
+    // SAFETY: 那一小块没有别人用,只在锁里碰;分配器允许换线程释放和改大小。
+    unsafe impl Send for Handle {}
+    static HANDLES: Mutex<Vec<Handle>> = Mutex::new(Vec::new());
+    /// 常驻的线程没这么多;再多就是短命的,不留。
+    const MOST: usize = 128;
+    const SMALL: usize = 64;
+    /// 释放超过 64 KB 才会去缩堆顶;不到 128 KB 就不会另外映射一块。
+    const BIG: usize = 100 << 10;
+    /// 堆顶空着不到这么多不缩。
+    const LEAVE: i32 = 1 << 20;
+    /// 平时的门槛。分配器自己会随释放过的大块往上调,最高 64 MB;设过一次就不再自己调,所以要给个定值:
+    /// 太低的话灌表时反复缩了又长。
+    const USUAL: i32 = 32 << 20;
+
+    pub fn hold() {
+        // 不能直接要一小块:线程刚起来时放掉过父线程交给它的东西,那块留在本线程的小块缓存里,
+        // 再要一小块拿到的就是它,属于父线程的堆。大块不走缓存,一定出自自己的堆,要来再缩小
+        // SAFETY: 普通分配;失败返回空,不收。
+        let p = unsafe { libc::malloc(BIG) };
+        if p.is_null() {
+            return;
+        }
+        // SAFETY: `p` 刚分配;缩不了时原来那块还在。
+        let q = unsafe { libc::realloc(p, SMALL) };
+        let p = if q.is_null() { p } else { q };
+        let mut g = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.len() < MOST {
+            g.push(Handle(p));
+        } else {
+            drop(g);
+            // SAFETY: 刚分配的,没给过别人。
+            unsafe { libc::free(p) };
+        }
+    }
+
+    pub fn trim() {
+        let mut g = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_empty() {
+            return;
+        }
+        // SAFETY: 只改分配器的门槛。
+        unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, LEAVE) };
+        for h in g.iter_mut() {
+            for n in [BIG, SMALL] {
+                // SAFETY: `h.0` 是 `malloc`/`realloc` 给的,只有这里用;失败时原来那块不变。
+                let p = unsafe { libc::realloc(h.0, n) };
+                if p.is_null() {
+                    break;
+                }
+                h.0 = p;
+            }
+        }
+        // SAFETY: 同上。
+        unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, USUAL) };
     }
 }
 
@@ -178,6 +253,35 @@ pub fn strerror(e: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 别的线程释放了一大批、自己睡着不动:堆末尾那一整块由这边缩掉,不用叫醒它。
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn heap_tops_of_other_threads_shrink() {
+        use std::sync::mpsc::channel;
+        const MB: u64 = 1 << 20;
+        let ((told, tell), (go, wait)) = (channel(), channel::<()>());
+        let t = std::thread::spawn(move || {
+            hold_heap();
+            // 释放一块另外映射的大块,分配器就把门槛抬上去,之后堆顶不会自己缩
+            drop(vec![1u8; 30 << 20]);
+            let v: Vec<Vec<u8>> = (0..150_000).map(|i| vec![1; 200 + i % 7]).collect();
+            drop(v);
+            told.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        tell.recv().unwrap();
+        // 只做这一步还不掉那一块,后面才说明得了问题
+        // SAFETY: 不涉及内存参数。
+        unsafe { libc::malloc_trim(0) };
+        let used = || heap_use().unwrap().0 / MB;
+        let before = used();
+        trim_heap();
+        let after = used();
+        assert!(before > after + 20, "{before} -> {after} MB");
+        go.send(()).unwrap();
+        t.join().unwrap();
+    }
 
     #[test]
     fn names_and_messages() {

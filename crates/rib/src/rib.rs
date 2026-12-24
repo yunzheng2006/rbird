@@ -370,10 +370,18 @@ impl Rib {
             let s = Shard::new(i, inner.clone());
             let d = Arc::new(ShardDriver::new(s, inner.shards[i].clone()));
             drivers.push(d.clone());
-            threads.push(spawn(format!("rib-{i}"), move || d.run()));
+            let h = inner.hooks.clone();
+            threads.push(spawn(format!("rib-{i}"), move || {
+                h.thread_started();
+                d.run()
+            }));
         }
         let a = Aux::new(inner.clone());
-        threads.push(spawn("rib-aux".into(), move || a.run()));
+        let h = inner.hooks.clone();
+        threads.push(spawn("rib-aux".into(), move || {
+            h.thread_started();
+            a.run()
+        }));
         Self {
             inner,
             drivers,
