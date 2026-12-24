@@ -86,11 +86,12 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
 - 解析期求值的运行时错误,除了 BIRD 的那句话,还带上具体原因。
 - 口令、密钥不进错误信息、警告和 `Debug` 输出(`tests/secret.rs`)。控制口的 `eval` 仍能打印
   放在 `define` 里的口令,与 BIRD 相同。
+- `IPv4 地址.mask(n)` 的 n 超过 32 时按 32 算;BIRD 移位越界,结果随机器而定(x86 上 33 得 128.0.0.0)。
 - `print;`(没有参数)打印空行;BIRD 会把上一次的内容再打一遍。
 
 - 接受但不起作用的选项会给一条警告(标准错误,带位置和选项名;`-p` 的退出码不变):表的 `gc threshold` / `gc period`、
   `debug latency`、`watchdog warning`、`netlink rx buffer`、`setkey`(Linux 版 BIRD 也不用它)。
-- 不支持、写了就报错的选项:`disable rx`、`mrtdump "文件"`、`watchdog timeout`(写 0 可以)。
+- 不支持、写了就报错的选项:`disable rx`、`watchdog timeout`(写 0 可以)。
 
 已知的小差别:
 
@@ -99,7 +100,7 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
   (它看的是指针;路由进表再出来后也变成真)。
 - `show symbols` 的次序:符号很多、BIRD 的哈希表扩容过之后,同一个桶里的先后不保证相同。
 
-不支持,遇到会报错并给出行号:rip、babel、radv、mrt、perf、bmp、l3vpn、aggregator 协议,
+不支持,遇到会报错并给出行号:rip、babel、radv、perf、bmp、l3vpn、aggregator 协议,
 flowspec / SADR / ASPA 的表和通道(这些类型的字面量和运算在过滤器里可用),RPKI 的 SSH 传输。
 
 ## 测试

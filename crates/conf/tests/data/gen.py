@@ -197,6 +197,12 @@ ps("kernel", ["", "ipv4;", "ipv4 { export all; }; learn; persist; scan time 20; 
 p("kernel twice", "protocol kernel { ipv4; }\nprotocol kernel { ipv4; }")
 p("kernel two tables", "ipv4 table t;\nprotocol kernel { ipv4; }\nprotocol kernel k2 { ipv4 { table t; }; kernel table 5; }")
 p("kernel template", "template kernel k { ipv4; metric 5; }\nprotocol kernel a from k { ipv4 { export all; }; }")
+ps("mrt", ["", "table master4;", "table master4; filename \"/tmp/x\";", "table master4; filename \"/tmp/x\"; period 5;", "table \"*\"; filename \"/tmp/%N\"; period 5 ;", "filename \"/tmp/x\"; period 5;", "table master4; period 5;",
+    "table master4; filename \"/tmp/x\"; period 0;", "table master4; filename \"/tmp/x\"; period 2+3; always add path;", "table master4; filename \"/tmp/x\"; period 5; always add path off;", "table master4; filename \"/tmp/x\"; period 5; always add paths;", "table foo; filename \"/tmp/x\"; period 5;",
+    "table master4; filename \"/tmp/x\"; period 5; where net.len > 5;", "table master4; filename \"/tmp/x\"; period 5; filter { accept; };", "table master4; filename \"/tmp/x\"; period 5; filter foo;", "table master4; filename \"/tmp/x\"; period 5; where 5;", "ipv4;", "table master4; table \"a*\"; filename \"/tmp/x\"; period 5;",
+    "table master4; filename /tmp/x; period 5;", "table master4; filename \"/tmp/x\"; period 5 s;", "disabled; debug all; mrtdump all; table master4; filename \"/tmp/x\"; period 5;"])
+p("mrt template", "template mrt m { filename \"/tmp/x\"; period 5; table master4; }\nprotocol mrt a from m { period 7; }")
+p("mrt template short", "template mrt m { filename \"/tmp/x\"; }\nprotocol mrt a from m { period 7; table master4; }")
 p("pipe", "ipv4 table t;\nprotocol pipe { table master4; peer table t; import all; export where net.len > 5; }")
 p("pipe no peer", "protocol pipe { table master4; }")
 p("pipe no table", "ipv4 table t;\nprotocol pipe { peer table t; }")

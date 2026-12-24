@@ -496,9 +496,13 @@ impl Daemon {
             Command::Reload(dir, w) => self.each(&w, o, |d, p, o| d.cmd_reload(p, dir, o)),
             Command::Debug(w, mask) => self.each(&w, o, |d, id, _| d.set_debug(id, mask)),
             Command::DebugChannel(p, ch, mask) => self.debug_channel(&p, &ch, mask, o),
-            // 没有 MRT 功能;掩码为 0 时等于什么都不做,其余明确报错
-            Command::Mrtdump(_, 0) => o.end(0, ""),
-            Command::Mrtdump(..) => o.end(8010, "MRT dump is not supported"),
+            Command::Mrtdump(w, mask) => self.each(&w, o, |d, id, _| {
+                if let Some(p) = d.proto(id) {
+                    p.mrtdump = mask;
+                }
+                d.retap(id);
+            }),
+            Command::MrtDump(a) => self.mrt_dump(id, &a, o),
             Command::Echo { mask, size } => {
                 if let Some(c) = self.clients.list.get_mut(&id) {
                     c.s.set_echo(mask, size);
@@ -1611,6 +1615,173 @@ impl Daemon {
             n.trace_filters = mask & rbird_conf::debug::FILTERS != 0;
             // 只换跟踪标志,不会引起重载
             let _ = self.rib.reconfigure_channel(n);
+        }
+    }
+
+    /// 会话要不要旁听:没有 `mrtdump` 文件时听了也没处写。
+    pub fn retap(&self, id: ProtoId) {
+        let p = self.protos.iter().find(|p| p.id == id);
+        if let Some(p) = p.filter(|p| matches!(p.driver, Driver::Bgp)) {
+            self.bgp.send(id, BgpMsg::Tap(id, self.tap_mask(p.mrtdump)));
+        }
+    }
+    pub fn tap_mask(&self, mask: u32) -> u32 {
+        if self.cfg.mrtdump_file.is_some() {
+            mask
+        } else {
+            0
+        }
+    }
+
+    /// 写文件要的对端表:没停的 BGP 会话。
+    fn mrt_peers(&self) -> Vec<crate::mrt::Peer> {
+        let live = |p: &&Proto| matches!(p.driver, Driver::Bgp) && p.state != ProtoState::Down;
+        let list: Vec<_> = self.protos.iter().filter(live).collect();
+        let mut asked = Vec::new();
+        for p in &list {
+            let (tx, rx) = channel();
+            self.bgp.send(p.id, BgpMsg::Info(p.id, tx));
+            asked.push((p.id, rx));
+        }
+        let info = |(id, rx): (
+            ProtoId,
+            std::sync::mpsc::Receiver<(rbird_bgp::BgpInfo, String)>,
+        )| {
+            let i = rx.recv_timeout(Duration::from_secs(1)).ok()?.0;
+            Some(crate::mrt::Peer {
+                proto: id,
+                id: i.up.as_ref().map_or(RouterId(0), |u| u.neighbor_id),
+                asn: i.neighbor_as,
+                ip: match i.neighbor {
+                    rbird_bgp::NeighborInfo::Address(a, _) => Some(a),
+                    rbird_bgp::NeighborInfo::Range(_) => None,
+                },
+            })
+        };
+        asked.into_iter().filter_map(info).collect()
+    }
+
+    fn mrt_dump(&mut self, id: u64, a: &rbird_cli::command::MrtDump, o: &mut Out) {
+        let cfg = self.cfg.clone();
+        let tables = match (&a.table, &a.pattern) {
+            (Some(n), _) => match cfg.table_by_name(n) {
+                Some(t) => rbird_conf::MrtTables::One(t.id),
+                None => return o.end(9001, "Table name required"),
+            },
+            (None, Some(p)) => rbird_conf::MrtTables::Match(p.clone()),
+            (None, None) => return o.end(9001, "Table not specified"),
+        };
+        let Some(filename) = a.to.clone() else {
+            return o.end(9001, "File not specified");
+        };
+        let filter = match &a.filter {
+            None => None,
+            Some(t) => match rbird_conf::cli::parse_filter(&cfg, t) {
+                Ok(f) => Some(rbird_filter::compile_program(&f.program, f.id)),
+                Err(e) => return o.end(9001, e.msg),
+            },
+        };
+        let cancel: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let d = crate::mrt::Dump {
+            rib: self.rib.clone(),
+            tables: crate::mrt::pick(&cfg, &tables),
+            filter,
+            filename,
+            always_add_path: false,
+            peers: self.mrt_peers(),
+            router_id: self.router_id,
+            cancel: cancel.clone(),
+        };
+        match d.spawn(crate::mrt::Who::Client(id), self.r.mailbox()) {
+            Err(e) => o.end(8009, format!("Cannot start a thread: {e}")),
+            Ok(()) => {
+                if let Some(c) = self.clients.list.get_mut(&id) {
+                    c.s.busy = true;
+                    c.dump = Some(crate::clients::Stop(cancel));
+                }
+            }
+        }
+    }
+
+    pub fn mrt_done(&mut self, who: crate::mrt::Who, errors: Vec<String>) {
+        match who {
+            crate::mrt::Who::Client(id) => {
+                let Some(c) = self.clients.list.get_mut(&id) else {
+                    return;
+                };
+                c.dump = None;
+                c.s.busy = false;
+                let mut o = Out::default();
+                for e in errors {
+                    o.more(8009, e);
+                }
+                o.end(0, "");
+                self.write(id, o);
+            }
+            crate::mrt::Who::Proto(id, _) => {
+                let Some(p) = self.proto(id) else { return };
+                if let Driver::Mrt(run) = &mut p.driver {
+                    *run = None;
+                }
+                if p.debug & rbird_conf::debug::EVENTS != 0 {
+                    log!(Trace, "{}: RIB table dump done", p.name);
+                }
+                if p.state == ProtoState::Stop {
+                    self.set_state(id, ProtoState::Down);
+                }
+            }
+        }
+    }
+
+    /// `protocol mrt` 到点了。
+    pub fn mrt_timer(&mut self, id: ProtoId) {
+        let Some(p) = self.protos.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let (rbird_conf::ProtoKind::Mrt(k), ProtoState::Up) = (&p.conf.kind, p.state) else {
+            return;
+        };
+        let period = i64::from(k.period) * 1_000_000;
+        self.r
+            .timers
+            .set(crate::core::mrt_timer(id), BTime(BTime::now().0 + period));
+        if matches!(p.driver, Driver::Mrt(Some(_))) {
+            log!(
+                Warn,
+                "{}: Earlier RIB table dump still not finished, skipping next one",
+                p.name
+            );
+            return;
+        }
+        if p.debug & rbird_conf::debug::EVENTS != 0 {
+            log!(Trace, "{}: RIB table dump started", p.name);
+        }
+        let filter = match crate::core::filter(&p.conf.all, k.filter) {
+            rbird_rib::FilterSpec::Accept => None,
+            rbird_rib::FilterSpec::Filter(f) => Some(f),
+            rbird_rib::FilterSpec::Reject => {
+                Some(rbird_filter::compile(&p.conf.all, k.filter) as Arc<dyn RouteFilter>)
+            }
+        };
+        let cancel: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let d = crate::mrt::Dump {
+            rib: self.rib.clone(),
+            tables: crate::mrt::pick(&self.cfg, &k.tables),
+            filter,
+            filename: k.filename.clone(),
+            always_add_path: k.always_add_path,
+            peers: self.mrt_peers(),
+            router_id: self.router_id,
+            cancel: cancel.clone(),
+        };
+        let who = crate::mrt::Who::Proto(id, p.name.clone());
+        match d.spawn(who, self.r.mailbox()) {
+            Err(e) => log!(Err, "{}: Cannot start a thread: {e}", p.name),
+            Ok(()) => {
+                if let Some(p) = self.proto(id) {
+                    p.driver = Driver::Mrt(Some(cancel));
+                }
+            }
         }
     }
 

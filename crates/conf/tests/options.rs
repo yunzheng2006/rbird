@@ -38,7 +38,6 @@ fn ineffective_options_are_reported() {
 #[test]
 fn unsupported_options_are_rejected() {
     for (text, name) in [
-        ("mrtdump \"/tmp/a\";".into(), "mrtdump"),
         ("watchdog timeout 5 s;".into(), "watchdog timeout"),
         (format!("{BGP} disable rx; }}"), "disable rx"),
     ] {

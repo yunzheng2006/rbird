@@ -1319,6 +1319,96 @@ protocol kernel k2 { ipv4 { table t; }; kernel table 5; }
 ### p kernel template
 template kernel k { ipv4; metric 5; }
 protocol kernel a from k { ipv4 { export all; }; }
+### p mrt 0 
+protocol mrt {
+
+}
+### p mrt 1 table master4;
+protocol mrt {
+table master4;
+}
+### p mrt 2 table master4; filename "/tmp/x";
+protocol mrt {
+table master4; filename "/tmp/x";
+}
+### p mrt 3 table master4; filename "/tmp/x"; period 5;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5;
+}
+### p mrt 4 table "*"; filename "/tmp/%N"; period 5 ;
+protocol mrt {
+table "*"; filename "/tmp/%N"; period 5 ;
+}
+### p mrt 5 filename "/tmp/x"; period 5;
+protocol mrt {
+filename "/tmp/x"; period 5;
+}
+### p mrt 6 table master4; period 5;
+protocol mrt {
+table master4; period 5;
+}
+### p mrt 7 table master4; filename "/tmp/x"; period 0;
+protocol mrt {
+table master4; filename "/tmp/x"; period 0;
+}
+### p mrt 8 table master4; filename "/tmp/x"; period 2+3; always add path;
+protocol mrt {
+table master4; filename "/tmp/x"; period 2+3; always add path;
+}
+### p mrt 9 table master4; filename "/tmp/x"; period 5; always add path off;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; always add path off;
+}
+### p mrt 10 table master4; filename "/tmp/x"; period 5; always add paths;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; always add paths;
+}
+### p mrt 11 table foo; filename "/tmp/x"; period 5;
+protocol mrt {
+table foo; filename "/tmp/x"; period 5;
+}
+### p mrt 12 table master4; filename "/tmp/x"; period 5; where net.len > 5;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; where net.len > 5;
+}
+### p mrt 13 table master4; filename "/tmp/x"; period 5; filter { accept; };
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; filter { accept; };
+}
+### p mrt 14 table master4; filename "/tmp/x"; period 5; filter foo;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; filter foo;
+}
+### p mrt 15 table master4; filename "/tmp/x"; period 5; where 5;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5; where 5;
+}
+### p mrt 16 ipv4;
+protocol mrt {
+ipv4;
+}
+### p mrt 17 table master4; table "a*"; filename "/tmp/x"; period 5;
+protocol mrt {
+table master4; table "a*"; filename "/tmp/x"; period 5;
+}
+### p mrt 18 table master4; filename /tmp/x; period 5;
+protocol mrt {
+table master4; filename /tmp/x; period 5;
+}
+### p mrt 19 table master4; filename "/tmp/x"; period 5 s;
+protocol mrt {
+table master4; filename "/tmp/x"; period 5 s;
+}
+### p mrt 20 disabled; debug all; mrtdump all; table master4; filename "/tmp/x"; period 5;
+protocol mrt {
+disabled; debug all; mrtdump all; table master4; filename "/tmp/x"; period 5;
+}
+### p mrt template
+template mrt m { filename "/tmp/x"; period 5; table master4; }
+protocol mrt a from m { period 7; }
+### p mrt template short
+template mrt m { filename "/tmp/x"; }
+protocol mrt a from m { period 7; table master4; }
 ### p pipe
 ipv4 table t;
 protocol pipe { table master4; peer table t; import all; export where net.len > 5; }

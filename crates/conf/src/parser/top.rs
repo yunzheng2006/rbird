@@ -267,11 +267,15 @@ impl Parser<'_> {
                 self.tok = None;
                 if self.kw("protocols")? {
                     self.defaults.mrtdump = self.mrtdump_mask()?;
-                } else {
-                    self.cfg.mrtdump_file = Some(self.text()?.to_string());
-                    return self.err("MRT dump ('mrtdump') is not supported");
+                    return self.expect_ch(b';');
                 }
-                self.expect_ch(b';')
+                let f = self.text()?.to_string();
+                // 官方读到分号才打开文件,报错指着分号
+                self.expect_ch(b';')?;
+                let p = &self.lex.pos;
+                let at = format!("{}:{}:{}", p.file, p.line, p.col);
+                self.cfg.mrtdump_file = Some((f, at));
+                Ok(())
             }
             "cli" => {
                 self.tok = None;

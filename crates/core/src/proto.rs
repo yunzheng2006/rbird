@@ -50,6 +50,7 @@ pub enum ProtoClass {
     Kernel = 8,
     L3vpn = 9,
     Ospf = 10,
+    Mrt = 11,
     Pipe = 13,
     Rpki = 16,
     Static = 17,
@@ -62,7 +63,8 @@ impl ProtoClass {
     /// 即链接次序;这里的次序取自官方 2.17.5 二进制的符号表。
     pub const fn rank(self) -> u8 {
         match self {
-            Self::None => 0,
+            // MRT 不产生路由,比不到它
+            Self::None | Self::Mrt => 0,
             Self::Device => 1,
             Self::Pipe => 2,
             Self::Bgp => 3,
@@ -86,6 +88,7 @@ impl ProtoClass {
             Self::Kernel => "Kernel",
             Self::L3vpn => "L3VPN",
             Self::Ospf => "OSPF",
+            Self::Mrt => "MRT",
             Self::Pipe => "Pipe",
             Self::Rpki => "RPKI",
             Self::Static => "Static",
