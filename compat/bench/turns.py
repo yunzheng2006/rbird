@@ -8,7 +8,7 @@
 共用的宿主上同一个程序每段能差两倍,先跑完一个再跑另一个,比出来的多半是宿主的忙闲。
 
   --plan 500:A8*5,60:A12*3,0:A12*3,500:C4*3     每秒多少条:量什么、几秒 * 几段
-     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数,P 不挂计数器只量 CPU 时间(挂着时 perf 在线程切换上的开销会算进去);L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;W 旁听内核:每条变化写了内核几次、探针从对端发出到进内核几毫秒(旁听会让写内核变贵,别拿这段的 CPU 去比);I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
+     A 周期与指令,B 末级缓存与数据页表,C 一级缓存,D 分支与指令页表,S 系统调用次数,P 不挂计数器只量 CPU 时间(挂着时 perf 在线程切换上的开销会算进去);L 延迟(一段至少 25 秒,hello 要能抓到间隔):控制口用时、OSPF hello 与 BFD 发包晚了多少;W 写内核:每条变化让内核写了几次、其中几次真变了、探针从对端发出到进内核几毫秒(数次数和旁听都会让写内核变贵,别拿这段的 CPU 去比);I、J、K、N 按函数采样一级指令缓存不命中、用户态周期、末级缓存缺失、用户态指令(要 --rec)
   --cpus 2        各程序都只用前两个核;对端和本脚本用其余的
   --rec 前缀      采样写到 <前缀>.<名字>.<I|J>;同名 .txt 是按函数的占比
 
@@ -246,14 +246,40 @@ def taken():
         return sum(int(x[8]) for x in map(str.split, f) if x and x[0] in MINE) * 1e6 / os.sysconf("SC_CLK_TCK")
 
 
+TRACE = "/sys/kernel/tracing/kprobe_events"
+CALLS = {"new4": "inet_rtm_newroute", "new6": "inet6_rtm_newroute", "del4": "inet_rtm_delroute", "del6": "inet6_rtm_delroute"}
+
+
+def probes(lines):
+    # 只能追加,覆盖会清掉别人的;这个文件又不许移动位置,open(…, "a") 打不开
+    fd = os.open(TRACE, os.O_WRONLY | os.O_APPEND)
+    for l in lines:
+        os.write(fd, l.encode() + b"\n")
+    os.close(fd)
+
+
 def writes(r, rate, secs):
-    """旁听内核量一段:写了几次、探针走了多久。只在这一段里听,免得别的段也替通知付钱。"""
+    """量一段写内核:被测让内核写了几次、探针走了多久。
+
+    次数在内核入口数,不能数通知:v4 换上一模一样的路由时内核照样干活,却不发通知。通知只用来看探针。
+    两样都只在这一段里开,免得别的段替它付钱。
+    """
+    probes(f"p:rbench/{k} {v}" for k, v in CALLS.items())
+    try:
+        return counted(r, rate, secs)
+    finally:
+        probes(f"-:rbench/{k}" for k in CALLS)
+
+
+def counted(r, rate, secs):
     sent = lambda: sum(r.feeds[k].count()[2] for k, _ in r.src)
     src = next(r.feeds[k] for k, _ in r.src if r.c.bgp[k]["af"] == "4")
     krt = shape.Krt(r.net.d, PROBE, 0x440)
     krt.start()
     r.rate(rate)
     time.sleep(3)
+    hw = shape.spawn(["perf", "stat", "-x", ",", "-e", ",".join("rbench:" + k for k in CALLS), "-p", str(r.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    time.sleep(0.4)
     n, w, ms, lost, end = sent(), dict(krt.n), [], 0, time.monotonic() + secs
     while time.monotonic() < end:
         src.cmd(f"probe {PROBE}")
@@ -265,7 +291,11 @@ def writes(r, rate, secs):
         ms += [(hit[0] - float(at)) * 1000] if hit else []
         lost += not hit
         time.sleep(0.4)
-    n, w = sent() - n, {k: krt.n[k] - w[k] for k in (24, 25)}
+    n, w = sent() - n, sum(krt.n[k] - w[k] for k in (24, 25))
+    hw.send_signal(signal.SIGINT)
+    c = {f[2].split(":")[1]: int(f[0]) for f in (l.split(",") for l in hw.communicate()[1].splitlines()) if len(f) > 4 and f[0].isdigit()}
+    if set(c) != set(CALLS):
+        sys.exit(f"没数到写内核的次数:{c}")
     krt.go = False  # 下一条通知到了就退,套接字随之关掉
     src.cmd(f"probe {PROBE}")
     src.want("probe")
@@ -276,7 +306,7 @@ def writes(r, rate, secs):
     time.sleep(0.5)
     if krt.lost or not n or not ms:
         sys.exit(f"旁听丢了 {krt.lost} 次通知,发了 {n} 条,探针到了 {len(ms)} 个:这段不算数")
-    return {"每条写入": w[24] / n, "每条删除": w[25] / n, "探针中位毫秒": statistics.median(ms), "探针最长毫秒": max(ms), "探针个数": len(ms), "探针没到": lost, "by": {}}
+    return {"每条写入": (c["new4"] + c["new6"]) / n, "每条删除": (c["del4"] + c["del6"]) / n, "内核真变": w / n, "探针中位毫秒": statistics.median(ms), "探针最长毫秒": max(ms), "探针个数": len(ms), "探针没到": lost, "by": {}}
 
 
 def step(r, rate, g, secs, rec):
