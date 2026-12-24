@@ -107,6 +107,8 @@ def run(t):
     time.sleep(0.5)
     p("disable late")
     lab.wait_until("撤了", lambda: d("show route 198.51.103.0/24").code == 8001)
+    # 变化攒 20 毫秒再报:紧跟着就断开的话,这条撤销由"断开"代替(断开就是全部撤掉),不单独发
+    time.sleep(0.5)
     p("disable d")
     lab.wait_until("断开", lambda: "Established" not in d("show protocols up").text)
     time.sleep(0.5)
