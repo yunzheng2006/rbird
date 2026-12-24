@@ -2,7 +2,7 @@
 """断线重连、撤掉一大片之后,空出来的内存还不还得回去:还多少、多久还、还的时候 BFD 与 OSPF 断不断、会不会一直还。
 
   python3 -B compat/cases/load/reclaim.py [--routes 500000] [--rounds 3]
-两路灌表,每轮把一路断开重连;每轮之后静止 75 秒。--gone 时断开的那路隔一轮才连回来。BFD 50 毫秒 × 3、OSPF hello 1 秒 dead 4 秒一直开着。
+两路灌表,每轮把一路断开重连;每轮之后静止 75 秒。--gone 时断开的那路隔一轮才连回来;--all 每轮改动一阵再全部重灌。BFD 50 毫秒 × 3、OSPF hello 1 秒 dead 4 秒一直开着。
 官方同一套配置跑一遍,作常驻的对照。独占整台虚拟机跑。
 """
 import argparse
@@ -53,18 +53,18 @@ def once(o, impl):
     with lab.Lab() as l:
         a, p, f = (l.node(x) for x in "apf")
         link(a, p, "o0", "o0", ["198.18.8.1/30"], ["198.18.8.2/30"], 1)
-        link(a, f, "f0", "f0", ["192.0.2.1/24"], ["192.0.2.10/24", "192.0.2.11/24"], 2)
-        conf = head(1) + BFD + ospf(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor 192.0.2.{i + 10} as {64510 + i}; hold time 90; error wait time 1, 2; connect delay time 1; connect retry time 1; ipv4 {{ import all; export none; }}; }}\n" for i in (0, 1))
+        link(a, f, "f0", "f0", ["192.0.2.1/24"], [f"192.0.2.{i + 10}/24" for i in range(o.peers)], 2)
+        conf = head(1) + BFD + ospf(1) + "".join(f"protocol bgp s{i} {{ local 192.0.2.1 as 64500; neighbor 192.0.2.{i + 10} as {64510 + i}; hold time 90; error wait time 1, 2; connect delay time 1; connect retry time 1; ipv4 {{ import all; export none; }}; }}\n" for i in range(o.peers))
         d = a.daemon(impl, conf)
         n = p.daemon("bird", head(2) + "debug protocols { events, states };\n" + BFD + ospf(2))
-        for i in (0, 1):
+        for i in range(o.peers):
             s = f"{f.dir}/inj{i}"
             with open(s + ".cmd", "w") as fh:
                 fh.write("quiet")
             f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), f"192.0.2.{i + 10}", str(64510 + i), "192.0.2.1", str(o.routes), s], cwd="/", output=f"{f.dir}/err{i}")
         lab.wait_until("邻居", lambda: "Full/" in n("show ospf neighbors").text and "Up" in n("show bfd sessions").text, 60)
         got = lambda: [int(x) for x in re.findall(r"Routes: +(\d+) imported", d("show protocols all").text)]
-        full = lambda: sorted(got())[-2:] == [o.routes] * 2
+        full = lambda: sorted(got())[-o.peers:] == [o.routes] * o.peers
         lab.wait_until("灌完", full, 180, 0.5)
         up = lambda: (n.log().count("changed state from Full"), len(re.findall(r"Session to .* removed|changed state from Up", n.log())))
         info["灌完用 CPU 秒"] = cpu(d.pid())
@@ -73,6 +73,18 @@ def once(o, impl):
             if k and o.gone and k % 2:
                 d("disable s1")
                 lab.wait_until("撤干净", lambda: re.search(r"^0 of ", d("show route count protocol s1").text, re.M), 60, 0.2)
+            elif k and o.all:
+                for i in range(o.peers):
+                    with open(f"{f.dir}/inj{i}.cmd", "w") as fh:
+                        fh.write("churn")
+                time.sleep(20)
+                for i in range(o.peers):
+                    with open(f"{f.dir}/inj{i}.cmd", "w") as fh:
+                        fh.write("quiet")
+                time.sleep(3)
+                d('restart "s*"')
+                time.sleep(3)
+                lab.wait_until("又收齐", full, 180, 0.5)
             elif k:
                 d("enable s1" if o.gone else "restart s1")
                 time.sleep(2)
@@ -106,6 +118,8 @@ def main():
     ap.add_argument("--routes", type=int, default=500000)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--long", type=int, default=0, help="最后再静置这么多秒")
+    ap.add_argument("--peers", type=int, default=2)
+    ap.add_argument("--all", action="store_true", help="每轮先持续改动 20 秒,再全部断开重灌:像长跑那样把堆弄碎")
     ap.add_argument("--gone", action="store_true", help="单数轮把一路关掉不连回来,双数轮才连:一定会空出一大块,不会测不到")
     ap.add_argument("--alone", action="store_true", help="只跑 rbird、只看数,不判")
     o = ap.parse_args()
