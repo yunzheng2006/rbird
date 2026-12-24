@@ -1226,6 +1226,7 @@ mod tests {
                 syncing: Vec::new(),
                 backlog: Arc::default(),
                 busy_since: None,
+                gather: Gather::new(0),
             };
             let m = KrtMsg::Start(Box::new(start));
             assert!(mb.send_wait(Lane::Control, m).is_ok());
@@ -1291,7 +1292,7 @@ mod tests {
 
     /// 取一轮,最多等 10 毫秒。
     fn events<M>(r: &mut Reactor<M>) -> Vec<Event<M>> {
-        const WAKE: TimerId = TimerId(u64::MAX - 1);
+        const WAKE: TimerId = TimerId(u64::MAX - 2);
         r.timers.set(WAKE, BTime(BTime::now().0 + 10_000));
         let mut ev = Vec::new();
         r.poll(&mut ev).unwrap();
