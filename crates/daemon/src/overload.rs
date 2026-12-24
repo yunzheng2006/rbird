@@ -3,6 +3,7 @@
 
 use crate::limits::Limits;
 use crate::msg::Msg;
+use crate::reclaim::{self, Reclaim, Say};
 use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
@@ -12,7 +13,7 @@ use rbird_sys::pressure::{
 };
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +28,13 @@ pub struct Report {
 /// 最近一次采样,给 `show status load` 看。级别没变时不通知主线程,所以单独放一份。
 static LAST: Mutex<Option<Report>> = Mutex::new(None);
 
+/// 刚腾出过一大块不归路由表记账的内存(换了配置),看看要不要还给系统。
+static TIDY: AtomicBool = AtomicBool::new(false);
+/// 换完配置后调。监视线程睡着就叫醒它。
+pub fn tidy(p: &Pressure) {
+    TIDY.store(true, Relaxed);
+    p.alarm().ring();
+}
 pub fn last() -> Option<Report> {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -53,7 +61,9 @@ pub fn monitor(
         let mut s = Sampler::new(memory, share);
         let (mut mem, mut cpu) = (Hysteresis::default(), Hysteresis::default());
         let mut unsent = false;
-        let mut trim = Trim::default();
+        let mut heap = Reclaim::default();
+        // 上一轮看到的排队时延
+        let mut queued = 0;
         let mut next = lag;
         let (mut pace, mut frozen) = (Pace::default(), Frozen::default());
         let mut stall = false;
@@ -66,18 +76,25 @@ pub fn monitor(
         while !main.is_closed() {
             let now = BTime::now();
             next = kernel_lag(&backlog, now, lag, next);
-            let settling = trim.settling(p.accounts().iter().map(|a| a.1).sum());
-            if settling == Some(true) {
-                let t = BTime::now();
-                rbird_sys::process::trim_heap();
-                let ms = (BTime::now().0 - t.0) / 1000;
-                if ms > 100 {
-                    // 期间要分配内存的线程都可能被挡住
-                    log!(Warn, "Returning unused memory took {ms} ms");
-                }
+            if TIDY.swap(false, Relaxed) {
+                heap.stir();
+            }
+            let booked = p.accounts().iter().map(|a| a.1 as u64).sum();
+            let look = heap.step(
+                now,
+                reclaim::Now {
+                    booked,
+                    busy: queued >= early.into() || cpu.level > Level::Normal,
+                    tight: mem.level > Level::Normal,
+                },
+            );
+            if look == Say::Look {
+                let back = reclaim::give_back(mem.level > Level::Normal, heap.kept());
+                heap.done(BTime::now(), back);
             }
             starved.since();
             let mut x = s.sample(now, frozen.fix(now, delays(now)));
+            queued = x.queue_delay;
             if std::mem::take(&mut stall) {
                 // 睡了很久,按整段时间平均会看不出来;内核已经量过,到了界线
                 x.mem_some = x.mem_some.max(th.mem_some);
@@ -99,7 +116,7 @@ pub fn monitor(
                 // 主线程也堵着时下一轮再报
                 unsent = main.try_send(Lane::Control, Msg::Pressure(r)).is_err();
             }
-            let open = unsent || settling.is_some();
+            let open = unsent || look == Say::Wait;
             pace.took(now, mem.level.max(cpu.level), open, &x, &th);
             alarm.take_moved(pace.step());
 
@@ -116,7 +133,7 @@ pub fn monitor(
             alarm.arm();
             // 睡下之前再看一遍:叫人只在睡下之后有用
             let d = delays(BTime::now());
-            if d >= early.into() || alarm.has_moved() {
+            if d >= early.into() || alarm.has_moved() || TIDY.load(Relaxed) {
                 // 刚取走的要还回去,不然下一轮看不到
                 p.report_delay(d.clamp(0, u32::MAX.into()) as u32);
                 pace.stir(now);
@@ -182,32 +199,6 @@ fn kernel_lag(b: &crate::settled::Backlog, now: BTime, lag: i64, next: i64) -> i
         // 换了一批欠账:从头计
         Some(us) if us < lag => lag,
         _ => next,
-    }
-}
-
-/// 什么时候该把空闲内存还给系统:路由表比最高时少了一截,而且已经不再往下掉。
-#[derive(Default)]
-struct Trim {
-    top: usize,
-    last: usize,
-}
-
-impl Trim {
-    /// `Some(真)` 现在就还;`Some(假)` 少了一截、还在往下掉,过一会儿再看。
-    fn settling(&mut self, used: usize) -> Option<bool> {
-        let fell = self.top.max(used) - used > (self.top / 8).max(8 << 20);
-        let due = self.due(used);
-        (due || fell).then_some(due)
-    }
-    fn due(&mut self, used: usize) -> bool {
-        let settled = used >= self.last;
-        self.last = used;
-        self.top = self.top.max(used);
-        let yes = settled && self.top - used > (self.top / 8).max(8 << 20);
-        if yes {
-            self.top = used;
-        }
-        yes
     }
 }
 
@@ -443,21 +434,6 @@ mod tests {
     const S: i64 = 1_000_000;
     fn ids(v: &[u16]) -> Vec<ChannelId> {
         v.iter().map(|i| ChannelId(*i as _)).collect()
-    }
-
-    #[test]
-    fn trims_once_after_a_big_drop() {
-        const M: usize = 1 << 20;
-        let mut t = Trim::default();
-        let mut run = |v: &[usize]| v.iter().map(|x| t.due(x * M)).collect::<Vec<_>>();
-        // 涨的时候、还在掉的时候都不动,掉稳了归还一次
-        assert_eq!(
-            run(&[0, 100, 400, 300, 200, 200, 200]),
-            [false, false, false, false, false, true, false]
-        );
-        // 小的起伏不管
-        assert_eq!(run(&[190, 190, 195]), [false; 3]);
-        assert_eq!(run(&[0, 0, 0]), [false, true, false]);
     }
 
     #[test]

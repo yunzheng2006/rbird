@@ -16,6 +16,22 @@ pub fn trim_heap() {
     }
 }
 
+/// 常驻的匿名内存,和从堆里分配出去的(含单独映射的大块),都是字节数;取不到时没有。
+/// 逐个锁住各分配区、把空闲块走一遍,碎块多时不算快,别放进常做的事里。
+pub fn heap_use() -> Option<(u64, u64)> {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: 没有参数,返回一份统计。
+        let m = unsafe { libc::mallinfo2() };
+        let t = std::fs::read_to_string("/proc/self/status").ok()?;
+        let l = t.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+        let kb: u64 = l.trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some((kb * 1024, (m.uordblks + m.hblkhd) as u64))
+    }
+    #[cfg(not(target_env = "gnu"))]
+    None
+}
+
 /// `get_uid`:数字直接用,否则查系统。
 pub fn uid_of(name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {
