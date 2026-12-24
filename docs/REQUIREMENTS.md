@@ -8,13 +8,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 1 | 225 | 214 | 4 | 218 | 2 |
 | 2 | 102 | 89 | 1 | 91 | 3 |
 | 3 | 5 | 0 | 4 | 4 | 0 |
-| 4 | 83 | 8 | 41 | 61 | 2 |
+| 4 | 83 | 8 | 42 | 61 | 2 |
 | 5 | 2 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 1 | 1 | 2 | 0 |
-| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 50 | 374 | 7 |
-| 全部 | 841 | 312 (37%) | 51 | 376 | 7 |
+| **1–4 合计(替换前必须全绿)** | 415 | 311 (75%) | 51 | 374 | 7 |
+| 全部 | 841 | 312 (37%) | 52 | 376 | 7 |
 
-用例 82 个已在官方 bird 上跑通且两遍一致,6 个还没有:cases/cli/nosock、cases/daemon/chanlog、cases/interop/routeros、cases/kernel/relearn、cases/ospf/stubarea、cases/pipe/log。
+用例 82 个已在官方 bird 上跑通且两遍一致,12 个还没有:cases/bgp/dynamic、cases/bgp/more、cases/cli/nosock、cases/daemon/chanlog、cases/filter/ops、cases/interop/routeros、cases/kernel/relearn、cases/mrt/dump、cases/ospf/areas、cases/ospf/ifopts、cases/ospf/stubarea、cases/pipe/log。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -385,7 +385,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-084 | 4 | `configure` 不比 bird 慢 | 上层系统 | 性能用例 | daemon | — | 不一致 |
 | CMD-085 | 2 | 协议名、表名恰好是命令里的关键字(如 `all`、`out`、`table`、`off`)时:同一位置上名字与关键字都说得通的,**只认名字**,与官方逐字一致;尤其会改状态的命令(`disable all`、`reload in` 等)绝不能扩大成"全部"。官方因此报错的写法,rbird 也报错 | B/conf/cf-lex.l | 用例:名为 all / table / out / soft | cli, sys | cli/names<br>cli/shadow | 通过 |
 | CMD-086 | 4 | **有意差异(协调方定):** 官方从不因客户端收得慢而断开。rbird 只在查询名额全部占满、且确有查询因此排队时才断;只要名额有空,停在分页器里多久都不断。受限口有自己的名额(12 个):它占满、且受限口有查询在排队时,断一个受限口的,这种情况不得断管理口的。先断受限口的,再断管理口的;同类里先断累计拖得最久的。断开前尽量给客户端一行说明,日志记一条;写进兼容说明 | 协调方定 | 用例:单个停住的分页器;正常速度读完整张大表;名额占满时断最久的、排队的随后完成;受限口优先;受限口自己占满 | cli, daemon | cli/slow.only(专有) | 通过 |
-| CMD-087 | 4 | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 `invalid command`(官方写整条命令,而日志能经 `echo` 转给只读会话);`disable` 等附带的说明里控制字符换成空格 | 安全要求;B/nest/cli.c:258 | 用例 | cli, daemon | — | 通过 |
+| CMD-087 | 4 | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 `invalid command`(官方写整条命令,而日志能经 `echo` 转给只读会话);`disable` 等附带的说明里控制字符换成空格 | 安全要求;B/nest/cli.c:258 | 用例 | cli, daemon | cli/verbatim.only(专有) | 通过 |
 
 ## 9. 重配置
 
