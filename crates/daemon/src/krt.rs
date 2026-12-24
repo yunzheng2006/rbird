@@ -4,6 +4,7 @@
 use crate::learn::{Change, Learn, ScanMsg};
 use crate::msg::Msg;
 use crate::settled::{Backlog, Progress};
+use ahash::AHashMap as HashMap;
 use rbird_core::*;
 use rbird_rib::{ExportPolicy, Exporter, Importer, PreExport};
 use rbird_sys::krt::{
@@ -19,7 +20,6 @@ use rbird_sys::sock::AddrFamily;
 use rbird_sys::{
     log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Token,
 };
-use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
