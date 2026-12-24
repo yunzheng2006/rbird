@@ -80,8 +80,9 @@
 | `refuse-new-routes` | 内存危急时不收 eBGP 新前缀 |
 | `shed-received-routes` | 还不够时丢弃 eBGP 收到的、另有去路的路由;同时打开上一项 |
 
-离上限不到 `memory-critical-reserve`(默认 `16M`)就算危急,哪怕还没到 95%;其中控制组的上限越近读得越慢;依据见设计文档 5.3。
+离上限不到 `memory-critical-reserve`(默认 `16M`)就算危急,哪怕还没到 95%;离会被杀的硬线(各级控制组余量、整机可用内存,取最少的)越近读得越慢;依据见设计文档 5.3。
 支持的最小内存上限是 64 MB,低于它启动时写 `Memory limit … MB is below the supported minimum of 64 MB`,照常运行。
+慢到重启后可能收不齐时写 `Low memory: reading from external peers at no more than … kB/s; receiving all routes may take longer than peers wait …`。
 
 打开任何一个:启动写警告,`show status` 多一行说明。真有路由没进表时,`show status`、`show status load`、`show protocols all`
 写出缺几条,日志在出现时、每翻一倍时、补齐时各写一条。压力过去后逐个会话请对端重发,2 秒后核对,还缺就再来。

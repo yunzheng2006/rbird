@@ -141,12 +141,17 @@ struct RxLimit {
     at: BTime,
 }
 impl RxLimit {
+    /// 最多攒多少:四分之一秒的量。没人争时一个会话能分到全部,攒一整秒的话,别的会话来了它还能先独吞一大口。
+    /// 速率低时放到一秒,免得一次只读几个字节。
+    fn most(&self) -> i64 {
+        (self.rate / 4).max(self.rate.min(256 << 10))
+    }
     /// 把到现在为止该得的额度加上。不足一个字节时先不动,免得问得太勤反而永远攒不起来。
     fn settle(&mut self, now: BTime) {
         let us = (now.0 - self.at.0).clamp(0, 10 * SEC);
         let gain = us * self.rate / SEC;
         if gain > 0 {
-            self.tokens = (self.tokens + gain).min(self.rate);
+            self.tokens = (self.tokens + gain).min(self.most());
             self.at = now;
         }
     }
@@ -2613,11 +2618,11 @@ impl Session {
         self.conns[c].limit = rate.map(|r| {
             let rate = (r as i64).max(floor);
             match self.conns[c].limit {
-                Some(l) => RxLimit {
-                    rate,
-                    tokens: l.tokens.min(rate),
-                    at: l.at,
-                },
+                Some(l) => {
+                    let mut l = RxLimit { rate, ..l };
+                    l.tokens = l.tokens.min(l.most());
+                    l
+                }
                 // 刚开始限时只先给八分之一秒的量:会话多时,各给一整秒的合起来又是一大口
                 None => RxLimit {
                     rate,

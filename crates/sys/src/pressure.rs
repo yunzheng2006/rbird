@@ -16,6 +16,8 @@ pub enum Reason {
     None,
     /// 用量接近上限。
     Memory,
+    /// 整机可用的内存快没了,多半是别的程序占的;系统一样会挑我们杀。
+    System,
     /// 内存 PSI:有线程在等内存。
     MemoryStall,
     /// 正在大量换页。
@@ -31,6 +33,7 @@ impl Reason {
         match self {
             Reason::None => "none",
             Reason::Memory => "memory usage",
+            Reason::System => "system memory",
             Reason::MemoryStall => "memory stall",
             Reason::Swap => "swapping",
             Reason::Queue => "queueing delay",
@@ -46,9 +49,13 @@ pub struct Sample {
     pub limit: u64,
     /// 本进程常驻加换出。
     pub used: u64,
-    /// 所在 cgroup 的工作集(扣掉可直接回收的文件缓存)及其上限;没有上限时为 0。
+    /// 从自己往上各级 cgroup 里余量最少的那一级:工作集(扣掉可直接回收的文件缓存)和上限。
+    /// 哪一级都没有上限时为 0。
     pub cg_used: u64,
     pub cg_limit: u64,
+    /// 整机还能拿出多少(`MemAvailable`),和一共多少;读不到时都是 0。
+    pub avail: u64,
+    pub ram: u64,
     /// 上一个采样间隔里,至少一个 / 全部线程在等内存的时间比例。
     pub mem_some: u32,
     pub mem_full: u32,
@@ -105,6 +112,12 @@ impl Thresholds {
     pub fn gap(&self, limit: u64) -> u64 {
         self.reserve.min(limit / 4)
     }
+
+    /// 整机可用的不到多少算危急。比 cgroup 的多留:别的程序和内核(路由表)也在同一份里拿,
+    /// 说少就少。最多 64 MB,小机器留十六分之一。
+    pub fn host_gap(&self, ram: u64) -> u64 {
+        (self.reserve * 4).min(ram / 16)
+    }
 }
 
 /// 某一方面的级别及其原因。
@@ -133,6 +146,14 @@ pub fn judge_memory(s: &Sample, t: &Thresholds) -> Verdict {
     let near = |used: u64, limit: u64| limit > 0 && limit.saturating_sub(used) < t.gap(limit);
     if near(s.used, s.limit) || near(s.cg_used, s.cg_limit) {
         raise(Level::Critical, Reason::Memory);
+    }
+    if s.ram > 0 {
+        let gap = t.host_gap(s.ram);
+        if s.avail < gap {
+            raise(Level::Critical, Reason::System);
+        } else if s.avail < 2 * gap {
+            raise(Level::High, Reason::System);
+        }
     }
     if s.mem_full >= t.mem_full {
         raise(Level::High, Reason::MemoryStall);
@@ -224,12 +245,14 @@ impl StallRate {
     }
 }
 
+/// 一级 cgroup 的 `memory.max`、`memory.current`、`memory.stat`。
+struct Group([Option<File>; 3]);
+
 /// 取数。文件只在建立时打开一次,之后反复从头读,不分配内存。
 pub struct Sampler {
-    cg_current: Option<File>,
-    cg_stat: Option<File>,
-    /// 自己到根的各级 `memory.max`。
-    cg_max: Vec<File>,
+    /// 自己到根的各级,自己在前。
+    cg: Vec<Group>,
+    meminfo: Option<File>,
     mem_psi: Option<File>,
     cpu_psi: Option<File>,
     vmstat: Option<File>,
@@ -248,20 +271,24 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(configured: Option<u64>, ram_share: u32) -> Self {
-        let dir = own_cgroup(Path::new("/sys/fs/cgroup"));
+        let root = Path::new("/sys/fs/cgroup");
+        Self::at(root, own_cgroup(root), configured, ram_share)
+    }
+
+    fn at(root: &Path, dir: Option<PathBuf>, configured: Option<u64>, ram_share: u32) -> Self {
         let open = |n: &str| dir.as_ref().and_then(|d| File::open(d.join(n)).ok());
-        let mut cg_max = Vec::new();
+        let mut cg = Vec::new();
         let mut d = dir.as_deref();
         while let Some(p) = d {
-            cg_max.extend(File::open(p.join("memory.max")).ok());
-            d = p.parent().filter(|p| p.starts_with("/sys/fs/cgroup"));
+            let names = ["memory.max", "memory.current", "memory.stat"];
+            cg.push(Group(names.map(|n| File::open(p.join(n)).ok())));
+            d = p.parent().filter(|p| p.starts_with(root));
         }
         let mut s = Self {
-            cg_current: open("memory.current"),
-            cg_stat: open("memory.stat"),
+            meminfo: File::open("/proc/meminfo").ok(),
             mem_psi: open("memory.pressure").or_else(|| File::open("/proc/pressure/memory").ok()),
             cpu_psi: open("cpu.pressure").or_else(|| File::open("/proc/pressure/cpu").ok()),
-            cg_max,
+            cg,
             vmstat: File::open("/proc/vmstat").ok(),
             status: File::open("/proc/self/status").ok(),
             total_ram: 0,
@@ -274,9 +301,10 @@ impl Sampler {
             swap: None,
             buf: vec![0; 16384].into_boxed_slice(),
         };
-        s.total_ram = File::open("/proc/meminfo")
-            .ok()
-            .and_then(|f| field(read(&f, &mut s.buf), "MemTotal:"))
+        s.total_ram = s
+            .meminfo
+            .as_ref()
+            .and_then(|f| field(read(f, &mut s.buf), "MemTotal:"))
             .unwrap_or(0)
             * 1024;
         s
@@ -287,14 +315,38 @@ impl Sampler {
         self.last = Some(now);
         let buf = &mut self.buf;
 
-        let cg_limit = self
-            .cg_max
-            .iter()
-            .filter_map(|f| read(f, buf).trim().parse::<u64>().ok())
-            .min()
-            .unwrap_or(0);
+        let mut swapped = None;
+        // 上级的上限由同在里面的别人一起用:看哪一级剩得最少,不是哪一级的上限最小
+        let (mut lowest, mut least) = (0, None::<(u64, u64, u64)>);
+        for (i, Group([max, current, stat])) in self.cg.iter().enumerate() {
+            let max = max.as_ref().map(|f| read(f, buf).trim().parse::<u64>());
+            let max = max.and_then(Result::ok);
+            if max.is_none() && i > 0 {
+                continue;
+            }
+            let mut inactive = 0;
+            if let Some(f) = stat {
+                let t = read(f, buf);
+                inactive = field(t, "inactive_file").unwrap_or(0);
+                if i == 0 {
+                    swapped = field(t, "pswpin").zip(field(t, "pswpout"));
+                }
+            }
+            let Some(max) = max else { continue };
+            let now = current.as_ref().map(|f| read(f, buf).trim().parse());
+            let used = now.and_then(Result::ok).unwrap_or(0u64);
+            let used = used.saturating_sub(inactive);
+            let left = max.saturating_sub(used);
+            if least.is_none_or(|x| left < x.0) {
+                least = Some((left, used, max));
+            }
+            lowest = if lowest == 0 { max } else { max.min(lowest) };
+        }
+        let (_, cg_used, cg_limit) = least.unwrap_or_default();
+        let info = self.meminfo.as_ref();
+        let avail = info.and_then(|f| field(read(f, buf), "MemAvailable:"));
         let ram = (self.total_ram as u128 * self.ram_share as u128 / 1000) as u64;
-        let limit = [self.configured, Some(cg_limit), Some(ram)]
+        let limit = [self.configured, Some(lowest), Some(ram)]
             .into_iter()
             .flatten()
             .filter(|v| *v > 0)
@@ -305,18 +357,6 @@ impl Sampler {
             let t = read(f, buf);
             (field(t, "VmRSS:").unwrap_or(0) + field(t, "VmSwap:").unwrap_or(0)) * 1024
         });
-        let current: u64 = self
-            .cg_current
-            .as_ref()
-            .and_then(|f| read(f, buf).trim().parse().ok())
-            .unwrap_or(0);
-        let mut swapped = None;
-        let mut inactive = 0;
-        if let Some(f) = &self.cg_stat {
-            let t = read(f, buf);
-            inactive = field(t, "inactive_file").unwrap_or(0);
-            swapped = field(t, "pswpin").zip(field(t, "pswpout"));
-        }
         if swapped.is_none() {
             swapped = self.vmstat.as_ref().and_then(|f| {
                 let t = read(f, buf);
@@ -342,8 +382,10 @@ impl Sampler {
         Sample {
             limit,
             used,
-            cg_used: current.saturating_sub(inactive),
+            cg_used,
             cg_limit,
+            avail: avail.unwrap_or(0) * 1024,
+            ram: avail.map_or(0, |_| self.total_ram),
             mem_some: self.some.step(some, dt),
             mem_full: self.full.step(full, dt),
             cpu_some: self.cpu.step(cpu, dt),
@@ -458,6 +500,61 @@ mod tests {
         // 比支持的最小值还小:最多留四分之一
         assert_eq!((at(24, 32), at(25, 32)), (Level::Elevated, Level::Critical));
         assert_eq!(t.gap(MIN_LIMIT), 16 * M);
+    }
+
+    /// 上级的上限更大,却被同在里面的别人占得只剩一点:按那一级算。
+    #[test]
+    fn the_tightest_ancestor_counts() {
+        let root = std::env::temp_dir().join(format!("rbird-cg-{}", std::process::id()));
+        let own = root.join("a.slice/b.service");
+        std::fs::create_dir_all(&own).unwrap();
+        let put = |d: &Path, max: &str, now: u64, file: u64| {
+            std::fs::write(d.join("memory.max"), max).unwrap();
+            std::fs::write(d.join("memory.current"), now.to_string()).unwrap();
+            std::fs::write(
+                d.join("memory.stat"),
+                format!("anon 1\ninactive_file {file}\n"),
+            )
+            .unwrap();
+        };
+        put(&own, "1000\n", 400, 100);
+        put(&root.join("a.slice"), "5000\n", 4950, 50);
+        std::fs::write(root.join("memory.stat"), "inactive_file 7\n").unwrap();
+        let mut s = Sampler::at(&root, Some(own.clone()), None, 800);
+        let x = s.sample(BTime(1), 0);
+        assert_eq!((x.cg_used, x.cg_limit, x.limit), (4900, 5000, 1000));
+        // 上级宽裕了就看自己的;上限是 max 的不算
+        put(&root.join("a.slice"), "max\n", 4950, 50);
+        let x = s.sample(BTime(2), 0);
+        assert_eq!((x.cg_used, x.cg_limit), (300, 1000));
+        put(&own, "max\n", 400, 100);
+        assert_eq!(s.sample(BTime(3), 0).cg_limit, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 没有 cgroup 上限、自己也没用多少,整机快没内存了一样算。
+    #[test]
+    fn running_out_of_system_memory_counts() {
+        const M: u64 = 1 << 20;
+        let t = Thresholds::default();
+        let at = |avail: u64, ram: u64| {
+            let s = Sample {
+                used: 100 * M,
+                limit: ram * M * 8 / 10,
+                avail: avail * M,
+                ram: ram * M,
+                ..Default::default()
+            };
+            judge_memory(&s, &t)
+        };
+        assert_eq!(at(200, 2048), (Level::Normal, Reason::None));
+        assert_eq!(at(127, 2048), (Level::High, Reason::System));
+        assert_eq!(at(63, 2048), (Level::Critical, Reason::System));
+        // 512 MB 的机器留 32 MB
+        assert_eq!(at(33, 512).0, Level::High);
+        assert_eq!(at(31, 512).0, Level::Critical);
+        // 读不到就不判
+        assert_eq!(at(0, 0).0, Level::Normal);
     }
 
     #[test]

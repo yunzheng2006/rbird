@@ -621,6 +621,10 @@ impl Worker {
                 x.seat = None;
             }
             if total >= turn {
+                // 还有得收,只是这一轮先让别人:也算在分的人里,不等额度用完才算
+                if rate.is_some() {
+                    x.seat.get_or_insert_with(|| self.meter.seat());
+                }
                 break;
             }
             if rate != x.rate {

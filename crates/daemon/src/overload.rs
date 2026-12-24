@@ -7,7 +7,7 @@ use rbird_core::pressure::PressureLevel as Level;
 use rbird_core::{BTime, ChannelId, Pressure};
 use rbird_sys::event::QueueGauge;
 use rbird_sys::pressure::{
-    judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler, MIN_LIMIT,
+    judge_cpu, judge_memory, Hysteresis, Reason, Sample, Sampler, Thresholds, MIN_LIMIT,
 };
 use rbird_sys::thread::{spawn, Class};
 use rbird_sys::{log, Lane, Mailbox};
@@ -62,6 +62,7 @@ pub fn monitor(
         let mut unsent = false;
         let mut ease = Ease::default();
         let mut small = false;
+        let mut slow = Slow::default();
         let mut trim = Trim::default();
         let mut next = lag;
         while !main.is_closed() {
@@ -82,9 +83,11 @@ pub fn monitor(
             let delay = queues.unwrap_or(0).max(p.take_max_delay().into());
             let x = s.sample(now, delay);
             let strained = x.mem_some > 50 || x.swap_rate > 0;
+            let hard = hard_rooms(&x, &th);
             let eased = ease.step(now, room(&x), strained);
             meter.eased.store(eased, Relaxed);
-            let least = hard_room(&x).map_or(STRICT, |r| strict(r, th.gap(x.cg_limit)));
+            let least = hard.iter().flatten().map(|(r, g)| strict(*r, *g)).min();
+            let least = least.unwrap_or(STRICT);
             meter.cut.store(STRICT - least, Relaxed);
             if !small && x.limit > 0 && x.limit < MIN_LIMIT {
                 small = true;
@@ -100,7 +103,21 @@ pub fn monitor(
             if changed {
                 p.set(mem.level, cpu.level);
             }
-            p.set_now(judge_memory(&x, &th).0, judge_cpu(&x, &th).0);
+            let level = judge_memory(&x, &th).0;
+            p.set_now(level, judge_cpu(&x, &th).0);
+            let rate = match level {
+                Level::Critical => Some(eased.max(least)),
+                Level::High => Some(FAST),
+                _ => None,
+            };
+            if let Some(r) = slow.step(now, rate.filter(|_| meter.count() > 0)) {
+                log!(
+                    Warn,
+                    "Low memory: reading from external peers at no more than {} kB/s; receiving all routes may take \
+                     longer than peers wait after a restart (usually 120 s), they may withdraw our routes",
+                    r >> 10
+                );
+            }
             let r = Report {
                 mem: (mem.level, mem.reason),
                 cpu: (cpu.level, cpu.reason),
@@ -409,19 +426,21 @@ pub fn reading(p: &Pressure, internal: bool, m: &Meter, sharers: u32) -> (usize,
 /// 一个 eBGP 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存。
 ///
 /// 会话再多,合计也不超过一个数:各限各的话,上百个会话一起灌,读得和没限一样快。由正有数据等着的
-/// 会话平分,没什么可收的不占份额;一个会话最多拿四分之一。每会话的令牌桶另有保底,低于它按保底算。
+/// 会话平分,没什么可收的不占份额;只剩一个就全归它。来了新的,旧的下次来问额度(八分之一秒内)就让出来。每会话的令牌桶另有保底,低于它按保底算。
 ///
 /// 合计的数按"重启后五路全表(约 300 MB)在 100 秒内收齐"定:再慢,对端平滑重启的等待时间(常见 120 秒)
 /// 就过了,会真的撤掉我们的路由。放慢只是拖延,省不下最后要占的内存,所以占用平稳了就放宽(见 [`Ease`])。
 fn read_rate(level: Level, eased: u32, cut: u32, sharers: u32) -> Option<u32> {
     let all = match level {
         Level::Normal | Level::Elevated => return None,
-        Level::High => 32 << 20,
+        Level::High => FAST,
         Level::Critical => STRICT.saturating_sub(cut),
     };
     let all = eased.max(all);
-    Some((all / 4).min(all / sharers.max(1)))
+    Some(all / sharers.max(1))
 }
+/// "高"时合计每秒读多少。
+const FAST: u32 = 32 << 20;
 /// "危急"时合计每秒读多少。
 const STRICT: u32 = 4 << 20;
 /// 离上限再近也不低于这个数:平时的变化(每秒几十条到几百条)仍跟得上。
@@ -435,6 +454,44 @@ fn strict(room: u64, gap: u64) -> u32 {
     }
     let v = u128::from(STRICT) * u128::from(room) / u128::from(gap);
     (v as u32).max(LEAST)
+}
+
+/// 慢到重启后收不齐就要说:对端平滑重启一般只等 120 秒,过了就真的撤掉我们的路由。
+/// 该收多少事先不知道,所以两头都看:速率低到五路全表(约 300 MB)收不完,马上说;速率够,但已经连着
+/// 限了一分钟,也说。
+#[derive(Default)]
+struct Slow {
+    since: Option<BTime>,
+    said: bool,
+    /// 上次还在限的时刻;断断续续的算同一回。
+    last: BTime,
+}
+const TOO_SLOW: u32 = 2_600_000;
+const TOO_LONG: i64 = 60_000_000;
+const APART: i64 = 600_000_000;
+const PAUSE: i64 = 2_000_000;
+
+impl Slow {
+    /// `rate`:正被限速的合计速率;没有会话在等就是 `None`。返回要写进日志的速率。
+    fn step(&mut self, now: BTime, rate: Option<u32>) -> Option<u32> {
+        let Some(r) = rate else {
+            // 令牌刚够的那一刻没人在等,不算停
+            if now.0 - self.last.0 > PAUSE {
+                self.since = None;
+            }
+            return None;
+        };
+        if now.0 - self.last.0 > APART {
+            self.said = false;
+        }
+        self.last = now;
+        let since = *self.since.get_or_insert(now);
+        if self.said || r >= TOO_SLOW && now.0 - since.0 < TOO_LONG {
+            return None;
+        }
+        self.said = true;
+        Some(r)
+    }
 }
 
 /// 限速只该在内存还在涨时管用:一台稳定运行时就贴着危急线的机器,不能永远慢。
@@ -523,15 +580,21 @@ impl Ease {
         self.all.min(u32::MAX.into()) as u32
     }
 }
-/// 离会被杀还有多少;没有控制组上限时不知道。配置里的上限、物理内存的几成都只是自己划的线,
-/// 超了不会怎样:按它们越收越慢的话,线划低了,重启后收全表要几十分钟,对端早就撤了我们的路由。
-fn hard_room(s: &Sample) -> Option<u64> {
-    (s.cg_limit > 0).then(|| s.cg_limit.saturating_sub(s.cg_used))
+/// 离会被杀还有多少,和各该留多少:余量最少的那级控制组,和整机可用的。配置里的上限、物理内存的几成
+/// 只是自己划的线,超了不会怎样:按它们越收越慢的话,线划低了,重启后收全表要几十分钟,对端早就撤了
+/// 我们的路由。
+fn hard_rooms(s: &Sample, t: &Thresholds) -> [Option<(u64, u64)>; 2] {
+    let left = s.cg_limit.saturating_sub(s.cg_used);
+    [
+        (s.cg_limit > 0).then(|| (left, t.gap(s.cg_limit))),
+        (s.ram > 0).then(|| (s.avail, t.host_gap(s.ram))),
+    ]
 }
 
-/// 离上限还有多少:进程自己的和控制组的,取少的。
+/// 离上限还有多少:进程自己的、控制组的和整机的,取最少的。
 fn room(s: &Sample) -> u64 {
     let own = s.limit.saturating_sub(s.used);
+    let own = if s.ram > 0 { own.min(s.avail) } else { own };
     match s.cg_limit {
         0 => own,
         l => own.min(l.saturating_sub(s.cg_used)),
@@ -765,6 +828,8 @@ mod tests {
             let five = u64::from(read_rate(l, 0, 0, 5).unwrap()) * 5;
             assert!(300_000_000 / five < 100);
         }
+        // 没人争就全归它
+        assert_eq!(read_rate(Level::Critical, 0, 0, 1), Some(STRICT));
         let m = Meter::default();
         let a: Vec<_> = (0..20).map(|_| m.seat()).collect();
         let more = m.clone().seat();
@@ -888,19 +953,25 @@ mod tests {
         assert_eq!((strict(0, gap), strict(1, gap)), (LEAST, LEAST));
         // 不知道上限时余量算 0、预留也是 0:照原来的
         assert_eq!(strict(0, 0), STRICT);
-        // 只认控制组的上限
+        // 只认会被杀的那两条线
+        let t = Thresholds::default();
         let s = Sample {
             limit: 4 * MB,
             used: 40 * MB,
             ..Default::default()
         };
-        assert_eq!((room(&s), hard_room(&s)), (0, None));
+        assert_eq!((room(&s), hard_rooms(&s, &t)), (0, [None; 2]));
         let s = Sample {
-            cg_limit: 50 * MB,
-            cg_used: 45 * MB,
+            cg_limit: 80 * MB,
+            cg_used: 75 * MB,
+            avail: 40 * MB,
+            ram: 2048 * MB,
             ..s
         };
-        assert_eq!(hard_room(&s), Some(5 * MB));
+        assert_eq!(
+            hard_rooms(&s, &t),
+            [Some((5 * MB, 16 * MB)), Some((40 * MB, 64 * MB))]
+        );
         let one = |room| read_rate(Level::Critical, 0, STRICT - strict(room, gap), 5).unwrap();
         assert!(one(2 * MB) < one(8 * MB) && one(8 * MB) < one(gap));
         // "高"不受影响
@@ -908,5 +979,25 @@ mod tests {
             read_rate(Level::High, 0, STRICT - LEAST, 5),
             read_rate(Level::High, 0, 0, 5)
         );
+    }
+
+    #[test]
+    fn a_slow_resync_is_announced_once() {
+        let mut s = Slow::default();
+        let at = |x: i64| BTime(1_000 * S + x * S);
+        // 够快:限满一分钟才说
+        assert_eq!(s.step(at(0), Some(STRICT)), None);
+        assert_eq!(s.step(at(59), Some(STRICT)), None);
+        assert_eq!(s.step(at(60), Some(STRICT)), Some(STRICT));
+        assert_eq!(s.step(at(200), Some(LEAST)), None, "一回只说一次");
+        // 歇了十分钟以上算新的一回;慢得一定收不完的马上说
+        assert_eq!(s.step(at(500), None), None);
+        assert_eq!(s.step(at(900), Some(LEAST)), Some(LEAST));
+        // 断断续续的不反复说,也不把几段加在一起
+        let mut s = Slow::default();
+        for k in 0..100 {
+            assert_eq!(s.step(at(k * 60), Some(STRICT)), None);
+            assert_eq!(s.step(at(k * 60 + 30), None), None);
+        }
     }
 }
