@@ -151,7 +151,7 @@ def alone(p):
 
 # 对时间敏感,或要用整台机器的:与别的任务同机跑会受影响,排队时归独占(虚拟机上的 /root/lab/q.py)
 TIMED = re.compile(r"cases/(bfd|load|interop)/|cases/bgp/(graceful|faults|combo|limitrush|limitgone|roarush|slowpeer|recover|handover)|cases/ospf/(restart|garbage)|cases/edge/change|cases/rpki/life"
-                   r"|cases/kernel/(overrun|restart|settled)|cases/cli/slow|smoke/(gr|bfdsrc|sync|limitfeed|bigquery|queryflood|kernellock|clients|slowread|load|burst|stuck|trim)")
+                   r"|cases/kernel/(overrun|restart|settled|stall)|cases/cli/slow|smoke/(gr|bfdsrc|sync|limitfeed|bigquery|queryflood|kernellock|clients|slowread|load|burst|stuck|trim)")
 
 
 def exclusive(p):
