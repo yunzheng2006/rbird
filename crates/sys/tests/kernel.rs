@@ -67,7 +67,8 @@ impl Rig {
         self.seq += 1;
         let mut all = Vec::new();
         let ok = scan(&self.sock, &q, self.seq, &mut vec![0; RX_BUF], 100, |v| {
-            all.extend(v)
+            all.extend(v);
+            Vec::new()
         })
         .unwrap();
         let mut alien = Vec::new();

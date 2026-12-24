@@ -1028,7 +1028,7 @@ pub fn scan(
     seq: u32,
     buf: &mut [u8],
     batch: usize,
-    mut f: impl FnMut(Vec<KRoute>),
+    mut f: impl FnMut(Vec<KRoute>) -> Vec<KRoute>,
 ) -> io::Result<bool> {
     let mut b = Builder::default();
     dump_routes(&mut b, seq, req.cfg.af, req.cfg.table);
@@ -1040,7 +1040,7 @@ pub fn scan(
         if let Some(r) = parse_route(&m).filter(|r| r.table == req.cfg.table) {
             v.push(r);
             if v.len() >= batch {
-                f(std::mem::replace(&mut v, Vec::with_capacity(batch)));
+                v = f(std::mem::take(&mut v));
             }
         }
     });

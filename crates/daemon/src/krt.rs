@@ -21,7 +21,7 @@ use rbird_sys::{
 };
 use std::collections::HashMap;
 use std::io;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
 /// 最多同时有多少个内核协议:每个占一个唤醒标志。
@@ -47,7 +47,7 @@ pub enum KrtMsg {
     IfaceDown,
     /// `learn`:通道的 preference 换了。
     Preference(ProtoId, u16),
-    Scanned(ScanRequest, Vec<KRoute>),
+    Scanned(ScanRequest, Batch),
     ScanDone(ScanRequest, io::Result<bool>),
     /// 内核通知的变化,别的程序写的。
     Changed(Vec<KRoute>),
@@ -252,6 +252,25 @@ fn watched(s: &Socket, buf: &mut [u8], back: &Mailbox<KrtMsg>) -> bool {
     (v.is_empty() || send(KrtMsg::Changed(v))) && (!lost || send(KrtMsg::Lost))
 }
 
+/// 扫到的一批。用完(或者没人要、被丢掉)就清空送回去接着装。
+pub struct Batch {
+    v: Vec<KRoute>,
+    home: Sender<Vec<KRoute>>,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.v);
+        v.clear();
+        // 扫描已经结束就没人收了
+        let _ = self.home.send(v);
+    }
+}
+
+/// 一次扫描最多同时有这么多批在外面,每批 [`SCAN_BATCH`] 条。内核给得比写入线程对得快,不限住的话
+/// 会一直堆到队列满,十几兆临时内存散在堆里还不回去。
+const SCAN_AHEAD: usize = 16;
+const SCAN_BATCH: usize = 256;
+
 /// 扫描和通知放在同一个线程里收,先后才对得上:扫描途中发生的变化,通知一定排在扫描结果后面处理。
 fn scan_loop(mut r: Reactor<ScanMsg>, sock: Socket, back: Mailbox<KrtMsg>) {
     let mut buf = vec![0; RX_BUF];
@@ -295,8 +314,18 @@ fn scan_loop(mut r: Reactor<ScanMsg>, sock: Socket, back: Mailbox<KrtMsg>) {
             };
             seq = seq.wrapping_add(1);
             // 写入线程从不等扫描线程,所以这里可以等它腾出队列
-            let done = scan(&sock, &q, seq, &mut buf, 256, |v| {
+            let (home, empty) = channel();
+            for _ in 1..SCAN_AHEAD {
+                let _ = home.send(Vec::new());
+            }
+            let done = scan(&sock, &q, seq, &mut buf, SCAN_BATCH, |v| {
+                let v = Batch {
+                    v,
+                    home: home.clone(),
+                };
                 let _ = back.send_wait(Lane::Data, KrtMsg::Scanned(q, v));
+                // 自己拿着一个 `home`,不会断
+                empty.recv().unwrap_or_default()
             });
             if let Err(SendError::Closed(_)) = back.send_wait(Lane::Data, KrtMsg::ScanDone(q, done))
             {
@@ -661,13 +690,13 @@ impl Worker {
             // 停掉之前那一轮迟到的:内容已经旧了,结束消息更不能算到新的一轮头上,
             // 否则没学全就先交一次
             KrtMsg::Scanned(q, _) | KrtMsg::ScanDone(q, _) if !self.s.is_current(&q) => {}
-            KrtMsg::Scanned(q, v) => {
+            KrtMsg::Scanned(q, mut v) => {
                 let p = self.protos.get_mut(&ProtoId(q.id.0));
                 let (name, trace, mut learn) = match p {
                     Some(p) => (p.name.clone(), p.packets(), p.learn.as_mut()),
                     None => ("".into(), false, None),
                 };
-                for r in v {
+                for r in v.v.drain(..) {
                     let Some(r) = self.s.scanned(&q, r) else {
                         continue;
                     };
