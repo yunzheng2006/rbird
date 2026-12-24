@@ -1,12 +1,13 @@
 """带 -R 接手后放开的那一刻,不能先按还没算好的下一跳写一遍内核再改回来(KRN-026)。
 
-iBGP 走环回:下一跳平时靠 OSPF 从 eth0 走,另有一条优先级低的静态兜底从 eth1 走。对端的会话先关着,等 OSPF 到 Full
-之后 4 到 6 秒才打开:OSPF 重发 LSA 有 5 秒最短间隔,这样会话收齐、放开的时刻正好落在被测算出路由的前后。先放开
-的话,全部前缀会短暂改走兜底那条路。最后的样子和接手之前一样,只看前后看不出来,要旁听内核。
-(不关着的话,对端内核里还有去被测的旧路由,会话在 OSPF 通之前就建起来了,官方也会先走约 10 秒兜底,分不出好坏。)
+iBGP 走环回:下一跳平时靠 OSPF 从 eth0 走,另有一条优先级低的静态兜底从 eth1 走。要踩中的时机是"OSPF 重算已经排上、
+还没开始"时会话收齐、放开:这时先写内核,全部前缀会短暂改走兜底。最后的样子和接手之前一样,要旁听内核才看得出来。
+对端的环回由一条外部 LSA 宣告。换的时候先收回,会话也关着;等 OSPF 通了、去被测的路也有了,再差不多同时放出 LSA、
+打开会话。去对端有兜底可走,所以会话不必等重算就能建起来。每场从日志看有没有踩中,没踩中的不能当"没有问题"。
 
-官方停下,换被测带 -R 起来,旁听到停稳。判:没有一条写到过 eth1,也没删过。并着跑几场,时机各不相同。
-`WHO=bird` 换成官方接官方,只打印不判。`FWD=late` 等换之前才打开转发,缺省一开始就开。`TICK=5` 把被测的 OSPF 节拍
+官方停下,换被测带 -R 起来,旁听到停稳。官方踩中这个时机也先写兜底(登记在 KRN-026),所以只判:没删过、最后都改回、
+已经算完再放开时不写错。按时机分类打印场数和持续时间,用来和官方比。
+`WHO=bird` 换成官方接官方,判法相同。`FWD=late` 等换之前才打开转发,缺省一开始就开。`TICK=5` 把被测的 OSPF 节拍
 放大:放开落在"重算排上了、还没做"这一段的机会变大,看这时会不会先写兜底。"""
 import concurrent.futures
 import datetime
@@ -27,8 +28,8 @@ NETS = {f"2001:db8:8:{i:x}::/64" for i in range(1, N + 1)}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 
 
-def ospf(tick):
-    return f"""protocol ospf v3 o {{ tick {tick}; ipv6 {{ import all; export none; }}; area 0 {{ interface "eth0" {{ type ptp; hello 1; dead 4; }}; interface "lo0" {{ stub; }}; }}; }}"""
+def ospf(tick, export="none", lo='interface "lo0" { stub; };'):
+    return f"""protocol ospf v3 o {{ tick {tick}; ipv6 {{ import all; export {export}; }}; area 0 {{ interface "eth0" {{ type ptp; hello 1; dead 4; }}; {lo} }}; }}"""
 
 
 CONF = head(1).replace("log iso long;", "log iso long ms;") + f"""debug protocols {{ states, events }};
@@ -40,7 +41,8 @@ protocol bgp i {{ local 2001:db8::101 as 64500; neighbor 2001:db8::102 as 64500;
 """
 PEER = head(2) + f"""protocol kernel k6 {{ kernel table 3100; metric 640; scan time 20; ipv6 {{ export where source != RTS_STATIC; }}; }}
 protocol static s {{ ipv6; {" ".join(f"route {x} unreachable;" for x in sorted(NETS))} }}
-{ospf(1)}
+{ospf(1, 'where proto = "lb"', "")}
+protocol static lb {{ ipv6; route 2001:db8::102/128 via "lo0"; }}
 protocol bgp d {{ local 2001:db8::102 as 64500; neighbor 2001:db8::101 as 64500; multihop; graceful restart on; {T} ipv6 {{ import none; export where source = RTS_STATIC; next hop self; }}; }}
 """
 
@@ -83,12 +85,22 @@ def one(t, k):
     lab.wait_until("没了", lambda: d.pid() is None, 20)
     n = len(d.log())
     p("disable d")
+    p("disable lb")
     d.impl, d.args = WHO, ["-R"]
     d.start()
     lab.wait_until("OSPF 到 Full", lambda: re.search("to Full$", d.log()[n:], re.M), 40, 0.05)
-    late = 4 + 2 * k / ROUNDS
-    time.sleep(late)
-    p("enable d")
+    # 双方重发 LSA 都有 5 秒最短间隔,等过了再动
+    # 对端那条路可能是接手前留下的,它重算之后会先没掉,等被测发了新的 LSA 才又有
+    back = lambda: "2001:db8::101" in b.sh(["ip", "-6", "route", "show", "table", "3100"])
+    for _ in range(2):
+        time.sleep(3)
+        lab.wait_until("对端有去被测的路", back, 40, 0.1)
+    time.sleep(6)
+    # 正数:先放 LSA 再开会话。会话从打开到建立大约要 1 秒
+    late = -0.9 + 1.2 * k / ROUNDS
+    p("enable lb" if late > 0 else "enable d")
+    time.sleep(abs(late))
+    p("enable d" if late > 0 else "enable lb")
     lab.wait_until("放开", lambda: "Graceful restart done" in d.log()[n:], 70, 0.1)
     # OSPF 重发 LSA 有 5 秒最短间隔,走回 eth0 可能要等它
     try:
@@ -122,14 +134,23 @@ def one(t, k):
     # 从第一条写错到最后一条改回,多久(毫秒)
     bad = [x for v in way.values() for x in v if x[1] == "兜底"]
     span = round((max(tm for v in way.values() for tm, w in v if w == "eth0") - min(bad)[0]) * 1000) if bad and good else None
-    print(f"{WHO} 转发 {FWD} tick {TICK} 第 {k} 场(Full 后 {late:.2f} 秒放行会话):写法 {shape};写错 {len(wrong)} 条,持续 {span} 毫秒;删过 {len(gone)} 条;停稳后{'都走 eth0' if good else '不对'};相对放开(秒):OSPF Full {full},iBGP 建立 {up},OSPF 重算 {calc}", flush=True)
+    plan = [round(x - done, 2) for x in at("Scheduling routing table calculation")]
+    # 看最后那一次重算:它在放开之前就开始了,放开时排上了还没开始,还是放开时连排都没排上
+    hit = "已算完" if calc[-1] < -0.02 else "踩中" if plan[-1] <= 0 else "还没排上"
+    print(f"{WHO} 转发 {FWD} tick {TICK} 第 {k} 场(LSA 之后 {late:.2f} 秒开会话,{hit}):写法 {shape};写错 {len(wrong)} 条,持续 {span} 毫秒;删过 {len(gone)} 条;停稳后{'都走 eth0' if good else '不对'};相对放开(秒):OSPF Full {full},iBGP 建立 {up},OSPF 排上 {plan[-3:]},重算 {calc[-3:]}", flush=True)
     d.stop()
     p.stop()
-    return not wrong and not gone and good
+    return hit, not wrong, span, not gone and good
 
 
 def run(t):
     with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as ex:
-        ok = list(ex.map(lambda k: one(t, k), range(ROUNDS)))
-    print(f"{WHO} 转发 {FWD} tick {TICK}:{ROUNDS} 场,走错过或删过的 {ok.count(False)} 场", flush=True)
-    assert WHO == "bird" or all(ok), "放开时写错过下一跳"
+        v = list(ex.map(lambda k: one(t, k), range(ROUNDS)))
+    for name in ("踩中", "还没排上", "已算完"):
+        x = [r for r in v if r[0] == name]
+        ms = sorted(r[2] for r in x if r[2] is not None)
+        print(f"{WHO} 转发 {FWD} tick {TICK} {name} {len(x)} 场,其中写错 {sum(not r[1] for r in x)} 场,持续毫秒 {ms}", flush=True)
+    # 重算还没开始就放开时先写兜底,官方每次也这样;不许比官方多出来的是:删路由、停稳后没改回,或已经算完还写错
+    assert all(r[3] for r in v), "删过路由,或停稳后没改回"
+    assert all(r[1] for r in v if r[0] == "已算完"), "已经算完才放开,还是写错"
+    assert any(r[0] == "踩中" for r in v), "一场都没踩中,等于没测"
