@@ -195,11 +195,8 @@ def once(o, name, prog, n4, n6, cap):
 
         def written(v):
             """内核里两族都整张是第 v 版了。"""
-            g4, g6 = hops(0, v)
-            x4 = struct.pack("<4B", *socket.inet_aton(g4)[::-1]).hex().upper()
-            x6 = ipaddress.ip_address(g6).packed.hex()
-            n = [int(x) for x in a.sh(["sh", "-c", f"awk '$3 == \"{x4}\"' /proc/net/route | wc -l; awk '$5 == \"{x6}\"' /proc/net/ipv6_route | wc -l"], timeout=120).split()]
-            return n == [n4, n6]
+            n = [int(x) for x in a.sh(["python3", "-B", os.path.join(HERE, "swap.py"), "fibcount", *hops(0, v)], timeout=60).split()]
+            return [n[0], n[2]] == [n4, n6] and all(t in (-1, k) for t, k in ((n[1], n4), (n[3], n6)))
 
         def wait(what, fn, most=400, every=0.5):
             t = time.monotonic()

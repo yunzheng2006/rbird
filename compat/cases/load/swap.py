@@ -238,6 +238,38 @@ def steal():
         return int(f.readline().split()[8]) / os.sysconf("SC_CLK_TCK")
 
 
+def fibcount(*gws):
+    """这个网络命名空间里 proto bird 的路由,每族打印"下一跳是这个的条数 总条数"。总条数在前者数出来时才数。
+
+    用 netlink 整表倒出来,按下一跳的原始字节数。不读 /proc/net/ipv6_route:它每读一段都从头找起,22 万条读一遍要几分钟。
+    """
+    for gw in gws:
+        ip = ipaddress.ip_address(gw)
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+        s.setsockopt(270, 12, 1)  # 严格检查:内核按请求里写的协议先筛
+        s.sendall(struct.pack("=IHHII", 28, 26, 0x301, 1, 0) + struct.pack("=BBBBBBBBI", socket.AF_INET6 if ip.version == 6 else socket.AF_INET, 0, 0, 0, 0, 12, 0, 0, 0))
+        out, end = [], False
+        while not end:
+            b = s.recv(1 << 18)
+            # 收尾的消息单独来一段,或者跟在最后一段的末尾
+            at = 0
+            if len(b) < 4096 or b[-20:-16] == struct.pack("=I", 20):
+                while at < len(b):
+                    ln, t = struct.unpack_from("=IH", b, at)
+                    end |= t in (2, 3)
+                    at += ln + 3 & ~3
+            out.append(b)
+        b = b"".join(out)
+        n, total = b.count(struct.pack("=HH", 4 + len(ip.packed), 5) + ip.packed), -1
+        if n:
+            at = total = 0
+            while at < len(b):
+                ln, t = struct.unpack_from("=IH", b, at)
+                total += t == 24
+                at += ln + 3 & ~3
+        print(n, total)
+
+
 def switches(pid):
     """各线程主动让出过几次。两个线程轮流等时会比并行时多得多。"""
     out = {}
@@ -329,13 +361,9 @@ def once(o, impl, prog):
 
         def fib(v):
             """内核里全部前缀都走新的下一跳了。各路属性一样长,最后都是路由器号最小的第一路胜出。"""
-            gw = struct.pack("<4B", *socket.inet_aton(hop(ips[0], v))[::-1]).hex().upper()
-            x = a.sh(["awk", f'$3 == "{gw}" {{ n++ }} $3 ~ /^[0-9A-F]+$/ && $3 != "00000000" {{ m++ }} END {{ print n + 0, m + 0 }}', "/proc/net/route"]).split()
-            if [int(y) for y in x] != [o.routes, o.routes]:
-                return False
-            six = hop6(ips[0], v).packed.hex()
-            x = a.sh(["awk", f'$5 == "{six}" {{ n++ }} /^3fff/ {{ m++ }} END {{ print n + 0, m + 0 }}', "/proc/net/ipv6_route"]).split() if o.v6 else [0, 0]
-            return [int(y) for y in x] == [o.v6, o.v6]
+            gws = [hop(ips[0], v)] + [str(hop6(ips[0], v))] * (o.v6 > 0)
+            x = a.sh(["python3", "-B", me, "fibcount", *gws], timeout=60).split()
+            return [int(y) for y in x] == [o.routes] * 2 + [o.v6] * 2 * (o.v6 > 0)
 
         def wait(what, fn, most=240):
             t = time.monotonic()
@@ -503,7 +531,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["sender"], ["receiver"]):
+    if sys.argv[1:2] == ["fibcount"]:
+        fibcount(*sys.argv[2:])
+    elif sys.argv[1:2] in (["sender"], ["receiver"]):
         k, local, asn, peer, n, state = sys.argv[1:7]
         n6 = next((int(x[3:]) for x in sys.argv[7:] if x.startswith("v6=")), 0)
         if k == "sender":
