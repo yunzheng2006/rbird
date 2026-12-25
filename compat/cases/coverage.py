@@ -2,11 +2,20 @@
 """按用例与运行结果更新 docs/REQUIREMENTS.md 的"用例""状态"两列和开头的统计。
 
 用例列:compat/cases/**/*.case.py 顶部 COVERS 里写了该编号,且在 results.json 的 bird 里为 pass(官方 bird 两遍一致)的用例。
-状态列:compat/cases/results.json 里 rbird 的结果 —— 该编号的用例全过为"通过",有一个不过为"不一致",否则"未测"。
-只跑 rbird 的用例(*.only.py,bird 没有对应功能)在用例列标"(专有)",不计入"官方 bird 已跑通"。
-只看已加入 git 的用例。手工判定(不能自动跑的)写在 results.json 的 manual 里。
+状态列(见 state):
+  不一致    有一个用例不过,或手工记了"不一致"(已知的毛病,旧的自动结果盖不掉它;修好后删掉那条手工记录)
+  待核      写在 suspect 里:用例没有真正验到要求,过了也不算;纯手工的条目记了"待核"
+  未测      有用例还没跑出有效结果(没跑、只有一部分跑了、或记录里有空值"look"),或没有用例
+  旧版结果  都过了,但不是 candidate 那个程序跑的,或没记是哪个程序
+  通过      都过了,而且全是 candidate 那个程序跑的
+有自动用例的条目不看手工记的"通过"。只有纯手工的才看,也要写明是哪个程序。
 
-用法: coverage.py [--check]    --check 只检查文档是否最新、编号是否有误,不改文件
+results.json 里 rbird、bird 每条是 {"result", "sha256", "commit", "date", "vm"},由 run.py --record 写、用 --take 收进来,不要手抄。
+null 是当时没有记录,不补猜的值。只跑 rbird 的用例(*.only.py,bird 没有对应功能)在用例列标"(专有)",不计入"官方 bird 已跑通"。
+只看已加入 git 的用例。
+
+用法: coverage.py [--check]          --check 只检查文档是否最新、编号是否有误,不改文件
+      coverage.py --take 文件…       把 run.py --record 写的结果收进 results.json;同一个程序有一遍不过就算不过
 """
 import ast
 import json
@@ -33,6 +42,54 @@ def covers(f):
     sys.exit(f"{f}: 没有写 COVERS")
 
 
+def verdict(x):
+    """(结果, 程序 sha256)。以前的记录只有一个词,没有程序。"""
+    return (x, None) if x is None or isinstance(x, str) else (x["result"], x.get("sha256"))
+
+
+def state(i, names, rbird, manual, suspect, cand):
+    """一条要求的状态。names:覆盖它的全部用例,官方还没跑通的也在内。"""
+    hand, by = verdict(manual.get(i))
+    got = [verdict(rbird.get("cases/" + n)) for n in names]
+    if hand == "不一致" or any(r in ("fail", "error") for r, _ in got):
+        return "不一致"
+    if i in suspect:
+        return "待核"
+    if names:
+        if any(r != "pass" for r, _ in got):
+            return "未测"
+        return "通过" if cand and {h for _, h in got} == {cand} else "旧版结果"
+    if hand == "通过":
+        return "通过" if cand and by == cand else "旧版结果"
+    return hand or "未测"
+
+
+def take(results, files):
+    """收 run.py --record 写的文件。缺字段的不收;同一个程序记过不过的,不许被后来的一遍通过盖掉。"""
+    for f in files:
+        for side, some in json.loads(pathlib.Path(f).read_text()).items():
+            if side not in ("bird", "rbird"):
+                sys.exit(f"{f}: 看不懂 {side}")
+            for name, new in some.items():
+                if lack := [k for k in ("result", "sha256", "commit", "date", "vm") if not new.get(k)]:
+                    sys.exit(f"{f}: {name} 缺 {lack}")
+                was, by = verdict(results.setdefault(side, {}).get(name))
+                if by == new["sha256"] and was != "pass" and new["result"] == "pass":
+                    print(f"{name}: 这个程序记过 {was},保留;查清后手工删掉那条再收")
+                    continue
+                results[side][name] = new
+
+
+def dump(results):
+    """每条一行,差异好读。"""
+    j = lambda x: json.dumps(x, ensure_ascii=False)
+    out = []
+    for k, v in results.items():
+        some = isinstance(v, dict) and k != "candidate"
+        out.append(f" {j(k)}: " + ("{\n" + ",\n".join(f"  {j(a)}: {j(b)}" for a, b in v.items()) + "\n }" if some else j(v)))
+    return "{\n" + ",\n".join(out) + "\n}\n"
+
+
 def edge_doc(rows, ids):
     """docs/EDGE.md:边缘节点上线必需的子集。不需要的列在 edge.txt,其余都必需。"""
     skip = {}
@@ -57,15 +114,21 @@ def edge_doc(rows, ids):
                 owner[i] = who
     need = [c for c in rows if c[0] not in skip]
     by = lambda st: [c for c in need if c[7] == st]
-    ok, bad, un = by("通过"), by("不一致"), [c for c in need if c[7] not in ("通过", "不一致")]
+    ok, bad, pend = by("通过"), by("不一致"), by("待核")
+    old = by("旧版结果")
+    un = [c for c in need if c[7] not in ("通过", "不一致", "待核", "旧版结果")]
+    none = [c for c in un if c[6] == "—"]
+    some = [c for c in un if c[6] != "—"]
+    assert len(ok) + len(bad) + len(pend) + len(old) + len(some) + len(none) == len(need)
     short = lambda x: x if len(x) <= 90 else x[:90].rsplit("`", 1)[0] + "…" if x[:90].count("`") % 2 else x[:90] + "…"
     out = ["# 边缘节点上线必需的条目", "",
            "由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。",
            "里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。", "",
-           f"**必需 {len(need)} 条:绿 {len(ok)},红 {len(bad)},未测 {len(un)}**(其中没有用例 {sum(c[6] == '—' for c in un)})。全绿才可以上线。", "",
+           f"**必需 {len(need)} 条:绿 {len(ok)},红 {len(bad)},待核 {len(pend)},旧版结果 {len(old)},有用例无有效结果 {len(some)},没有用例 {len(none)}**。全绿才可以上线。\"绿\"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算\"旧版结果\"。", "",
            "另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。", ""]
-    for name, rs in (("红", bad), ("有用例,还没有有效结果", [c for c in un if c[6] != "—"]), ("没有用例", [c for c in un if c[6] == "—"])):
+    for name, rs in (("红", bad), ("待核", pend), ("有用例,还没有有效结果", some), ("没有用例", none)):
         out += [f"## {name}({len(rs)})", ""] + (["| 编号 | 归谁 | 要求 | 用例 |", "|---|---|---|---|"] + [f"| {c[0]} | {owner.get(c[0], c[5])} | {short(c[2])} | {c[6]} |" for c in rs] if rs else ["无。"]) + [""]
+    out += [f"## 旧版结果({len(old)})", "", "以前过了,要用当前候选重跑:" + ("、".join(c[0] for c in old) or "无") + "。", ""]
     out += [f"## 不需要的({len(skip)})", "", "| 编号 | 理由 |", "|---|---|"] + [f"| {i} | {w} |" for i, w in skip.items()]
     return "\n".join(out) + "\n"
 
@@ -73,17 +136,23 @@ def edge_doc(rows, ids):
 def main():
     check = "--check" in sys.argv
     results = json.loads(RES.read_text()) if RES.exists() else {}
-    rbird, manual = results.get("rbird", {}), results.get("manual", {})
+    if "--take" in sys.argv:
+        take(results, sys.argv[sys.argv.index("--take") + 1:])
+        RES.write_text(dump(results))
+    rbird, manual, suspect = results.get("rbird", {}), results.get("manual", {}), results.get("suspect", {})
+    cand = results.get("candidate", {}).get("sha256")
     lane = results.get("lane", {})
     if wrong := [k for k, v in lane.items() if v not in ("共用", "独占") or (k not in rbird and k not in manual)]:
         sys.exit(f"results.json 的 lane 不对:{wrong}")
     text = DOC.read_text()
     ids = [m[1] for l in text.split("\n") if (m := ROW.match(l))]
+    if wrong := [i for i in (*manual, *suspect) if i not in ids]:
+        sys.exit(f"results.json 里没有这些编号:{wrong}")
     dup = {i for i in ids if ids.count(i) > 1}
     if dup:
         sys.exit(f"编号重复: {sorted(dup)}")
     bird, ncase = results.get("bird", {}), 0
-    cover, pending, special = {}, [], set()
+    cover, waiting, pending, special = {}, {}, [], set()
     tracked = subprocess.run(["git", "ls-files", "."], cwd=HERE, capture_output=True, text=True, check=True).stdout.split("\n")
     for f in sorted(HERE / x for x in tracked if x.endswith((".case.py", ".only.py"))):
         only = f.name.endswith(".only.py")
@@ -96,20 +165,14 @@ def main():
                 cover.setdefault(c, []).append(name.removeprefix("cases/"))
                 special.add(c)
             continue
-        if bird.get(name) != "pass":
+        if verdict(bird.get(name))[0] != "pass":
             pending.append(name)
+            for c in covers(f):
+                waiting.setdefault(c, []).append(name.removeprefix("cases/"))
             continue
         ncase += 1
         for c in covers(f):
             cover.setdefault(c, []).append(name.removeprefix("cases/"))
-
-    def state(i):
-        if i in manual:
-            return manual[i]
-        got = [rbird.get("cases/" + n) for n in cover.get(i, [])]
-        if "fail" in got or "error" in got:
-            return "不一致"
-        return "通过" if got and all(g == "pass" for g in got) else "未测"
 
     stat, out = {}, []
     for l in text.split("\n"):
@@ -118,28 +181,31 @@ def main():
             c = split(l)
             if len(c) != 8:
                 sys.exit(f"{m[1]}: 这一行有 {len(c)} 列,应为 8 列;正文里的 | 要写成 \\|")
-            st = state(m[1])
+            st = state(m[1], cover.get(m[1], []) + waiting.get(m[1], []), rbird, manual, suspect, cand)
             c[6], c[7] = "<br>".join(x + ("(专有)" if x.endswith(".only") else "") for x in cover.get(m[1], [])) or "—", st
+            if m[1] in waiting:
+                c[6] = "<br>".join([c[6]] * (c[6] != "—") + [x + "(官方未跑通)" for x in waiting[m[1]]])
             l = "| " + " | ".join(c) + " |"
-            s = stat.setdefault(c[1], dict(n=0, cased=0, own=0, ok=0, bad=0))
+            s = stat.setdefault(c[1], dict(n=0, cased=0, own=0, ok=0, old=0, bad=0))
             s["n"] += 1
             s["cased"] += m[1] in cover and m[1] not in special
             s["own"] += m[1] in special
             s["ok"] += st == "通过"
+            s["old"] += st == "旧版结果"
             s["bad"] += st == "不一致"
         out.append(l)
-    tbl = ["| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过 | 不一致 |", "|---|---|---|---|---|---|"]
-    tot = dict(n=0, cased=0, own=0, ok=0, bad=0)
+    tbl = ["| 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |", "|---|---|---|---|---|---|---|"]
+    tot = dict(n=0, cased=0, own=0, ok=0, old=0, bad=0)
     must = dict(tot)
     for k in sorted(stat):
         s = stat[k]
-        tbl.append(f"| {k} | {s['n']} | {s['cased']} | {s['own']} | {s['ok']} | {s['bad']} |")
+        tbl.append(f"| {k} | {s['n']} | {s['cased']} | {s['own']} | {s['ok']} | {s['old']} | {s['bad']} |")
         for x in tot:
             tot[x] += s[x]
             must[x] += s[x] if k in "1234" else 0
     for name, t in (("**1–4 合计(替换前必须全绿)**", must), ("全部", tot)):
         pct = f"({100 * t['cased'] / t['n']:.0f}%)"
-        tbl.append(f"| {name} | {t['n']} | {t['cased']} {pct} | {t['own']} | {t['ok']} | {t['bad']} |")
+        tbl.append(f"| {name} | {t['n']} | {t['cased']} {pct} | {t['own']} | {t['ok']} | {t['old']} | {t['bad']} |")
     tbl.append(f"\n用例 {ncase} 个已在官方 bird 上跑通且两遍一致" + (f",{len(pending)} 个还没有:{'、'.join(pending)}" if pending else "") + "。")
     edge = edge_doc([c for l in out if (m := ROW.match(l)) and (c := split(l))[1] in "1234"], ids)
     new = re.sub(r"(<!-- 统计开始 -->\n).*?(<!-- 统计结束 -->)", lambda m: m[1] + "\n".join(tbl) + "\n" + m[2], "\n".join(out), flags=re.S)
@@ -154,4 +220,5 @@ def main():
     print("\n".join(tbl))
 
 
-main()
+if __name__ == "__main__":
+    main()

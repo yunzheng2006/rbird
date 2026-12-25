@@ -7,7 +7,10 @@
 - 新用例先过 `--twice`,再过 `--mutate`,还要人看一遍 `--impl bird -v` 的记录是否合理:两遍一致只说明稳定,不说明测对了东西。
 - 只用文档保留地址(也可用 198.18.0.0/15)与 ASN。常见的无效前缀表含文档保留段,照搬会让全部路由走拒绝分支,要去掉。
 - 容易不稳定的地方:随机 MAC 会改变链路本地地址(用 `common.link`);非最优路由的先后取决于谁先到(对端逐个起);`show route P protocol X` 在前缀存在但不属于 X 时也不报 8001(用 `common.wait_from`)。
-- `results.json` 记录两边结果,`coverage.py` 据此更新清单的"用例""状态"列与统计;`--check` 只检查。
+- `results.json` 记录两边结果和是哪个程序、哪天、哪台虚拟机跑的,`coverage.py` 据此更新清单的"用例""状态"列与统计;`--check` 只检查。
+- 登记结果不要手抄:`run.py --record r.json --commit <提交> --vm VM1 …`,再 `coverage.py --take r.json`。换了候选先改 `results.json` 的 `candidate`,旧程序的结果随即变成"旧版结果"。
+- 改了 `run.py` 的判定跑 `compat/run_check.py`,改了 `coverage.py` 跑 `compat/cases/coverage_check.py`,都不用实验机。
+- `lint.py` 列出没量到东西也会算过的写法;`lint.py --gate origin/main` 拦新增的裸 `all(…)`。
 
 ## 正确性门 `compat/gate.sh`
 

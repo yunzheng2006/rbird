@@ -3,45 +3,96 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 373 条:绿 351,红 9,未测 13**(其中没有用例 13)。全绿才可以上线。
+**必需 375 条:绿 0,红 8,待核 39,旧版结果 312,有用例无有效结果 10,没有用例 6**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
-## 红(9)
+## 红(8)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | CFG-010 | conf | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | — |
 | RIB-014 | conf | 改**导入**过滤器,没开 `import table`,请对端重发(路由刷新)后全表重算完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 … | — |
 | CMD-084 | conf | `configure` 不比 bird 慢 | — |
-| CMD-089 | rib | 会话重开、整表正在下发时,`show route`、`show route count`、`show protocols all` 不得空等:从敲下到答完,中位与官方差不超过 0.… | — |
-| OVL-008 | conf | "高":每个会话减速。**判据(12-24 协调者改,按效果判)**:发得猛的会话读速降到限速值以内;同时在场的少量更新会话,从收到到下发的时延不超过没压力时的 1.5 倍和 1 … | — |
-| OVL-012 | conf | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | — |
+| OVL-008 | conf | "高":每个会话减速。**判据(12-24 协调者改,按效果判)**:发得猛的会话读速降到限速值以内;同时在场的少量更新会话,从收到到下发的时延不超过没压力时的 1.5 倍和 1 … | load/high.only(专有) |
+| OVL-012 | conf | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | load/refused.only(专有) |
 | OVL-018 | bgp | **分两级(业主 12-24 同意):第一台换装,各档位、各核数的 CPU 时间(不挂 perf)和周期(挂 perf)都 ≤ 官方 1.0 倍,常驻内存 ≤ 1.0 倍(含限内存… | — |
 | OVL-030 | conf | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | — |
 | OVL-033 | conf | 反复断线重灌之后,常驻要停在一个水平:至少 20 轮,每轮静止后取数,后 10 轮没有上升趋势(三条都过才算:斜率不到误差的 2 倍;斜率加 2 倍误差推 10 轮不超过均值的 5… | — |
 
-## 有用例,还没有有效结果(0)
+## 待核(39)
 
-无。
+| 编号 | 归谁 | 要求 | 用例 |
+|---|---|---|---|
+| RIB-008 | rib | 百万级路由表下的更新、撤销、遍历不阻塞控制口、OSPF、BFD | — |
+| RIB-009 | cli, rib | `show route` 边走边让出,客户端断开后立即停止遍历 | — |
+| RIB-021 | conf | 整表变化的收敛时间不差于官方:一路、两路、五路全表对端,分别做整表换属性、断线重连。终点是内核和对端都与源头一致。同场各 3 遍,中位数 ≤ 官方的 1.1 倍 | — |
+| RIB-022 | rib | 三家来源不同的真实全表同时在时,与官方逐条相同:每个前缀的全部路由(含落选的)及全部属性、内核、发给对端的内容;v4、v6 都比,1 分片和 4 分片各一遍;断开其中一路后、接回后… | — |
+| BGP-004 | bgp | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | bgp/ibgp |
+| BGP-005 | bgp | iBGP 学来的不再发给普通 iBGP 邻居 | bgp/ibgp |
+| BGP-007 | bgp | `interpret communities off;` 与默认开(no-export、no-advertise 在哪些情况下拦截)。默认 `yes`(config.Y:75),不… | bgp/options |
+| BGP-008 | bgp | `local as X; neighbor A as Y;`、`local IP as X;`、`source address IP;`、… | bgp/options |
+| BGP-009 | bgp, sys | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | bgp/options |
+| BGP-013 | bgp, sys | `password "…";` 与 `authentication md5;`(TCP MD5);密码错时连不上;改密码后的行为 | bgp/options |
+| BGP-015 | bgp | 计时器:`hold time` `keepalive time`(协商取小)、默认 240 / 三分之一、`connect retry time`(默认 120,config.Y:… | bgp/session |
+| BGP-021 | bgp | UPDATE 编码:属性次序、标志位、同属性合并、撤销、MP_REACH / UNREACH、End-of-RIB | bgp/open |
+| BGP-022 | bgp | 未知可选传递属性原样转发并置 partial 位 | bgp/wire0<br>bgp/wire1<br>bgp/wire2 |
+| BGP-025 | bgp | eBGP 默认 local_pref 100(config.Y:77);iBGP 传 local_pref;eBGP 出方向去掉 local_pref 与(非起源的)MED。选路算… | bgp/ebgp |
+| BGP-027 | bgp | 连接冲突处理(两边同时连) | bgp/session |
+| BGP-030 | bgp, cli | 状态字样 `Idle Connect Active OpenSent OpenConfirm Established Close Passive Down` | bgp/session |
+| OSPF-003 | ospf | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | ospf/basic |
+| OSPF-004 | ospf | `stub; cost N;` 接口:宣告网段、不发 hello | ospf/basic |
+| CMD-080 | conf | `show ospf neighbors` 在 1 秒内答完 | — |
+| CMD-081 | conf | 单条精确前缀的 `show route P protocol X primary`、`show ospf topology X` 在 2 秒内 | — |
+| CMD-082 | cli | `show protocols`、`show route count` 在 20 秒内 | — |
+| CMD-083 | conf | `show route protocol X`(按会话列源)在 8 秒内;全表 `show route where …` 30 秒内 | — |
+| CMD-088 | rib | `show route exported 协议`(以及 `export`、`noexport`、`preexport`)对管道协议也列出实际的路由,与官方逐条相同 | — |
+| CMD-089 | rib | 会话重开、整表正在下发时,`show route`、`show route count`、`show protocols all` 不得空等:从敲下到答完,中位与官方差不超过 0.… | — |
+| LIFE-018 | daemon | 关闭耗时:全表时也要在 systemd 默认 90 秒内退出 | — |
+| OVL-003 | conf | 过载时控制口仍可用(见 CMD-080…082) | — |
+| OVL-009 | conf | **任何内存级别,缺省都不拒收、不丢弃、不断会话**;告急只放慢读取,保底速率足够及时处理 keepalive 与撤销。撤销优先只能跨前缀:同一前缀严格按收到的先后处理,"撤销后马… | — |
+| OVL-017 | conf | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | — |
+| OVL-020 | conf | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0)。同组另有进程先被 OOM 杀时,内核会在它的内存还没从账上减掉的空当里再挑一个,组… | — |
+| OVL-021 | conf | 同样压力下,BFD 会话与 OSPF 邻居全程不掉(对端日志没有断开记录) | — |
+| OVL-022 | conf | 同样压力下,BGP 会话全程不断(对端看到的建立次数不变) | — |
+| OVL-023 | conf | 同样压力下,对外宣告不变:对端收到的我方前缀没有撤销、没有属性变化 | — |
+| OVL-024 | conf | 压力消失后路由自动补全:与没有压力的同一套配置逐条对照一致 | — |
+| OVL-025 | conf | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | — |
+| OVL-026 | rib | 小内存机器(总内存 2 GB,官方在跑时可用只剩约 150 MB)能完成替换与启动灌表:从启动到收敛的**峰值**内存 ≤ 官方同一时刻常驻 + 150 MB,目标不高于官方;不被… | — |
+| OVL-031 | rib | 内存上限只比稳定占用高约 4% 时,长时间持续改路由不得被 OOM 杀:一直改到属性索引真的翻倍(至少换掉 50 万份属性,或改满 10 分钟),进程没死、会话没断、最后与对端发出… | — |
+| OVL-032 | rib | 长时间反复断线、重灌之后,程序自己没释放的内存(分配器记的已分配字节)没有持续上涨的趋势,或能证明有上限、写明上限是多少。与还没归还给系统的空闲内存分开算 | — |
+| OVL-034 | rib | 负载级别升高时,新会话的整表下发与内核协议的首次写入可以让路,但不能慢到不合用:同场对官方,被抢 CPU 或限内存触发 Elevated、High 时,100 万条从会话建立到对端… | — |
+| CMT-043 | daemon | 过载时回退不推迟 | — |
 
-## 没有用例(13)
+## 有用例,还没有有效结果(10)
+
+| 编号 | 归谁 | 要求 | 用例 |
+|---|---|---|---|
+| BFD-007 | bfd, daemon | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | load/bfdbusy(官方未跑通) |
+| CMD-087 | conf | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 … | cli/verbatim.only(专有) |
+| KRN-027 | sys | 接口断开又恢复后,内核自己删掉的那些路由(尤其去 iBGP 邻居的主机路由)重新写回要多久,不比官方差:平时、整表正在重灌或大批撤销时各测;断 1 秒和瞬断(断开与恢复的通知落在同… | kernel/ifdown(官方未跑通) |
+| KRN-028 | sys | 带 `-R` 接手后第一轮扫描途中,已扫到的路由再更新或撤销,内核必须当场跟上,不能等下一次定期扫描;新增被内核以"已存在"拒绝时,几秒内要核对一遍:是自己的就改对,是别的程序的不… | kernel/takeover.only(专有) |
+| LIFE-019 | igp | 进程或整机停住(8、60、130 秒)再恢复:断开的会话、删掉的内核路由、恢复用时都不比官方差。规则(有意与官方不同,写进兼容说明):本端停顿 ≥ 该会话检测时间且停之前是 up,… | load/frozen(官方未跑通) |
+| EXC-006 | igp | 长时间抖动(每 2 秒断一次,持续 10 分钟)后状态正确、内存不涨 | load/flapping(官方未跑通) |
+| OVL-001 | daemon, bfd, ospf | BFD、OSPF hello、keepalive 永远先发:全表收敛 + CPU 被抢占时邻居不掉 | load/bfdbusy(官方未跑通) |
+| OVL-004 | daemon | 内存上限取 配置 / cgroup `memory.max` / 物理内存比例 的最小;PSI 与换页计入 | daemon/memlimit.only(专有) |
+| OVL-007 | daemon, rib | "偏高":完整下发 / 重载 / 大查询改成小步慢走,**不完全停**(压力长期偏高时新会话也要能收到路由);归还空闲内存 | daemon/elevated.only(专有) |
+| OVL-014 | daemon | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | daemon/conserve.only(专有) |
+
+## 没有用例(6)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | RIB-015 | conf | 改**导出**过滤器,本地重放,全表重新下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,… | — |
 | RIB-016 | conf | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性… | — |
-| RIB-021 | conf | 整表变化的收敛时间不差于官方:一路、两路、五路全表对端,分别做整表换属性、断线重连。终点是内核和对端都与源头一致。同场各 3 遍,中位数 ≤ 官方的 1.1 倍 | — |
-| KRN-027 | sys | 接口断开又恢复后,内核自己删掉的那些路由(尤其去 iBGP 邻居的主机路由)重新写回要多久,不比官方差:平时、整表正在重灌或大批撤销时各测;断 1 秒和瞬断(断开与恢复的通知落在同… | — |
+| OSPF-019 | ospf, sys | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down… | — |
+| KRN-029 | sys | `merge paths` 默认关(no,krt.h:48 zeroed):同前缀两条等价候选时,内核只写单下一跳,与官方一致。不写时按默认关生效。**默认那一档必测**:两条等价… | — |
 | EXC-008 | 验收 | 上层系统自己的集成实验在换成 rbird 后结果不变 | — |
 | OVL-002 | rib, bgp | 撤销与下一跳失效先于新增处理 | — |
-| OVL-004 | daemon | 内存上限取 配置 / cgroup `memory.max` / 物理内存比例 的最小;PSI 与换页计入 | — |
-| OVL-007 | daemon, rib | "偏高":完整下发 / 重载 / 大查询改成小步慢走,**不完全停**(压力长期偏高时新会话也要能收到路由);归还空闲内存 | — |
-| OVL-014 | daemon | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | — |
-| OVL-020 | conf | 限内存(cgroup)下全表 + 对端猛发 + 旁边程序抢内存:进程不被杀(OOM 计数为 0)。同组另有进程先被 OOM 杀时,内核会在它的内存还没从账上减掉的空当里再挑一个,组… | — |
-| OVL-025 | conf | 限 CPU(cgroup)且有程序抢占时,020–024 同样成立 | — |
-| OVL-032 | rib | 长时间反复断线、重灌之后,程序自己没释放的内存(分配器记的已分配字节)没有持续上涨的趋势,或能证明有上限、写明上限是多少。与还没归还给系统的空闲内存分开算 | — |
-| OVL-034 | rib | 负载级别升高时,新会话的整表下发与内核协议的首次写入可以让路,但不能慢到不合用:同场对官方,被抢 CPU 或限内存触发 Elevated、High 时,100 万条从会话建立到对端… | — |
+
+## 旧版结果(312)
+
+以前过了,要用当前候选重跑:CFG-001、CFG-002、CFG-003、CFG-004、CFG-005、CFG-006、CFG-007、CFG-008、CFG-009、CFG-011、CFG-012、CFG-013、CFG-014、CFG-015、CFG-016、CFG-030、CFG-031、CFG-032、CFG-033、CFG-034、CFG-035、CFG-036、CFG-050、CFG-051、CFG-052、CFG-053、CFG-054、CFG-055、CFG-056、CFG-057、CFG-070、CFG-071、CFG-072、CFG-073、CFG-074、CFG-075、CFG-076、CFG-077、CFG-078、CFG-079、CFG-090、CFG-091、CFG-092、CFG-094、CFG-095、SW-001、SW-002、SW-005、SW-006、SW-007、SW-008、SW-009、SW-010、SW-011、SW-012、SW-013、SW-014、SW-017、FLT-001、FLT-002、FLT-003、FLT-004、FLT-005、FLT-006、FLT-007、FLT-008、FLT-009、FLT-010、FLT-011、FLT-012、FLT-013、FLT-014、FLT-015、FLT-016、FLT-017、FLT-018、FLT-019、FLT-020、FLT-021、FLT-022、FLT-023、FLT-024、FLT-025、FLT-026、FLT-027、FLT-028、FLT-029、FLT-030、FLT-034、FLT-031、FLT-032、FLT-033、RIB-001、RIB-002、RIB-003、RIB-004、RIB-005、RIB-006、RIB-007、RIB-010、RIB-012、RIB-013、RIB-018、RIB-019、RIB-020、BGP-001、BGP-002、BGP-003、BGP-047、BGP-050、BGP-051、BGP-052、BGP-053、BGP-054、BGP-055、BGP-056、BGP-057、BGP-010、BGP-011、BGP-014、BGP-016、BGP-017、BGP-018、BGP-019、BGP-020、BGP-023、BGP-024、BGP-026、BGP-028、BGP-029、BGP-040、BGP-041、BGP-042、BGP-043、BGP-044、BGP-045、BGP-046、OSPF-001、OSPF-002、OSPF-005、OSPF-006、OSPF-007、OSPF-008、OSPF-009、OSPF-010、OSPF-011、OSPF-012、OSPF-013、OSPF-014、OSPF-015、OSPF-016、OSPF-017、OSPF-018、BFD-001、BFD-002、BFD-003、BFD-004、BFD-005、BFD-006、RPKI-001、RPKI-002、RPKI-003、RPKI-004、RPKI-005、RPKI-006、RPKI-007、CMD-001、CMD-002、CMD-003、CMD-004、CMD-005、CMD-006、CMD-007、CMD-008、CMD-009、CMD-010、CMD-011、CMD-012、CMD-020、CMD-021、CMD-022、CMD-023、CMD-024、CMD-025、CMD-026、CMD-027、CMD-028、CMD-029、CMD-030、CMD-031、CMD-032、CMD-033、CMD-034、CMD-035、CMD-036、CMD-037、CMD-038、CMD-039、CMD-040、CMD-041、CMD-042、CMD-043、CMD-044、CMD-045、CMD-046、CMD-047、CMD-048、CMD-049、CMD-050、CMD-051、CMD-060、CMD-061、CMD-062、CMD-063、CMD-064、CMD-065、CMD-066、CMD-067、CMD-068、CMD-069、CMD-070、CMD-071、CMD-072、CMD-073、CMD-075、CMD-085、CMD-086、RCF-001、RCF-002、RCF-003、RCF-004、RCF-005、RCF-006、RCF-007、RCF-010、RCF-011、RCF-012、RCF-013、RCF-014、RCF-015、RCF-016、RCF-017、RCF-018、RCF-019、KRN-001、KRN-002、KRN-003、KRN-004、KRN-005、KRN-006、KRN-007、KRN-008、KRN-009、KRN-010、KRN-011、KRN-012、KRN-013、KRN-014、KRN-015、KRN-016、KRN-018、KRN-019、KRN-020、KRN-021、KRN-022、KRN-023、KRN-024、KRN-025、LIFE-001、LIFE-002、LIFE-003、LIFE-004、LIFE-005、LIFE-006、LIFE-007、LIFE-010、LIFE-012、LIFE-013、LIFE-015、LIFE-016、LIFE-017、LOG-001、LOG-002、LOG-003、LOG-004、LOG-005、LOG-006、LOG-007、LOG-008、EXC-001、EXC-002、EXC-003、EXC-004、EXC-005、EXC-007、EXC-009、OVL-011、OVL-015、OVL-016、OVL-019、OVL-027、OVL-028、OVL-029、CMT-010、CMT-011、CMT-028、CMT-036、CMT-037、CMT-041、CMT-044、CMT-052、CMT-054。
 
 ## 不需要的(56)
 
