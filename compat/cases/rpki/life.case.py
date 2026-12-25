@@ -11,6 +11,7 @@ from common import head, link  # noqa: E402
 PAIR = True
 COVERS = ["RPKI-001", "RPKI-003", "RPKI-007"]
 MUTATE = ("expire keep 600;", "expire keep 1200;")
+EMPTY_OK = {"都连不上时有没有记录": "这一步 ROA 服务器还没开,表里就该是 0 条;后面开了变成 1 条"}
 CONF = head(1) + """
 roa4 table r4;
 roa6 table r6;
