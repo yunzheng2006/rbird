@@ -77,8 +77,44 @@ struct Conn {
     stream: TcpStream,
     token: u64,
     connecting: bool,
-    out: Vec<u8>,
+    /// 正在写的那个报文剩下的,一定写完,不能半截换掉;和等在后面的最新一个。
+    ///
+    /// 来源可以只发不收,还不停地逼我们回请求。都留着没有上限,停读又会和正堵着往这边写的来源两头卡住。
+    /// 而新的请求说的总是"照我现在的状态给我数据",旧的没发出去就不必发了;Error 之后紧跟着就关,不会被盖。
+    now: Vec<u8>,
+    next: Option<Vec<u8>>,
+    /// 盖掉过没发出去的,已经说过一次。
+    deaf: bool,
     interest: Interest,
+}
+
+impl Conn {
+    /// 能写多少写多少。
+    fn send(&mut self) {
+        while !self.connecting {
+            if self.now.is_empty() {
+                match self.next.take() {
+                    Some(d) => self.now = d,
+                    None => break,
+                }
+            }
+            match self.stream.write(&self.now) {
+                Ok(n) => drop(self.now.drain(..n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // 真断了读的时候会知道
+                Err(_) => break,
+            }
+        }
+    }
+    /// 排一个报文。返回假:对方一直不收,前一个没发出去就被盖掉了。
+    fn queue(&mut self, d: Vec<u8>) -> bool {
+        self.send();
+        if self.now.is_empty() {
+            self.now = d;
+            return true;
+        }
+        self.next.replace(d).is_none()
+    }
 }
 
 struct Inst {
@@ -356,14 +392,19 @@ impl Worker {
                         x.more = false;
                         if let Some(mut c) = x.conn.take() {
                             // 里面可能是 Error 报文,尽力写一次
-                            let _ = c.stream.write(&c.out);
-                            c.out.clear();
+                            c.send();
                         }
                     }
                 }
                 Output::Send(id, d) => {
                     if let Some(c) = x.conn.as_mut().filter(|c| c.id == id) {
-                        c.out.extend(d);
+                        if !c.queue(d) && !std::mem::replace(&mut c.deaf, true) {
+                            log!(
+                                Warn,
+                                "{}: Cache server does not read our queries, sending only the latest one",
+                                x.name
+                            );
+                        }
                     }
                 }
                 Output::Route(w, net, attrs) => {
@@ -390,17 +431,10 @@ impl Worker {
             return;
         };
         let Some(c) = x.conn.as_mut() else { return };
-        while !c.connecting && !c.out.is_empty() {
-            match c.stream.write(&c.out) {
-                Ok(n) => drop(c.out.drain(..n)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // 真断了读的时候会知道
-                Err(_) => break,
-            }
-        }
+        c.send();
         let want = Interest {
             read: !c.connecting && !x.full,
-            write: c.connecting || !c.out.is_empty(),
+            write: c.connecting || !c.now.is_empty(),
         };
         if want != c.interest && self.r.modify(&c.stream, Token(c.token), want).is_ok() {
             c.interest = want;
@@ -465,7 +499,9 @@ impl Worker {
                     stream,
                     token,
                     connecting: true,
-                    out: Vec::new(),
+                    now: Vec::new(),
+                    next: None,
+                    deaf: false,
                     interest: Interest::WRITE,
                 });
             }
@@ -713,7 +749,9 @@ mod tests {
                 stream,
                 token: 1,
                 connecting: false,
-                out: Vec::new(),
+                now: Vec::new(),
+                next: None,
+                deaf: false,
                 interest: Interest::READ,
             }),
             chans: [Some(rib.open_channel(channel()).unwrap().importer()), None],
@@ -765,6 +803,41 @@ mod tests {
         x.hand_over(false);
         within("撤销", Duration::from_secs(1), || !valid(&rib, 1));
         assert!(x.deadline().is_none());
+    }
+
+    /// 对方只发不收,逼着我们不停地回请求:没发出去的最多留两个报文;它肯收了以后,收到的个个完整,
+    /// 最后一个是最新的。
+    #[test]
+    fn queries_to_a_deaf_source_do_not_pile_up() {
+        let (_r, _main, rib) = table();
+        let (mut x, mut peer) = inst(&rib);
+        let c = x.conn.as_mut().unwrap();
+        let query = |serial: u32| {
+            let mut d = vec![0, 1, 0, 7, 0, 0, 0, 12];
+            d.extend(serial.to_be_bytes());
+            d
+        };
+        let (mut n, mut dropped) = (0, 0);
+        while dropped < 20_000 {
+            n += 1;
+            dropped += !c.queue(query(n)) as u32;
+            let held = c.now.len() + c.next.as_ref().map_or(0, Vec::len);
+            assert!(held <= 24, "攒了 {held} 字节");
+            assert!(n < 50_000_000, "一直没堵住,测不出东西");
+        }
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let (mut last, mut got) = (0, 0);
+        let mut one = [0; 12];
+        while last < n {
+            peer.read_exact(&mut one).unwrap();
+            c.send();
+            let serial = u32::from_be_bytes(one[8..].try_into().unwrap());
+            assert_eq!(one[..], query(serial)[..], "不完整");
+            assert!(serial > last, "次序乱了");
+            (last, got) = (serial, got + 1);
+        }
+        assert!(got < n && c.now.is_empty() && c.next.is_none());
     }
 
     /// 套接字空了一瞬,开始往表里送,这时又来了数据:只送一段就回去读,不把攒着的全送完。
