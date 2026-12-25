@@ -192,6 +192,28 @@ def run(t):
     d = t.dut(ns["a"], DUT)
     settle(t, d, "收敛", lambda: full(d, "core4", 2) and full(d, "core6", 2) and "198.51.101.0/24" in d("show route").text and "2001:db8:101::/48" in d("show route").text)
     _ospf003(t, ns, d, ps)
+
+    # ---- OSPF-004:stub 接口宣告网段但不发 Hello ----
+    # dmz 配了 stub; cost 3; → 应在 Router-LSA 有 stubnet 203.0.113.0/24 metric 3
+    # 且 dmz 不出现在 ospf interface 列表(stub 口不跑 OSPF hello)
+    state4 = d("show ospf state core4").text
+    t.rec("OSPF-004 dmz stubnet", "stubnet 203.0.113.0/24 metric 3" in state4)
+    assert "stubnet 203.0.113.0/24 metric 3" in state4, \
+        "stub 接口 dmz 的 203.0.113.0/24 不在 Router-LSA state 中"
+    iface4 = d("show ospf interface core4").text
+    t.rec("OSPF-004 dmz 不在 interface", "dmz" not in iface4)
+
+    # ---- OSPF-008:导入/导出过滤器 ----
+    # 导入:192.0.2.16/30(b-c 跨链路)被 reject → 不应出现在 DUT 路由表
+    rt = d("show route").text
+    t.rec("OSPF-008 imp reject 192.0.2.16/30", "192.0.2.16/30" not in rt)
+    # 导出:edge0 有 198.18.7.7/32(匹配 /32 → E1 metric 10)
+    #       和 198.18.8.1/24(不匹配 net.len ~ [32,128] → 不导出)
+    # 检查对端 b 的路由表
+    b_rt = ps["b"]("show route").text
+    t.rec("OSPF-008 exp 198.18.7.7/32 到 b", "198.18.7.7/32" in b_rt)
+    t.rec("OSPF-008 exp 198.18.8.0/24 不到 b", "198.18.8.0/24" not in b_rt)
+
     for c in ("show ospf neighbors", "show ospf neighbors core4", "show ospf neighbors core6 \"to-b\"", "show ospf interface core4", "show ospf interface core6",
               "show ospf topology core4", "show ospf topology core6", "show ospf topology all core4", "show ospf state core4", "show ospf state all core6",
               "show ospf core4", "show ospf core6", "show route where source != RTS_DEVICE", "show protocols"):
