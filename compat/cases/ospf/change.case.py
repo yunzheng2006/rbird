@@ -49,6 +49,32 @@ def run(t):
     conf("删 stub 口", dut(), 2)
     conf("stub router", dut(extra="stub router yes;"), 2)
     t.routes("stub router 时 c 看", ps["c"]("show route where source ~ [ RTS_OSPF, RTS_OSPF_IA ]").raw)
+    # OSPF-006:stub router yes → 链路度量变 max(65535),自己的 stubnet 仍可达
+    sr_state = d("show ospf state core4").text
+    # 提取 DUT(distance 0)段中 router-to-router 链路的度量
+    in_dut = False
+    sr_link_metrics = []
+    for ln in sr_state.split("\n"):
+        s = ln.strip()
+        if s.startswith("router 192.0.2.1") and "metric" not in s:
+            in_dut = True
+            continue
+        if in_dut:
+            if s.startswith("router ") and "metric" not in s:
+                break  # 下一个顶层 router 段
+            # 只看 router-to-router 链路(非 stubnet/external/distance)
+            if s.startswith("router ") and "metric" in s:
+                m = re.search(r"metric (\d+)", s)
+                if m:
+                    sr_link_metrics.append(int(m.group(1)))
+    t.rec("OSPF-006 stub router 链路度量", sr_link_metrics)
+    # stub router → router-to-router 链路度量应为 65535
+    if sr_link_metrics:
+        assert all(v == 65535 for v in sr_link_metrics), \
+            f"stub router yes 但链路度量不全是 65535: {sr_link_metrics}"
+    # 对端仍能通过直连到达 DUT 的 loopback
+    b_rt = ps["b"]("show route for 198.18.255.1").text
+    t.rec("OSPF-006 b 仍达 DUT loopback", "198.18.255.1" in b_rt)
     conf("还原", dut(), 2)
     conf("不宣告 loopback", dut(stub=False), 2)
     conf("再宣告", dut(), 2)
