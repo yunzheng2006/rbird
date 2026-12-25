@@ -127,7 +127,7 @@ def once(o, impl, prog, cap, calm):
             """这几路最后一条前缀都收到了第 v 版:最晚那路的时刻;没齐是 None。"""
             x = json.load(open(f"{f.dir}/watch")) if os.path.exists(f"{f.dir}/watch") else {}
             y = [x.get(str(64510 + i), [None, 0]) for i in who]
-            return max(t for _, t in y) if all(k == v and t > since for k, t in y) else None
+            return max(t for _, t in y) if every(y, lambda x: x[0] == v and x[1] > since, len(who)) else None
 
         def wait(what, fn, most=240):
             t = time.monotonic()
@@ -140,7 +140,7 @@ def once(o, impl, prog, cap, calm):
             return time.monotonic()
 
         def rest(v):
-            wait("备好下一版", lambda: all(load(i).get("ready") == v + 1 for i in range(PEERS)))
+            wait("备好下一版", lambda: every(range(PEERS), lambda i: load(i).get("ready") == v + 1, PEERS))
             time.sleep(2)
 
         stat = lambda: {k: int(v) for k, v in (y.split() for y in g.get("memory.stat").splitlines())}
@@ -175,7 +175,7 @@ def once(o, impl, prog, cap, calm):
                 t0 = time.monotonic()
                 for i in who:
                     d(f"restart s{i}")
-                wait("重连收齐", lambda: all(f"up{ups[i] + 1}" in load(i)["sent"] for i in who) and seen(2, who, t0))
+                wait("重连收齐", lambda: every(who, lambda i: f"up{ups[i] + 1}" in load(i)["sent"], len(who)) and seen(2, who, t0))
                 t = seen(2, who, t0)
                 info["重连"].append(round(t - t0, 2))
                 info["其中建立"].append(round(max(load(i)["at"] for i in who) - t0, 2))
@@ -276,10 +276,12 @@ def main():
         if how == "free":
             continue
         ref = got.get(spec + "@free", [])
+        # 1、2、5 有一遍不过就是不达标;都过但遍数不够是判不清,不拿一两遍当过。3、4 看用时,有效遍数不够时过不过都不作数
+        ran, enough = len(v) >= o.times, len(clean(v)) >= o.times and len(clean(ref)) >= o.times
         rows = {
             "1 没被杀、没碰到上限、没到危急": every(v, lambda i: not i["被杀"] and i["碰到上限次数"] == 0 and "critical" not in i["到过的级别"], 1),
             "2 会话、OSPF、BFD 不断,路由相同": every(v, lambda i: not (i["会话断过"] + i["OSPF 断过"] + i["BFD 断过"]) and i["摘要相同"], 1),
-            "4 停手后 60 秒内退出高": bool(clean(v)) and all(i.get("停手后几秒退出高") is not None and i["停手后几秒退出高"] <= 60 for i in clean(v)),
+            "4 停手后 60 秒内退出高": enough and every(clean(v), lambda i: i.get("停手后几秒退出高") is not None and i["停手后几秒退出高"] <= 60, o.times),
             "5 峰值离上限至少 10%": every(v, lambda i: i["离上限"] >= 0.1, 1),
         }
         slow = []
@@ -287,16 +289,18 @@ def main():
             x, y = times(v, what), times(ref, what)
             if x and y:
                 slow.append((what, mid(x), mid(y), round(mid(x) / mid(y), 3)))
-        rows["3 换表、重连不比不限内存慢 10% 以上"] = len(slow) == 2 and all(s[3] <= 1.1 for s in slow)
-        enough = len(clean(v)) >= o.times and len(clean(ref)) >= o.times
+        rows["3 换表、重连不比不限内存慢 10% 以上"] = enough and len(slow) == 2 and every(slow, lambda s: s[3] <= 1.1, 2)
         print(f"== {name}@{how},{len(v)} 遍,用时有效 {len(clean(v))} 遍;用时(秒,限内存、不限、倍数)", slow, "" if enough else ",有效遍数不够,第 3、4 条判不清")
         for what, fn in parts.items():
             x, y = ([t for i in clean(w) for t in fn(i)] for w in (v, ref))
             if x and y:
                 print(f"  另记 重连{what}:限内存 {mid(x)}({min(x)}–{max(x)}),不限 {mid(y)}({min(y)}–{max(y)})")
         for k in sorted(rows):
-            print("  判不清" if k[0] in "34" and not enough else "  达标" if rows[k] else "  不达标", k)
-            bad += not rows[k]
+            said = ("达标" if rows[k] else "不达标") if enough else "判不清"
+            if k[0] not in "34":
+                said = "不达标" if not rows[k] else "达标" if ran else "判不清"
+            print(f"  {said}", k)
+            bad += said != "达标"
     sys.exit(1 if bad else 0)
 
 

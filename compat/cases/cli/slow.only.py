@@ -9,7 +9,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head  # noqa: E402
+from common import every, head  # noqa: E402
 
 COVERS = ["CMD-086"]
 N = 200000
@@ -102,7 +102,7 @@ def run(t):
     assert cut() == 1, f"一个人在等,断了 {cut()} 个"
     ends = [drain(c) for c in cs]
     assert [k for k, x in enumerate(ends) if not x[0]] == [0], f"断的应是第 0 个(最久):{[(k, x) for k, x in enumerate(ends) if not x[0]]}"
-    assert all(x[1] == N for x in ends[1:]), "没被断的内容不全"
+    assert every(ends[1:], lambda x: x[1] == N, SLOTS - 2), "没被断的内容不全"
     print("被断的收到的最后一行:", ends[0][2][-160:])
     h.join(120)
     assert res["good"][:2] == (True, N), f"正常速度收的被断了:{res}"
@@ -122,7 +122,7 @@ def run(t):
     assert cut() == n + 1, f"断了 {cut() - n} 个"
     ends = [drain(c) for c in lows]
     assert [k for k, x in enumerate(ends) if not x[0]] == [0], f"应断受限口里最久的第 0 个:{[(k, x) for k, x in enumerate(ends) if not x[0]]}"
-    assert all(drain(c)[:2] == (True, N) for c in top), "管理口的被先断了"
+    assert every(top, lambda c: drain(c)[:2] == (True, N), SLOTS - LOW_SLOTS), "管理口的被先断了"
     for c in (*lows, *top):
         c.close()
     idle()
@@ -149,4 +149,4 @@ def run(t):
     assert cut() == n + 1, f"断了 {cut() - n} 个"
     ends = [drain(c) for c in lows]
     assert [k for k, x in enumerate(ends) if not x[0]] == [0], f"应断受限口里最久的第 0 个:{[(k, x) for k, x in enumerate(ends) if not x[0]]}"
-    assert all(drain(c)[:2] == (True, N) for c in top), "受限口的事断了管理口的"
+    assert every(top, lambda c: drain(c)[:2] == (True, N), SLOTS - LOW_SLOTS - 2), "受限口的事断了管理口的"

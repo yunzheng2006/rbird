@@ -7,7 +7,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from commitlib import BASE, MARK2, V2, V3, C, need  # noqa: E402
-from common import head, link, wait_from  # noqa: E402
+from common import every, head, link, wait_from  # noqa: E402
 
 COVERS = ["CMT-023", "CMT-024", "CMT-030", "CMT-031", "CMT-032", "CMT-033", "CMT-034", "CMT-035", "CMT-036", "CMT-044", "CMT-045", "CMT-050", "CMT-051"]
 SECRET = "correct-horse-battery"
@@ -141,7 +141,7 @@ protocol bgp other {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; str
 
     # 只改过滤器,再回退
     s0, u0 = (since("mgmt"), since("other")), (ups("p1"), ups("p2"))
-    need(all(u0), "对端日志里看不到会话建立,数次数就不算数")
+    need(every(u0, bool, 2), "对端日志里看不到会话建立,数次数就不算数")
     c.commit(conf(cut="198.51.100.0/24"), confirm=True)
     c.wait("过滤器生效", lambda: "198.51.100.0/24" not in p("show route protocol p1").text)
     c.ask("configure rollback")

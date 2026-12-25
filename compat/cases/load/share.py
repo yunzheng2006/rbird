@@ -16,7 +16,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 TOTAL = 4 << 20
 HOLD = 30
@@ -105,7 +105,7 @@ def once(o, squeeze):
             hint = [x.split(" ", 2)[2].strip() for x in fh if "without receive or import limit" in x]
         info["提示"] = hint
         ok["收齐"] = min(got()) == o.routes
-        ok["会话没断"] = all(s["drops"] == 0 and s["notify"] is None for s in st)
+        ok["会话没断"] = every(st, lambda s: s["drops"] == 0 and s["notify"] is None, o.sessions)
         ok["提示只有一条,有名单,设了上限的不在内"] = len(hint) == 1 and "s0, s1" in hint[0] and "more" in hint[0] and "safe" not in load and load.count("No route limit:") == o.sessions
         d("configure")
         time.sleep(1)
@@ -142,7 +142,7 @@ def main():
     if o.json:
         with open(o.json, "w") as fh:
             json.dump([free, slow], fh, ensure_ascii=False)
-    sys.exit(0 if all(ok0.values()) and all(ok.values()) else 1)
+    sys.exit(0 if every(ok0.values(), bool, 4) and every(ok.values(), bool, 10) else 1)
 
 
 if __name__ == "__main__":

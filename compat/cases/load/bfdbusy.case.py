@@ -9,7 +9,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["BFD-007", "OVL-001"]
 MUTATE = ("bfd yes;", "bfd no;")
@@ -112,7 +112,7 @@ def run(t):
     for n in (a, p):
         n.sh(["nft", 'add table netdev f; add chain netdev f i { type filter hook ingress device "o0" priority 0; policy drop; }'])
     try:
-        lab.wait_until("真断", lambda: all(fell()[x]["BFD"] > was[x]["BFD"] for x in was), 10, 0.1)
+        lab.wait_until("真断", lambda: every(was, lambda x: fell()[x]["BFD"] > was[x]["BFD"], 2), 10, 0.1)
     except lab.Timeout:
         raise AssertionError(f"真断了却数不到:{fell()}") from None
     t.rec("真断一次,两头都数得到", True)

@@ -19,7 +19,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 HOLD = 9
 FLOOR = 8192  # 会话的保底速率,字节每秒
@@ -101,7 +101,7 @@ def main():
                 return [n[f"s{i}"] for i in range(o.sessions)]
 
             steady = o.sessions - 2  # 最后两个来回断开重连
-            lab.wait_until("都建立", lambda: all(x[0] == "up" for x in seen()), 90)
+            lab.wait_until("都建立", lambda: every(seen(), lambda x: x[0] == "up", o.sessions), 90)
             first, t0, kicks, levels = seen(), time.monotonic(), 0, []
             while time.monotonic() - t0 < o.secs:
                 d(f"restart s{steady + kicks % 2}")
@@ -124,13 +124,13 @@ def main():
                 with open(s + ".cmd", "w") as fh:
                     fh.write("quiet")
             try:
-                lab.wait_until("都收齐", lambda: all(x[2] == o.routes for x in seen()), 90, 1)
+                lab.wait_until("都收齐", lambda: every(seen(), lambda x: x[2] == o.routes, o.sessions), 90, 1)
                 ok["收齐"] = True
             except Exception as e:
                 info["没收齐"], ok["收齐"] = [x[2] for x in seen()], False
                 print(e)
             st = [json.load(open(s)) for s in states]
-            ok["没动过的会话一次没断"] = all(s["drops"] == 0 and s["notify"] is None for s in st[:steady])
+            ok["没动过的会话一次没断"] = every(st[:steady], lambda s: s["drops"] == 0 and s["notify"] is None, steady)
             ok["每个会话都读得到保底的量"] = min(rate) >= FLOOR * 0.8
             ok["级别真的在来回变"] = info["级别变了几次"] >= o.secs / 2 and {"high", "critical"} <= set(levels)
             if d.pid():
@@ -150,7 +150,7 @@ def main():
     if o.json:
         with open(o.json, "w") as fh:
             json.dump([info, ok], fh, ensure_ascii=False)
-    sys.exit(0 if all(ok.values()) else 1)
+    sys.exit(0 if every(ok.values(), bool, 5) else 1)
 
 
 if __name__ == "__main__":

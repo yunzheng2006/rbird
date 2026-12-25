@@ -24,7 +24,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 BFD = 'protocol bfd { interface "*" { min rx interval 200 ms; min tx interval 200 ms; multiplier 5; }; }\n'
 DUT = head(1) + BFD + """
@@ -273,7 +273,7 @@ def main():
     o = ap.parse_args()
     free, ok0 = once(o, None)
     print("不限内存:", json.dumps(free, ensure_ascii=False))
-    if not all(x for x, _ in ok0.values()):
+    if not every(ok0.values(), lambda x: x[0], 6):
         print("不限内存时就不过,后面没有意义:", {k: v for k, (v, _) in ok0.items()})
         sys.exit(2)
     cap = o.cap or free["进程峰值 MB"] + o.room
@@ -293,7 +293,7 @@ def main():
         with open(o.json, "w") as fh:
             json.dump({"free": free, "limited": got, "res": {k: [bool(v), r] for k, (v, r) in ok.items()}}, fh, ensure_ascii=False, indent=1)
     sys.stdout.flush()
-    os._exit(0 if all(v for v, _ in ok.values()) else 1 if hit else 3)
+    os._exit(0 if every(ok.values(), lambda x: x[0], 10) else 1 if hit else 3)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["OVL-011", "OVL-012", "OVL-028"]
 MIB, EAT = 400, 270
@@ -129,7 +129,7 @@ def phase(t, oom, tag, refuse):
                     wrong = {p for p, v in have.items() if all_.get(p) != v}
                     seen[n] = (len(wrong), len(all_) - len(have))
                 seen["报"] = told(d)
-                return all(seen[n] == (0, need.get(n, 0)) for n in NAMES)
+                return every(NAMES, lambda n: seen[n] == (0, need.get(n, 0)), 4)
 
             try:
                 lab.wait_until(what, ok, 30, 0.5)
@@ -162,7 +162,7 @@ def phase(t, oom, tag, refuse):
         hold.communicate("\n")
         t0 = time.monotonic()
         lab.wait_until("缓过来", lambda: level(d) == "normal", 30, 0.2)
-        lab.wait_until("逐前缀补齐", lambda: all(same(n) for n in NAMES), 120, 0.5)
+        lab.wait_until("逐前缀补齐", lambda: every(NAMES, same, 4), 120, 0.5)
         lab.wait_until("不再报缺", lambda: not told(d), 30, 0.5)
         print(f"{tag} 放手后 {time.monotonic() - t0:.1f} 秒补齐", flush=True)
         log, s, l = d.log(), d("show status").text, d("show status load").text
@@ -173,7 +173,7 @@ def phase(t, oom, tag, refuse):
         # 到危急是控制组顶上去的,日志里的用量要写控制组那一份,而且真够得上危急那条线(60%)
         used = re.findall(r"memory critical \(memory usage\), (\d+) of (\d+) MB used by the control group;", log)
         print(f"{tag} 危急时日志写的用量 {used}", flush=True)
-        assert used and all(int(b) == MIB and int(a) * 100 >= 59 * MIB for a, b in used), re.findall(r"Load level.*", log)
+        assert every(used, lambda x: int(x[1]) == MIB and int(x[0]) * 100 >= 59 * MIB, 1), re.findall(r"Load level.*", log)
         lost = re.findall(r"(\w+)\.ipv4: Table is INCOMPLETE, (.*) routes refused", log)
         back = re.findall(r"(\w+)\.ipv4: Table is complete again", log)
         unsure = re.findall(r"(\w+)\.ipv4: Routes were sent again, but .*NOT CONFIRMED", log)
