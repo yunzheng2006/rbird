@@ -1,6 +1,7 @@
 """eval 里的 roa_check:v4、v6 三种结果,最大长度超出,同一前缀几条 ROA,空表,隐式写法和不存在的表怎么报错;
 configure 换掉 ROA 之后马上 eval,看到的必须是新结果。"""
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -56,7 +57,10 @@ def run(t):
         t.cmd(d, f"show route where roa_check(r4) = ROA_{r}")
         t.cmd(d, f"show route where roa_check(r4, net, bgp_path.last) = ROA_{r}")
     # 只差表名:上面 r4 的能得出结果
-    t.rec("不存在的表", d("eval roa_check(nosuch, 198.51.100.0/24, 64501)").raw)
+    # 官方末尾列的候选词,rbird 有意不列(CFG-096),只抹这一段,前半句照比
+    said, n = re.subn(r"(syntax error, unexpected [^,\n]+), expecting [^\n]*", r"\1", d("eval roa_check(nosuch, 198.51.100.0/24, 64501)").raw)
+    print(f"{t.impl}:抹掉 “, expecting …” {n} 处")
+    t.rec("不存在的表", said)
 
     # 盖住它的只有一条,最大长度在 23、24 之间来回:无效、有效。改完只问一次,不等、不重试
     for k in range(20):
