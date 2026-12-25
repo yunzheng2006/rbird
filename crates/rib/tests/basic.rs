@@ -3,7 +3,7 @@ use common::*;
 use rbird_core::*;
 use rbird_rib::*;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn table(rib: &Rib, id: TableId, name: &str, t: NetType) {
@@ -2862,9 +2862,12 @@ fn early_roas_leave_no_trace() {
         });
     };
     let mut few = chan(&rib, 4, T1, lim).importer();
-    (10..13).for_each(|k| give(&mut few, &a, k, 1, true));
-    few.flush_wait();
-    rib.settle();
+    // 名额各分片共用,谁先处理谁占:一起给的话,占到的不一定是第一条
+    for k in 10..13 {
+        give(&mut few, &a, k, 1, true);
+        few.flush_wait();
+        rib.settle();
+    }
     until("上限内的生效", || at(10, 1) == RoaResult::Valid);
     assert_eq!(
         (at(11, 1), at(12, 1)),
@@ -3031,7 +3034,10 @@ fn a_stuck_shard_stops_the_reading() {
             .map(|x| x.1)
             .sum();
         assert!(used >= b.len * 24, "{used} {b:?}");
-        println!("{filter} {level:?}: 上限 {}, 灌了 {k}, 攒着 {}, 记账 {used} 字节", b.max, b.len);
+        println!(
+            "{filter} {level:?}: 上限 {}, 灌了 {k}, 攒着 {}, 记账 {used} 字节",
+            b.max, b.len
+        );
         r.flush();
         assert!(r.behind().full(true), "没腾出位置,不能又去读");
         drop(held);
