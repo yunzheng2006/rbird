@@ -22,6 +22,8 @@ pub struct Limits {
     pub thresholds: Thresholds,
     pub sched: SchedPolicy,
     pub lock_memory: LockMemory,
+    /// 透明大页照系统的设置来。关掉就和官方一样;默认值由 bgp 的 CPU 重跑结论定。
+    pub huge_pages: bool,
     /// 路由表分片数、BGP 线程数。默认各 1 个,与核数无关;什么时候该调高见 `docs/modules/daemon.md`。
     pub shards: usize,
     pub bgp_threads: usize,
@@ -60,6 +62,7 @@ impl Default for Limits {
             thresholds: Thresholds::default(),
             sched: SchedPolicy::default(),
             lock_memory: LockMemory::Critical,
+            huge_pages: true,
             shards: 1,
             bgp_threads: 1,
             direct: 64,
@@ -140,6 +143,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "shed-received-routes" => l.shed = boolean(v)?,
         "crash-window" => l.crash_window = (time(v)? / 1_000_000) as u32,
         "crash-count" => l.crash_count = num(v, 0, 1000)? as u32,
+        "huge-pages" => l.huge_pages = boolean(v)?,
         "lock-memory" => {
             l.lock_memory = match v {
                 "off" => LockMemory::Off,
@@ -205,6 +209,12 @@ mod tests {
         // 0 以前表示"自动",留着不报错
         let l = parse("shards = 0\nbgp-threads = 3").unwrap();
         assert_eq!((l.shards, l.bgp_threads), (1, 3));
+    }
+
+    #[test]
+    fn huge_pages_can_be_turned_off() {
+        assert!(!parse("huge-pages = no").unwrap().huge_pages);
+        assert!(parse("huge-pages = maybe").is_err());
     }
 
     #[test]

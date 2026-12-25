@@ -135,6 +135,12 @@ fn main() {
     });
 
     let limits = read_limits(&a);
+    // 赶在读配置、分配大块之前
+    let huge = if limits.huge_pages {
+        Ok(())
+    } else {
+        process::no_huge_pages()
+    };
     // `-p` 只看指定的文件,不碰存档
     let (mut txn, boot) = if a.parse_only {
         let cfg = rbird_conf::parse(&a.config).unwrap_or_else(|e| die(e));
@@ -193,6 +199,10 @@ fn main() {
     if let Some(w) = boot.why {
         // 日志目标到这时才按配置打开
         log!(Warn, "{w}");
+    }
+    if let Err(e) = huge {
+        let e = process::strerror(&e);
+        log!(Warn, "Cannot disable transparent huge pages: {e}");
     }
     log!(Info, "Started");
     d.run();
