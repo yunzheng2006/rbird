@@ -7,6 +7,7 @@ from edgecheck import Edge  # noqa: E402
 
 COVERS = ["FLT-033", "SW-011"]
 MUTATE = ("lower(50)", "lower(51)")
+EMPTY_OK = {"异常日志": "全程没有出错;日志没抓到时会先报错"}
 
 
 def run(t):
@@ -19,4 +20,7 @@ def run(t):
     for c in ("show route where (64500, 67, 1) ~ bgp_large_community count", "show route where bgp_path ~ [= * 65010 * =] primary", "show route where source = RTS_OSPF_EXT1", "show route protocol up2_v4 count", "show ospf neighbors core4", "show static pin_v4"):
         r = e.d(c).raw
         t.routes(c, "\n".join(x for x in r.split("\n")) if "neighbors" not in c else "\n".join(" ".join(x.split()[:3]) for x in r.split("\n")))
-    t.rec("异常日志", sorted({x.split(" ", 2)[2] for x in e.d.log().split("\n") if "<ERR>" in x or "<BUG>" in x}))
+    log = e.d.log().split("\n")
+    if not any(x.endswith("<INFO> Started") for x in log):
+        raise AssertionError("日志里连启动那一行都没有:没抓到日志,空的不算数")
+    t.rec("异常日志", sorted({x.split(" ", 2)[2] for x in log if "<ERR>" in x or "<BUG>" in x}))
