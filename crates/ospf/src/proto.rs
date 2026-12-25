@@ -126,6 +126,10 @@ pub struct Ospf {
     started: u64,
     next_mark: u64,
     marks: Vec<Mark>,
+    /// 见 [`Ospf::first_done`]。
+    pub(crate) first_mark: Option<u64>,
+    /// 什么时候起来的。
+    pub(crate) began: BTime,
     /// 最近一次调用给的时刻。
     clock: BTime,
     pub(crate) out: VecDeque<Output>,
@@ -212,6 +216,8 @@ impl Ospf {
             started: 0,
             next_mark: 0,
             marks: Vec::new(),
+            first_mark: None,
+            began: now,
             clock: now,
             out: VecDeque::with_capacity(256),
             out_bytes: 0,

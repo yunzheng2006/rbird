@@ -38,6 +38,8 @@ pub enum IgpNotice {
     Channel(ChannelState),
     /// 完整下发做完了。
     Fed,
+    /// 恢复期里:OSPF 学来的路由头一次算完,已送进路由表。
+    Learnt,
 }
 
 /// 线程启动时锁住这么多栈。

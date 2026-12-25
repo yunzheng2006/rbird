@@ -67,6 +67,8 @@ struct Sim {
     /// 报文每秒整点一起到,同一刻到的收完才处理输出:守护进程忙时就是这样。
     batch: bool,
     late: bool,
+    /// 这一台发得出、收不到。
+    deaf: Option<usize>,
 }
 
 fn flags(lo: bool) -> IfaceFlags {
@@ -118,6 +120,7 @@ impl Sim {
             check: true,
             batch: false,
             late: false,
+            deaf: None,
         }
     }
 
@@ -279,7 +282,7 @@ impl Sim {
             return;
         }
         for i in 0..self.n.len() {
-            if i == k.from || self.n[i].dead {
+            if i == k.from || self.n[i].dead || self.deaf == Some(i) {
                 continue;
             }
             let n = &mut self.n[i];
@@ -921,6 +924,122 @@ fn restart_recovers_own_lsas() {
             own(0).keys().all(|k| !is_external(k.ty)),
             "重启前引入的要撤掉"
         );
+    }
+}
+
+/// 接手:停的一台先跟邻居打过招呼,新的当场起来,手里什么都没有。
+fn take_over(s: &mut Sim, i: usize) {
+    s.n[i].p.shutdown(s.now);
+    s.drain(i);
+    let c = s.n[i].p.config().clone();
+    let n = &mut s.n[i];
+    n.p = Ospf::new(c, Limits::default(), 99, s.now);
+    n.p.set_wall_base(1_000_100 * S);
+    n.socks.clear();
+    n.routes.clear();
+    n.spf = None;
+    for p in &n.ports {
+        let ev = IfaceEvent::Update(Arc::new(p.dev.clone()));
+        n.p.handle(s.now, Input::Iface(ev));
+    }
+}
+
+/// 一直走到头一次算完,返回用了几毫秒;`most` 毫秒还没完就返回 `None`。
+fn until_first(s: &mut Sim, i: usize, most: i64) -> Option<i64> {
+    let t0 = s.now;
+    while s.now.0 - t0.0 <= most * 1000 {
+        for k in 0..s.n.len() {
+            s.drain(k);
+        }
+        if s.n[i].p.first_done(s.now) {
+            return Some((s.now.0 - t0.0) / 1000);
+        }
+        s.run_ms(50);
+    }
+    None
+}
+
+/// 说算完了,路由就必须已经和最后的一模一样:不能先走一条,之后再改。
+#[test]
+fn first_routes_are_the_final_ones() {
+    let mut after_full = 0;
+    for v2 in [true, false] {
+        for seed in 0..40 / SLOW {
+            let (mut s, m) = random_net(v2, 5, seed);
+            s.run(60);
+            let i = seed as usize % 5;
+            take_over(&mut s, i);
+            let (t0, mut full) = (s.now, None);
+            let done = loop {
+                for k in 0..5 {
+                    s.drain(k);
+                }
+                let l = m.links.iter().filter(|l| l.iter().any(|e| e.0 == i));
+                let want: usize = l.filter(|l| l.len() == 2).count();
+                if full.is_none() && s.n[i].p.full_neighbors() >= want {
+                    full = Some(s.now);
+                }
+                if s.n[i].p.first_done(s.now) {
+                    break s.now;
+                }
+                assert!(s.now.0 - t0.0 < 40 * S, "v2={v2} seed={seed}:一直没算完");
+                s.run_ms(50);
+            };
+            after_full += i32::from(full.is_some_and(|f| done.0 - f.0 > S));
+            let first = s.n[i].routes.clone();
+            check_routes(&s, &m, &format!("v2={v2} seed={seed}:算完的那一刻"));
+            s.run(60);
+            assert!(s.n[i].routes == first, "v2={v2} seed={seed}:算完之后又改了");
+        }
+    }
+    assert!(after_full > 0, "没有一遍是到了 Full 之后还要等的,没测到东西");
+}
+
+/// 后一个邻居晚 5 秒才有 hello:先到的那个连好了也不算完。
+#[test]
+fn a_neighbor_that_shows_up_late_is_waited_for() {
+    for v2 in [true, false] {
+        let mut s = star(v2, 2);
+        s.run(60);
+        let want = s.n[0].routes.clone();
+        assert!(!want.is_empty());
+        take_over(&mut s, 0);
+        s.up[1] = false;
+        assert_eq!(until_first(&mut s, 0, 5000), None);
+        s.up[1] = true;
+        assert!(until_first(&mut s, 0, 30_000).is_some());
+        assert!(s.n[0].routes == want);
+    }
+}
+
+/// 没有邻居:能建邻居的口等满一个失联时间(8 秒)就算完;只有 stub 口的不用等。
+#[test]
+fn interfaces_without_neighbors_do_not_hold_it_back() {
+    for v2 in [true, false] {
+        for kind in [IfaceKind::Ptp, IfaceKind::Broadcast] {
+            let mut s = pair(v2, kind, |_| {});
+            s.n[1].dead = true;
+            let t = until_first(&mut s, 0, 20_000).unwrap();
+            assert!((8000..=11_000).contains(&t), "{t}");
+        }
+        let mut s = pair(v2, IfaceKind::Ptp, |c| c.areas[0].ifaces[0].stub = true);
+        s.n[1].dead = true;
+        let t = until_first(&mut s, 0, 20_000).unwrap();
+        assert!(t <= 2000, "{t}");
+    }
+}
+
+/// 听得到邻居、连不上:一直不算完,上限由调用方管。
+#[test]
+fn a_neighbor_that_never_gets_full_is_never_done() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.run(30);
+        take_over(&mut s, 0);
+        s.deaf = Some(1);
+        assert_eq!(until_first(&mut s, 0, 60_000), None);
+        s.deaf = None;
+        assert!(until_first(&mut s, 0, 60_000).is_some());
     }
 }
 

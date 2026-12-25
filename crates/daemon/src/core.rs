@@ -175,6 +175,8 @@ pub struct Gr {
     init: bool,
     active: bool,
     wait: u32,
+    /// 有线程在等路由表处理完,完了送回 [`Msg::GrSettled`]。
+    settling: bool,
 }
 
 /// 新建守护进程要的零件。
@@ -1676,6 +1678,8 @@ impl Daemon {
                 }
             }
             ProtoKind::Ospf(_) => {
+                // 官方缺省不等 OSPF,旧路由会被清掉再补回;这里等它头一次算完,上限同样是 `graceful restart wait`
+                let recover = self.gr.init;
                 let up = self
                     .ospf_args(id, &conf)
                     .is_some_and(|(cfg, channel, preference)| {
@@ -1686,12 +1690,16 @@ impl Daemon {
                             cfg,
                             channel,
                             preference,
+                            recover,
                             reply,
                         });
                         rx.recv().unwrap_or(false)
                     });
                 if up {
                     self.all_channels(id, ChannelState::Up);
+                    for c in self.proto(id).into_iter().flat_map(|p| &mut p.chans) {
+                        c.gr_lock = recover;
+                    }
                 }
                 self.waiting(id, ProtoState::Up);
                 if up {
@@ -1797,6 +1805,9 @@ impl Daemon {
         let Some(p) = self.proto(id) else { return };
         if n == IgpNotice::State(ProtoState::Down) {
             p.waiting = false;
+            for c in &mut p.chans {
+                c.gr_lock = false;
+            }
             if !std::mem::take(&mut p.stopping) {
                 // 没叫它停:起不来(原因已经写进日志)。不能马上再起,否则一直空转
                 p.disabled = true;
@@ -1804,6 +1815,7 @@ impl Daemon {
             self.igp_flushing(id);
             self.set_state(id, ProtoState::Down);
             self.rethink(id);
+            self.gr_check();
             return;
         }
         if p.stopping {
@@ -1822,6 +1834,12 @@ impl Daemon {
             IgpNotice::Fed => {
                 let c = p.chans.first().map(|c| c.id);
                 c.into_iter().for_each(|c| self.fed(c));
+            }
+            IgpNotice::Learnt => {
+                for c in &mut p.chans {
+                    c.gr_lock = false;
+                }
+                self.gr_check();
             }
             IgpNotice::State(s) => self.set_state(id, s),
         }
@@ -2413,6 +2431,7 @@ impl Daemon {
             }
             Msg::LimitHit(c, dir, l) => self.limit_hit(c, dir, l),
             Msg::RoaChanged(t) => self.roa_changed(t),
+            Msg::GrSettled => self.gr_settled(),
             Msg::Settled(n) => {
                 self.settled = self.settled.max(n);
                 let n = self.settled;
@@ -2718,8 +2737,27 @@ impl Daemon {
             .filter(|c| c.gr_lock)
             .count()
     }
-    /// 没有要等的了,恢复提前结束。
+    /// 没有要等的了,恢复提前结束。先等已经送进路由表的都处理完、下一跳也重算完:
+    /// 内核协议放开时照当时的表整张下发,早了会把旧路由先写成别的下一跳再改回来。
     fn gr_check(&mut self) {
+        if !self.gr.active || self.gr.settling || self.gr_locks() > 0 {
+            return;
+        }
+        let (fence, mb) = (self.rib.fence(), self.r.mailbox());
+        let r = std::thread::Builder::new()
+            .name("gr-settle".into())
+            .spawn(move || {
+                while !fence.wait(std::time::Duration::from_secs(10)) {}
+                let _ = mb.send_wait(Lane::Control, Msg::GrSettled);
+            });
+        match r {
+            Ok(_) => self.gr.settling = true,
+            Err(_) => self.gr_settled(),
+        }
+    }
+    /// 等的时候可能已经到时限放开了,也可能又有了要等的(那就等它解开时重来)。
+    fn gr_settled(&mut self) {
+        self.gr.settling = false;
         if self.gr.active && self.gr_locks() == 0 {
             self.r.timers.cancel(T_GR);
             self.gr_done();

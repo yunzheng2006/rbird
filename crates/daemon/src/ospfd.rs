@@ -61,6 +61,8 @@ pub enum OspfMsg {
         channel: Box<ChannelConfig>,
         /// 通道的 `preference`。
         preference: u16,
+        /// 带 `-R` 接手:头一次算完要报 [`IgpNotice::Learnt`]。
+        recover: bool,
         /// 建好了(日志也写完了)答真,通道打不开答假。之后主线程记 up,再发 `Run`。
         reply: Sender<bool>,
     },
@@ -165,6 +167,10 @@ struct Inst {
     preference: u16,
     /// 导出还有没取完的。
     pending: bool,
+    /// 头一次算完要报。
+    recover: bool,
+    /// 下次什么时候看算完没有;接口还没给它时是 `None`。
+    first_at: Option<BTime>,
     err_at: Option<BTime>,
 }
 
@@ -221,6 +227,8 @@ const RX_TURN: usize = 32;
 const RX_DRAIN: usize = 4096;
 const EXPORT_TURN: usize = 256;
 const RETRY: i64 = 1000;
+/// 恢复期里隔多久看一次头一次算完没有(微秒)。
+const FIRST: i64 = 100_000;
 
 fn id(serial: u32, i: IfaceId) -> Token {
     Token(u64::from(serial) << 32 | u64::from(i.0))
@@ -286,7 +294,8 @@ impl Worker {
         loop {
             let next = self.insts.iter().filter_map(|i| i.p.next_deadline()).min();
             let again = self.back.retry().then(|| BTime(BTime::now().0 + RETRY));
-            match [next, again].into_iter().flatten().min() {
+            let first = self.insts.iter().filter_map(|i| i.first_at).min();
+            match [next, again, first].into_iter().flatten().min() {
                 Some(t) => self.r.timers.set(TimerId(0), t),
                 None => self.r.timers.cancel(TimerId(0)),
             }
@@ -389,6 +398,23 @@ impl Worker {
         self.export(i, now);
         self.outputs(i);
         self.import(i);
+        self.learnt(i, now);
+    }
+
+    /// 恢复期里每隔 `FIRST` 看一次 OSPF 学来的路由算完没有,算完并且都送进路由表就报一次。
+    fn learnt(&mut self, i: usize, now: BTime) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        if x.first_at.is_none_or(|t| t > now) {
+            return;
+        }
+        x.first_at = Some(BTime(now.0 + FIRST));
+        // `import` 刚把结果取完;分片忙时没取完,下次再看
+        if x.p.first_done(now) && !x.importer.is_blocked() {
+            x.first_at = None;
+            self.back.give(Back::Notice(x.proto, IgpNotice::Learnt));
+        }
     }
 
     fn outputs(&mut self, i: usize) {
@@ -580,9 +606,13 @@ impl Worker {
                 cfg,
                 channel,
                 preference,
+                recover,
                 reply,
             } => {
                 let ok = self.start(rib, proto, *cfg, *channel, preference);
+                if let Some(x) = self.insts.last_mut().filter(|_| ok) {
+                    x.recover = recover;
+                }
                 // 日志也走这条路,排在它们后面
                 self.back.give(Back::Answer(reply, ok));
             }
@@ -592,6 +622,7 @@ impl Worker {
                         let e = IfaceEvent::Update(i.clone());
                         x.p.handle(now, Input::Iface(e));
                     }
+                    x.first_at = std::mem::take(&mut x.recover).then_some(now);
                 }
             }
             OspfMsg::Stop { proto, hold } => self.stop(proto, hold),
@@ -734,6 +765,8 @@ impl Worker {
             src,
             preference,
             pending: true,
+            recover: false,
+            first_at: None,
             err_at: None,
         });
         self.outputs(self.insts.len() - 1);
@@ -926,6 +959,7 @@ mod tests {
                 cfg: cfg(1),
                 channel: chan(),
                 preference: 150,
+                recover: false,
                 reply,
             });
             assert!(rx.recv().unwrap());
