@@ -207,6 +207,7 @@ protocol kernel k4 { kernel table 3100; metric 640; scan time 600; graceful rest
     print(f"  告警 {dict(err.most_common(6))}", flush=True)
     d.stop(timeout=120)
     assert x["turns"] == PART, "没变完"
+    assert ev, "一次写内核都没听到,下面的用时不可信"
     assert other == [("192.0.2.3", "4")], "别的程序的路由被动过"
     assert not lack and not more and not old, "扫完内核还是错的,要等下一次扫描"
     assert NEW == "bird" or late <= 5, "停手后写了 5 秒还没写完"

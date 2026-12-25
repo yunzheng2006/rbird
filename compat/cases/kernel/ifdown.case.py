@@ -57,9 +57,11 @@ def run(t):
         t.rec(name, kern())
         if not (down and hold):  # 官方逐条处理,中间那次恢复会去写、被内核拒了记几行;被测只看到最后是断的,不去写
             t.rec(name + ":告警", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log()[n:].split("\n") if re.search("<(WARN|ERR|BUG)>", x)})))
-        ev = [e for e in mon.stop().events if e.table == 3100 and e.op != "del" and e.at >= at and any(h[2] == index for h in e.hops)]
+        ev = [e for e in mon.stop().events if e.table == 3100 and e.op != "del" and any(h[2] == index for h in e.hops)]
+        # 恢复时一定有补写,抓不到就说明这个查法不灵,断着时"没写过"也不可信
+        assert down or ev, f"{name}:没听到经它的补写"
         if down:
-            bad.extend(f"{name}:{e.op} {e.net}" for e in ev)
+            bad.extend(f"{name}:{e.op} {e.net}" for e in ev if e.at >= at)
 
     off, on = "link set eth0 down", "link set eth0 up"
     step("断开", [off], True)

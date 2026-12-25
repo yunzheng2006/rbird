@@ -252,7 +252,7 @@ def main():
     if not limits:
         steady = once(o, None)["停稳 MB"]
         limits = [steady / float(x) for x in o.fill.split(",")]
-    rc, sums = [], {}
+    rc, sums = {}, {}
     for mb, k in ((mb, k) for k in range(o.times) for mb in limits):
         for impl in o.impl.split(",")[:: 1 if k % 2 == 0 else -1]:
             r = once(o, int(mb * 1e6) or None, impl)
@@ -266,12 +266,14 @@ def main():
             if impl == "rbird" and not any(x[1] in ("high", "critical") for x in r["级别"]):
                 print("(没升到过高:余量够,限速没用上)")
             print(f"== {impl} 上限 {mb:.0f} MB:", "过" if all(ok.values()) else "不过:" + "、".join(k for k, v in ok.items() if not v), flush=True)
-            rc.append(all(ok.values()))
+            rc.setdefault(impl, []).append(all(ok.values()))
             sums.setdefault((impl, mb), []).append((all(ok.values()), r["最高 MB"], r["各项最高 MB"]["套接字"]))
     for (impl, mb), v in sorted(sums.items(), key=lambda x: (x[0][1], x[0][0])):
         print(f"{impl} 上限 {mb:.0f} MB:过 {sum(x[0] for x in v)}/{len(v)},最高 {[x[1] for x in v]} MB,其中套接字 {[x[2] for x in v]}")
     sys.stdout.flush()
-    os._exit(0 if rc[0] else 1)
+    # 有 rbird 就判 rbird 的每一场,官方只作对照;单跑官方才判官方
+    mine = rc.get("rbird") or rc.get("bird", [])
+    os._exit(0 if mine and all(mine) else 1)
 
 
 if __name__ == "__main__":

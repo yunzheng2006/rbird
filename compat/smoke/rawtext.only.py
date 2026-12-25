@@ -53,5 +53,6 @@ def run(t):
     for x in (seen, d.log()):
         # 配置文件名会出现在"读配置"的日志里,只看命令那几行
         x = "\n".join(y for y in x.split("\n") if "CLI: " in y)
+        assert "CLI: show route" in x and "CLI: invalid command" in x, "没有命令那几行,下面查了等于没查"
         assert "SECRET" not in x and not BAD.search(x), x[-500:]
     print("固定的命令名、日志、说明都没有原文")
