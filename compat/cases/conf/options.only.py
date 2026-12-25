@@ -28,7 +28,6 @@ i = lambda x, v="v2": ospf(v, iopt=x)
 st = lambda x: "protocol static s { ipv4; %s }" % x
 # 官方支持、rbird 还不支持的:必须报错。补上一项就从这里挪走
 REFUSED = {
-    'mrt 协议': "protocol mrt { table \"master4\"; filename \"/tmp/x\"; period 300; }",
     'mpls 通道': fam("ipv4 mpls { import all; export none; };"),
     'babel': "protocol babel { ipv4 { import all; export all; }; interface \"eth0\" { type wired; }; }",
     'rip': "protocol rip { ipv4 { import all; export all; }; interface \"eth0\"; }",
@@ -39,7 +38,6 @@ REFUSED = {
     'sadr 表': "ipv6 sadr table sd;",
     'aspa 表': "aspa table as1;",
     'flow4 会话': fam("flow4 { table f; import all; export none; };").replace("protocol bgp", "flow4 table f; protocol bgp"),
-    '动态邻居': "protocol bgp b { local as 64500; neighbor range 192.0.2.0/24 as 64501; ipv4 { import all; export none; }; }",
     'TCP-AO': b("authentication ao; keys { key { send id 1; recv id 1; secret \"x\"; algorithm hmac sha1; }; }"),
     'OSPF 虚链路': "protocol ospf v2 o { ipv4 { import all; export none; }; area 0 { interface \"eth1\"; }; area 1 { interface \"eth0\"; virtual link 192.0.2.9 { hello 5; }; }; }",
     'RPKI SSH': "roa4 table r4; protocol rpki { roa4 { table r4; }; remote \"192.0.2.9\" port 22; transport ssh { bird private key \"/x\"; remote public key \"/y\"; user \"u\"; }; }",
@@ -53,11 +51,13 @@ NOOP = {
     "watchdog warning": "watchdog warning 3 s;",
     "watchdog timeout": "watchdog timeout 9 s;",
     "debug latency": "debug latency on; debug latency limit 5 s;",
-    "mrtdump": 'mrtdump "/tmp/x"; mrtdump protocols all;',
     "gc threshold": "ipv4 table g { gc threshold 10; };",
     "gc period": "ipv4 table g { gc period 5 s; };",
 }
 SAME = [
+    "protocol mrt { table \"master4\"; filename \"/tmp/x\"; period 300; }",
+    "protocol bgp b { local as 64500; neighbor range 192.0.2.0/24 as 64501; ipv4 { import all; export none; }; }",
+    'mrtdump "/tmp/x"; mrtdump protocols all;',
     b('rr client', '64500'),
     b('rr cluster id 192.0.2.9', '64500'),
     b('rs client'),
