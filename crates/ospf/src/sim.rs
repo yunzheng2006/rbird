@@ -327,40 +327,44 @@ impl Sim {
         for i in 0..self.n.len() {
             self.drain(i);
         }
-        loop {
-            let pkt = self.q.peek().map(|p| p.at.0 .0);
-            if self.late && pkt.is_none_or(|p| p > self.now) {
-                self.late = false;
-                for i in 0..self.n.len() {
-                    self.drain(i);
-                }
-                continue;
-            }
-            let t = self
-                .n
-                .iter()
-                .filter(|n| !n.dead)
-                .flat_map(|n| [n.p.next_deadline(), n.spf.as_ref().map(|s| s.0)])
-                .flatten()
-                .min();
-            let Some(next) = [pkt, t].into_iter().flatten().min().filter(|t| *t <= end) else {
-                break;
-            };
-            self.now = self.now.max(next);
-            if pkt.is_some_and(|p| p <= self.now) {
-                let k = self.q.pop().unwrap();
-                self.deliver(k);
-                continue;
-            }
+        while self.step(end) {}
+        self.now = end;
+    }
+
+    /// 处理下一件事(一个报文,或者到点的计时器);`end` 之前没有了就返回假。
+    fn step(&mut self, end: BTime) -> bool {
+        let pkt = self.q.peek().map(|p| p.at.0 .0);
+        if self.late && pkt.is_none_or(|p| p > self.now) {
+            self.late = false;
             for i in 0..self.n.len() {
-                let n = &self.n[i];
-                let due = |t: Option<BTime>| t.is_some_and(|t| t <= self.now);
-                if !n.dead && (due(n.p.next_deadline()) || due(n.spf.as_ref().map(|s| s.0))) {
-                    self.drain(i);
-                }
+                self.drain(i);
+            }
+            return true;
+        }
+        let t = self
+            .n
+            .iter()
+            .filter(|n| !n.dead)
+            .flat_map(|n| [n.p.next_deadline(), n.spf.as_ref().map(|s| s.0)])
+            .flatten()
+            .min();
+        let Some(next) = [pkt, t].into_iter().flatten().min().filter(|t| *t <= end) else {
+            return false;
+        };
+        self.now = self.now.max(next);
+        if pkt.is_some_and(|p| p <= self.now) {
+            let k = self.q.pop().unwrap();
+            self.deliver(k);
+            return true;
+        }
+        for i in 0..self.n.len() {
+            let n = &self.n[i];
+            let due = |t: Option<BTime>| t.is_some_and(|t| t <= self.now);
+            if !n.dead && (due(n.p.next_deadline()) || due(n.spf.as_ref().map(|s| s.0))) {
+                self.drain(i);
             }
         }
-        self.now = end;
+        true
     }
 
     fn reconfigure(&mut self, i: usize, f: impl Fn(&mut OspfConfig)) {
@@ -1092,7 +1096,10 @@ fn parallel_links_are_each_waited_for() {
 #[test]
 fn losing_a_neighbor_starts_the_wait_again() {
     for v2 in [true, false] {
-        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        // 只有对方开 BFD:没开的收到 BfdDown 什么都不做;我们这头不开,免得等会话
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            c.areas[0].ifaces[0].bfd = c.router_id.0 == 0x0a00_0002;
+        });
         s.run(30);
         take_over(&mut s, 0);
         assert!(until_first(&mut s, 0, 30_000).is_some());
@@ -1100,10 +1107,28 @@ fn losing_a_neighbor_starts_the_wait_again() {
         // 对方那头断开:它把我们删掉,再从 hello 重来
         let (now, id) = (s.now, *s.n[1].p.neighs.keys().next().unwrap());
         s.n[1].p.handle(now, Input::BfdDown(id));
-        s.run(3);
-        assert!(!s.n[0].p.first_done(s.now, &|_| false), "v2={v2}:邻居重来了还算好");
-        assert!(until_first(&mut s, 0, 30_000).is_some());
+        assert!(s.n[1].p.neighs.is_empty(), "v2={v2}:对方没有断开");
+        // 与真程序一样,每处理完一件事就看一次:断开又连好只要几毫秒,隔一阵才看会错过
+        let mut lost = None;
+        while lost.is_none() && s.step(BTime(now.0 + 5 * S)) {
+            let up = s.n[0].p.first_up(s.now, &|_| false);
+            if s.n[0].p.full_neighbors() == 0 {
+                assert!(!up, "v2={v2}:邻居不在 Full,接口却算好");
+            }
+            if !up {
+                assert!(
+                    !s.n[0].p.first_done(s.now, &|_| false),
+                    "v2={v2}:邻居重来了还算好"
+                );
+                lost = Some((s.now.0 - now.0) / 1000);
+            }
+        }
+        let lost = lost.unwrap_or_else(|| panic!("v2={v2}:一直没看出邻居断过"));
+        let back = until_first(&mut s, 0, 30_000).unwrap();
+        println!("v2={v2} 断开后 {lost} 毫秒看出来,再过 {back} 毫秒算完");
         assert!(s.n[0].routes == want);
+        s.run(30);
+        assert!(s.n[0].routes == want, "v2={v2}:算完之后又变了");
     }
 }
 
