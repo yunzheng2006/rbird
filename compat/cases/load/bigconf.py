@@ -144,8 +144,9 @@ def _first(scale):
         for j in range(sz):
             k = off4 + j
             a, b, c = 20 + (k >> 16), (k >> 8) & 255, k & 255
-            pfxs.append(f"{a}.{b}.{c}.0/24"
-                        + rng.choice(["", "+", "{24,26}", "{25,30}"]))
+            tail = rng.choice(["", "+", "{24,26}", "{25,30}"])
+            # 头一条的写法定死:"换前缀"那一步改的是它
+            pfxs.append(f"{a}.{b}.{c}.0/24" + (tail if k else "{24,28}"))
         off4 += sz
         def_parts.append(f"define {name} = [\n  " + ",\n  ".join(pfxs) + "\n];")
         v4_names.append(name)
@@ -172,9 +173,8 @@ def _first(scale):
     for i in range(n_func):
         # 合成函数:检查前缀长度、社区、路径等
         func_parts.append(
-            f"function fn_{i}(int x)\n"
-            f"int y;\n{{\n"
-            f"  y = x + {i};\n"
+            f"function fn_{i}(int x) -> bool\n{{\n"
+            f"  int y = x + {i};\n"
             f"  if bgp_path.len > {10 + i % 20} then return false;\n"
             f"  if y > 65535 then return false;\n"
             f"  return true;\n"
@@ -267,11 +267,14 @@ def _first(scale):
 
     # ── 文件 6:sessions/misc.conf(kernel,pipe,direct,ospf,bfd,rpki,device)──
     misc = []
-    for i in range(6):
-        misc.append(f"protocol kernel k{i} {{ ipv4 {{ export all; }}; }}")
-    for i in range(4):
+    tbl = scale.get("tables", {"ipv4": 3, "ipv6": 3, "roa4": 2, "roa6": 2})
+    # 一张表只能挂一个内核协议,各用各的内核表
+    hang = [(fam, t) for fam in ("ipv4", "ipv6") for t in ["master" + fam[-1]] + [f"{fam}_extra_{i}" for i in range(tbl.get(fam, 1) - 1)]]
+    for i, (fam, t) in enumerate(hang[:6]):
+        misc.append(f"protocol kernel k{i} {{ kernel table {3100 + i}; {fam} {{ table {t}; export all; }}; }}")
+    for i in range(min(4, tbl.get("ipv4", 1) - 1)):
         misc.append(f"protocol pipe p{i} {{ table master4; peer table "
-                    f"t_extra_{i}; import none; export all; }}")
+                    f"ipv4_extra_{i}; import none; export all; }}")
     misc.append("protocol direct d0 { ipv4; ipv6; }")
     misc.append("protocol direct d1 { ipv4; }")
     misc.append("protocol ospf v2 o0 { area 0 { interface \"lo\" { }; }; }")
@@ -279,15 +282,15 @@ def _first(scale):
                 "{ interface \"lo\" { }; }; }")
     misc.append("protocol bfd b0 { }")
     # rpki 只声明,不连(passive)
-    misc.append("protocol rpki rp0 { remote 192.0.2.99 port 8282; }")
+    if tbl.get("roa4", 1) > 1:
+        misc.append("protocol rpki rp0 { roa4 { table roa4_extra_0; }; remote 192.0.2.99 port 8282; }")
     misc_conf = "\n".join(misc) + "\n"
 
     # ── 文件 7:tables.conf ──
-    tbl = scale.get("tables", {"ipv4": 3, "ipv6": 3, "roa4": 2, "roa6": 2})
     tbl_parts = []
     for fam, n in tbl.items():
         for i in range(n - 1):  # master 表不用声明
-            tbl_parts.append(f"{fam} table t_extra_{i};")
+            tbl_parts.append(f"{fam} table {fam}_extra_{i};")
     tables_conf = "\n".join(tbl_parts) + "\n" if tbl_parts else ""
 
     # ── 主文件(bird.conf)──
@@ -325,7 +328,9 @@ def _first(scale):
 
     # configure 步骤:改 include 进来的文件
     mod_filters = filters_conf.replace("(64500, 1, 5)", "(64500, 3, 5)")
-    mod_defines = defines_conf.replace("20.0.0.0/24", "20.0.0.0/25", 1)
+    mod_defines = defines_conf.replace("20.0.0.0/24{24,28}", "20.0.0.0/24{24,27}", 1)
+    if mod_filters == filters_conf or mod_defines == defines_conf:
+        raise ValueError("改动没有落到配置上")
     steps = [
         ("一字不改", {}),
         ("改过滤器", {"filters.conf": mod_filters}),
