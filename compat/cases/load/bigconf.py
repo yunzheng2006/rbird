@@ -587,4 +587,5 @@ def main():
     sys.exit(bool(total_bad))
 
 
-main()
+if __name__ == "__main__":
+    main()
