@@ -114,6 +114,8 @@ fn main() {
             }
         }
     }
+    // 换用户之后就建不了了
+    let starts = (!a.parse_only).then(|| crash::prepare(&a.socket, uid, gid));
     if let Some(g) = gid {
         process::drop_gid(g).unwrap_or_else(|e| die(format_args!("setgid: {e}")));
     }
@@ -190,17 +192,25 @@ fn main() {
         r.unwrap_or_else(|e| die(format_args!("write: {e}")));
     }
 
-    let crash = crash_log(&a, &limits);
-    if crash.1 >= limits.crash_count as usize && limits.crash_count > 0 {
-        log!(
-            Warn,
-            "{} unclean exits recently, starting in conservative mode",
-            crash.1
-        );
-    }
-    let conservative = limits.crash_count > 0 && crash.1 >= limits.crash_count as usize;
-    let mut d = assemble(a, limits, cfg, txn, r, mb, clients, conservative)
-        .unwrap_or_else(|e| die(format_args!("Cannot start: {e}")));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let starts = starts.unwrap_or_else(|| Err("not prepared".into()));
+    let (crash, found) = crash::CrashLog::begin(starts, now.as_secs(), limits.crash_window.into());
+    let conservative = limits.crash_count > 0 && found.count >= limits.crash_count as usize;
+    let window = limits.crash_window;
+    let mut d = assemble(
+        a,
+        limits,
+        cfg,
+        txn,
+        r,
+        mb,
+        clients,
+        conservative,
+        found.count,
+    )
+    .unwrap_or_else(|e| die(format_args!("Cannot start: {e}")));
     if let Err(e) = d.boot() {
         die(e);
     }
@@ -213,6 +223,16 @@ fn main() {
     }
     if let Some(n) = boot.note {
         log!(Info, "{n}");
+    }
+    if conservative {
+        log!(
+            Warn,
+            "{} unclean exits recently, starting in conservative mode: one thread for tables and one for BGP, smaller batches for {window} s",
+            found.count
+        );
+    }
+    if let Some(p) = found.problem {
+        log!(Warn, "Unclean exits cannot be counted: {p}");
     }
     if let Err(e) = huge {
         let e = process::strerror(&e);
@@ -228,7 +248,7 @@ fn main() {
     }
     d.clients.close_all();
     mrt::finish();
-    crash.0.clean_exit();
+    crash.clean_exit();
     log!(Fatal, "Shutdown completed");
     exit(0);
 }
@@ -248,14 +268,6 @@ fn read_limits(a: &args::Args) -> limits::Limits {
     }
 }
 
-fn crash_log(a: &args::Args, l: &limits::Limits) -> (crash::CrashLog, usize) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let p = PathBuf::from(format!("{}.starts", a.socket));
-    crash::CrashLog::begin(p, now.as_secs(), l.crash_window.into())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn assemble(
     args: args::Args,
@@ -266,6 +278,7 @@ fn assemble(
     mb: rbird_sys::Mailbox<msg::Msg>,
     clients: clients::Clients,
     conservative: bool,
+    crashes: usize,
 ) -> std::io::Result<Daemon> {
     // 转后台之后才锁(子进程不继承),起线程之前锁(之后的分配都算上)
     let lock = match limits.lock_memory {
@@ -326,6 +339,10 @@ fn assemble(
     rc.shards = pick(limits.shards);
     rc.tuning.direct = limits.direct;
     let pressure: Arc<Pressure> = rc.pressure.clone();
+    if conservative {
+        // 起线程之前设好:第一批活就按小的来
+        pressure.set_floor(rbird_core::PressureLevel::Elevated);
+    }
     let rib = Arc::new(Rib::new(rc));
     rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp::types::select::BgpOps));
 
@@ -374,6 +391,8 @@ fn assemble(
         ifaces,
         pressure,
         txn,
+        crashes,
+        conservative,
     }))
 }
 

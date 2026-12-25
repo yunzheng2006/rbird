@@ -72,6 +72,12 @@ struct QueueInner<B> {
 /// 歇着的那一段里,零散变化一条一批,窗口要放宽才攒得下;总条数另有上限,占用不变。
 const GATHER_WINDOW: u32 = 16;
 
+/// 每个分片最多压几批:`tight` 时少压。
+pub(crate) fn in_flight(window: u32, tight: bool) -> u32 {
+    // 收小后不会大于醒来的界线(平常的一半),所以挡住的一定叫得醒
+    (window / if tight { 4 } else { 1 }).max(1)
+}
+
 /// 一个订阅的队列。每个分片最多压 `window` 批,满了分片就不再取,变化留在它的待发集合里合并。
 pub(crate) struct Queue<B> {
     inner: Mutex<QueueInner<B>>,
@@ -112,10 +118,9 @@ impl<B> Queue<B> {
     /// `tight`:内存紧,少压几批。
     pub fn credit(&self, shard: usize, tight: bool) -> bool {
         let mut g = lock(&self.inner);
-        // 收小后不会大于醒来的界线(平常的一半),所以挡住的一定叫得醒
         let cut = if tight { 4 } else { 1 };
         let ok = match g.gather {
-            None => g.out[shard] < (self.window / cut).max(1),
+            None => g.out[shard] < in_flight(self.window, tight),
             Some(n) => {
                 g.out[shard] < self.window * GATHER_WINDOW / cut
                     && g.items[shard] < (2 * n / cut as usize).max(1)
@@ -176,6 +181,8 @@ impl<B> Queue<B> {
 
 pub(crate) struct SubQueue {
     pub id: u32,
+    /// 见 [`ExportPolicy::prompt`]。
+    pub prompt: bool,
     q: Queue<Batch>,
     /// 各分片待发集合里有多少条;最后一格是已经发出、还没取走的。只供显示。
     waiting: Box<[Padded]>,
@@ -191,9 +198,10 @@ impl std::ops::Deref for SubQueue {
     }
 }
 impl SubQueue {
-    pub fn new(id: u32, shards: usize, window: u32) -> Self {
+    pub fn new(id: u32, shards: usize, window: u32, prompt: bool) -> Self {
         Self {
             id,
+            prompt,
             q: Queue::new(shards, window),
             waiting: (0..=shards).map(|_| Padded::default()).collect(),
         }
@@ -488,6 +496,7 @@ impl Exporter {
             ch.sub,
             rib.shards.len(),
             rib.tuning.export_window,
+            ch.cfg().policy.prompt(),
         ));
         q.set_waker(Some(waker));
         Self {

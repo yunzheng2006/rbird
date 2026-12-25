@@ -783,6 +783,13 @@ impl Daemon {
             ),
         );
         row("Route updates:", format!("{} waiting", self.rib.backlog()));
+        // 三样都问真正用到它们的地方,不在这里另算
+        row("Conservative:", self.conserve.text(BTime::now()));
+        let read = crate::overload::reading(self.limits_pressure(), false).0;
+        row("Read size:", format!("{} KB", read >> 10));
+        let (slow, batches) = self.rib.pacing();
+        row("Feed pace:", format!("1/{slow}"));
+        row("Feed batches:", batches.to_string());
         let mut acc = self.limits_pressure().accounts();
         acc.sort();
         for (n, v) in acc {

@@ -929,6 +929,41 @@ const LOOKAHEAD: usize = 16;
 /// 攒够这么多条更新才重新算一遍内存账。
 const ACCOUNT: usize = 256;
 
+/// 完整下发一类的活放慢几倍,1 是不放慢。
+///
+/// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
+/// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
+/// 自己却在本来就分不到 CPU 的时候又慢几倍。
+/// `prompt`:只看真实的压力,不管保守模式。
+pub(crate) fn slowdown(p: &Pressure, prompt: bool) -> u32 {
+    let memory = match memory(p, prompt) {
+        PressureLevel::Normal => 1,
+        PressureLevel::Elevated => 2,
+        PressureLevel::High => 4,
+        PressureLevel::Critical => 10,
+    };
+    let cpu = if p.now().1 >= PressureLevel::High {
+        2
+    } else {
+        1
+    };
+    memory.max(cpu)
+}
+
+/// 要不要少压几批在途的。
+pub(crate) fn tight(p: &Pressure, prompt: bool) -> bool {
+    memory(p, prompt) > PressureLevel::Normal
+}
+
+fn memory(p: &Pressure, prompt: bool) -> PressureLevel {
+    let real = p.parts().0;
+    if prompt {
+        real
+    } else {
+        p.sizing(real)
+    }
+}
+
 impl Shard {
     pub fn new(id: usize, rib: Arc<Inner>) -> Self {
         let seeds = rib.seeds.clone();
@@ -1004,11 +1039,13 @@ impl Shard {
             self.nhu_step(quantum * 4);
             left += 1;
         }
-        let slow = self.slowdown();
+        let slow = slowdown(&self.rib.pressure, false);
+        // 放慢只是因为保守模式:写内核的照走
+        let exempt = slow > 1 && slowdown(&self.rib.pressure, true) <= 1;
         let bulk = self.bulk.wait(slow, Instant::now);
         // 放慢时才计时
         let from = (slow > 1 && bulk.is_none() && self.has_bulk()).then(Instant::now);
-        let waiting = self.drain(bulk.is_none());
+        let waiting = self.drain(bulk.is_none(), exempt);
         left += waiting.0 as u32;
         let mut lazy = waiting.1;
         for _ in 0..self.jobs.len() {
@@ -1058,26 +1095,6 @@ impl Shard {
         }
     }
 
-    /// 完整下发一类的活放慢几倍,1 是不放慢。
-    ///
-    /// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
-    /// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
-    /// 自己却在本来就分不到 CPU 的时候又慢几倍。
-    fn slowdown(&self) -> u32 {
-        let p = &self.rib.pressure;
-        let memory = match p.parts().0 {
-            PressureLevel::Normal => 1,
-            PressureLevel::Elevated => 2,
-            PressureLevel::High => 4,
-            PressureLevel::Critical => 10,
-        };
-        let cpu = if p.now().1 >= PressureLevel::High {
-            2
-        } else {
-            1
-        };
-        memory.max(cpu)
-    }
     /// 有没有正轮到的完整下发一类的活。
     fn has_bulk(&self) -> bool {
         let feeding = |id: &u32| {
@@ -3235,11 +3252,11 @@ impl Shard {
         Some(g.blocks(o, &self.attrs, &self.clues, net_of, &mut Seen::default()))
     }
 
-    /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
-    fn drain(&mut self, bulk: bool) -> (bool, bool) {
+    /// 给每个能收的订阅发一批。`bulk`:现在许不许做完整下发;`exempt`:写内核的不管它,总是许。返回(还有没有立即能做的, 有没有因压力缓着的)。
+    fn drain(&mut self, bulk: bool, exempt: bool) -> (bool, bool) {
         let mut lazy = false;
         // 在途的每条都带着填好的属性。内存紧时只留两批:快慢另由 `BulkPace` 管,对方照样接得上
-        let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
+        let cut = [false, true].map(|prompt| tight(&self.rib.pressure, prompt));
         for _ in 0..self.ready.len() {
             let Some(id) = self.ready.pop_front() else {
                 break;
@@ -3248,12 +3265,13 @@ impl Shard {
                 continue;
             };
             s.queued = false;
-            if !s.q.credit(self.id, tight) {
+            if !s.q.credit(self.id, cut[usize::from(s.q.prompt)]) {
                 s.stalled = true;
                 self.subs[id as usize] = Some(s);
                 continue;
             }
-            let more = self.fill(&mut s, bulk);
+            let feed = bulk || exempt && s.q.prompt;
+            let more = self.fill(&mut s, feed);
             if more {
                 s.queued = true;
                 self.ready.push_back(id);
@@ -3269,7 +3287,7 @@ impl Shard {
         let busy = self.ready.iter().any(|id| {
             self.subs[*id as usize]
                 .as_ref()
-                .is_some_and(|s| bulk || s.queued() > 0)
+                .is_some_and(|s| bulk || exempt && s.q.prompt || s.queued() > 0)
         });
         (busy, lazy)
     }
@@ -4133,11 +4151,71 @@ mod tests {
         assert_eq!(p.wait(10, || now), None);
     }
 
+    /// 保守模式收小批量,写内核的不收;真的有压力时谁都不例外。没设下限就什么都不变。
+    #[test]
+    fn conservative_mode_spares_the_kernel() {
+        use PressureLevel::*;
+        // (真实的内存级别, 下限, 普通的放慢几倍、在途几批, 写内核的同样两项)
+        for (real, floor, plain, kernel) in [
+            (Normal, Normal, (1, 8), (1, 8)),
+            (Normal, Elevated, (2, 2), (1, 8)),
+            (Elevated, Normal, (2, 2), (2, 2)),
+            (Elevated, Elevated, (2, 2), (2, 2)),
+            (High, Elevated, (4, 2), (4, 2)),
+        ] {
+            let mut s = bgp_shard(1);
+            let p = peer(1, false);
+            let h = track(&s, 1, 1);
+            for k in 0..2000 {
+                bgp(&mut s, k, &p, Some((&h, 1, 0)));
+            }
+            idle(&mut s);
+            let q = [0, 1].map(|i| Arc::new(SubQueue::new(i, 1, 8, i == 1)));
+            for x in &q {
+                s.sub_start(x.clone(), T, ExportMode::Optimal, 1, 1);
+            }
+            s.rib.pressure.set(real, Normal);
+            s.rib.pressure.set_floor(floor);
+            let slow = [false, true].map(|k| slowdown(&s.rib.pressure, k));
+            assert_eq!(slow, [plain.0, kernel.0]);
+            let exempt = slow[0] > 1 && slow[1] <= 1;
+            // 正歇着:只有写内核的、而且只因保守模式才歇的,照样下发
+            for _ in 0..40 {
+                s.drain(false, exempt);
+            }
+            let out = |q: &SubQueue| std::iter::from_fn(|| q.pop()).count();
+            assert_eq!(out(&q[0]), 0);
+            assert_eq!(out(&q[1]), if exempt { 8 } else { 0 });
+            for x in &s.subs {
+                assert_eq!(x.is_some(), x.as_ref().is_some_and(|x| x.feed.is_some()));
+            }
+            // 没歇着:各压到各自的上限为止
+            let mut s2 = s;
+            for i in 0..2 {
+                if let Some(x) = s2.subs[i].as_mut() {
+                    x.stalled = false;
+                    if !x.queued {
+                        x.queued = true;
+                        s2.ready.push_back(i as u32);
+                    }
+                }
+            }
+            for _ in 0..40 {
+                s2.drain(true, exempt);
+            }
+            assert_eq!(
+                [out(&q[0]), out(&q[1])],
+                [plain.1, kernel.1],
+                "{real:?} {floor:?}"
+            );
+        }
+    }
+
     /// 撑大的待发队列闲够了才缩;窗口里用得多的不缩,缩过之后用量不变也不再动。
     #[test]
     fn roomy_queues_shrink_only_after_a_quiet_window() {
         let mut s = bgp_shard(1);
-        let q = Arc::new(SubQueue::new(0, 1, 8));
+        let q = Arc::new(SubQueue::new(0, 1, 8, false));
         s.sub_start(q, T, ExportMode::Optimal, 1, 0);
         idle(&mut s);
         let id = s.subs.iter().position(|x| x.is_some()).unwrap();
@@ -4608,7 +4686,7 @@ mod tests {
 
     /// 一个取最优的订阅。
     fn follow(s: &mut Shard, window: u32) -> (usize, Arc<SubQueue>) {
-        let q = Arc::new(SubQueue::new(0, 1, window));
+        let q = Arc::new(SubQueue::new(0, 1, window, false));
         s.sub_start(q.clone(), T, ExportMode::Optimal, 1, 0);
         let id = s.subs.iter().position(|x| x.is_some()).unwrap();
         (id, q)
