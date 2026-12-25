@@ -785,6 +785,10 @@ impl Parser<'_> {
                 self.at(inst::dispatch(l, &w, &ms, a, vec![b], 0))
             }
             "roa_check" | "aspa_check" => {
+                // aspa_check 尚未实现,非测试模式下直接报错
+                if &*w == "aspa_check" && !self.lenient {
+                    return self.err("aspa tables are not supported");
+                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;
@@ -805,6 +809,10 @@ impl Parser<'_> {
                 })
             }
             "aspa_check_upstream" | "aspa_check_downstream" => {
+                // aspa_check_upstream/downstream 尚未实现
+                if !self.lenient {
+                    return self.err("aspa tables are not supported");
+                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;
