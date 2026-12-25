@@ -20,12 +20,15 @@ CONF = """# 行注释:中文、# 号、"引号"
 log "log" all; # 行尾注释
 timeformat protocol iso long; timeformat route iso long; timeformat base iso long;
 include "sessions/*.conf";
+include "chain/*.conf";
+include "nest/top.inc";
 define KEEP = [ 198.18.0.0/16+ ];
 protocol device 'dev-1' { description "带 # 号与中文 /* 不是注释 */"; }
 ipv4 table 'side-table';
 protocol direct d1 { ipv4; interface -"dum3*", "dum*", "eth0"; }
 protocol direct d2 { ipv4; interface -"eth*", "dum1", "?um2"; }
 protocol direct d4 { ipv4 { table 'side-table'; preference 239; }; interface "dum*", -"dum3*"; }  # 否定写在后面不起作用:先中先得
+protocol direct d5 { ipv4 { table 'side-table'; preference 238; }; interface "-dum3*", "dum*"; }  # 减号写在引号里也是否定
 protocol direct d3 { ipv4 { table 'side-table'; }; }
 filter 'my-filter' {
   if net.type = NET_IP4 && !(net ~ KEEP) then reject;
@@ -46,16 +49,24 @@ BAD = {
 }
 
 
+# 通配要按名字的次序读:每个文件用到前一个里定义的。打乱了建:内存文件系统列目录时后建的在前,顺着、倒着建都可能碰巧列成正序
+CHAIN = {f"chain/{i:02d}.conf": "define C00 = 1;\n" if i == 0 else f"define C{i:02d} = C{i - 1:02d} * 2 + {i % 3};\n" for i in (k * 7 % 16 for k in range(16))}
+# 相对路径从所在的文件算起,不是从主配置或当前目录:三处都有 leaf.inc,各写各的
+NEST = {"nest/top.inc": 'include "deep/mid.inc";\ninclude "leaf.inc";\n', "nest/deep/mid.inc": 'include "leaf.inc";\n',
+        "nest/deep/leaf.inc": "define DEEP = 71;\n", "nest/leaf.inc": "define NEAR = 72;\n", "leaf.inc": "define WRONG = 73;\n"}
+
+
 def run(t):
     a = t.lab.node("a")
     a.dummy("dum1", "198.18.1.1/24")
     a.dummy("dum2", "198.18.2.1/24")
     a.dummy("dum30", "198.18.3.1/24")
     a.dummy("eth0", "192.0.2.77/24")
-    d = t.dut(a, CONF, files={"sessions/00-empty.conf": "# 只有注释\n", "sessions/01-zero.conf": ""})
+    d = t.dut(a, CONF, files={"sessions/00-empty.conf": "# 只有注释\n", "sessions/01-zero.conf": "", **CHAIN, **NEST})
     time.sleep(1.5)
     t.routes("路由", d("show route table all").raw)
     t.rec("内核", a.routes(3100))
+    t.rec("include 的次序与相对路径", "\n".join(f"{x} => {d('eval ' + x).raw}" for x in ("C00", "C15", "DEEP", "NEAR", "WRONG")))
     exits(t, d, ("show", "protocols"), ("show", "protocols", "'st-1'"), ("show", "protocols", "all", "'dev-1'"), ("show", "route", "table", "'side-table'"),
           ("show", "route", "filter", "'my-filter'"), ("disable", "'st-1'"), ("show", "protocols", '"st*"'), ("enable", "'st-1'"))
     # 没写 router id:按接口地址选
