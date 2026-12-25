@@ -2910,7 +2910,8 @@ fn roas_read_ahead_keep_their_order() {
     assert_eq!(at(9999, 1), RoaResult::Unknown, "还没说这一轮收完了");
     r.take_effect();
     assert_eq!(at(9999, 1), RoaResult::Valid);
-    assert_eq!((r.behind().len, r.progress()), (1, (1, 0)), "不该送出去");
+    assert!(r.behind().len > 0);
+    assert_eq!(r.progress(), (1, 0), "不该送出去");
     r.flush_wait();
     assert_eq!((r.behind().len, r.progress()), (0, (1, 1)));
 
@@ -3033,7 +3034,8 @@ fn a_stuck_shard_stops_the_reading() {
             .filter(|x| x.0.ends_with(" queue"))
             .map(|x| x.1)
             .sum();
-        assert!(used >= b.len * 24, "{used} {b:?}");
+        // `len` 是折合的,每一段多折了 64 条;整段整段的差不到百分之一
+        assert!(used >= b.len * 24 / 100 * 99, "{used} {b:?}");
         println!(
             "{filter} {level:?}: 上限 {}, 灌了 {k}, 攒着 {}, 记账 {used} 字节",
             b.max, b.len

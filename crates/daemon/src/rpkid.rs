@@ -893,7 +893,8 @@ mod tests {
                 assert!(Instant::now() < end, "停住了:{:?}", progress(&x));
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let left = N as u64 - progress(&x).1;
+            // 正往分片送的那段算剩下的,所以不能看 `progress`
+            let left = x.chans[0].as_ref().unwrap().behind().len;
             assert!(left < 32 * 1024, "{left}");
             assert!(unread(&x), "一直有没读的,不然测不出东西");
         }
