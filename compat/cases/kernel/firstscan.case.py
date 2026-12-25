@@ -18,6 +18,8 @@ COVERS = ["KRN-009"]
 MUTATE = ("metric 640;", "metric 641;")
 KEEP, MOVED, GONE = "198.18.1.0/24", "198.18.2.0/24", "198.18.3.0/24"
 LEFT, N = (KEEP, MOVED, GONE), 3000
+ALL = N + 2  # 该装入的:N 条,加上还要的、改了下一跳的
+EMPTY_OK = {"扫描结束之前发出去的写入": "要的就是 0 条;扫描、写入都看到了才会记,没看到的抛错", "装入完成之前删过的": "要的就是 0 条;装入、删除都看到了才会记,没看到的抛错"}
 MANY = [f"198.19.{i >> 8}.{i & 255}/32" for i in range(N)]
 
 
@@ -65,6 +67,12 @@ def read(lines):
 def run(t):
     import lab
 
+    def zero(what, n):
+        """两边相同不够,要的是 0。官方不是 0 说明用例量错了。"""
+        if n:
+            raise lab.Fail(f"{what}:{n} 条,应是 0" + (";官方都不是 0,是用例写错了" if t.impl == "bird" else ""))
+        t.rec(what, n)
+
     a = t.lab.node("a")
     a.dummy("eth0", "192.0.2.1/24")
     for i in range(5):
@@ -97,15 +105,15 @@ def run(t):
     wrote = [i for i, x in enumerate(ev) if x[1] in ("写", "删")]
     if len(wrote) < N:
         raise lab.Fail(f"写内核只看到 {len(wrote)} 条,应有 {N} 条以上:没看全,没测到")
-    t.rec("扫描结束之前发出去的写入", sum(i < done for i in wrote))
+    zero("扫描结束之前发出去的写入", sum(i < done for i in wrote))
     # 不要的那条是唯一该删的;改了下一跳的,官方和本程序都可能先删后加,也算删
     gone = [i for i in wrote if ev[i][1] == "删"]
     if not gone:
         raise lab.Fail("没看到删除:没测到")
     fed = [i for i, x in enumerate(ev) if x[1] == "日志" and "k4" in x[2] and re.search(r"< (?:added|replaced)", x[2])]
-    if len(fed) < N:
-        raise lab.Fail(f"装入日志只看到 {len(fed)} 条,应有 {N} 条以上:不知道装到哪了,没测到")
+    if len(fed) < ALL:
+        raise lab.Fail(f"装入日志只看到 {len(fed)} 条,应有 {ALL} 条:不知道装到哪了,没测到")
     # 停的时候也会清空,只看停之前的:装入都在清空之前
-    t.rec("装入完成之前删过的", sum(i < fed[N - 1] for i in gone))
-    print(f"{t.impl}:扫描结束标志后 {ev[wrote[0]][0] - ev[done][0]:.3f} 秒才头一次写,装完第 {N} 条后 {ev[gone[0]][0] - ev[fed[N - 1]][0]:.3f} 秒才头一次删", flush=True)
+    zero("装入完成之前删过的", sum(i < fed[ALL - 1] for i in gone))
+    print(f"{t.impl}:扫描结束标志后 {ev[wrote[0]][0] - ev[done][0]:.3f} 秒才头一次写,装完第 {ALL} 条后 {ev[gone[0]][0] - ev[fed[ALL - 1]][0]:.3f} 秒才头一次删", flush=True)
     t.rec("对账之后", sorted(want.items())[:3])

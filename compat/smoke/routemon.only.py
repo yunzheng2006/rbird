@@ -99,4 +99,5 @@ def run(t):
     ip([f"route del {net(9)} table 3100"])
     worst, first, last = m.stop().short(want, 3100)
     assert worst == 1 and first and last is None
+    t.rec("整表换过时最多同时缺几条;一直没补上的缺几条", (N, worst))
     print("通过")
