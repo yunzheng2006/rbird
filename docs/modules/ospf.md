@@ -107,6 +107,12 @@ v3 的接口行是 `Interface l1 (IID 0)`,点对点地址是 `Interface l1 (peer
 
 `calc_mark()` 记下现在,`calc_passed(编号)` 为真表示标记之前收下的 LSA、已应用的配置与接口变化引发的计算都已完成,结果都能从 `next_route()` 取到。标记之后的变化不算,所以邻居一直在刷 LSA 时也会变成真。本机的接口或配置变化要先写进本机 LSA,可能被 5 秒最短间隔多拖几秒。
 
+### 接手时头一次算完(`first_done`)
+
+带 `-R` 起来时恢复期也等 OSPF:每 0.1 秒问一次 `first_done`,为真之后主线程再等路由表处理完(`Rib::fence`,递归下一跳也重算完),才放开写内核。上限仍是 `graceful restart wait`;到时限还没好的照样放开,日志写明是哪个协议、哪个接口、在等什么。不带 `-R` 时一处都不走。
+
+怎样算完:每个能建邻居的接口上,听到的邻居都连好了(点到点到 Full;广播网上两头都不是 DR、BDR 的到 2-Way),两头的 LSA 里都有这一条链路,之后又算完一轮,结果都送进了路由表。两台之间有几条链路时逐条对:v3 按两端接口号,v2 按 link data;对方写的是接口号时分不出是哪条,只数够不够。过了一个失联时间还没听到 hello 的接口当作没有邻居;没载波、只有 stub 的不等。
+
 ### 内存与上限(`Limits`)
 
 | 项 | 缺省 | 满了怎么办 |
@@ -191,6 +197,7 @@ v3 的接口行是 `Interface l1 (IID 0)`,点对点地址是 `Interface l1 (peer
 - `FeedEnd` 撤掉的外部路由同时清掉"正在引入"的标记(bird 没清,会挡住同网段的 NSSA 转换)。
 - 判邻居失联之前先把该实例的各套接字收空(每个最多 4096 个,比接收缓冲装得下的多),hello 可能已经到了、只是还没读;bird 每圈普通套接字合计只读 4 次就去看计时器,耽误过之后可能误判。
 - 自身停顿(进程被停、整机被抢占、本线程忙过头)不短于失联时间时,给邻居一次宽限:两个 hello 间隔,至少 3 秒,不超过失联时间,期限定了不再改,到期没有 hello 才删。再收到 hello 并连续一个失联时间没再停顿,才有下一次;每次都短于失联时间的停顿不算。规则与 BFD 相同(见 `bfd.md`),经 BFD 得知的失联也由那边的宽限管。bird 没有这一层。日志:`<协议>: This process was stalled for N s, waiting for hello from M neighbors before dropping any`。
+- 带 `-R` 接手时恢复期等 OSPF 头一次算完(见上)。bird 缺省只等 BGP:BGP 先收齐时,内核里 OSPF 学来的旧路由当场被清掉,靠它们解析下一跳的 BGP 路由变成不可达,实测 6 到 22 秒后才补回。所以 `show status` 里等待的通道数、`show protocols all` 的 `GR recovery` 会把 OSPF 的通道算进去;行的写法不变,与 bird 里 OSPF 写 `graceful restart yes` 时一样。只有 stub 接口时 bird 写 yes 会等满时限,这里不等。
 - 上限与限速(见上)。
 
 ## 没做

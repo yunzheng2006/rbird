@@ -4,15 +4,23 @@
 //! BGP 路由也跟着变成不可达,要过几秒才补回来。所以这里比官方多等一步。
 //!
 //! 光看邻居到了 Full 不够:停机时两头都把这条链路从自己的 LSA 里去掉了,同一条 LSA 5 秒内又不能重发,
-//! 实测到 Full 之后还要 5 秒多才算得出经它的路由。
+//! 实测到 Full 之后还要 5 秒多才算得出经它的路由。两台之间有几条链路时,每一条都要对上,不然先走了备用的那条再改回来。
 
 use crate::config::IfaceKind;
 use crate::iface::{IState, OIface};
 use crate::lsa::*;
-use crate::lsdb::Entry;
 use crate::neigh::{NState, Neigh};
 use crate::proto::Ospf;
 use rbird_core::BTime;
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+/// 各台路由器的链路:(区域, 路由器号)。
+type Links = HashMap<(u32, u32), Vec<RtLink>>;
+
+fn ptp_to(l: &RtLink, rid: u32) -> bool {
+    l.kind == L_PTP && l.id == rid
+}
 
 impl Ospf {
     /// 每个接口上听到的邻居都连好了、经它们的路由也算完了,而且结果都能从 [`next_route`](Self::next_route) 取到。
@@ -20,7 +28,7 @@ impl Ospf {
     /// 接口上过了一个失联时间还没听到 hello,就当没有邻居。邻居一直连不好时一直是假,上限由调用方管。
     /// 要在接口都告诉过它之后才问;变成真之后不用再问。
     pub fn first_done(&mut self, now: BTime) -> bool {
-        if !self.ifaces.values().all(|i| self.iface_ready(i, now)) {
+        if self.first_waits(now).is_some() {
             self.first_mark = None;
             return false;
         }
@@ -35,78 +43,125 @@ impl Ospf {
         self.calc_passed(m)
     }
 
-    fn iface_ready(&self, i: &OIface, now: BTime) -> bool {
-        if i.opening {
-            return false;
+    /// 还在等哪个接口、等什么;接口都好了是 `None`(可能还在算)。
+    pub fn first_waits(&self, now: BTime) -> Option<String> {
+        let say = |i: &OIface, w: &str| Some(format!("{w} on {}", i.name));
+        // 先看状态,都到了才去翻库
+        for i in self.ifaces.values() {
+            if let Some(w) = self.not_up(i, now) {
+                return say(i, w);
+            }
         }
-        // 没载波、环回、不建邻居的不用等
-        if i.stub || i.state <= IState::Loop {
-            return true;
+        let links = self.links();
+        for i in self.ifaces.values().filter(|i| i.state > IState::Loop) {
+            let mut l = self.heard(i).peekable();
+            let ok = match i.kind {
+                _ if i.stub || l.peek().is_none() => true,
+                IfaceKind::Ptp | IfaceKind::Ptmp => l.all(|n| self.linked(&links, i, n)),
+                IfaceKind::Broadcast | IfaceKind::Nbma => self.net_linked(&links, i),
+            };
+            if !ok {
+                return say(i, "LSAs of neighbors");
+            }
         }
-        let l: Vec<&Neigh> = (i.neighs.iter())
+        None
+    }
+
+    fn heard<'a>(&'a self, i: &'a OIface) -> impl Iterator<Item = &'a Neigh> {
+        (i.neighs.iter())
             .filter_map(|n| self.neighs.get(n))
             .filter(|n| n.state >= NState::Init)
-            .collect();
-        if l.is_empty() {
-            return now.0 - self.began.0 >= i64::from(i.cf.dead) * 1_000_000;
-        }
-        match i.kind {
-            IfaceKind::Ptp | IfaceKind::Ptmp => l.iter().all(|n| self.linked(i, n)),
-            IfaceKind::Broadcast | IfaceKind::Nbma => self.net_ready(i, &l),
-        }
     }
 
-    /// 某台路由器在这个区域里的各条链路。
-    fn router_links(&self, area: u32, rid: u32) -> impl Iterator<Item = RtLink> + '_ {
-        let v2 = self.v2();
-        let mine = move |e: &&Entry| e.key.ty == T_RT && e.key.rt == rid && e.key.domain == area;
-        (self.db.iter().map(|(_, e)| e))
-            .filter(mine)
-            .filter(|e| !e.maxage())
-            .filter_map(|e| e.body.as_deref())
-            .flat_map(move |b| rt_links(v2, b))
-    }
-
-    /// 点到点:已经 Full,两头的 LSA 都有到对方的链路。v3 能核对是不是这一条。
-    fn linked(&self, i: &OIface, n: &Neigh) -> bool {
-        let (v2, me) = (self.v2(), self.router_id());
-        n.state == NState::Full
-            && self
-                .router_links(i.area, me)
-                .any(|l| l.kind == L_PTP && l.id == n.rid && (v2 || l.lif == i.iface_id))
-            && self
-                .router_links(i.area, n.rid)
-                .any(|l| l.kind == L_PTP && l.id == me && (v2 || l.nif == i.iface_id))
-    }
-
-    /// 广播网:DR 选完了;跟 DR、BDR 要到 Full,两头都不是的到 2-Way 就是正常;
-    /// 网段的 LSA 里有我们和这些邻居,两头的 LSA 也都连着这个网段。
-    fn net_ready(&self, i: &OIface, l: &[&Neigh]) -> bool {
-        if i.state == IState::Waiting {
-            return false;
+    /// 接口上还差什么。没载波、环回、不建邻居的不用等。
+    fn not_up(&self, i: &OIface, now: BTime) -> Option<&'static str> {
+        if i.opening {
+            return Some("socket");
         }
+        if i.stub || i.state <= IState::Loop {
+            return None;
+        }
+        let mut l = self.heard(i).peekable();
+        if l.peek().is_none() {
+            let over = now.0 - self.began.0 >= i64::from(i.cf.dead) * 1_000_000;
+            return (!over).then_some("neighbors");
+        }
+        let net = matches!(i.kind, IfaceKind::Broadcast | IfaceKind::Nbma);
+        if net && i.state == IState::Waiting {
+            return Some("DR election");
+        }
+        // 广播网上两头都不是 DR、BDR 的,到 2-Way 就是正常
         let head = |rid| rid == i.drid || rid == i.bdrid;
-        let ours = matches!(i.state, IState::Dr | IState::Backup);
-        let up = |n: &&Neigh| {
-            let want = match ours || head(n.rid) {
-                true => NState::Full,
-                false => NState::TwoWay,
-            };
-            n.state >= want
+        let all = !net || matches!(i.state, IState::Dr | IState::Backup);
+        let up = |n: &Neigh| match all || head(n.rid) {
+            true => n.state == NState::Full,
+            false => n.state >= NState::TwoWay,
         };
-        if !l.iter().all(up) {
+        (!l.all(up)).then_some("adjacency")
+    }
+
+    fn links(&self) -> Links {
+        let v2 = self.v2();
+        let mut out = Links::new();
+        for (_, e) in self.db.iter() {
+            if e.key.ty != T_RT || e.maxage() {
+                continue;
+            }
+            if let Some(b) = e.body.as_deref() {
+                let at = out.entry((e.key.domain, e.key.rt)).or_default();
+                at.extend(rt_links(v2, b));
+            }
+        }
+        out
+    }
+
+    /// 点到点:两头的 LSA 里都有**这一条**链路。v3 用两端接口号对;v2 用 link data 对,它通常是接口地址。
+    fn linked(&self, links: &Links, i: &OIface, n: &Neigh) -> bool {
+        let get = |rid| links.get(&(i.area, rid)).map_or(&[][..], |l| l);
+        let ours = || get(self.router_id()).iter().filter(|l| ptp_to(l, n.rid));
+        let theirs = || get(n.rid).iter().filter(|l| ptp_to(l, self.router_id()));
+        if !self.v2() {
+            return ours().any(|l| l.lif == i.iface_id && l.nif == n.iface_id)
+                && theirs().any(|l| l.nif == i.iface_id && l.lif == n.iface_id);
+        }
+        // 跟这台之间的各条链路。几条用同一个地址时分不出是哪条,就数够不够
+        let all: Vec<(&OIface, &Neigh)> = (self.ifaces.values())
+            .filter(|x| x.area == i.area && x.state > IState::Loop && !x.stub)
+            .filter(|x| matches!(x.kind, IfaceKind::Ptp | IfaceKind::Ptmp))
+            .flat_map(|x| self.heard(x).map(move |n| (x, n)))
+            .filter(|x| x.1.rid == n.rid)
+            .collect();
+        let data = i.link_data();
+        let have = ours().filter(|l| l.data == data).count();
+        if have < all.iter().filter(|x| x.0.link_data() == data).count() {
             return false;
         }
+        let addr = |n: &Neigh| match n.ip {
+            IpAddr::V4(a) => u32::from(a),
+            IpAddr::V6(_) => 0,
+        };
+        let by_addr = |a: u32| theirs().filter(|l| l.data == a).count();
+        let have = by_addr(addr(n));
+        if have > 0 {
+            return have >= all.iter().filter(|x| x.1.ip == n.ip).count();
+        }
+        // 对方写的是它自己的接口号,我们不知道是哪条:这样的链路不能少于对不上地址的邻居
+        let have = theirs().filter(|l| l.data >> 24 == 0).count();
+        have >= all.iter().filter(|x| by_addr(addr(x.1)) == 0).count()
+    }
+
+    /// 广播网:网段的 LSA 里有我们和听到的邻居,这些路由器的 LSA 也都连着这个网段。
+    fn net_linked(&self, links: &Links, i: &OIface) -> bool {
         if i.drid == 0 {
             // 谁都不肯当 DR,这个网段不通,没有可等的
             return true;
         }
-        let me = self.router_id();
-        let (id, nif) = match (self.v2(), i.drip) {
-            (true, std::net::IpAddr::V4(a)) => (u32::from(a), 0),
+        let v2 = self.v2();
+        let (id, nif) = match (v2, i.drip) {
+            (true, IpAddr::V4(a)) => (u32::from(a), 0),
             _ => (i.drid, i.dr_iface_id),
         };
-        let net = match self.v2() {
+        let net = match v2 {
             true => self.db.find_net2(i.area, id),
             false => self.db.find(&Key {
                 domain: i.area,
@@ -122,11 +177,11 @@ impl Ospf {
             return false;
         };
         let on = |rid| {
+            let l = links.get(&(i.area, rid)).map_or(&[][..], |l| l);
             net_routers(b).any(|r| r == rid)
-                && self
-                    .router_links(i.area, rid)
+                && l.iter()
                     .any(|l| l.kind == L_NET && l.id == id && l.nif == nif)
         };
-        on(me) && l.iter().all(|n| on(n.rid))
+        on(self.router_id()) && self.heard(i).all(|n| on(n.rid))
     }
 }

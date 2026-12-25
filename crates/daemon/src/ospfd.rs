@@ -76,6 +76,8 @@ pub enum OspfMsg {
     },
     /// 清掉 `hold` 停下的那些留着的路由。
     Release,
+    /// 恢复期结束。还没算完的是到时限了,写明在等什么,不再看。
+    GrDone,
     Reconfigure {
         proto: ProtoId,
         cfg: Box<OspfConfig>,
@@ -634,6 +636,23 @@ impl Worker {
                         c.importer.op(ChannelOp::Flush);
                         self.finish(i);
                     }
+                }
+            }
+            OspfMsg::GrDone => {
+                let mut l = Vec::new();
+                for x in &mut self.insts {
+                    x.recover = false;
+                    if x.first_at.take().is_some() {
+                        let w = x.p.first_waits(now);
+                        let w = w.unwrap_or_else(|| "routing table calculation".into());
+                        l.push(format!(
+                            "{}: Not recovered in time, waiting for {w}",
+                            x.name
+                        ));
+                    }
+                }
+                for m in l {
+                    self.log(BLevel::Warn, m);
                 }
             }
             OspfMsg::Reconfigure {

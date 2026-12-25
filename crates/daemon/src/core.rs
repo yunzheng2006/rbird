@@ -2352,7 +2352,21 @@ impl Daemon {
                 }
                 self.hits_timer();
             }
-            T_GR => self.gr_done(),
+            T_GR => {
+                let l = self
+                    .protos
+                    .iter()
+                    .filter(|p| p.chans.iter().any(|c| c.gr_lock));
+                let l: Vec<&str> = l.map(|p| p.name.as_str()).collect();
+                if !l.is_empty() {
+                    let l = l.join(", ");
+                    log!(
+                        Warn,
+                        "Graceful restart wait time expired, not recovered: {l}"
+                    );
+                }
+                self.gr_done();
+            }
             _ => {}
         }
     }
@@ -2770,6 +2784,7 @@ impl Daemon {
             c.gr_lock = false;
         }
         self.bgp.broadcast(|| BgpMsg::GrDone);
+        self.send_ospf(OspfMsg::GrDone);
         let _ = self.krt.send_wait(Lane::Control, KrtMsg::GrDone);
     }
     /// `show status` 里的几行。

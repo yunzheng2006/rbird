@@ -962,12 +962,20 @@ fn until_first(s: &mut Sim, i: usize, most: i64) -> Option<i64> {
 /// 说算完了,路由就必须已经和最后的一模一样:不能先走一条,之后再改。
 #[test]
 fn first_routes_are_the_final_ones() {
-    let mut after_full = 0;
+    let (mut after_full, mut twins) = (0, 0);
     for v2 in [true, false] {
         for seed in 0..40 / SLOW {
             let (mut s, m) = random_net(v2, 5, seed);
             s.run(60);
             let i = seed as usize % 5;
+            let ends = |l: &Vec<(usize, u32)>| {
+                (l.len() == 2).then(|| (l[0].0.min(l[1].0), l[0].0.max(l[1].0)))
+            };
+            let mut pairs: Vec<_> = (m.links.iter().filter_map(ends))
+                .filter(|p| p.0 == i || p.1 == i)
+                .collect();
+            pairs.sort();
+            twins += i32::from(pairs.windows(2).any(|w| w[0] == w[1]));
             take_over(&mut s, i);
             let (t0, mut full) = (s.now, None);
             let done = loop {
@@ -992,7 +1000,12 @@ fn first_routes_are_the_final_ones() {
             assert!(s.n[i].routes == first, "v2={v2} seed={seed}:算完之后又改了");
         }
     }
-    assert!(after_full > 0, "没有一遍是到了 Full 之后还要等的,没测到东西");
+    assert!(
+        after_full > 0,
+        "没有一遍是到了 Full 之后还要等的,没测到东西"
+    );
+    println!("到 Full 之后还等了的 {after_full} 遍,有平行链路的 {twins} 遍");
+    assert!(cfg!(debug_assertions) || twins > 0, "没有一遍有平行链路");
 }
 
 /// 后一个邻居晚 5 秒才有 hello:先到的那个连好了也不算完。
@@ -1009,6 +1022,76 @@ fn a_neighbor_that_shows_up_late_is_waited_for() {
         s.up[1] = true;
         assert!(until_first(&mut s, 0, 30_000).is_some());
         assert!(s.n[0].routes == want);
+    }
+}
+
+/// 两台之间有主备两条链路,主用的那条晚 3 秒才通:两头的 LSA 先只有备用的,这时不算完。
+#[test]
+fn parallel_links_are_each_waited_for() {
+    // 第三种:对方的 LSA 里写接口号,只能数条数
+    for (v2, numbered) in [(true, true), (false, true), (true, false)] {
+        for gap in [1000, 3000, 6000] {
+            let mut s = Sim::new(v2, 2);
+            for h in 0..2 {
+                let mut c = base(v2, h + 1);
+                let mut a = AreaConfig::new(RouterId(0));
+                for (n, cost) in [("l0", 100), ("l1", 10)] {
+                    let mut f = iface_cf(n, IfaceKind::Ptp, cost);
+                    f.ptp_address = v2.then_some(numbered);
+                    a.ifaces.push(f);
+                }
+                a.stubnets.push(Stubnet {
+                    prefix: Sim::loopback(v2, h as usize),
+                    cost: 1,
+                    hidden: false,
+                    summary: false,
+                });
+                c.areas.push(a);
+                s.add(c, &[("l0", 0), ("l1", 1)], Limits::default());
+            }
+            s.run(60);
+            let far = Sim::loopback(v2, 1);
+            assert_eq!(s.n[0].routes[&far].metric1, 11);
+            take_over(&mut s, 0);
+            s.up[1] = false;
+            assert_eq!(until_first(&mut s, 0, gap), None);
+            s.up[1] = true;
+            // 对照:主用的还没进 LSA 时,经备用的已经算得出来了
+            let mut early = false;
+            let done = loop {
+                for k in 0..2 {
+                    s.drain(k);
+                }
+                if s.n[0].p.first_done(s.now) {
+                    break s.n[0].routes[&far].metric1;
+                }
+                early |= s.n[0].routes.get(&far).is_some_and(|r| r.metric1 == 101);
+                s.run_ms(50);
+            };
+            assert_eq!(done, 11, "v2={v2} 有编号={numbered} 晚 {gap}:先走了备用的");
+            println!("v2={v2} 有编号={numbered} 晚 {gap} 毫秒:先算出过备用的 {early}");
+            s.run(30);
+            assert_eq!(s.n[0].routes[&far].metric1, 11);
+        }
+    }
+}
+
+/// 库很大时看一次要多久;恢复期里每 0.1 秒看一次。
+#[test]
+fn looking_at_a_large_database_is_cheap() {
+    for v2 in [true, false] {
+        let s = loaded(v2, 10_000, 100);
+        let n = s.n.iter().max_by_key(|n| n.p.db.len()).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(n.p.first_waits(s.now));
+        }
+        println!(
+            "v2={v2} {} 条 LSA:看一次 {} 微秒",
+            n.p.db.len(),
+            t.elapsed().as_micros() / 100
+        );
+        assert!(n.p.db.len() >= 10_000);
     }
 }
 
