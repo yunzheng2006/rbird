@@ -104,7 +104,8 @@ struct Inst {
     warned: bool,
 }
 
-/// 来源一直有数据来时,收下的最多压这么久就开始进表:撤销要等进了表才生效。
+/// 来源一直有数据来时,收下的最多压这么久就开始进表:撤销要等进了表才生效。只是开始:来源不停的话,
+/// 排在后面的还要更晚。
 /// 比首次灌表读完要的时间长一点,更短就又成了边读边进表,抢同一个核。
 const HOLD: Duration = Duration::from_millis(500);
 
@@ -115,7 +116,8 @@ impl Inst {
     /// `asked`:有人等着进表。
     ///
     /// 套接字空一瞬就会走到送这一步,所以一次只送一段,送完看一眼又来了没有,来了就先回去读。
-    /// 停读的时候不让:不读又不送,就两头都停了。
+    /// 压久了的、有人等着的送两段再看:来源不停地全速发时,一轮读一段、送一段几乎降不下来。
+    /// 该停读的时候不让:不读又不送,就两头都停了。所以 `full` 为真时,一定有通道在等分片叫醒。
     fn hand_over(&mut self, asked: bool) {
         let (mut full, mut tight, mut calm) = (false, false, true);
         // 连接没了就不会再有可读的来叫醒,别压着
@@ -127,6 +129,7 @@ impl Inst {
             let b = c.behind();
             let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
             if !more || self.full || asked || late || b.direct || b.len >= b.max {
+                let mut least = if late || asked { 2 } else { 1 };
                 loop {
                     match c.flush_some() {
                         Sent::All => break,
@@ -134,10 +137,13 @@ impl Inst {
                             *waiting = true;
                             break;
                         }
-                        Sent::Some => {}
+                        Sent::Some => least -= 1,
                     }
                     let unread = |c: &Conn| !c.connecting && c.stream.readable();
-                    if !(self.full && c.behind().full(true)) && self.conn.as_ref().is_some_and(unread) {
+                    if least <= 0
+                        && !c.behind().full(self.full)
+                        && self.conn.as_ref().is_some_and(unread)
+                    {
                         // 没有登记叫醒:还有没读的,马上又会轮到;万一没有,也有 `deadline` 的定时
                         self.more = true;
                         break;
@@ -792,24 +798,32 @@ mod tests {
     #[test]
     fn a_full_queue_drains_although_the_socket_has_data() {
         const N: u32 = 65_536;
-        let p = Arc::new(Pressure::default());
-        p.set_now(PressureLevel::Elevated, PressureLevel::Normal);
-        let (_r, _main, rib) = table_under(p);
-        let (mut x, mut peer) = inst(&rib);
-        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
-        (0..N).for_each(|k| put(&mut x, &a, k, true));
-        peer.write_all(&[0]).unwrap();
-        within("到了", Duration::from_secs(5), || unread(&x));
-        x.more = true;
-        x.hand_over(false);
-        assert!(x.full, "攒的比内存紧张时的上限多,该停读");
-        let end = Instant::now() + Duration::from_secs(20);
-        while x.full {
-            assert!(Instant::now() < end, "停住了:{:?}", progress(&x));
-            std::thread::sleep(Duration::from_millis(2));
-            x.hand_over(false);
+        // 已经停着的,和内存刚转紧、上限忽然变小、这一轮才该停的
+        for full in [true, false] {
+            let p = Arc::new(Pressure::default());
+            let (_r, _main, rib) = table_under(p.clone());
+            let (mut x, mut peer) = inst(&rib);
+            let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+            (0..N).for_each(|k| put(&mut x, &a, k, true));
+            p.set_now(PressureLevel::Elevated, PressureLevel::Normal);
+            peer.write_all(&[0]).unwrap();
+            within("到了", Duration::from_secs(5), || unread(&x));
+            (x.more, x.full) = (true, full);
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                x.hand_over(false);
+                // 停读时套接字不会来叫,只能靠分片
+                assert!(!x.full || x.waiting[0], "没有人会来叫醒");
+                if !x.full {
+                    break;
+                }
+                assert!(Instant::now() < end, "停住了:{:?}", progress(&x));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let left = N as u64 - progress(&x).1;
+            assert!(left < 32 * 1024, "{left}");
+            assert!(unread(&x), "一直有没读的,不然测不出东西");
         }
-        assert!(unread(&x), "一直有没读的,不然测不出东西");
     }
 
     /// 同一轮里先读了套接字、后处理"送完没有":刚读到的也要算在内。

@@ -646,7 +646,8 @@ impl Importer {
     }
 
     /// 对通道全部路由的操作,与之前提交的更新保序。分片忙时会先留在句柄里,
-    /// 和更新一样要看 [`is_blocked`](Self::is_blocked) 再调 [`flush`](Self::flush)。
+    /// 和更新一样要看 [`is_blocked`](Self::is_blocked) 再调 [`flush`](Self::flush);还有排着的 ROA 时只排在
+    /// 它们后面,一定要再调。
     pub fn op(&mut self, op: ChannelOp) {
         self.taken += 1;
         if !self.ahead.is_empty() {
@@ -654,8 +655,8 @@ impl Importer {
                 // 马上要清空,排着的不用再送
                 self.discard();
             } else {
+                // 只排队:在这里送的话要把前面几十万条都送完,期间收方不能读
                 self.ahead.push_op(op);
-                self.flush();
                 return;
             }
         }
