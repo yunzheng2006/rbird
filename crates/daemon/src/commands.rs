@@ -528,7 +528,7 @@ impl Daemon {
                 }
                 o.end(0, "");
             }
-            Command::Eval(t) => match rbird_conf::cli::eval(&self.cfg, &t) {
+            Command::Eval(t) => match rbird_conf::cli::eval(&self.cfg, &t, Some(&self.rib.filter_env())) {
                 Ok(s) => o.end(23, s),
                 // 具体原因官方只写进日志
                 Err(e) if e.msg.starts_with("runtime error") => {
