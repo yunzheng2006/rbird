@@ -2204,10 +2204,7 @@ mod tests {
     #[test]
     fn pace_small_batches_zero_when_calm() {
         let mut c = Charge::default();
-        assert_eq!(
-            (0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(),
-            0
-        );
+        assert_eq!((0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(), 0);
         assert_eq!(c.of(4, 800, 8, true), 800, "睡过的小批全额记");
     }
 
@@ -2215,10 +2212,7 @@ mod tests {
     #[test]
     fn pace_contended_from_the_start() {
         let mut c = Charge::default();
-        assert_eq!(
-            (0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(),
-            0
-        );
+        assert_eq!((0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(), 0);
         c.of(100, 200, 200, false);
         assert_eq!(c.of(100, 800, 600, false), 800);
     }
