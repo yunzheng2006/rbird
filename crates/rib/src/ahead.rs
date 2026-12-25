@@ -3,7 +3,6 @@
 //! 首次灌表时读得比进表快:读一条就等它进表的话,后面的 ROA 还在套接字里,路由已经过滤完了。
 //! 所以先读、先生效(见 [`crate::roa`]),进表放在后面。排的次序就是收到的次序,对通道的操作也排在里头。
 
-use crate::api::{ChannelOp, RouteUpdate};
 use rbird_core::*;
 use std::collections::VecDeque;
 use std::net::Ipv6Addr;

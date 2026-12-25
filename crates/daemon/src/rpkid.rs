@@ -636,7 +636,8 @@ mod tests {
         let mut c = RibConfig::new(Arc::new(Hooks(main.clone())));
         c.shards = 1;
         let rib = Arc::new(Rib::new(c));
-        rib.create_table(T, TableConfig::new("r4", NetType::Roa4)).unwrap();
+        rib.create_table(T, TableConfig::new("r4", NetType::Roa4))
+            .unwrap();
         rib.add_proto(ProtoId(1), "rtr", ProtoClass::Rpki);
         (r, main, rib)
     }
@@ -843,7 +844,9 @@ mod tests {
         let end = BTime(BTime::now().0 + 5_000_000);
         assert!(mb.send_wait(Lane::Control, RpkiMsg::Sync(tx, end)).is_ok());
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-        assert!(mb.send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1))).is_ok());
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
     }
 
     #[test]

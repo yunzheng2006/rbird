@@ -389,10 +389,7 @@ impl Layers {
     /// 各分片都过了第 `m` 个标记。返回(丢掉过没有, 丢掉的里有没有底层没有的)。
     fn passed(&mut self, m: u64) -> (bool, bool) {
         let (mut any, mut lost) = (false, false);
-        while let Some(g) = self
-            .old
-            .take_if(|g| g.open.is_empty() && g.mark <= m)
-        {
+        while let Some(g) = self.old.take_if(|g| g.open.is_empty() && g.mark <= m) {
             any = true;
             lost |= !g.snap.within(&self.base);
             self.turn();
