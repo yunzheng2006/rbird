@@ -111,7 +111,6 @@ def run(t):
         # 过线后马上就被杀的,来不及报不算晚
         bad = {k: v for k, v in bad.items() if not (v == "没报" and not live and end - cross[k] < 0.5)}
         assert not bad, bad
-        t.rec("过各档界线到报出(毫秒)", late)
     finally:
         f.kill()
         for x in g.get("cgroup.procs").split():

@@ -81,5 +81,4 @@ def run(t):
         time.sleep(1)
         got = changes(n)
         assert got and "high" in got[-1] + got[0], ("会话线程被按住没有报过载", stop, got, d("show status load").text)
-        t.rec("按住会话线程" + (",再停住整个进程" if stop else "") + ":报了几次过载、头一次", (len(got), got[0].split("> ", 1)[-1]))
         print("按住会话线程", "再停住整个进程" if stop else "", got)

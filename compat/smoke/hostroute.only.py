@@ -139,7 +139,6 @@ def run(t):
         for k, v in lag.items():
             print("原始 " + repr((WHO, "重灌", k, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {k}:放出 /32 到写进内核 {say(v)}", flush=True)
-            t.rec(f"整表重灌,{k}:放出 /32 到写进内核", say(v))
         for x, text in sorted(slow, reverse=True)[:5]:
             print(f"  {WHO} 最慢的:{x:.3f} 秒,{text}", flush=True)
         lv.over = True
@@ -197,7 +196,6 @@ def run(t):
         for name, v in out.items():
             print("原始 " + repr((WHO, "撤表", name, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {name}:中位 {statistics.median(v):.3f} 秒,各遍 {[round(x, 3) for x in v]}", flush=True)
-            t.rec(f"整表撤销,{name}(秒)", [round(x, 3) for x in v])
         d.stop()
         return
     # 二
@@ -256,5 +254,4 @@ def run(t):
         for x, what in three.items():
             print("原始 " + repr((WHO, name, what, [round(y, 3) for y in out[x]])), flush=True)
             print(f"{WHO} {name}:{what} /32,口恢复后总共缺 {say(out[x])};第一次补上 {say(firsts[x])}", flush=True)
-            t.rec(f"{name}:{what},口恢复后总共缺多久", say(out[x]))
     d.stop()

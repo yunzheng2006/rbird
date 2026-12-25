@@ -54,4 +54,3 @@ def run(t):
     assert slow < 1.2, slow
     assert levels == {"normal"} and "Load level" not in d.log(), (levels, [x for x in d.log().split("\n") if "Load level" in x])
     assert "Kernel routes are behind" in d.log(), "落后没有告警"
-    t.rec("内核写入最久落后(毫秒)、状态命令最慢(秒)、出现过的级别", (oldest, round(slow, 2), sorted(levels)))
