@@ -47,7 +47,9 @@ def run(t):
         os.rename(db + ".new", db)
 
     give(1, True, "short")
-    b.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "../rtr_server.py"), "8282", db, "1", f"{b.dir}/log"], cwd="/", output=f"{b.dir}/err")
+    b.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "../rtr_server.py"), "8282", db, "2", f"{b.dir}/log"], cwd="/", output=f"{b.dir}/err")
+    # 重试间隔是 600 秒(短了会把卡住的会话断掉重来),所以头一次就要连得上:先等它开始监听,版本也不必降
+    lab.wait_until("ROA 来源开始监听", lambda: b.sh(["ss", "-Hltn", "sport = :8282"]).strip(), 10)
     d = t.dut(a, DUT)
     lab.wait_until("ROA 收到一半卡住", lambda: f" {ROAS} networks in table r4" in d("show route table r4 count").text, 30)
     p = t.peer(b, PEER)
