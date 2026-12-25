@@ -13,6 +13,7 @@ MUTATE = ("strict bind;", "")
 EMPTY_OK = {
     "地址还没配上:监听": "官方记录:空,同时会话是 down、No listening socket",
     "地址配上 6 秒后:有没有自己恢复:监听": "官方记录:空,同时会话是 down、No listening socket",
+    "共用监听:都停了,监听口": "官方记录:[]。同样的取法,官方在前两步都记下 198.18.255.1:179",
 }
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 ST = "protocol static s { ipv4; route %s unreachable; }\n"
