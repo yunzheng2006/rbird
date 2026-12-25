@@ -229,6 +229,9 @@ mod tests {
             let attrs = Some(a.clone());
             assert!(q.push(RouteUpdate { net, src, attrs }).is_ok());
         };
+        // 折合的分量按这个大小定的:涨了要重新掂量 `STEP`
+        println!("一步 {} 字节,一条 {COST}", size_of::<Step>());
+        assert!(size_of::<Step>() <= 96, "{}", size_of::<Step>());
         const N: usize = 4 * CHUNK;
         let (mut solid, mut loose) = (Ahead::default(), Ahead::default());
         for k in 0..N as u32 {
