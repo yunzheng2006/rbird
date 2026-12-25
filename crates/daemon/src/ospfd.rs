@@ -21,7 +21,7 @@ use rbird_sys::thread::{lock_stack, spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -197,11 +197,16 @@ struct Worker {
 pub struct Pending {
     pub peak: AtomicUsize,
     pub neigh_peak: AtomicUsize,
+    /// 累计:到上限没答的、同一批里重复没再答的 LSA 条数。
+    pub dropped: AtomicU64,
+    pub repeated: AtomicU64,
 }
 
 pub static PENDING: Pending = Pending {
     peak: AtomicUsize::new(0),
     neigh_peak: AtomicUsize::new(0),
+    dropped: AtomicU64::new(0),
+    repeated: AtomicU64::new(0),
 };
 
 /// 最多多少个实例。
@@ -391,6 +396,10 @@ impl Worker {
         if s.peak > 0 {
             PENDING.peak.fetch_max(s.peak, Relaxed);
             PENDING.neigh_peak.fetch_max(s.neigh_peak, Relaxed);
+        }
+        if s.dropped + s.repeated > 0 {
+            PENDING.dropped.fetch_add(s.dropped, Relaxed);
+            PENDING.repeated.fetch_add(s.repeated, Relaxed);
         }
         while let Some(o) = x.p.pop_output() {
             let mut err = None;

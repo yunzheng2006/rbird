@@ -73,6 +73,10 @@ pub struct OutStats {
     pub peak: usize,
     /// 其中给同一个邻居的数据库应答,最多到过多少字节。
     pub neigh_peak: usize,
+    /// 到上限没有答的条数;对方过一个重传间隔会再来要。
+    pub dropped: u64,
+    /// 同一批里已经答过、没有再答的条数。
+    pub repeated: u64,
 }
 
 /// 一个 `protocol ospf`。
@@ -127,6 +131,8 @@ pub struct Ospf {
     pub(crate) out_bytes: usize,
     /// 其中给各邻居的数据库应答。`out` 取空时清掉,中途取走的不减。
     pub(crate) reply_bytes: BTreeMap<NeighId, usize>,
+    /// 这一批里已经答过谁哪一条的哪一版(序号、校验和、是不是撤销)。与 `reply_bytes` 同时清。
+    pub(crate) answered: BTreeMap<(NeighId, Key), (i32, u16, bool)>,
     pub(crate) out_stats: OutStats,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) scratch: Vec<u8>,
@@ -206,6 +212,7 @@ impl Ospf {
             out: VecDeque::with_capacity(256),
             out_bytes: 0,
             reply_bytes: BTreeMap::new(),
+            answered: BTreeMap::new(),
             out_stats: OutStats::default(),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
             scratch: Vec::with_capacity(1 << 16),
@@ -422,6 +429,7 @@ impl Ospf {
         }
         if self.out.is_empty() {
             self.reply_bytes.clear();
+            self.answered.clear();
         }
         o
     }

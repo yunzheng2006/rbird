@@ -64,6 +64,9 @@ struct Sim {
     up: Vec<bool>,
     loss: u32,
     check: bool,
+    /// 报文每秒整点一起到,同一刻到的收完才处理输出:守护进程忙时就是这样。
+    batch: bool,
+    late: bool,
 }
 
 fn flags(lo: bool) -> IfaceFlags {
@@ -113,6 +116,8 @@ impl Sim {
             up: vec![true; links],
             loss: 0,
             check: true,
+            batch: false,
+            late: false,
         }
     }
 
@@ -224,7 +229,10 @@ impl Sim {
                                 0
                             };
                             self.seq += 1;
-                            let at = BTime(now.0 + 1000 + j as i64);
+                            let at = match self.batch {
+                                true => BTime((now.0 / S + 1) * S),
+                                false => BTime(now.0 + 1000 + j as i64),
+                            };
                             self.q.push(Pkt {
                                 at: std::cmp::Reverse((at, self.seq)),
                                 link,
@@ -300,7 +308,9 @@ impl Sim {
                     },
                 );
             }
-            if !ix.is_empty() {
+            if self.batch {
+                self.late = true;
+            } else if !ix.is_empty() {
                 self.drain(i);
             }
         }
@@ -316,6 +326,13 @@ impl Sim {
         }
         loop {
             let pkt = self.q.peek().map(|p| p.at.0 .0);
+            if self.late && pkt.is_none_or(|p| p > self.now) {
+                self.late = false;
+                for i in 0..self.n.len() {
+                    self.drain(i);
+                }
+                continue;
+            }
             let t = self
                 .n
                 .iter()
@@ -1378,6 +1395,289 @@ fn fix(v2: bool, d: &mut Vec<u8>) {
             s = (s & 0xffff) + (s >> 16);
         }
         d[12..14].copy_from_slice(&(!(s as u16)).to_be_bytes());
+    }
+}
+
+/// 缺省的合计上限。写死在这里:拿掉上限的程序也要能跑这几个测试,并且判不过。
+const PENDING_MAX: usize = 32 << 20;
+/// 缺省的单个邻居上限。
+const REPLY_MAX: usize = 8 << 20;
+
+/// 直接数待发列表里的报文,不用程序自己的计数。返回 (缓冲容量之和, LSUPD 个数)。
+fn pending(s: &Sim, i: usize) -> (usize, usize) {
+    let l = s.n[i].p.out.iter().filter_map(|o| match o {
+        Output::Send { data, .. } => Some(data),
+        _ => None,
+    });
+    let l: Vec<_> = l.collect();
+    (
+        l.iter().map(|d| d.capacity()).sum(),
+        l.iter().filter(|d| d[1] == 4).count(),
+    )
+}
+
+/// 冒充 1 号节点发给 0 号一个报文,不取待发的。`body` 不含报头。
+fn forge(s: &mut Sim, ty: u8, body: &[u8]) {
+    let mut d = vec![0; if s.v2 { 24 } else { 16 }];
+    d[0] = if s.v2 { 2 } else { 3 };
+    d[1] = ty;
+    d[4..8].copy_from_slice(&0x0a00_0002u32.to_be_bytes());
+    d.extend_from_slice(body);
+    fix(s.v2, &mut d);
+    let r = Rx {
+        iface: *s.n[0].socks.keys().next().unwrap(),
+        src: s.n[1].socks.values().next().unwrap().local,
+        dst: s.n[0].socks.values().next().unwrap().local,
+        ttl: Some(1),
+        data: &d,
+    };
+    s.n[0].p.rx(s.now, r);
+}
+
+const SN: i32 = i32::MIN + 100;
+
+/// 别人名下的一条 Router-LSA,正文约 `len` 字节;路由器号用 `rt` 区分。
+fn foreign(v2: bool, rt: u32, sn: i32, len: usize) -> Vec<u8> {
+    let step = if v2 { 12 } else { 16 };
+    let n = (len - 4) / step;
+    let mut body = if v2 { n as u32 } else { 0x13 }.to_be_bytes().to_vec();
+    for i in 0..n as u32 {
+        let mut l = vec![0; step];
+        if v2 {
+            l[..4].copy_from_slice(&(0xc633_0000 + i).to_be_bytes());
+            l[4..8].fill(0xff);
+            l[8] = 3;
+        } else {
+            l[0] = 1;
+            l[12..].copy_from_slice(&(0xc633_0000 + i).to_be_bytes());
+        }
+        body.extend(l);
+    }
+    let h = LsaHdr {
+        age: 1,
+        type_raw: if v2 { 0x0201 } else { 0x2001 },
+        id: if v2 { rt } else { 0 },
+        rt,
+        sn,
+        checksum: 0,
+        length: (HDR + body.len()) as u16,
+    };
+    let mut b = h.bytes().to_vec();
+    b.extend(body);
+    b
+}
+
+fn update(l: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = (l.len() as u32).to_be_bytes().to_vec();
+    l.iter().for_each(|x| b.extend(x));
+    b
+}
+
+fn request(v2: bool, rts: impl Iterator<Item = u32>) -> Vec<u8> {
+    rts.flat_map(|rt| {
+        let ty: u32 = if v2 { 1 } else { 0x2001 };
+        [ty, if v2 { rt } else { 0 }, rt]
+    })
+    .flat_map(u32::to_be_bytes)
+    .collect()
+}
+
+const FAR: u32 = 0x0a00_ff00;
+
+/// 两台到 Full,0 号手里另有 `n` 条别人的大 LSA。
+fn loaded(v2: bool, n: u32, len: usize) -> Sim {
+    let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+    s.check = false;
+    s.run(30);
+    assert_eq!(s.fulls(), [1, 1]);
+    for i in 0..n {
+        forge(&mut s, 4, &update(&[foreign(v2, FAR + i, SN, len)]));
+        s.drain(0);
+    }
+    let have = s.n[0].p.db.iter().filter(|(_, e)| e.key.rt >= FAR);
+    assert_eq!(have.count(), n as usize, "大 LSA 没收下");
+    s
+}
+
+/// 一个报文里几千次要同一条 64 KB 的 LSA:只答一次;发出去之后再要,照答。
+#[test]
+fn asking_for_the_same_lsa_over_and_over_answers_once() {
+    for v2 in [true, false] {
+        let mut s = loaded(v2, 1, 65_400);
+        let ask = request(v2, std::iter::repeat_n(FAR, 5_400));
+        for _ in 0..2 {
+            for k in 0..64 {
+                forge(&mut s, 3, &ask);
+                let (bytes, n) = pending(&s, 0);
+                assert!(bytes <= PENDING_MAX, "第 {k} 个报文后待发 {bytes} 字节");
+                assert_eq!(n, 1);
+                assert_eq!(bytes, s.n[0].p.out_bytes, "计数与实际不符");
+            }
+            s.drain(0);
+            assert_eq!(s.n[0].p.out_bytes, 0);
+        }
+        assert_eq!(s.n[0].p.out_stats.dropped, 0);
+        s.run(20);
+        assert_eq!(s.fulls(), [1, 1]);
+    }
+}
+
+/// 塞满旧版本的更新:每条旧版本换一份新的,同一批里也只换一次。
+#[test]
+fn old_copies_of_an_lsa_are_answered_once() {
+    for v2 in [true, false] {
+        let mut s = loaded(v2, 1, 65_400);
+        let old = foreign(v2, FAR, SN - 1, 4);
+        assert_eq!(old.len(), 24, "越短装得越多");
+        let pkt = update(&vec![old; 2_700]);
+        for k in 0..64 {
+            forge(&mut s, 4, &pkt);
+            let (bytes, n) = pending(&s, 0);
+            assert!(bytes <= PENDING_MAX, "第 {k} 个报文后待发 {bytes} 字节");
+            assert_eq!(n, 1);
+        }
+        s.drain(0);
+        s.run(20);
+        assert_eq!(s.fulls(), [1, 1]);
+    }
+}
+
+/// 先把库灌大,再各不相同地要:去重帮不上,靠上限。没答的再要几回都能拿到。
+#[test]
+fn distinct_large_lsas_stop_at_the_limit_and_come_on_retry() {
+    for v2 in [true, false] {
+        let mut s = loaded(v2, 300, 65_400);
+        let mut left: Vec<u32> = (0..300).map(|i| FAR + i).collect();
+        let mut rounds = 0;
+        while !left.is_empty() {
+            for _ in 0..8 {
+                forge(&mut s, 3, &request(v2, left.iter().copied()));
+                let (bytes, _) = pending(&s, 0);
+                assert!(bytes <= REPLY_MAX, "待发 {bytes} 字节");
+            }
+            let at = if v2 { 28 } else { 20 };
+            let before = left.len();
+            for o in &s.n[0].p.out {
+                if let Output::Send { data, .. } = o {
+                    if data[1] == 4 {
+                        let rt = be32(data, at + 8);
+                        left.retain(|x| *x != rt);
+                    }
+                }
+            }
+            assert!(left.len() < before, "再要也没有进展");
+            s.drain(0);
+            rounds += 1;
+        }
+        // 每批一百二十多条
+        assert_eq!(rounds, 3);
+        assert!(s.n[0].p.out_stats.dropped > 0);
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1]);
+    }
+}
+
+/// 应答到了上限,hello、确认、泛洪照样进得去。
+#[test]
+fn the_limit_only_holds_back_replies() {
+    let mut s = loaded(true, 300, 65_400);
+    let all = request(true, (0..300).map(|i| FAR + i));
+    forge(&mut s, 3, &all);
+    assert!(s.n[0].p.out_stats.dropped > 0);
+    s.n[0].p.limits.out_bytes = 0;
+    let kinds = |s: &Sim| {
+        let mut n = [0; 6];
+        for o in &s.n[0].p.out {
+            if let Output::Send { data, .. } = o {
+                n[data[1] as usize] += 1;
+            }
+        }
+        n
+    };
+    let was = kinds(&s);
+    let iface = *s.n[0].socks.keys().next().unwrap();
+    s.n[0]
+        .p
+        .send_hello(iface, crate::packet::Hello::Normal, None, s.now);
+    // 收到同一份:直接确认
+    let same = foreign(true, FAR, SN, 65_400);
+    forge(&mut s, 4, &update(&[same]));
+    // 自己的一条新 LSA:泛洪
+    let (net, now) = (net("198.51.100.0/24"), s.now);
+    let route = Some(ExportRoute::default());
+    s.n[0].p.handle(now, Input::Export { net, route });
+    s.n[0].p.flood_event(now);
+    let is = kinds(&s);
+    assert_eq!(is[1], was[1] + 1, "hello");
+    assert_eq!(is[4], was[4] + 1, "泛洪");
+    assert_eq!(is[5], was[5] + 1, "确认");
+    forge(&mut s, 3, &all);
+    assert_eq!(kinds(&s), is, "应答不该再进");
+}
+
+/// 上限很小、一批答不完:每过一个重传间隔补一段,最后到 Full,库也齐。
+#[test]
+fn adjacency_completes_even_when_replies_are_dropped() {
+    let mut s = loaded(true, 300, 5_000);
+    s.up[0] = false;
+    s.run(20);
+    assert_eq!(s.fulls(), [0, 0]);
+    s.n[0].p.limits.reply_min = 200_000;
+    s.n[0].p.limits.reply_max = 200_000;
+    s.up[0] = true;
+    s.run(200);
+    assert!(s.n[0].p.out_stats.dropped > 0, "没碰到上限,没测到");
+    assert_eq!(s.fulls(), [1, 1]);
+    assert_eq!(s.n[1].p.db.len(), s.n[0].p.db.len());
+}
+
+/// 七个邻居同时初次同步,库 130 条和 1300 条:一条不丢。
+#[test]
+fn seven_neighbors_syncing_at_once_lose_nothing() {
+    for v2 in [true, false] {
+        for lsas in [130, 1300] {
+            let mut s = Sim::new(v2, 7);
+            s.check = false;
+            let names: Vec<String> = (0..7).map(|l| format!("l{l}")).collect();
+            let links: Vec<(&str, usize)> = names.iter().map(|n| n.as_str()).zip(0..).collect();
+            for h in 0..8usize {
+                let mut c = base(v2, h as u32 + 1);
+                let mut a = AreaConfig::new(RouterId(0));
+                // 0 号接全部链路,其余各接一条
+                let ports = match h {
+                    0 => links.clone(),
+                    _ => vec![links[h - 1]],
+                };
+                for (n, _) in &ports {
+                    a.ifaces.push(iface_cf(n, IfaceKind::Ptp, 10));
+                }
+                c.areas.push(a);
+                s.add(c, &ports, Limits::default());
+            }
+            s.up.fill(false);
+            for i in 0..lsas {
+                let n = match v2 {
+                    true => format!("198.{}.{}.{}/30", 18 + i / 16384, i / 64 % 256, i % 64 * 4),
+                    false => format!("2001:db8:{i:x}::/48"),
+                };
+                s.export(0, &n, Some(ExportRoute::default()));
+            }
+            s.run(5);
+            s.up.fill(true);
+            s.batch = true;
+            s.run(150);
+            assert_eq!(s.fulls(), [7, 1, 1, 1, 1, 1, 1, 1]);
+            for n in &s.n {
+                assert_eq!(n.p.db.len(), s.n[0].p.db.len());
+                assert_eq!((n.p.out_stats.dropped, n.p.db.external), (0, lsas));
+            }
+            let o = s.n[0].p.out_stats;
+            assert!(o.neigh_peak > 4096, "{o:?}");
+            assert!(o.peak < REPLY_MAX, "{o:?}");
+            // 确实一起要过,不是一个个来
+            let together = if lsas > 1000 { 5 } else { 1 };
+            assert!(o.peak > together * o.neigh_peak, "{o:?}");
+        }
     }
 }
 

@@ -29,6 +29,11 @@ const DBDES2_OPTS: u32 = OPT_E | OPT_L_V2 | OPT_O;
 const HELLO3_OPTS: u32 = OPT_V6 | OPT_E | OPT_N | OPT_R | OPT_AF | OPT_L_V3 | OPT_AT;
 const DBDES3_OPTS: u32 = OPT_V6 | OPT_E | OPT_R | OPT_AF | OPT_L_V3 | OPT_AT;
 
+/// 认证尾部最长多少:v3 的尾部头 16 字节加认证码。
+const TAIL: usize = 16 + MAX_MAC;
+/// 一个报文的缓冲最多占多少。
+const PKT_MAX: usize = 65535 + TAIL;
+
 /// 延迟确认最多攒这么多就先发一批,免得队列随输入增长。
 const MAX_ACKS: usize = 1024;
 
@@ -137,6 +142,8 @@ impl Ospf {
         };
         let mut b = self.bufs.pop().unwrap_or_else(|| Vec::with_capacity(2048));
         b.clear();
+        // 连尾部一起留够:补尾部时再扩,容量会翻倍
+        b.reserve(pkt.len() + TAIL);
         b.extend_from_slice(pkt);
         let len = b.len();
         w16(&mut b, 2, len as u16);
@@ -1396,12 +1403,61 @@ impl Ospf {
     }
 
     /// 对方来要、或者拿着旧版本时,把库里的给它。
+    ///
+    /// 整批报文处理完才开始发,而一个 64 KB 的报文能要五千多条、每条都可以是同一条 64 KB 的 LSA,
+    /// 照单全答就先攒出三百多兆。所以同一批里同一条只答一次,而且总量有上限,见 [`Limits`]。
+    /// 到上限剩下的不答:对方没收到,过一个重传间隔会再要。
     fn send_reply(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
-        let before = self.out_bytes;
-        self.send_lsupd(id, l, now);
-        let n = self.reply_bytes.entry(id).or_default();
-        *n += self.out_bytes - before;
-        self.out_stats.neigh_peak = self.out_stats.neigh_peak.max(*n);
+        let Some(iface) = self.neighs.get(&id).map(|n| n.iface) else {
+            return;
+        };
+        // 库里换了新版本的算没答过
+        let version = |e: &Entry| (e.hdr.sn, e.hdr.checksum, e.maxage());
+        let mut todo = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for x in l {
+            let e = self.db.get(*x);
+            if self.answered.get(&(id, e.key)) == Some(&version(e)) || !seen.insert(x.0) {
+                self.out_stats.repeated += 1;
+            } else {
+                todo.push(*x);
+            }
+        }
+        let lim = self.limits;
+        let whole = self.db.bytes + self.db.len() * HDR;
+        let most = (REPLY_DB * whole).clamp(lim.reply_min, lim.reply_max);
+        let name = self.neigh_name(id);
+        let mut s = 0;
+        while s < todo.len() {
+            let have = self.reply_bytes.get(&id).copied().unwrap_or(0);
+            // 按最大的报文留位置,放进去之后也不超
+            if have + PKT_MAX > most || self.out_bytes + PKT_MAX > lim.out_bytes {
+                let n = todo.len() - s;
+                self.out_stats.dropped += n as u64;
+                self.warn_pkt(now, Level::Warn, || {
+                    format!("Too much data pending, {n} LSAs not sent to nbr {name}")
+                });
+                return;
+            }
+            let (b, c) = self.lsupd(iface, &todo[s..], now);
+            let before = self.out_bytes;
+            if c > 0 {
+                self.trace_pkt(|| format!("LSUPD packet sent to nbr {name}"));
+                self.send_to_neigh(id, &b, now);
+            }
+            self.done(b);
+            let sent = self.out_bytes - before;
+            if sent > 0 {
+                let n = have + sent;
+                self.reply_bytes.insert(id, n);
+                self.out_stats.neigh_peak = self.out_stats.neigh_peak.max(n);
+                for x in todo.iter().skip(s).take(c) {
+                    let e = self.db.get(*x);
+                    self.answered.insert((id, e.key), version(e));
+                }
+            }
+            s += c.max(1);
+        }
     }
 
     fn send_lsupd(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
