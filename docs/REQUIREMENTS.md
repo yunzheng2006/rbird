@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 229 | 218 | 5 | 0 | 209 | 1 |
-| 2 | 108 | 91 | 1 | 0 | 81 | 2 |
+| 1 | 229 | 215 | 5 | 0 | 207 | 1 |
+| 2 | 108 | 91 | 2 | 0 | 79 | 2 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 98 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 440 | 317 (72%) | 61 | 0 | 344 | 11 |
-| 全部 | 866 | 434 (50%) | 62 | 0 | 461 | 11 |
+| **1–4 合计(替换前必须全绿)** | 440 | 314 (71%) | 62 | 0 | 340 | 11 |
+| 全部 | 866 | 431 (50%) | 63 | 0 | 457 | 11 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
+用例 98 个已在官方 bird 上跑通且两遍一致,11 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -202,7 +202,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | BGP-001 | 1 | eBGP 会话建立、收发 IPv4 / IPv6 单播(双栈单会话、v4 邻居发 v6 及反向) | 上层系统 | 用例 | bgp | bgp/options | 旧版结果 |
 | BGP-002 | 1 | iBGP 会话,`multihop;`、loopback 源地址、`next hop keep ibgp; next hop self ebgp;` | 上层系统 | 用例:对端收到的下一跳 | bgp | bgp/ibgp | 旧版结果 |
-| BGP-003 | 1 | `next hop self;`(eBGP) `next hop keep;` | 上层系统 | 用例 | bgp | bgp/ebgp | 旧版结果 |
+| BGP-003 | 1 | `next hop self;`(eBGP) `next hop keep;` | 上层系统 | 用例 | bgp | bgp/ebgp<br>bgp/sethop | 旧版结果 |
 | BGP-047 | 1 | IPv6 直连会话宣告的下一跳带本机链路本地地址;该地址在**会话建立时**取定,当时接口还没有就只发全局地址,之后不补 | B/proto/bgp/bgp.c:2363-2375;实跑 | 用例:先起会话后给链路本地地址 | bgp | bgp/linklocal | 旧版结果 |
 | BGP-048 | 6 | 发给 eBGP 时 `bgp_med` 的去留:别人发来的去掉,导出过滤器里赋值的照发;`allow bgp_med` 时都发;iBGP 都发 | B/proto/bgp/attrs.c:1854-1857 | 用例:逐种来源 | bgp, filter, rib | bgp/med | 旧版结果 |
 | BGP-049 | 6 | **有意差异(协调方定):** 在静态路由、导入过滤器、pipe 过滤器里设的 `bgp_med` 一律不发给 eBGP(官方在路由没有别的属性时会发,是内部标记漏清);加载时若有 eBGP 通道会导出它,日志给 `<WARN>` 并点名文件与行列;严格模式也只警告。写进兼容说明,附替代写法:在导出过滤器里设,或 `allow bgp_med` | 协调方定;B/nest/rt-attr.c:ea_do_prune | 用例:四种来源 | bgp, conf | bgp/med.only(专有) | 旧版结果 |
@@ -214,38 +214,38 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | bgp/igptable | 旧版结果 |
 | BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验。GR 默认 aware(BGP_GR_AWARE=2,config.Y:78),OSPF 默认 aware(OSPF_GR_AWARE=1,config.Y:229),**默认那一档必测** | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 旧版结果 |
 | BGP-057 | 1 | 平滑重启(`graceful restart`)停机时,断开之前不向任何对端撤销路由:从一个会话学来、发给另一个会话的,对端收到的撤销为 0,对端照样替我们保留;内核协议学来的同样。会话分在几个线程上也一样 | 官方单线程,停机时先断开后清表 | 用例:两个以上会话、多线程,旁听另一侧对端收到的撤销;先用没修的程序证明判得出来 | bgp, daemon | bgp/stopleak | 旧版结果 |
-| BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp | 待核 |
-| BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/ibgp | 待核 |
+| BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp<br>bgp/edges(官方未跑通) | 待核 |
+| BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/edges(官方未跑通) | 待核 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 旧版结果 |
 | BGP-007 | 2 | `interpret communities off;` 与默认开(no-export、no-advertise 在哪些情况下拦截)。默认 `yes`(config.Y:75),不写时也靠它让 no-export 生效,**默认那一档必测**(含第三方节点验证 NO_EXPORT 不转 eBGP 且照发 iBGP,关掉时转出作对照) | 上层系统;B/proto/bgp/attrs.c:1740 | 用例:两种设置 | bgp | bgp/options | 待核 |
-| BGP-008 | 1 | `local as X; neighbor A as Y;`、`local IP as X;`、`source address IP;`、`neighbor A port P as Y;` | 上层系统 | 用例 | bgp | bgp/options | 待核 |
+| BGP-008 | 1 | `local as X; neighbor A as Y;`、`local IP as X;`、`source address IP;`、`neighbor A port P as Y;` | 上层系统 | 用例 | bgp | bgp/options<br>bgp/edges(官方未跑通) | 待核 |
 | BGP-009 | 1 | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | 上层系统 | 用例:抓 TTL | bgp, sys | bgp/options | 待核 |
-| BGP-010 | 1 | `strict bind;`:只监听自己的地址;不写时监听通配地址;同一地址多个会话共用监听 | 上层系统 | 用例:`ss -ltn` 对照 | bgp, sys | ix/rs | 旧版结果 |
+| BGP-010 | 1 | `strict bind;`:只监听自己的地址;不写时监听通配地址;同一地址多个会话共用监听 | 上层系统 | 用例:`ss -ltn` 对照 | bgp, sys | bgp/bind | 旧版结果 |
 | BGP-011 | 2 | `strict bind` 的会话在本机地址还没配上时启动:停在 `down`,Info 为 `Error: No listening socket`,**地址配上后也不自己恢复**;`reload`、`restart` 答 `0008 …: already disabled`,`enable` 才能救回来。同机已有具体地址的监听时,不写 `strict bind` 的会话同样起不来,反之亦然。日志先 `<ERR> 名: Socket error: bind: 原因` 再 `<ERR> 名: Cannot open listening socket` | 上层系统;实跑 | 用例:先起进程后加地址 | bgp, sys | bgp/bind | 旧版结果 |
 | BGP-012 | 2 | link-local 邻居:`neighbor fe80::x%if as Y; interface "if";` | 上层系统 | 用例 | bgp, sys | bgp/options | 旧版结果 |
-| BGP-013 | 2 | `password "…";` 与 `authentication md5;`(TCP MD5);密码错时连不上;改密码后的行为 | 上层系统 | 用例 | bgp, sys | bgp/options | 待核 |
-| BGP-014 | 2 | `passive on;`:不主动连;`show protocols` 显示 `Passive` | 上层系统;B/proto/bgp/bgp.c:2982 | 用例 | bgp, cli | ix/rs | 旧版结果 |
+| BGP-013 | 2 | `password "…";` 与 `authentication md5;`(TCP MD5);密码错时连不上;改密码后的行为 | 上层系统 | 用例 | bgp, sys | bgp/options<br>bgp/edges(官方未跑通) | 待核 |
+| BGP-014 | 2 | `passive on;`:不主动连;`show protocols` 显示 `Passive` | 上层系统;B/proto/bgp/bgp.c:2982 | 用例 | bgp, cli | ix/rs<br>bgp/words(官方未跑通) | 未测 |
 | BGP-015 | 1 | 计时器:`hold time` `keepalive time`(协商取小)、默认 240 / 三分之一、`connect retry time`(默认 120,config.Y:66)、`connect delay time`(默认 5,config.Y:65,决定启动/断线后第一次发起连接的时刻)、`error wait time a, b;`(默认 60,300,config.Y:68-69,指数退避)、`error forget time`(默认 300,config.Y:67)。**默认那一档必测**:抓 SYN 时刻验 connect delay 5 秒与 connect retry 120 秒 | 上层系统 | 用例:对端停应答,按时断开与重连 | bgp | bgp/session | 待核 |
 | BGP-016 | 2 | `graceful restart yes;` 与默认(aware,BGP_GR_AWARE=2,config.Y:78):OPEN 能力位;对端重启时保留陈旧路由、超时清掉。**默认那一档必测**:不写 graceful restart 时 OPEN 中出现 GR 能力(aware 模式) | 上层系统 | 用例:杀对端再起 | bgp, rib | bgp/graceful | 旧版结果 |
 | BGP-017 | 2 | 本端 `graceful restart` 恢复(`-R` 与 `birdc graceful restart`) | B/nest/proto.c:1556-1690 | 用例 | daemon, bgp | bgp/graceful | 旧版结果 |
 | BGP-018 | 2 | `allow local as N;`:路径里允许出现自己 N 次;不写时丢弃 | 上层系统 | 用例:0/1/2 次 | bgp | bgp/options | 旧版结果 |
 | BGP-019 | 2 | `extended next hop;`(RFC 8950):v4 路由配 v6 下一跳,写进内核 `via inet6` | 上层系统 | 用例 | bgp, sys | bgp/options | 旧版结果 |
 | BGP-020 | 1 | 能力协商:多协议、路由刷新(默认 yes,config.Y:70)、增强刷新(默认 yes,config.Y:71)、4 字节 AS、扩展消息(默认关)、GR、LLGR aware 等:默认发哪些、顺序与 bird 相同。**默认那一档必测**:不写 enable route refresh / enable enhanced route refresh 时 OPEN 中有对应能力 | B/proto/bgp/packets.c:230-420 | 用例:抓 OPEN 逐字节 | bgp | bgp/open | 旧版结果 |
-| BGP-021 | 1 | UPDATE 编码:属性次序、标志位、同属性合并、撤销、MP_REACH / UNREACH、End-of-RIB | B/proto/bgp/attrs.c:1221、packets.c | 用例:抓包比语义 | bgp | bgp/open | 待核 |
-| BGP-022 | 1 | 未知可选传递属性原样转发并置 partial 位 | B/proto/bgp/attrs.c | 用例 | bgp | bgp/wire0<br>bgp/wire1<br>bgp/wire2 | 待核 |
+| BGP-021 | 1 | UPDATE 编码:属性次序、标志位、同属性合并、撤销、MP_REACH / UNREACH、End-of-RIB | B/proto/bgp/attrs.c:1221、packets.c | 用例:抓包比语义 | bgp | bgp/open<br>bgp/edges(官方未跑通) | 待核 |
+| BGP-022 | 1 | 未知可选传递属性原样转发并置 partial 位 | B/proto/bgp/attrs.c | 用例 | bgp | bgp/wire0<br>bgp/wire1<br>bgp/wire2<br>bgp/edges(官方未跑通) | 待核 |
 | BGP-023 | 1 | 出错 UPDATE 按 RFC 7606 处理:按撤销对待、丢属性、断会话三档与 bird 相同 | B/proto/bgp/packets.c、attrs.c | 用例:一组坏报文 | bgp | bgp/wire0<br>bgp/wire1<br>bgp/wire2 | 旧版结果 |
 | BGP-024 | 1 | 选路次序:可解析、local_pref、路径长、origin、MED(同邻居 AS)、eBGP 优先、IGP 度量、陈旧、router id / originator、cluster 长、邻居地址 | B/proto/bgp/attrs.c:2015-2160 | 用例:每一步一组 | bgp, rib | bgp/pick<br>rib/select | 旧版结果 |
-| BGP-025 | 1 | eBGP 默认 local_pref 100(config.Y:77);iBGP 传 local_pref;eBGP 出方向去掉 local_pref 与(非起源的)MED。选路算法中 `path metric`(默认 yes,config.Y:63,AS path 长度比较)与 `igp metric`(默认 yes,config.Y:64,IGP 度量比较)均参与,**默认那一档必测** | B/proto/bgp/attrs.c:1814-1985 | 用例 | bgp | bgp/ebgp | 待核 |
+| BGP-025 | 1 | eBGP 默认 local_pref 100(config.Y:77);iBGP 传 local_pref;eBGP 出方向去掉 local_pref 与(非起源的)MED。选路算法中 `path metric`(默认 yes,config.Y:63,AS path 长度比较)与 `igp metric`(默认 yes,config.Y:64,IGP 度量比较)均参与,**默认那一档必测** | B/proto/bgp/attrs.c:1814-1985 | 用例 | bgp | bgp/ebgp<br>bgp/edges(官方未跑通) | 待核 |
 | BGP-026 | 1 | 收到路由刷新请求重发;`reload in` 发刷新请求;`reload out` 重发 | 上层系统 | 用例 | bgp | bgp/refresh | 旧版结果 |
-| BGP-027 | 1 | 连接冲突处理(两边同时连) | B/proto/bgp/bgp.c:1690、packets.c | 用例:双向主动 | bgp | bgp/session | 待核 |
+| BGP-027 | 1 | 连接冲突处理(两边同时连) | B/proto/bgp/bgp.c:1690、packets.c | 用例:双向主动 | bgp | bgp/edges(官方未跑通) | 待核 |
 | BGP-028 | 1 | 断会话的 NOTIFICATION 代码:管理员关闭、重启、配置变更、协议删除、前缀超限各不相同,带说明文字 | B/proto/bgp/bgp.c:2215-2290 | 用例:对端日志 | bgp | bgp/session | 旧版结果 |
-| BGP-029 | 1 | 收到 NOTIFICATION / 连接被拒 / 对端不可达时 `show protocols` Info 列的字样(`Active        Socket: Connection refused` 等) | 上层系统;B/proto/bgp/bgp.c:2950-3000 | 用例 | bgp, cli | bgp/ebgp | 旧版结果 |
-| BGP-030 | 1 | 状态字样 `Idle Connect Active OpenSent OpenConfirm Established Close Passive Down` | 上层系统;B/bgp.c:2950 | 用例 | bgp, cli | bgp/session | 待核 |
+| BGP-029 | 1 | 收到 NOTIFICATION / 连接被拒 / 对端不可达时 `show protocols` Info 列的字样(`Active        Socket: Connection refused` 等) | 上层系统;B/proto/bgp/bgp.c:2950-3000 | 用例 | bgp, cli | bgp/ebgp<br>bgp/words(官方未跑通) | 未测 |
+| BGP-030 | 1 | 状态字样 `Idle Connect Active OpenSent OpenConfirm Established Close Passive Down` | 上层系统;B/bgp.c:2950 | 用例 | bgp, cli | bgp/words(官方未跑通) | 待核 |
 | BGP-040 | 1 | `import limit … action restart`:断开后按错误等待时间自动重连;日志 `Protocol X hits route import limit (N), action: restart` | 上层系统;B/nest/proto.c:1870 | 用例 | bgp, rib | bgp/limit<br>bgp/limitrush | 旧版结果 |
 | BGP-041 | 1 | `action disable`:协议停在 `down`,Info 列 `Automatic shutdown: Route limit exceeded`,不自动恢复;`enable` 之后重新连 | 上层系统 | 用例 | bgp, cli | bgp/limit | 旧版结果 |
 | BGP-042 | 1 | 恰好等于上限不触发,多一条才触发;被导入过滤器拒绝的不计入 import limit | B/nest/proto.c:1893 | 用例 | rib | bgp/limit | 旧版结果 |
-| BGP-043 | 2 | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost`。默认 `check link` = auto(config.Y:89,直连→yes,multihop→no),直连会话自动开,**默认那一档必测** | B/proto/bgp/bgp.c:1815-1870 | 用例 | bgp, sys | bgp/session | 旧版结果 |
-| BGP-044 | 1 | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | B/proto/bgp/bgp.c:1690 | 用例:杀对端 | bgp | bgp/session | 旧版结果 |
+| BGP-043 | 2 | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost`。默认 `check link` = auto(config.Y:89,直连→yes,multihop→no),直连会话自动开,**默认那一档必测** | B/proto/bgp/bgp.c:1815-1870 | 用例 | bgp, sys | bgp/session<br>bgp/ifdown(官方未跑通) | 未测 |
+| BGP-044 | 1 | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | B/proto/bgp/bgp.c:1690 | 用例:杀对端 | bgp | bgp/session<br>bgp/edges(官方未跑通) | 未测 |
 | BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | bgp/gobgp | 待核 |
 | BGP-046 | 2 | `send hold time`(RFC 9687):对端不收时断开 | B/proto/bgp/bgp.c | 用例:对端停读 | bgp | bgp/session | 旧版结果 |
 
@@ -272,7 +272,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 旧版结果 |
 | OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同。OSPF GR 默认 aware(OSPF_GR_AWARE=1,config.Y:229),处理对端 Grace-LSA,**默认那一档必测** | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 待核 |
 | OSPF-019 | 2 | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down),量邻居消失与路由撤掉的时刻,与官方比。**默认那一档必测** | 默认值审计;B/proto/ospf/config.Y:479 | 用例:拔链路后邻居状态变化时刻 | ospf, sys | — | 未测 |
-| OSPF-020 | 2 | 一个邻居发来的请求不得让待发报文无限攒大:同一批报文里对同一邻居重复要的同一条 LSA 只答一次;数据库应答的字节有上限:每个邻居按整库大小的若干倍、且不低于一个固定下限(建议 1 MB),给全部邻居的应答合计另有封顶,免得邻居先把库灌大再撑;合计只数应答,泛洪和重传不占它的份额,否则一个邻居灌大 LSA 就能把别人的应答挡掉(泛洪、重传自己的上限归 OVL-040);数值写明依据。目标网络每实例约 100–130 条 LSA、整库约 10 KB,库大十倍时正常邻居初次同步也不得碰到。超了丢掉的,靠对方按重传间隔再要。用时分两档判(协调方定):①实际规模到十倍(约 130 条、1300 条)根本不许碰到上限,一条不丢,用时不超过同场官方加一个重传周期;②故意造的、碰得到上限的大库,每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限,向上取整"个重传周期,最后必须到 Full。第 ① 档是要求,第 ② 档防饿死。被人故意这样发时,别的邻居的 hello 与 BFD 不受影响 | 协调方定(12-25);读代码查出 | 用例:一份塞满同一条大 LSA 的请求、一份塞满旧版本 LSA 的更新,各量应答字节、待发总量与常驻的峰值;真实大小的 LSDB 初次同步,一条不丢;超限后到 Full 的用时与同场官方比;同时看另一个邻居的 hello、BFD。反证:去掉去重与上限,同一报文必须量到内存暴涨 | ospf | — | 未测 |
+| OSPF-020 | 2 | 一个邻居发来的请求不得让待发报文无限攒大:同一批报文里对同一邻居重复要的同一条 LSA 只答一次;数据库应答的字节有上限:每个邻居按整库大小的若干倍、且不低于一个固定下限(建议 1 MB),给全部邻居的应答合计另有封顶,免得邻居先把库灌大再撑;合计只数应答,泛洪和重传不占它的份额,否则一个邻居灌大 LSA 就能把别人的应答挡掉(泛洪、重传自己的上限归 OVL-040);数值写明依据。目标网络每实例约 100–130 条 LSA、整库约 10 KB,库大十倍时正常邻居初次同步也不得碰到。超了丢掉的,靠对方按重传间隔再要。用时分两档判(协调方定):①实际规模到十倍(约 130 条、1300 条)根本不许碰到上限,一条不丢,用时不超过同场官方加一个重传周期;②故意造的、碰得到上限的大库,每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限,向上取整"个重传周期,最后必须到 Full。第 ① 档是要求,第 ② 档防饿死。被人故意这样发时,别的邻居的 hello 与 BFD 不受影响 | 协调方定(12-25);读代码查出 | 用例:一份塞满同一条大 LSA 的请求、一份塞满旧版本 LSA 的更新,各量应答字节、待发总量与常驻的峰值;真实大小的 LSDB 初次同步,一条不丢;超限后到 Full 的用时与同场官方比;同时看另一个邻居的 hello、BFD。反证:去掉去重与上限,同一报文必须量到内存暴涨 | ospf | ospf/flood.only(专有) | 未测 |
 
 ## 6. BFD
 
@@ -519,7 +519,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-011 | 4 | 有路由因保护动作没进表的,恢复后自动向对端请求重发,直到逐前缀补齐,与没有压力时一致;对端不支持刷新的要一直显示"表不完整" | DESIGN 5.3;协调方定 | 用例:逐条对照 | bgp, rib | load/refused.only(专有) | 旧版结果 |
 | OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | load/refused.only(专有) | 不一致 |
 | OVL-013 | 4 | 慢启动次序:接口、OSPF、BFD → iBGP → eBGP 逐个 | DESIGN 5.4 | 用例:日志次序 | daemon | — | 待核 |
-| OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | daemon/conserve.only(专有) | 不一致 |
+| OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | daemon/conserve.only(专有)<br>daemon/conserve_feed.only(专有)<br>daemon/conserve_unit.only(专有) | 不一致 |
 | OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 不一致 |
 | OVL-016 | 4 | 阈值只在 `rbird.limits` 或命令行;没有该文件时用默认值;bird 配置语法不扩展 | DESIGN 5.5 | 用例 | conf, daemon | daemon/limits.only(专有) | 旧版结果 |
 | OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 待核 |
