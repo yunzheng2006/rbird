@@ -43,6 +43,11 @@ impl Ospf {
         self.calc_passed(m)
     }
 
+    /// 只看接口和邻居的状态,不翻库:有没有哪个又断了。报过算完之后每批事件都看一眼用。
+    pub fn first_up(&self, now: BTime) -> bool {
+        self.ifaces.values().all(|i| self.not_up(i, now).is_none())
+    }
+
     /// 还在等哪个接口、等什么;接口都好了是 `None`(可能还在算)。
     pub fn first_waits(&self, now: BTime) -> Option<String> {
         let say = |i: &OIface, w: &str| Some(format!("{w} on {}", i.name));

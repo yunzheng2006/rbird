@@ -410,7 +410,9 @@ impl Worker {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
-        if x.first_at.is_none_or(|t| t > now) {
+        let Some(at) = x.first_at else { return };
+        // 报过算完之后,邻居一断当场就要报,不等下一次:正好这时放开就晚了
+        if at > now && !(x.learnt && !x.p.first_up(now)) {
             return;
         }
         x.first_at = Some(BTime(now.0 + FIRST));
