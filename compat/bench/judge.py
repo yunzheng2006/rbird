@@ -27,6 +27,10 @@ import random
 import statistics as st
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path += [os.path.join(HERE, "../cases"), os.path.join(HERE, "../harness")]
+from common import every  # noqa: E402
+
 LINE = math.log(1.02)
 T = {7: 2.4469, 14: 2.1604}
 ROUNDS = 8
@@ -136,7 +140,7 @@ def look(pairs, n):
         return "作废", out + [f"对照组偏了:{off}。整批作废,查环境"]
     if any(b["对照", m][2] > LINE for m in GATE):
         out.append("对照组自己没定下来(上界超过 1.02),只说明精度,不影响 rbird 组的结论")
-    if all(b["rbird", m][2] <= LINE for m in GATE):
+    if every(GATE, lambda m: b["rbird", m][2] <= LINE, 2):
         return "过", out
     if any(b["rbird", m][0] > LINE for m in GATE):
         return "不过", out
