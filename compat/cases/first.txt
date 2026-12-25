@@ -1,0 +1,29 @@
+# 第一台换装的挡路项由谁跑测、谁改程序、怎么测。coverage.py 据此生成 docs/EDGE.md 的"第一台换装"一节。
+# 跑测与改程序是同一组的,验收要重跑一遍或核过原始数据才能绿:核过就在 results.json 的 review 里写 "编号": "程序 sha256"。
+# 格式:编号 跑测 改程序 测法
+KRN-026 sys sys 跑接手多遍,数旧程序的路由被自然接手的机会与出错次数,两边做单侧 Fisher;p<0.05 恢复必需
+KRN-027 sys sys 首台形状下单独一条和几千条末条(firstkrt,待合入):各量中位、最长,都≤1 秒,且中位不慢于同场官方;另跑 kernel/ifdown
+BGP-007 bgp bgp 补第三方节点:带 NO_EXPORT 的不转给 eBGP、照发 iBGP;反证:关掉开关时会转出
+OSPF-003 igp igp 抓 hello 核掩码,ptp netmask 写 yes、写 no、不写三档都与官方比
+OVL-002 igp rib 撤销:一端灌全表途中,另一端发真的撤销报文(不用 birdc),量到内核里消失,1 条、5000 条两档,各 5 遍,≤同场官方;下一跳失效:灌表途中断开下一跳所在接口,同样量;对照:不灌表的基线
+OVL-004 bgp conf daemon/memlimit.only:配置、控制组、物理内存三种来源各一次,再验 PSI、换页计入
+OVL-007 bgp rib daemon/elevated.only:一直压在偏高,新建会话最终收全;要从日志证明确实到了偏高
+OVL-008 igp conf load/high.only 加 load/firstmem.py(首台形状)、load/crowd.py(24 会话);反证:关掉限速必须不过
+OVL-014 bgp conf daemon/conserve.only:10 分钟内杀 3 次进保守模式,稳定后自动退出;反证:杀 2 次不得进
+OVL-018 igp bgp、rib、sys bench/turns.py、idle.py:空闲和每秒 30、80、500 条四档,1、2、4 核,CPU 时间(不挂 perf)、周期、常驻都≤官方 1.0 倍
+OVL-020 igp conf、rib load/stress.py --squeeze:限 1 核、2 核各≥10 遍有效,与官方交替跑,数 OOM 次数、能否自己恢复;每遍碰上限要超过 100 次才算测到
+OVL-025 igp conf、rib load/memory.py --cpus 加抢占:020 到 024 五条逐条判,同场官方;020 过了再跑
+OVL-026 igp rib bench 整机放进 2 GB、单核的组,按首台实测条数重跑换装和灌表,量峰值、OOM 数、断线数;不许换页
+OVL-030 igp bgp load/rateflip.py 20 会话 60 秒,一个不断、都读得到保底;反证 --freeze 必须不过;加 pair.rs 那条单测
+OVL-032 igp rib bench/soak.py --live:≥20 轮断线重灌,每轮静止后读已分配字节,看斜率
+OVL-033 igp conf 同一场长跑读常驻,后 10 轮按条目写的三条判,官方同场;空闲未还的内存另列
+OVL-034 igp rib、sys 单核,抢 CPU、限内存各触发 Elevated、High,100 万条到对端收齐、内核写齐≤官方 1.5 倍;Critical 要一直前进;日志证明到了级别
+RIB-014 rib rib load/refilter.py 三臂,只改导入;单核,被抢与不被抢两格,≤官方 1.2 倍;另跑首台形状 load/edge.py
+RIB-015 rib rib load/refilter.py 三臂,只改导出;判法、格子与 RIB-014 同,同一场跑
+RIB-016 rib rib load/refilter.py 三臂,导入导出在一次 configure 里一起改;判法、格子与 RIB-014 同,同一场跑
+RIB-021 rib rib load/swap.py --out --kernel:一、两、五路,换属性、断线重连六种,各 3 遍中位≤官方 1.1 倍
+CMD-083 sys rib 先查上层系统会不会敲这两种命令;会,就在满表单核上各敲多遍,≤8 秒、≤30 秒
+CMD-084 sys conf 满表单核热 configure,分别记命令返回和生效两个时刻,与官方同场;冷启动只作参考
+CMD-089 sys rib load/ask.py 五路同时重连途中敲三样命令,中位差≤0.1 秒、最长≤0.5 秒;反证用第四批程序
+CFG-010 conf conf load/bigconf.py 三臂,5 万条和首台两档,耗时、内存都不高于官方;反证 --redproof
+EXC-008 平台 谁的问题谁改 三步:渲染出的配置过 `rbird -p`;平台现有测试换程序双跑,结果相同;推送、重载、失败回滚、遥测整条走一遍,与官方相同。内容与判定由验收定

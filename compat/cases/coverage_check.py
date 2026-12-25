@@ -45,6 +45,11 @@ def main():
         bad += 1
         print(f"不对 没定候选:得到 {got}")
 
+    for what, auto, want in [("过了但等复核", r("pass"), "待核"), ("旧程序的,等复核", r("pass", OLD), "旧版结果"), ("不过,等复核", r("fail"), "不一致")]:
+        if (got := cov.state("X-1", ["a"], {"cases/a": auto}, {}, {}, NOW, True)) != want:
+            bad += 1
+            print(f"不对 {what}:应为 {want},得到 {got}")
+
     def take(have, new):
         with tempfile.TemporaryDirectory() as d:
             f = pathlib.Path(d) / "x.json"
@@ -65,7 +70,7 @@ def main():
         if got != want:
             bad += 1
             print(f"不对 收结果,{what}:得到 {got}")
-    print(f"{len(CASES) + 5} 种情形,{bad} 种不对")
+    print(f"{len(CASES) + 8} 种情形,{bad} 种不对")
     return 1 if bad else 0
 
 
