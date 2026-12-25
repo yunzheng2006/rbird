@@ -286,7 +286,8 @@ impl Daemon {
     fn command(&mut self, id: u64, c: Command, o: &mut Out) {
         let reads = matches!(
             c,
-            Command::ShowRoute(_) | Command::ShowProtocols { all: true, .. }
+            // eval 里的 roa_check 查的也是表,而且快照由后台线程发布
+            Command::ShowRoute(_) | Command::ShowProtocols { all: true, .. } | Command::Eval(_)
         );
         if reads && self.settled != self.changed {
             return self.hold(id, c);
