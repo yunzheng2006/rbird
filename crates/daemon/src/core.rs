@@ -2357,7 +2357,7 @@ impl Daemon {
                     .protos
                     .iter()
                     .filter(|p| p.chans.iter().any(|c| c.gr_lock));
-                let l: Vec<&str> = l.map(|p| p.name.as_str()).collect();
+                let l: Vec<&str> = l.map(|p| &*p.name).collect();
                 if !l.is_empty() {
                     let l = l.join(", ");
                     log!(
