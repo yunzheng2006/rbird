@@ -10,10 +10,33 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["BGP-056"]
 MUTATE = ("graceful restart wait 12;", "graceful restart wait 15;")
+# 原因只写官方那一遍实际记下的
+EMPTY_OK = {
+    "都起得来:内核期间删过": "官方记录:({}, 0)",
+    "都起得来:对端期间撤过": "官方记录:[]",
+    "一条被拒绝连接:内核期间删过": "官方记录:({}, 0)",
+    "一条被拒绝连接:对端期间撤过": "官方记录:[]",
+    "一条不应答:内核期间删过": "官方记录:({}, 0)",
+    "一条不应答:对端期间撤过": "官方记录:[]",
+    "一条只等对方来连:内核期间删过": "官方记录:({}, 0)",
+    "一条只等对方来连:对端期间撤过": "官方记录:[]",
+    "一条从不发 End-of-RIB:内核期间删过": "官方记录:({}, 0)",
+    "一条从不发 End-of-RIB:对端期间撤过": "官方记录:[]",
+    "被拒绝,上限 6:内核期间删过": "官方记录:({}, 0)",
+    "被拒绝,上限 6:对端期间撤过": "官方记录:[]",
+    "无 End-of-RIB,上限 6:内核期间删过": "官方记录:({}, 0)",
+    "无 End-of-RIB,上限 6:对端期间撤过": "官方记录:[]",
+    "对端没声明平滑重启能力:内核期间删过": "官方记录:({}, 0)",
+    "对端没声明平滑重启能力:对端期间撤过": "官方记录:[]",
+    "被拒绝,那条关掉平滑重启:内核期间删过": "官方记录:({}, 0)",
+    "被拒绝,那条关掉平滑重启:对端期间撤过": "官方记录:[]",
+    "无 End-of-RIB,那条关掉平滑重启:内核期间删过": "官方记录:({}, 0)",
+    "无 End-of-RIB,那条关掉平滑重启:对端期间撤过": "官方记录:[]",
+}
 PAIR = True
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 RAW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../rawbgp.py")
@@ -80,7 +103,7 @@ def run(t):
         kern = lambda: a.routes(3100)
         table = lambda: d("show route all").raw
         whole = 3 if kind == "ok" else 2
-        lab.wait_until("收全", lambda: len(kern().splitlines()) == whole and all(q("show route protocol d").text.count("198.51.10") == 2 for q in peers), 20)
+        lab.wait_until("收全", lambda: len(kern().splitlines()) == whole and every(peers, lambda q: q("show route protocol d").text.count("198.51.10") == 2, 1), 20)
         time.sleep(2)
         t.routes(f"{name}:之前的路由", table())
         was = kern()
@@ -107,9 +130,9 @@ def run(t):
         gone = lambda q, i: sorted(set(re.findall(r"d\S* [><] (?:removed|withdrawn?)\S* .*", q.log()[i:])))
         # 对端什么时候收到第一条路由。不看被测自己的日志:rbird 发 UPDATE 时不写那一行
         got = [re.findall(r"^(\S+ \S+) \S+ d: Got UPDATE", q.log()[i:], re.M) for q, i in zip(peers, at)]
-        if not all(got):
+        if not every(got, bool, 1):
             raise AssertionError("放开之后对端也没收到路由:下面这项检查没用")
-        t.rec(f"{name}:放开之前没往外发路由", all(datetime.datetime.fromisoformat(g[0]) >= when_[1] for g in got))
+        t.rec(f"{name}:放开之前没往外发路由", every(got, lambda g: datetime.datetime.fromisoformat(g[0]) >= when_[1], len(peers)))
         r = mon.stop()  # 听漏了、与前后两张整表对不上,都会抛
         t.rec(f"{name}:内核期间删过", (dict(r.gone(table=3100)), r.short({k[2] for k in r.before if k[1] == 3100}, 3100)[0]))
         for q, i in zip(peers, at):
@@ -117,7 +140,7 @@ def run(t):
             t.routes(f"{name}:对端手里", q("show route protocol d all").raw)
         # 反证:真撤、真删的时候,上面几样检查都看得见
         d("disable own")
-        lab.wait_until("对端撤路由看得见", lambda: all(gone(q, i) for q, i in zip(peers, at)), 10)
+        lab.wait_until("对端撤路由看得见", lambda: every(zip(peers, at), lambda x: gone(*x), len(peers)), 10)
         mon = routemon.Mon(a)
         peers[0]("disable own")
         lab.wait_until("内核真删了", lambda: kern() != was, 10)

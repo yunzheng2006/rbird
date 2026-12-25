@@ -60,7 +60,13 @@ def run(t):
 
     d, p = t.dut(a, conf_a()), t.peer(b, conf_b())
     info = lambda n: (d(f"show protocols {n}").text.split("\n")[1].split()[5:] or [""])
-    up = lambda n, w=30: lab.wait_until(f"{n} 建立", lambda: info(n)[-1] == "Established", w)
+
+    def up(n, w=30):
+        try:
+            lab.wait_until(f"{n} 建立", lambda: info(n)[-1] == "Established", w)
+        except lab.Timeout:
+            t.rec(f"{n} 没建立", " ".join(info(n)))
+            raise
 
     def show(n):
         time.sleep(1.2)
@@ -95,7 +101,11 @@ def run(t):
         p("configure")
         t.rec(f"{name}:应答", d("configure").text.replace(d.dir, "<目录>"))
         if good:
-            up("x", wait)
+            # 起不来也接着做下一项:后面几项各看各的
+            try:
+                lab.wait_until("x 建立", lambda: info("x")[-1] == "Established", wait)
+            except lab.Timeout:
+                return t.rec(f"{name}:没建立", " ".join(info("x")))
             show("x")
         else:
             time.sleep(6)
@@ -110,6 +120,9 @@ def run(t):
 
     mh = "multihop 4;"
     pair("eBGP 不直连、没写 multihop", x("a"), x("b", mh), False)
+    # iBGP 默认多跳,写了 direct 才要求直连
+    pair("iBGP 不直连、写了 direct", x("a", "direct;", asn=64500, rasn=64500), x("b", asn=64500, rasn=64500), False)
+    pair("iBGP 不直连、什么也没写", x("a", asn=64500, rasn=64500), x("b", asn=64500, rasn=64500), True)
     pair("allow local as 1", x("a", mh + "allow local as 1;"), x("b", mh), True)
     pair("allow local as(不限次数)", x("a", mh + "allow local as;"), x("b", mh), True)
     pair("不认特殊团体", x("a", mh), x("b", mh + "interpret communities off;"), True)

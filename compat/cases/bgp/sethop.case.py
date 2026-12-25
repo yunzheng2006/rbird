@@ -10,7 +10,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link, wait_from  # noqa: E402
 
-COVERS = ["BGP-050"]
+COVERS = ["BGP-003", "BGP-050"]
 MUTATE = ("bgp_next_hop = 203.0.113.77;", "bgp_next_hop = 203.0.113.78;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 NH = "bgp_next_hop = 203.0.113.77;"
