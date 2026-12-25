@@ -36,8 +36,8 @@ pub enum RpkiMsg {
     Ifaces(Snapshot),
     Show(ProtoId, Sender<Vec<(u16, String)>>),
     Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
-    /// 此刻收下的都往表里送完了再答。普通的查询不等。
-    Sync(Sender<()>),
+    /// 此刻收下的都往表里送完了再答;过了这个时刻就不用答了。普通的查询不等。
+    Sync(Sender<()>, BTime),
     /// 主机名解析完了。内部用。
     Resolved(u32, SockId, Result<IpAddr, String>),
 }
@@ -119,14 +119,13 @@ impl Inst {
             c.take_effect();
             let b = c.behind();
             let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
-            if !more || self.full || asked || late || b.len >= b.max {
+            if !more || self.full || asked || late || b.direct || b.len >= b.max {
                 c.flush();
             }
-            // 停下之后降到一半再读,免得读读停停
             let b = c.behind();
-            if b.len >= if self.full { b.max / 2 } else { b.max } {
+            if b.full(self.full) {
                 full = true;
-                tight |= b.tight;
+                tight |= b.tight && !b.stuck;
             }
         }
         self.full = full;
@@ -140,6 +139,17 @@ impl Inst {
         }
         self.warned &= full;
     }
+
+    /// 压着没送的最晚什么时候开始送。对端之后可能一直安静,不能只靠它来叫醒。
+    fn deadline(&self) -> Option<BTime> {
+        let of = |c: &Importer| {
+            let left = HOLD.saturating_sub(c.behind().since?.elapsed());
+            // 已经到时、分片还没收下的,腾出位置会叫醒;再定时就是空转
+            let wait = !(left.is_zero() && c.is_blocked());
+            wait.then(|| BTime(BTime::now().0 + left.as_micros() as i64))
+        };
+        self.chans.iter().flatten().filter_map(of).min()
+    }
 }
 
 struct Worker {
@@ -150,8 +160,16 @@ struct Worker {
     ifaces: Snapshot,
     next: u64,
     serial: u32,
-    /// 等着送完的:(答给谁, 还差哪些:实例、第几个通道、送到第几条)。
-    syncs: Vec<(Sender<()>, Vec<(u32, usize, u64)>)>,
+    syncs: Vec<Syncing>,
+}
+
+/// 等着手里的送完的人。
+struct Syncing {
+    to: Sender<()>,
+    /// 过了就不等了:有人等着时是边读边送的,走了的人不能一直占着。
+    end: BTime,
+    /// 还差哪些:实例、第几个通道、送到第几条。
+    left: Vec<(u32, usize, u64)>,
 }
 
 pub fn spawn(
@@ -190,7 +208,8 @@ impl Worker {
     fn run(mut self) {
         let mut ev = Vec::new();
         loop {
-            match self.insts.iter().filter_map(|x| x.p.next_timeout()).min() {
+            let next = |x: &Inst| x.p.next_timeout().into_iter().chain(x.deadline()).min();
+            match self.insts.iter().filter_map(next).min() {
                 Some(t) => self.r.timers.set(TimerId(0), t),
                 None => self.r.timers.cancel(TimerId(0)),
             }
@@ -225,8 +244,11 @@ impl Worker {
 
     /// 答复等着送完的人。
     fn answer(&mut self) {
-        let insts = &self.insts;
-        self.syncs.retain_mut(|(tx, left)| {
+        let (insts, now) = (&self.insts, BTime::now());
+        self.syncs.retain_mut(|Syncing { to: tx, end, left }| {
+            if *end <= now {
+                return false;
+            }
             // 实例没了就没有可等的:停下时已经送完
             left.retain(|&(s, k, to)| {
                 let x = insts.iter().find(|x| x.serial == s);
@@ -468,7 +490,8 @@ impl Worker {
                 }
             }
         }
-        x.more = true;
+        // 读满这么多次时可能正好读空了,那样就不会再有可读的来叫醒
+        x.more = x.conn.as_ref().is_some_and(|c| c.stream.readable());
     }
 
     fn msg(&mut self, m: RpkiMsg) {
@@ -547,7 +570,9 @@ impl Worker {
                 }
                 let _ = reply.send(v);
             }
-            RpkiMsg::Sync(tx) => {
+            RpkiMsg::Sync(to, end) => {
+                // 同一轮里先读的套接字,读到的可能还没交给导入句柄
+                (0..self.insts.len()).for_each(|i| self.settle(i));
                 let left = self.insts.iter().flat_map(|x| {
                     let v = x.chans.iter().enumerate();
                     v.filter_map(|(k, c)| Some((x.serial, k, c.as_ref()?.progress())))
@@ -555,7 +580,7 @@ impl Worker {
                         .map(|(s, k, (all, _))| (s, k, all))
                 });
                 let left = left.collect();
-                self.syncs.push((tx, left));
+                self.syncs.push(Syncing { to, end, left });
             }
             RpkiMsg::Status(v, reply) => {
                 let one = |p: ProtoId| {
@@ -586,6 +611,158 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::Hooks;
+    use rbird_rib::{RibConfig, TableConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    const T: TableId = TableId(1);
+
+    fn table() -> (Reactor<Msg>, Mailbox<Msg>, Arc<Rib>) {
+        let (r, main) = Reactor::<Msg>::new(ReactorSize::default()).unwrap();
+        let mut c = RibConfig::new(Arc::new(Hooks(main.clone())));
+        c.shards = 1;
+        let rib = Arc::new(Rib::new(c));
+        rib.create_table(T, TableConfig::new("r4", NetType::Roa4)).unwrap();
+        rib.add_proto(ProtoId(1), "rtr", ProtoClass::Rpki);
+        (r, main, rib)
+    }
+    fn channel() -> ChannelConfig {
+        ChannelConfig::new(ChannelId(1), ProtoId(1), "roa4", T)
+    }
+    /// 第 `k` 个 /24。
+    fn prefix(k: u32) -> Prefix4 {
+        Prefix4::new((0x0a00_0000 + (k << 8)).into(), 24).unwrap()
+    }
+    fn valid(rib: &Rib, k: u32) -> bool {
+        rib.filter_env().roa_check(T, &Net::Ip4(prefix(k)), 64500) == RoaResult::Valid
+    }
+    fn within(what: &str, d: Duration, f: impl Fn() -> bool) {
+        let end = Instant::now() + d;
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 以为套接字里还有、其实再也不来了:压着的撤销靠定时器送出去,不等对端再说话。
+    #[test]
+    fn what_is_held_back_goes_out_on_time() {
+        let (_r, _main, rib) = table();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let o = ConnectOpts {
+            remote: [127, 0, 0, 1].into(),
+            port: l.local_addr().unwrap().port(),
+            local: None,
+            local_port: 0,
+            md5: None,
+            opts: SockOpts::default(),
+        };
+        let mut x = Inst {
+            proto: ProtoId(1),
+            name: "rtr".into(),
+            serial: 1,
+            p: Rpki::new("rtr", Arc::default(), [100; 2], 0),
+            conn: Some(Conn {
+                id: SockId(1),
+                stream: TcpStream::connect(&o).unwrap(),
+                token: 1,
+                connecting: false,
+                out: Vec::new(),
+                interest: Interest::READ,
+            }),
+            chans: [Some(rib.open_channel(channel()).unwrap().importer()), None],
+            vrf: IfIndex(0),
+            stopping: false,
+            up: true,
+            more: false,
+            full: false,
+            warned: false,
+        };
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        let put = |x: &mut Inst, on: bool| {
+            let c = x.chans[0].as_mut().unwrap();
+            let net = Net::Roa4 {
+                prefix: prefix(1),
+                max_len: 24,
+                asn: 64500,
+            };
+            let (src, attrs) = (c.source(0), on.then(|| a.clone()));
+            c.put_off(RouteUpdate { net, src, attrs });
+        };
+        put(&mut x, true);
+        x.hand_over(false);
+        within("进表", Duration::from_secs(5), || valid(&rib, 1));
+        assert!(x.deadline().is_none(), "没有压着的,不用定时");
+        x.more = true;
+        put(&mut x, false);
+        x.hand_over(false);
+        assert!(valid(&rib, 1), "还压着");
+        let left = x.deadline().unwrap().0 - BTime::now().0;
+        assert!(left <= HOLD.as_micros() as i64, "{left}");
+        std::thread::sleep(Duration::from_micros(left.max(0) as u64));
+        x.hand_over(false);
+        within("撤销", Duration::from_secs(1), || !valid(&rib, 1));
+        assert!(x.deadline().is_none());
+    }
+
+    /// 来源把数据切成小截发,发完就不吭声(连结束标记也没有):一秒内新增、撤销都要管用;
+    /// 问"送完没有"时刚收下的也要算上。
+    #[test]
+    fn a_source_that_goes_quiet_is_still_taken_in() {
+        const N: u32 = 512;
+        let (_r, main, rib) = table();
+        let policy = SchedPolicy {
+            realtime: false,
+            ..Default::default()
+        };
+        let mb = spawn(main, rib.clone(), policy).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = RpkiConfig {
+            host: "127.0.0.1".into(),
+            ip: Some([127, 0, 0, 1].into()),
+            port: l.local_addr().unwrap().port(),
+            max_version: 0,
+            roa4: true,
+            ..Default::default()
+        };
+        let m = RpkiMsg::Start {
+            proto: ProtoId(1),
+            name: "rtr".into(),
+            cfg: Box::new(cfg),
+            channels: [Some(Box::new(channel())), None],
+            preference: [100; 2],
+            debug: 0,
+            vrf: IfIndex(0),
+        };
+        assert!(mb.send_wait(Lane::Control, m).is_ok());
+        let (mut s, _) = l.accept().unwrap();
+        s.set_nodelay(true).unwrap();
+        s.read_exact(&mut [0; 8]).unwrap();
+        s.write_all(&[0, 3, 0, 7, 0, 0, 0, 8]).unwrap();
+        let mut give = |k: u32, on: bool| {
+            let mut b = vec![0, 4, 0, 0, 0, 0, 0, 20, on as u8, 24, 24, 0];
+            b.extend(prefix(k).bits().to_be_bytes());
+            b.extend(64500u32.to_be_bytes());
+            s.write_all(&b).unwrap();
+        };
+        for round in 0..8 {
+            // 每轮条数不同,停下的地方也就不同
+            let n = N - round;
+            (0..n).for_each(|k| give(k, true));
+            within("新增", Duration::from_secs(1), || valid(&rib, n - 1));
+            (0..n).for_each(|k| give(k, false));
+            within("撤销", Duration::from_secs(1), || {
+                (0..n).all(|k| !valid(&rib, k))
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let end = BTime(BTime::now().0 + 5_000_000);
+        assert!(mb.send_wait(Lane::Control, RpkiMsg::Sync(tx, end)).is_ok());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert!(mb.send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1))).is_ok());
+    }
 
     #[test]
     fn resolver_errors_use_the_system_text() {

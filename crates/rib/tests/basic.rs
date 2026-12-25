@@ -3,7 +3,7 @@ use common::*;
 use rbird_core::*;
 use rbird_rib::*;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn table(rib: &Rib, id: TableId, name: &str, t: NetType) {
@@ -2962,6 +2962,80 @@ fn roas_read_ahead_keep_their_order() {
                 })
             });
         }
+    }
+}
+
+/// 分片卡住时来源一直灌:攒到上限就停读,占的内存也记在账上;要逐条过滤的通道一堵就停。通了以后都收完。
+#[test]
+fn a_stuck_shard_stops_the_reading() {
+    const TURN: u32 = 13_000;
+    let ours: FilterSpec = FilterSpec::Filter(Arc::new(F("all", Box::new(|_, _| true))));
+    // (要逐条过滤, 内存级别, 最多攒多少)
+    for (filter, level, cap) in [
+        (false, PressureLevel::Normal, 1 << 20),
+        (false, PressureLevel::Elevated, 32 * 1024),
+        (true, PressureLevel::Normal, 32 * 1024),
+    ] {
+        let p = Arc::new(Pressure::default());
+        p.set(level, PressureLevel::Normal);
+        let rib = Rib::new(RibConfig {
+            shards: 1,
+            pressure: p.clone(),
+            ..RibConfig::new(Arc::new(Log::default()))
+        });
+        roa_table(&rib, 60);
+        // 导出过滤在分片线程里跑,拿着锁它就停在那里
+        let gate = Arc::new(Mutex::new(()));
+        let g = gate.clone();
+        let wait = move |_: &FilterCtx<'_>, _: &mut Route| {
+            drop(g.lock().unwrap());
+            true
+        };
+        let mut e = chan(&rib, 2, T1, |c| {
+            c.out_filter = FilterSpec::Filter(Arc::new(F("wait", Box::new(wait))));
+        })
+        .exporter(no_waker());
+        e.start();
+        rib.settle();
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        let mut r = chan(&rib, 1, T1, |c| {
+            if filter {
+                c.in_filter = ours.clone();
+            }
+        })
+        .importer();
+        let held = gate.lock().unwrap();
+        // 照收报文的线程那样:停读之前一轮接一轮
+        let (mut k, mut full) = (0, false);
+        while !full {
+            for _ in 0..TURN {
+                later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);
+                k += 1;
+            }
+            r.take_effect();
+            r.flush();
+            full = r.behind().full(false);
+            assert!(k < 3_000_000, "停不下来");
+        }
+        let b = r.behind();
+        assert!(
+            b.len <= cap + TURN as usize && k as usize <= cap + 32 * 1024 + 2 * TURN as usize,
+            "{b:?} {k}"
+        );
+        let used: usize = p
+            .accounts()
+            .iter()
+            .filter(|x| x.0.ends_with(" queue"))
+            .map(|x| x.1)
+            .sum();
+        assert!(used >= b.len * 24, "{used} {b:?}");
+        r.flush();
+        assert!(r.behind().full(true), "没腾出位置,不能又去读");
+        drop(held);
+        e.stop();
+        r.flush_wait();
+        assert!(!r.behind().full(true));
+        assert_eq!(r.behind().len, 0);
     }
 }
 

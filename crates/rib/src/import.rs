@@ -104,13 +104,24 @@ pub struct Importer {
 /// 先收下、还没往分片送的有多少,见 [`Importer::behind`]。
 #[derive(Clone, Copy, Debug)]
 pub struct Behind {
+    /// 连同正往分片送、还没收下的。
     pub len: usize,
     /// 到了这么多就先别读,降到一半再读。
     pub max: usize,
     /// 是因为内存紧张才只让攒这么多。
     pub tight: bool,
+    /// 不能先读着(导入过滤器要逐条算),而分片又没收完:先别读。
+    pub stuck: bool,
+    /// 每读一轮就该送一次。
+    pub direct: bool,
     /// 最早的一条什么时候收下的。
     pub since: Option<Instant>,
+}
+impl Behind {
+    /// 该不该停读;`was` 是现在停着没有。停下之后降到一半再读,免得读读停停。
+    pub fn full(&self, was: bool) -> bool {
+        self.stuck || self.len >= if was { self.max / 2 } else { self.max }
+    }
 }
 
 /// 在这一批里排第几;刚用过的不再放一份(开了 `import table` 时过滤前后的两份交替出现,
@@ -216,7 +227,7 @@ impl Importer {
     pub fn put_off(&mut self, u: RouteUpdate) {
         self.refresh();
         // 有过滤器的先过滤才知道要不要,照原来的走
-        if self.roa.is_none() || !matches!(self.cfg.in_filter, FilterSpec::Accept) {
+        if !self.reads_ahead() {
             return self.update(u);
         }
         self.taken += 1;
@@ -228,31 +239,53 @@ impl Importer {
     /// 收下的 ROA 当场生效,不等进表。
     pub fn take_effect(&mut self) {
         self.show_early();
-        let ok = self.shows_early() && matches!(self.cfg.in_filter, FilterSpec::Accept);
+        let ok = self.shows_early() && self.reads_ahead();
         let Some((t, _)) = &self.roa else { return };
-        if !self.ahead.is_empty() && self.ahead_mem.is_none() {
-            let name = self.rib.proto(self.ch.proto).map(|p| p.name);
-            let name = format!("{}.{} queue", name.as_deref().unwrap_or("?"), self.cfg.name);
-            self.ahead_mem = Some(self.rib.pressure.account(name));
-        }
-        if let Some(m) = &self.ahead_mem {
-            m.store(self.ahead.len() * COST);
-        }
         for c in self.ahead.unseen() {
             let new = c.fresh();
             if ok && !new.is_empty() {
                 c.round = Some(t.early(c.round, &new));
             }
         }
+        self.note_mem();
+    }
+
+    /// 手里没送出去的记进过载的账。只给 ROA:别的通道一堵就停读,攒不下来。
+    fn note_mem(&mut self) {
+        if self.roa.is_none() {
+            return;
+        }
+        let n = self.ahead.len() * COST + self.pending() * size_of::<Item>();
+        if n > 0 && self.ahead_mem.is_none() {
+            let name = self.rib.proto(self.ch.proto).map(|p| p.name);
+            let name = format!("{}.{} queue", name.as_deref().unwrap_or("?"), self.cfg.name);
+            self.ahead_mem = Some(self.rib.pressure.account(name));
+        }
+        if let Some(m) = &self.ahead_mem {
+            m.store(n);
+        }
+    }
+
+    /// 整理好了、分片还没收下的条数。
+    fn pending(&self) -> usize {
+        let sealed = self.backlog.iter().flatten().map(|x| x.0);
+        sealed.sum::<usize>() + self.batch.iter().map(|b| b.len()).sum::<usize>()
+    }
+
+    /// 收下的可以先排着,接着读。
+    fn reads_ahead(&self) -> bool {
+        self.roa.is_some() && matches!(self.cfg.in_filter, FilterSpec::Accept)
     }
 
     /// 收下了、还没往分片送的。
     pub fn behind(&self) -> Behind {
         let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
         Behind {
-            len: self.ahead.len(),
+            len: self.ahead.len() + self.pending(),
             max: if tight { AHEAD_TIGHT } else { AHEAD },
             tight,
+            stuck: self.blocked && !self.reads_ahead(),
+            direct: !self.reads_ahead(),
             since: self.ahead.since(),
         }
     }
@@ -716,14 +749,13 @@ impl Importer {
         self.take_effect();
         loop {
             if !self.send_all(owed.as_deref_mut()) {
+                self.note_mem();
                 return false;
             }
             // 一段全送出去了才接下一段:标记不受收件箱上限约束,放早了会跑到还没送的前头
             self.handed = self.taken - self.ahead.len() as u64;
             if !self.next_ahead() {
-                if let Some(m) = &self.ahead_mem {
-                    m.store(0);
-                }
+                self.note_mem();
                 return true;
             }
         }
