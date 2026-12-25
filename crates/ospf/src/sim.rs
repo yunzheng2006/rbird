@@ -951,7 +951,7 @@ fn until_first(s: &mut Sim, i: usize, most: i64) -> Option<i64> {
         for k in 0..s.n.len() {
             s.drain(k);
         }
-        if s.n[i].p.first_done(s.now) {
+        if s.n[i].p.first_done(s.now, &|_| false) {
             return Some((s.now.0 - t0.0) / 1000);
         }
         s.run_ms(50);
@@ -987,7 +987,7 @@ fn first_routes_are_the_final_ones() {
                 if full.is_none() && s.n[i].p.full_neighbors() >= want {
                     full = Some(s.now);
                 }
-                if s.n[i].p.first_done(s.now) {
+                if s.n[i].p.first_done(s.now, &|_| false) {
                     break s.now;
                 }
                 assert!(s.now.0 - t0.0 < 40 * S, "v2={v2} seed={seed}:一直没算完");
@@ -1074,7 +1074,7 @@ fn parallel_links_are_each_waited_for() {
                 for k in 0..2 {
                     s.drain(k);
                 }
-                if s.n[0].p.first_done(s.now) {
+                if s.n[0].p.first_done(s.now, &|_| false) {
                     break s.n[0].routes[&far].metric1;
                 }
                 early |= s.n[0].routes.get(&far).is_some_and(|r| r.metric1 == 101);
@@ -1101,9 +1101,56 @@ fn losing_a_neighbor_starts_the_wait_again() {
         let (now, id) = (s.now, *s.n[1].p.neighs.keys().next().unwrap());
         s.n[1].p.handle(now, Input::BfdDown(id));
         s.run(3);
-        assert!(!s.n[0].p.first_done(s.now), "v2={v2}:邻居重来了还算好");
+        assert!(!s.n[0].p.first_done(s.now, &|_| false), "v2={v2}:邻居重来了还算好");
         assert!(until_first(&mut s, 0, 30_000).is_some());
         assert!(s.n[0].routes == want);
+    }
+}
+
+/// 开了 BFD:会话没到 Up 之前,别的都好了也不算;到了就算。又断过的要重新看。
+#[test]
+fn bfd_has_to_come_up_again() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            let f = &mut c.areas[0].ifaces[0];
+            (f.bfd, f.dead) = (true, 30);
+        });
+        s.run(60);
+        take_over(&mut s, 0);
+        assert_eq!(until_first(&mut s, 0, 20_000), None, "v2={v2}");
+        assert_eq!(s.fulls(), [1, 1]);
+        let id = *s.n[0].p.neighs.keys().next().unwrap();
+        let now = s.now;
+        s.n[0].p.handle(now, Input::BfdUp(id));
+        assert!(s.n[0].p.first_done(now, &|_| false), "v2={v2}");
+        // 对方把我们删掉、说不认识我们:标记跟着清掉
+        let peer = *s.n[1].p.neighs.keys().next().unwrap();
+        s.n[1].p.handle(now, Input::BfdDown(peer));
+        s.run(3);
+        assert!(!s.n[0].p.first_done(s.now, &|_| false));
+        assert!(s.n[0].p.neighs.values().all(|n| !n.bfd_up), "v2={v2}");
+    }
+}
+
+/// 对方没开 BFD,会话一直到不了 Up:满一个失联时间就不等它;没有协议接管的一开始就不等。
+#[test]
+fn a_neighbor_without_bfd_is_not_waited_for_beyond_the_dead_time() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            let f = &mut c.areas[0].ifaces[0];
+            (f.bfd, f.dead) = (true, 20);
+        });
+        s.run(60);
+        take_over(&mut s, 0);
+        let t = until_first(&mut s, 0, 40_000).unwrap();
+        assert!((20_000..=22_000).contains(&t), "v2={v2}:{t}");
+        take_over(&mut s, 0);
+        let mut t = 0;
+        while !s.n[0].p.first_done(s.now, &|_| true) {
+            s.run_ms(100);
+            t += 100;
+            assert!(t < 20_000, "v2={v2}:没有协议接管也在等");
+        }
     }
 }
 
@@ -1115,7 +1162,7 @@ fn looking_at_a_large_database_is_cheap() {
         let n = s.n.iter().max_by_key(|n| n.p.db.len()).unwrap();
         let t = std::time::Instant::now();
         for _ in 0..100 {
-            std::hint::black_box(n.p.first_waits(s.now));
+            std::hint::black_box(n.p.first_waits(s.now, &|_| false));
         }
         println!(
             "v2={v2} {} 条 LSA:看一次 {} 微秒",

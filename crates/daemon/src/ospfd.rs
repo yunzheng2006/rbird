@@ -411,14 +411,22 @@ impl Worker {
             return;
         };
         let Some(at) = x.first_at else { return };
+        for (n, s) in &x.bfd {
+            if s.state() == rbird_bfd::State::Up {
+                x.p.handle(now, Input::BfdUp(*n));
+            }
+        }
+        let bfd = &x.bfd;
+        // 没有 BFD 协议接管的一直是 AdminDown
+        let none = |n| (bfd.get(&n)).is_none_or(|s| s.state() == rbird_bfd::State::AdminDown);
         // 报过算完之后,邻居一断当场就要报,不等下一次:正好这时放开就晚了
-        if at > now && !(x.learnt && !x.p.first_up(now)) {
+        if at > now && !(x.learnt && !x.p.first_up(now, &none)) {
             return;
         }
         x.first_at = Some(BTime(now.0 + FIRST));
         // `import` 刚把结果取完;分片忙时没取完,下次再看。
         // 报过算完也接着看,直到恢复期真的结束:别的协议还没好时邻居可能又断了(旧 BFD 会话超时就在这时候)
-        let ok = x.p.first_done(now) && (x.learnt || !x.importer.is_blocked());
+        let ok = x.p.first_done(now, &none) && (x.learnt || !x.importer.is_blocked());
         if ok != x.learnt {
             x.learnt = ok;
             self.back.give(Back::Notice(x.proto, IgpNotice::Learnt(ok)));
@@ -649,7 +657,7 @@ impl Worker {
                 for x in &mut self.insts {
                     x.recover = false;
                     if x.first_at.take().is_some() && !x.learnt {
-                        let w = x.p.first_waits(now);
+                        let w = x.p.first_waits(now, &|_| false);
                         let w = w.unwrap_or_else(|| "routing table calculation".into());
                         l.push(format!(
                             "{}: Not recovered in time, waiting for {w}",

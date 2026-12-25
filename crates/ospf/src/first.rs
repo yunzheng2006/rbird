@@ -5,7 +5,11 @@
 //!
 //! 光看邻居到了 Full 不够:停机时两头都把这条链路从自己的 LSA 里去掉了,同一条 LSA 5 秒内又不能重发,
 //! 实测到 Full 之后还要 5 秒多才算得出经它的路由。两台之间有几条链路时,每一条都要对上,不然先走了备用的那条再改回来。
+//!
+//! 开着 BFD 时,邻居手上停机前的旧会话要等它自己超时(1 秒 × 5 时约在停机后 4–5 秒),那时邻居当场把我们删掉。
+//! 实测 bird 写 `graceful restart yes` 会在这之前就放开,放开之后路由又被撤掉。所以要等 BFD 会话换成新的。
 
+use crate::api::NeighId;
 use crate::config::IfaceKind;
 use crate::iface::{IState, OIface};
 use crate::lsa::*;
@@ -26,9 +30,10 @@ impl Ospf {
     /// 每个接口上听到的邻居都连好了、经它们的路由也算完了,而且结果都能从 [`next_route`](Self::next_route) 取到。
     ///
     /// 接口上过了一个失联时间还没听到 hello,就当没有邻居。邻居一直连不好时一直是假,上限由调用方管。
-    /// 要在接口都告诉过它之后才问;变成真之后不用再问。
-    pub fn first_done(&mut self, now: BTime) -> bool {
-        if self.first_waits(now).is_some() {
+    /// 接口开了 BFD 的,会话也要重新建好;满一个失联时间还没建好,当作对方没开。`no_bfd`:这个邻居的会话没有协议接管,不等。
+    /// 要在接口都告诉过它之后才问。
+    pub fn first_done(&mut self, now: BTime, no_bfd: &dyn Fn(NeighId) -> bool) -> bool {
+        if self.first_waits(now, no_bfd).is_some() {
             self.first_mark = None;
             return false;
         }
@@ -44,16 +49,18 @@ impl Ospf {
     }
 
     /// 只看接口和邻居的状态,不翻库:有没有哪个又断了。报过算完之后每批事件都看一眼用。
-    pub fn first_up(&self, now: BTime) -> bool {
-        self.ifaces.values().all(|i| self.not_up(i, now).is_none())
+    pub fn first_up(&self, now: BTime, no_bfd: &dyn Fn(NeighId) -> bool) -> bool {
+        self.ifaces
+            .values()
+            .all(|i| self.not_up(i, now, no_bfd).is_none())
     }
 
     /// 还在等哪个接口、等什么;接口都好了是 `None`(可能还在算)。
-    pub fn first_waits(&self, now: BTime) -> Option<String> {
+    pub fn first_waits(&self, now: BTime, no_bfd: &dyn Fn(NeighId) -> bool) -> Option<String> {
         let say = |i: &OIface, w: &str| Some(format!("{w} on {}", i.name));
         // 先看状态,都到了才去翻库
         for i in self.ifaces.values() {
-            if let Some(w) = self.not_up(i, now) {
+            if let Some(w) = self.not_up(i, now, no_bfd) {
                 return say(i, w);
             }
         }
@@ -79,16 +86,21 @@ impl Ospf {
     }
 
     /// 接口上还差什么。没载波、环回、不建邻居的不用等。
-    fn not_up(&self, i: &OIface, now: BTime) -> Option<&'static str> {
+    fn not_up(
+        &self,
+        i: &OIface,
+        now: BTime,
+        no_bfd: &dyn Fn(NeighId) -> bool,
+    ) -> Option<&'static str> {
         if i.opening {
             return Some("socket");
         }
         if i.stub || i.state <= IState::Loop {
             return None;
         }
+        let over = now.0 - self.began.0 >= i64::from(i.cf.dead) * 1_000_000;
         let mut l = self.heard(i).peekable();
         if l.peek().is_none() {
-            let over = now.0 - self.began.0 >= i64::from(i.cf.dead) * 1_000_000;
             return (!over).then_some("neighbors");
         }
         let net = matches!(i.kind, IfaceKind::Broadcast | IfaceKind::Nbma);
@@ -102,7 +114,11 @@ impl Ospf {
             true => n.state == NState::Full,
             false => n.state >= NState::TwoWay,
         };
-        (!l.all(up)).then_some("adjacency")
+        if !l.all(up) {
+            return Some("adjacency");
+        }
+        let fresh = |n: &Neigh| !n.bfd || n.bfd_up || over || no_bfd(n.id);
+        (!self.heard(i).all(fresh)).then_some("BFD")
     }
 
     fn links(&self) -> Links {

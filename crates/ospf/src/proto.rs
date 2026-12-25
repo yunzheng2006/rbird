@@ -430,6 +430,11 @@ impl Ospf {
                 });
             }
             Input::BfdDown(n) => self.bfd_down(n, now),
+            Input::BfdUp(n) => {
+                if let Some(n) = self.neighs.get_mut(&n) {
+                    n.bfd_up = true;
+                }
+            }
         }
     }
 
