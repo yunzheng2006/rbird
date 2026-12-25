@@ -201,7 +201,10 @@ def other_user(t):
         state = state(d) if state else f"{d.dir}/state"
         d.write(f"state-dir = {state}\n", "rbird.limits")
         d.start()
-        need(os.stat(f"/proc/{d.pid()}").st_uid == uid, "没有换用户,后面都不算数")
+        # 不看 /proc/<进程号> 的属主:换过用户的进程,那里可能仍归 root
+        with open(f"/proc/{d.pid()}/status") as fh:
+            ids = re.search(r"^Uid:\s+(.*)$", fh.read(), re.M)[1].split()
+        need(ids == [str(uid)] * 4, f"没有换用户,后面都不算数:{ids}")
         return d, state
 
     def plain(d, what):
