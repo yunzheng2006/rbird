@@ -183,6 +183,39 @@ const TRIES: u32 = 10;
 /// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
 const HOPELESS: u32 = 3;
 
+/// 写内核的一批该记多少账。
+///
+/// 看得出有别人在等 RTNL 就全额记;看不出也记八分之一,免得认不出来时变成完全不歇。
+#[derive(Debug, Default)]
+struct Charge {
+    /// 没人抢时每条的 CPU 耗时(微秒的 65536 分之一)。零是还不知道。
+    base: i64,
+}
+
+impl Charge {
+    /// 少于这么多条的批,每条的耗时不准,不拿来比。
+    const MIN: usize = 32;
+
+    fn of(&mut self, n: usize, wall: i64, cpu: i64, slept: bool) -> i64 {
+        let per = (cpu << 16) / n.max(1) as i64;
+        let big = n >= Self::MIN && per > 0;
+        if big && (self.base == 0 || per < self.base) {
+            self.base = per;
+        }
+        let busy = slept || big && per > self.base * 2;
+        if big {
+            // 参考线要能回升,不然机器变慢以后一直当成有人在抢。正有人抢时升得慢得多:
+            // 升快了,抢得久一点就把自己当成平常了
+            self.base += (per - self.base) >> if busy { 12 } else { 8 };
+        }
+        if busy {
+            wall
+        } else {
+            wall / 8
+        }
+    }
+}
+
 /// 本线程的 CPU 耗时(微秒)和主动让出次数。
 fn thread_cpu() -> (i64, i64) {
     // SAFETY: 全零是合法的;指针在调用期间有效。
@@ -217,9 +250,7 @@ pub struct Syncer<K> {
     /// 写内核花掉的时间(微秒),调用者取走后清零。
     spent: i64,
     target: i64,
-    /// "有人等才歇"参考线:每条写入的 CPU 耗时(微秒 * 100)的历史最小值。
-    /// 实际值远超此线时,说明别的进程在争抢 RTNL 锁。
-    base: i64,
+    charge: Charge,
 }
 
 enum Work {
@@ -332,7 +363,7 @@ impl<K: KernelIo> Syncer<K> {
             batch_msgs: BATCH_MSGS / 4,
             spent: 0,
             target: 2000,
-            base: i64::MAX / 4,
+            charge: Charge::default(),
         }
     }
 
@@ -709,26 +740,8 @@ impl<K: KernelIo> Syncer<K> {
         let r = self.io.exec(&self.batch);
         let wall = from.elapsed().as_micros() as i64;
         let (cpu1, csw1) = thread_cpu();
-        let cpu = cpu1 - cpu0;
-        let slept = csw1 > csw0;
-        // "有人等才歇":别人在等 RTNL 锁时把这批时间全额计入;没有迹象时仍按 1/8 计入(兜底)。
-        // 迹象:本线程睡过(等锁被调走),或每条 CPU 耗时远超基线(等锁自旋)。
-        // 兜底:即使判断不出来(小批、基线偏高、或检测盲区),也按挂钟的 1/8 记账,
-        //   避免退化成"完全不歇",25% 额度下均衡占用约 67%;检测生效时按全额记账,占用约 25%。
         let n = self.slots.len();
-        let per = cpu * 100 / n.max(1) as i64;
-        let big = n >= 32;
-        if big && per > 0 {
-            if per < self.base {
-                self.base = per;
-            } else {
-                // 基线缓慢上浮:机器变慢、或一开始就有人在抢导致基线偏高,不能只降不升。
-                // 每个大批上浮 1/256 的差距(至少 +1);约 180 个大批(约 0.3 秒)从 0 追到实际值。
-                self.base += ((per - self.base) >> 8).max(1);
-            }
-        }
-        let contention = slept || big && per > self.base * 2;
-        self.spent += if contention { wall } else { wall >> 3 };
+        self.spent += self.charge.of(n, wall, cpu1 - cpu0, csw1 > csw0);
         // 每批控制在目标耗时上下
         if wall > self.target {
             let fit = n as i64 * self.target / wall.max(1);
@@ -2187,113 +2200,68 @@ mod tests {
         assert_eq!(r.s.unsynced(ID), (0, 0));
     }
 
-    /// 节流的默认记账:无争抢时按兜底比例(1/8)记账,不会退化成完全不歇。
-    /// 假内核瞬间完成,wall ≈ 0,floor 也 ≈ 0,但逻辑路径正确。
+    /// 一直是小批:看不出有没有人抢,也要记一部分。
     #[test]
-    fn pace_floor_always_records() {
-        let mut r = Rig::new();
-        r.s.feed_end(ID);
-        r.sync();
-        r.s.spent = 0;
-        r.s.batch_msgs = BATCH_MSGS;
-        for i in 0..64u8 {
-            r.s.set(ID, net(i), Some(via(1, 100)));
+    fn pace_small_batches_are_charged() {
+        let mut c = Charge::default();
+        assert_eq!(
+            (0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(),
+            10_000
+        );
+        assert_eq!(c.of(4, 800, 8, true), 800, "睡过的小批全额记");
+    }
+
+    /// 起来时就有人在抢:参考线偏高,认不出来,仍要记一部分;那人走了再来就认得出。
+    #[test]
+    fn pace_contended_from_the_start() {
+        let mut c = Charge::default();
+        assert_eq!(
+            (0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(),
+            10_000
+        );
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
+    }
+
+    /// 机器变慢:先当成有人在抢,过一阵认清是平常;再变快,马上跟下来。
+    #[test]
+    fn pace_follows_machine_speed() {
+        let mut c = Charge::default();
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
+        for _ in 0..5000 {
+            c.of(100, 800, 600, false);
         }
-        assert!(r.s.slots.len() >= 32, "需要攒够 big 阈值");
-        r.s.flush();
-        // 假内核 wall ≈ 0 微秒;floor = 0 >> 3 = 0。逻辑上是走了兜底路径,
-        // 但因为 wall 太小看不出区别。重要的是不 panic、不走错路径。
-        assert!(r.s.spent >= 0, "无争抢时 spent 应为兜底值(≥ 0)");
+        assert_eq!(c.of(100, 800, 600, false), 100);
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
     }
 
-    /// 小批(< 32 条)也按兜底比例记账:不能因为批小就完全不记。
-    /// 改回旧写法(小批记 0)时本测试判红。
+    /// 有人一直抢着:几百批之内不能把它当成平常。
     #[test]
-    fn pace_small_batch_has_floor() {
-        // 直接测记账逻辑:手动设置 spent 和 base,模拟一个小批 flush 后的状态。
-        // 因为假内核太快(wall ≈ 0),无法区分 floor 和 0,所以改用明确的数值推演:
-        //   wall = 800 微秒(假设),n = 4(小批),无争抢。
-        //   旧写法:spent += 0(小批不参与)。
-        //   新写法:spent += 800 >> 3 = 100。
-        // 这里不真的 flush,而是检查公式的逻辑等价:
-        let wall: i64 = 800;
-        let n: usize = 4;
-        let big = n >= 32;
-        let slept = false;
-        let per: i64 = 200; // 假设每条 CPU 2 微秒 * 100
-        let base: i64 = 150;
-        let contention = slept || big && per > base * 2;
-        let charge = if contention { wall } else { wall >> 3 };
-        // 小批不会让 big=true,所以 contention=false,走兜底。
-        assert!(!big);
-        assert!(!contention);
-        assert_eq!(charge, 100, "小批应按 1/8 兜底记账,而非 0");
+    fn pace_long_contention_stays_visible() {
+        let mut c = Charge::default();
+        c.of(100, 200, 200, false);
+        assert!((0..800).all(|_| c.of(100, 800, 600, false) == 800));
     }
 
-    /// 基线能随时间上浮:一开始有人在抢(基线偏高),之后空闲时基线缓慢下降到真实值。
-    /// 改回旧写法(只降不升)时本测试判红。
+    /// 写内核真的走这套记账,不是另算一遍。
     #[test]
-    fn pace_base_recovers_upward() {
-        // 模拟:初始 base 被设成了很低的值(10),实际 per 是 500。
-        // 大批 flush 多次后 base 应该逐步上浮。
-        let mut base: i64 = 10;
-        let per: i64 = 500;
-        // 执行 600 次大批的基线更新逻辑:
-        for _ in 0..600 {
-            if per < base {
-                base = per;
-            } else {
-                base += ((per - base) >> 8).max(1);
-            }
-        }
-        // 600 次后 base 应该到达 per(至少 +1/次,差 490,600 次足够)。
-        assert_eq!(base, per, "base 应追上 per,说明能上浮");
-    }
-
-    /// 启动时旁边在抢锁:初始大批的 base 被设到偏高值(如 1000),
-    /// 之后空闲(per=100)时不应误判为有争抢(per < base*2)。
-    /// 兜底 1/8 保证即使判断不出来也有最低记账。
-    #[test]
-    fn pace_startup_contention_then_idle() {
-        let mut base: i64 = i64::MAX / 4;
-        // 第一阶段:启动时有争抢,per 偏高(1000)
-        for _ in 0..10 {
-            let per: i64 = 1000;
-            let big = true;
-            if big && per > 0 {
-                if per < base {
-                    base = per;
-                } else {
-                    base += (per - base) >> 8;
+    fn pace_flush_uses_charge() {
+        struct Slow;
+        impl KernelIo for Slow {
+            fn exec(&mut self, _: &Builder) -> io::Result<Vec<(u32, i32)>> {
+                let t = Instant::now();
+                while t.elapsed().as_millis() < 8 {
+                    std::hint::spin_loop();
                 }
+                Ok(Vec::new())
             }
         }
-        assert_eq!(base, 1000, "初始 base 应被设成争抢时的 per");
-
-        // 第二阶段:争抢消失,per 回到正常(100)
-        // 旧写法:base 会卡在 1000,per=100 < base*2=2000,永远检测不出争抢。
-        // 新写法:base 逐步降到 100。
-        for _ in 0..50 {
-            let per: i64 = 100;
-            let big = true;
-            if big && per > 0 {
-                if per < base {
-                    base = per;
-                } else {
-                    base += (per - base) >> 8;
-                }
-            }
-        }
-        assert_eq!(base, 100, "空闲时 base 应降到正常的 per");
-
-        // 第三阶段:再次有争抢,per 升到 300(> base*2=200)
-        let per: i64 = 300;
-        let contention = per > base * 2;
-        assert!(contention, "base=100 时 per=300 应判为有争抢");
-
-        // 而如果 base 卡在 1000(旧写法),per=300 < base*2=2000,判不出来:
-        let old_base: i64 = 1000;
-        let old_contention = per > old_base * 2;
-        assert!(!old_contention, "旧写法 base=1000 时 per=300 判不出争抢");
+        let mut s = Syncer::new(Slow);
+        s.batch.begin(libc::RTM_NEWROUTE, 0, 0);
+        s.batch.end();
+        s.flush();
+        assert!(s.take_spent() >= 1000, "一条也要记");
     }
 }
