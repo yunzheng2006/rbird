@@ -32,7 +32,7 @@
 | OVL-004 | 没有有效结果 | bgp | conf | daemon/memlimit.only:配置、控制组、物理内存三种来源各一次,再验 PSI、换页计入 |
 | OVL-007 | 没有有效结果 | bgp | rib | daemon/elevated.only:一直压在偏高,新建会话最终收全;要从日志证明确实到了偏高 |
 | OVL-008 | 不一致 | igp | conf | load/high.only 加 load/firstmem.py(首台形状)、load/crowd.py(24 会话);反证:关掉限速必须不过 |
-| OVL-014 | 不一致 | bgp | conf | 默认配置下,数值取自程序实际在用的量和对端收表用时,不看日志:杀 1、2 次与平常相同,第 3 次起一轮读取量、完整下发快慢、在途批数都收紧;同一进程稳定满窗口后数值回到平常;每次跑 8 秒再杀、窗口 20 秒也要能进(按退出时刻数);反证:去掉收紧的程序必须不过 |
+| OVL-014 | 不一致 | bgp | conf | 默认配置下,数值取自程序实际在用的量和对端收表用时,不看日志:杀 1、2 次与平常相同,第 3 次起一轮读取量、完整下发快慢、在途批数都收紧;同一进程稳定满窗口后数值回到平常;每次跑 8 秒再杀、窗口 20 秒也要能进(按退出时刻数);还要在真 systemd 单元下跑一遍(`Type=forking`、`RuntimeDirectory=bird`、`Restart=on-failure`),强杀 3 次由 systemd 拉起,必须进;反证:去掉收紧的程序必须不过 |
 | OVL-015 | 不一致 | igp、rib互测 | rib、igp | 收件箱等几项第七批才改。本候选上:首台形状实测的队列峰值与估算的约 180 MB 相符、OVL-026 也过,验收才在 results.json 里改记,第一台不再挡;OSPF 待发报文那项见 OSPF-020 |
 | OVL-018 | 不一致 | igp | bgp、rib、sys | bench/turns.py、idle.py:空闲和每秒 30、80、500 条四档,1、2、4 核,CPU 时间(不挂 perf)、周期、常驻都≤官方 1.0 倍 |
 | OVL-020 | 待核 | igp | conf、rib | load/stress.py --squeeze:限 1 核、2 核各≥10 遍有效,与官方交替跑,数 OOM 次数、能否自己恢复;每遍碰上限要超过 100 次才算测到 |
