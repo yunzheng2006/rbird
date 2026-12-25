@@ -1425,7 +1425,13 @@ fn forged(s: &Sim, from: usize, ty: u8, body: &[u8]) -> (IfaceId, Pkt) {
     d.extend_from_slice(body);
     fix(s.v2, &mut d);
     let link = s.n[from].ports[0].link;
-    let ix = s.n[0].ports.iter().find(|p| p.link == link).unwrap().dev.index;
+    let ix = s.n[0]
+        .ports
+        .iter()
+        .find(|p| p.link == link)
+        .unwrap()
+        .dev
+        .index;
     let to = s.n[0].socks.values().find(|k| k.ifindex == ix).unwrap();
     let k = Pkt {
         at: std::cmp::Reverse((s.now, 0)),
@@ -1702,7 +1708,10 @@ fn seven_neighbors_syncing_at_once_lose_nothing() {
             let o = s.n[0].p.out_stats;
             println!("v{} {lsas} 条:{o:?}", if v2 { 2 } else { 3 });
             // 确实一起要过,不是一个个来:一批里答的比单个邻居的几倍还多
-            assert!(o.neigh_peak > 0 && o.reply_peak >= 5 * o.neigh_peak, "{o:?}");
+            assert!(
+                o.neigh_peak > 0 && o.reply_peak >= 5 * o.neigh_peak,
+                "{o:?}"
+            );
             assert!(o.reply_peak < REPLY_MAX, "{o:?}");
         }
     }
@@ -1753,7 +1762,10 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
     assert_eq!(s.n[0].p.full_neighbors(), GOOD, "原来的邻居掉了,没测到");
     assert_eq!(s.n[GOOD].p.db.len(), s.n[0].p.db.len());
     if bad > 0 {
-        assert!(o.dropped > 0 && o.reply_peak > PENDING_MAX / 2, "没占满:{o:?}");
+        assert!(
+            o.dropped > 0 && o.reply_peak > PENDING_MAX / 2,
+            "没占满:{o:?}"
+        );
     }
     (s.now.0 - now.0) / S
 }
@@ -1768,7 +1780,10 @@ fn a_good_neighbor_syncs_while_bad_ones_fill_the_queue() {
     // 每多一次等一个重传间隔(5 秒);报文每秒才到一批,另留一个间隔
     for (bad, extra) in [(4, 1), (6, 7)] {
         let t = sync_beside(bad, 100);
-        println!("没有坏邻居 {alone} 秒,{bad} 个坏邻居 {t} 秒,多 {} 秒", t - alone);
+        println!(
+            "没有坏邻居 {alone} 秒,{bad} 个坏邻居 {t} 秒,多 {} 秒",
+            t - alone
+        );
         assert!(
             t - alone <= (extra + 1) * 5,
             "{bad} 个坏邻居:{t} 秒,没有时 {alone} 秒"
@@ -1823,7 +1838,10 @@ fn a_database_beyond_the_limit_still_reaches_everyone() {
     let (alone, bytes, _, one) = time(1);
     let (all, _, o, many) = time(7);
     let n = bytes.div_ceil(REPLY_MAX) as i64;
-    println!("库 {bytes} 字节,一个邻居 {alone} 秒 {one} 批,七个 {all} 秒 {many} 批,界是多 {} 秒;{o:?}", n * 5);
+    println!(
+        "库 {bytes} 字节,一个邻居 {alone} 秒 {one} 批,七个 {all} 秒 {many} 批,界是多 {} 秒;{o:?}",
+        n * 5
+    );
     assert!(o.dropped > 0, "没碰到上限,没测到");
     assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
     assert!(all - alone <= n * 5, "一个 {alone} 秒,七个 {all} 秒");
