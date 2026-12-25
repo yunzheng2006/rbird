@@ -167,6 +167,8 @@ rts = [FAR + k for k in range(many)]
 for rt in rts:
     big = lsa(rt, SN, 65400)
     for _ in range(5):
+        # 第二份完全相同:被测立即确认,不用等 2.5 秒一次的延迟确认
+        send(4, struct.pack("!I", 1) + big)
         send(4, struct.pack("!I", 1) + big)
         end = time.monotonic() + 3
         while rt not in got["acks"] and time.monotonic() < end:
