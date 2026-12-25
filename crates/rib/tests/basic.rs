@@ -1332,8 +1332,9 @@ fn next_hop_changes_go_first() {
     let at = ev
         .iter()
         .position(|x| matches!(x, ExportEvent::Route(c) if c.net == net("192.0.2.0/24")));
-    // 前面只有停取之前已经排好的那一批
-    assert!(at.is_some_and(|n| n <= 4), "{at:?}");
+    // 前面有停取之前已经排好的那一批,最多再加一条普通的:每四个名额里有一个先给普通的(`Lane::order`),
+    // 轮到哪个要看之前取过几条
+    assert!(at.is_some_and(|n| n <= 5), "{at:?}");
     assert_eq!(ev.len(), 101);
 }
 
