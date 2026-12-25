@@ -1431,7 +1431,8 @@ impl Ospf {
         while s < todo.len() {
             let have = self.reply_bytes.get(&id).copied().unwrap_or(0);
             // 按最大的报文留位置,放进去之后也不超。合计快满时,自己占的不得多于还空着的:
-            // 几个邻居把合计占满也总剩一截,正常邻居照样能同步
+            // 几个邻居把合计占满也总剩一截,正常邻居照样能同步。有边界:坏邻居每多一个,剩的约减半,
+            // 十个上下同时占满时就装不下一个最大的报文了,后来的又会一条都拿不到
             let free = lim.out_bytes.saturating_sub(self.out_bytes);
             if have + PKT_MAX > most.min(free) {
                 let n = todo.len() - s;
