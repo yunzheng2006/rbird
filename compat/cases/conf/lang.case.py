@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import exits  # noqa: E402
 
 COVERS = ["CFG-003", "CFG-005", "CFG-016", "CFG-035", "CFG-036", "CFG-052", "CFG-057", "FLT-029", "FLT-031", "FLT-034"]
+EMPTY_OK = {"变量除零": "-p 只查语法,运行时才会出错:退出 0、没有输出", "类型不符的比较": "同上", "不出错的对照:日志": "不出错就没有这句;出错的那份必须有,用例里查了"}
 MUTATE = ('interface -"dum3*", "dum*"', 'interface "dum*"')
 
 BASE = """log "log" all;
@@ -38,6 +39,7 @@ BAD = {
     "过滤器里常量除零": "filter f { if 1 / 0 = 1 then accept; reject; }\n",
     "变量除零": "function f(int a) -> int { return 1 / a; }\nfilter g { if f(0) = 1 then accept; reject; }\n",
     "类型不符的比较": 'filter f { if net.len = "x" then accept; reject; }\n',
+    "小于的类型不符": 'filter f { if net.len < "x" then accept; reject; }\n',
     "加法类型不符": 'define A = 1 + "x";\n',
     "赋值类型不符": "filter f { bgp_local_pref = 1.2.3.4; accept; }\n",
     "函数参数个数": "function f(int a) -> int { return a; }\nfilter g { if f() = 1 then accept; reject; }\n",
@@ -67,10 +69,21 @@ def run(t):
         d.write(BASE + "router id 192.0.2.1;\n" + x, "try.conf")
         r = a.run([os.path.abspath(d.bin), "-p", "-c", f"{d.dir}/try.conf"])
         t.rec(w, f"[{r['rc']}] " + re.sub(r", expecting .*", "", re.sub(r"^\S*bird: ", "bird: ", r["err"].replace(d.dir, "<目录>"), flags=re.M)))
-    # 加载时不报错的类型不符,跑起来是什么结果
-    d.write(BASE + 'router id 192.0.2.1;\nprotocol static st9 { ipv4 { import filter { if net.len = "x" then accept; if net.len < "x" then accept; accept; }; }; route 198.18.7.0/24 unreachable; }\n')
-    r = d("configure")
-    t.rec("运行时出错:应答", r.raw.replace(d.dir, "<目录>"))
-    time.sleep(1)
-    t.rec("运行时出错:路由", d("show route protocol st9").raw)
-    t.rec("运行时出错:日志", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x).replace(d.dir, "<目录>") for x in d.log().split("\n") if "ilter" in x})))
+    # 加载时看不出、跑起来才错的:除数是变量,对 /24 正好是 0。对照那份除数是 1,那句日志必须跟着没有,证明量得到
+    for what, base in (("运行时出错", 24), ("不出错的对照", 23)):
+        at = len(d.log())
+        d.write(BASE + f"router id 192.0.2.1;\nprotocol static st9 {{ ipv4 {{ import filter {{ int x = net.len - {base}; if 1 / x = 5 then reject; accept; }}; }}; route 198.18.7.0/24 unreachable; }}\n")
+        r = d("configure")
+        t.rec(what + ":应答", r.raw.replace(d.dir, "<目录>"))
+        if r.code not in (3, 4):
+            raise AssertionError(f"{what}:配置没装上,下面查了等于没查:{r.raw}")
+        time.sleep(1)
+        got = d("show route protocol st9")
+        t.routes(what + ":路由", got.raw)
+        new = [re.sub(r"^\S+ \S+ ", "", x).replace(d.dir, "<目录>") for x in d.log()[at:].split("\n")]
+        if not any("Reconfigured" in x for x in new):
+            raise AssertionError(f"{what}:日志没进文件,下面查了等于没查:{new}")
+        bad = sorted({x for x in new if "filters, line" in x})
+        if (bool(bad), "198.18.7.0/24" in got.text) != ((True, False) if base == 24 else (False, True)):
+            raise AssertionError(f"{what}:出错的日志是 {bad},路由是 {got.raw}")
+        t.rec(what + ":日志", "\n".join(bad))
