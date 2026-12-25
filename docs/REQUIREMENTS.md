@@ -5,14 +5,14 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 230 | 215 | 5 | 0 | 207 | 1 |
-| 2 | 108 | 91 | 2 | 0 | 79 | 2 |
+| 1 | 230 | 215 | 5 | 0 | 207 | 2 |
+| 2 | 109 | 91 | 2 | 0 | 79 | 3 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 99 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 442 | 314 (71%) | 62 | 0 | 340 | 11 |
-| 全部 | 868 | 431 (50%) | 63 | 0 | 457 | 11 |
+| **1–4 合计(替换前必须全绿)** | 443 | 314 (71%) | 62 | 0 | 340 | 13 |
+| 全部 | 869 | 431 (50%) | 63 | 0 | 457 | 13 |
 
 用例 98 个已在官方 bird 上跑通且两遍一致,11 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -300,7 +300,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 旧版结果 |
 | RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-010 | 1 | ROA 变化时,会自动重判的通道(BGP 开了 `import table on`)正在建立或刚建立也不能漏,最终都按新 ROA 判 | B/nest/proto.c channel_roa_subscribe;上层系统(来源校验) | 用例:反复许多遍,改 ROA 落在会话建立前后的不同位置 | sys, rib, rpki | bgp/roarush | 不一致 |
-| RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多。漏判的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方五遍都不漏,rbird 出现过多收一条 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少 | rib, rpki | — | 未测 |
+| RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多。漏判的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方六遍都不漏,rbird 五遍每遍都多收同一条;官方那条 ROA 比路由早约半秒进表 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少 | rib, rpki | — | 不一致 |
 
 ## 8. 控制口与命令
 
@@ -395,6 +395,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-087 | 4 | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 `invalid command`(官方写整条命令,而日志能经 `echo` 转给只读会话);`disable` 等附带的说明里控制字符换成空格 | 安全要求;B/nest/cli.c:258 | 用例 | cli, daemon | cli/verbatim.only(专有) | 未测 |
 | CMD-088 | 1 | `show route exported 协议`(以及 `export`、`noexport`、`preexport`)对管道协议也列出实际的路由,与官方逐条相同 | 实跑:官方列得出,本程序总是空的,只影响显示 | 用例:`rib/reject` 全部一致(613 项,候选 `5f96c518` 只有这条命令的 5 项不同) | cli, rib | — | 待核 |
 | CMD-089 | 4 | 会话重开、整表正在下发时,`show route`、`show route count`、`show protocols all` 不得空等:从敲下到答完,中位与官方差不超过 0.1 秒,最长不超过 0.5 秒;而且敲命令之前已经收下的路由必须查得到 | 验收方定;同场实测 | 用例:五路各 50 万条同时重连,会话一建立就反复敲;反证用第四批程序,必须不过 | rib, cli | — | 待核 |
+| CMD-090 | 2 | `show route` 的前缀可以是 ROA:`show route <前缀> max N as 号码 table <ROA 表>`(v4、v6),`for`、`in` 后面能写什么、各报什么错,与官方逐字相同 | 实跑(12-25):官方列出那条 ROA,rbird 报 `syntax error, unexpected MAX`;B/nest/config.Y:664–682、conf/confbase.Y:282–290、312、354 | 用例:v4、v6 各查到与查不到;`for`、`in` 各一;写错的各一 | cli, rib | — | 不一致 |
 
 ## 9. 重配置
 
@@ -430,7 +431,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-006 | 1 | 表里多出 `proto bird` 但自己没有的路由:扫描时删掉 | B/sysdep/unix/krt.c:633-720 | 用例 | sys | kernel/foreign | 旧版结果 |
 | KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 待核 |
 | KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/relearn<br>kernel/restart<br>load/oom | 旧版结果 |
-| KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 旧版结果 |
+| KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的。扫描途中可以动已经扫到的那条(官方收到一条就当场换或删),还没扫到的不许动 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 旧版结果 |
 | KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/restart<br>kernel/trouble | 旧版结果 |
 | KRN-011 | 2 | netlink 通知丢失(缓冲溢出):`Kernel dropped some netlink messages, will resync on next scan.`,之后状态正确 | B/sysdep/linux/netlink.c:2009 | 用例:大量外部改动 | sys | kernel/overrun | 旧版结果 |
 | KRN-012 | 1 | 按表扫描(不扫别的表);表里有别的程序的大量路由时不受影响 | 上层系统;B/netlink.c:127 | 用例 | sys | kernel/follow | 旧版结果 |

@@ -173,7 +173,9 @@
   "OVL-014": "不一致",
   "OVL-013": "待核",
   "FLT-090": "待核",
-  "OVL-015": "不一致"
+  "OVL-015": "不一致",
+  "RPKI-011": "不一致",
+  "CMD-090": "不一致"
  },
  "rbird": {
   "cases/bfd/ospf": {"result": "pass", "sha256": null, "commit": null, "date": null, "vm": null},
