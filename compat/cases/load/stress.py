@@ -4,7 +4,7 @@
   python3 -B compat/cases/load/stress.py --impl bird|rbird [--routes 1000000] [--cpus 2] [--hog] [--secs 60] [--json 文件]
 
 被测进程 a:一个 OSPFv2 邻居带 BFD(对端官方 bird)、一条灌全表并不停变动的 eBGP、一条普通 eBGP(看我方宣告变没变)。
-不写内核。--hog 另起抢 CPU 与内存的程序。--squeeze:灌完后把被测进程和一个反复申请内存的程序关进同一个 cgroup,
+缺省不写内核;--kernel 把整张表也写进内核,写完才开始限内存,撤掉压力后内核也要逐前缀补齐。--hog 另起抢 CPU 与内存的程序。--squeeze:灌完后把被测进程和一个反复申请内存的程序关进同一个 cgroup,
 上限只比被测进程当时的用量多 --room MB,不许换页;看进程死没死、cgroup 里被测进程有没有被 OOM 杀掉。
 --squeeze --hog --quota 核数:内存顶到上限、CPU 被 cgroup 限住、旁边还有程序抢核,三样同时来(OVL-025)。
 """
@@ -44,8 +44,24 @@ PROBES = [
     (("-r", "show", "route", "protocol", "small"), 8, 10, "CMD-083"),
     (("-r", "show", "route", "where", "(64500, 27, 7) ~ bgp_large_community"), 30, 20, "CMD-083"),
 ]
-# 反复申请、写满、放掉:一直顶着 cgroup 的上限
-MEMHOG = "import time\nopen('/proc/self/oom_score_adj','w').write('1000')\nwhile 1:\n b=bytearray(%d<<20)\n for i in range(0,len(b),4096): b[i]=1\n time.sleep(0.05)\n del b\n"
+# 反复申请、写满、放掉:一直顶着 cgroup 的上限。它自己先被 OOM 杀;杀了就在组外再起一个补进去,不然杀过一次压力就没了
+MEMHOG = """import os, signal, sys, time
+while 1:
+    if not (kid := os.fork()):
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+        # 先标成头一个该杀的再进组:反过来的话,刚进组那一刻内核会挑中被测
+        open("/proc/self/oom_score_adj", "w").write("1000")
+        open(sys.argv[1] + "/cgroup.procs", "w").write(str(os.getpid()))
+        while 1:
+            b = bytearray(int(sys.argv[2]) << 20)
+            for i in range(0, len(b), 4096): b[i] = 1
+            time.sleep(0.05)
+            del b
+    os.waitpid(kid, 0)
+    if sys.argv[3:] == ["once"]: break
+    time.sleep(0.2)
+"""
 HOG = "import os,time\nif os.fork():\n b=bytearray(200<<20)\n while 1:\n  for i in range(0,len(b),4096): b[i]=1\nwhile 1: pass\n"
 
 
@@ -106,9 +122,15 @@ def main():
     ap.add_argument("--hog", action="store_true")
     ap.add_argument("--secs", type=int, default=60)
     ap.add_argument("--json")
+    ap.add_argument("--fill", action="store_true", help="只看灌表(加 --kernel 则到写完内核)用了多少 CPU、慢在等还是在算,打印完就走,不判")
+    ap.add_argument("--mute", action="store_true", help="期间不敲控制口:分清 CPU 是不是花在答查询上")
     ap.add_argument("--squeeze", action="store_true")
     ap.add_argument("--back", type=int, default=10, help="压力撤掉后多少秒内必须补全;官方实测 ≤ 6.7 秒(含用例自己等停稳的 5 秒)")
     ap.add_argument("--room", type=int, default=60)
+    ap.add_argument("--once", action="store_true", help="抢内存的程序被杀一次就不再起;缺省一直补,压力不断,但杀的次数多了被测迟早也会被挑中")
+    ap.add_argument("--brim", action="store_true", help="抢内存的程序要满剩余的空间;缺省要 95%%,被测自己不涨就顶不到上限")
+    ap.add_argument("--cap", type=int, help="--squeeze 的上限直接给多少 MB,不按已用加 --room 算:几份程序要在同一上限下比时用")
+    ap.add_argument("--kernel", action="store_true", help="整张表写进内核")
     ap.add_argument("--quota", type=float, default=0, help="另用 cpu.max 限住被测进程那个组,单位是核;0 是不限,只绑核")
     ap.add_argument("--late-pin", action="store_true", help="启动后才绑核(旧测法,线程数按整机核数定),只为和旧数对照")
     ap.add_argument("--shared", action="store_true", help="与抢占程序同在一个 cgroup;默认守护进程自己一个组,与 systemd 服务一样")
@@ -117,6 +139,8 @@ def main():
     if o.quota and o.shared:
         ap.error("--quota 要自己一个组")
     dut = DUT.replace("import filter imp;", "import table on; import filter imp;") if o.import_table else DUT
+    if o.kernel:
+        dut += "protocol kernel k4 { kernel table 3100; scan time 20; ipv4 { import none; export where proto = \"full\"; }; }\n"
     began = time.time()
     with lab.Lab() as l:
         a, p, f, s = (l.node(x) for x in ("a", "p", "f", "s"))
@@ -166,6 +190,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             for _ in range(o.cpus):
                 a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", HOG], cwd="/", output="/dev/null")
         state = f"{f.dir}/inj"
+        if o.kernel:
+            # 等内核写完的这段先别改:对端一灌完就不停地改,谁写内核慢谁就得多收几十秒的改动,看着像灌表多烧 CPU
+            with open(state + ".cmd", "w") as fh:
+                fh.write("quiet")
         f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "inject.py"), "192.0.2.6", "64501", "192.0.2.5", str(o.routes), state], cwd="/", output=f"{f.dir}/err")
         lat, stop, dead = {i: [] for i in range(len(PROBES))}, threading.Event(), []
 
@@ -185,7 +213,8 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         ths = [threading.Thread(target=probe, args=(i,), daemon=True) for i in range(len(PROBES))]
         t0 = time.monotonic()
         for x in ths:
-            x.start()
+            if not o.mute:
+                x.start()
 
         def inj():
             try:
@@ -194,7 +223,23 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             except (OSError, ValueError):
                 return {}
 
-        peak, loaded = 0, None
+        def fib():
+            return {x.split()[0] for x in a.sh(["ip", "-4", "route", "show", "table", "3100"], timeout=120).split("\n") if "/24" in x}
+
+        def sched():
+            """各线程到现在用了几秒 CPU、排队等核等了几秒(被 cpu.max 停住的也在内)。"""
+            v = {}
+            for th in os.listdir(f"/proc/{pid}/task"):
+                try:
+                    name = open(f"/proc/{pid}/task/{th}/comm").read().strip()
+                    c, w = (int(x) / 1e9 for x in open(f"/proc/{pid}/task/{th}/schedstat").read().split()[:2])
+                except (OSError, ValueError):
+                    continue
+                x = v.setdefault(name, [0, 0])
+                x[0], x[1] = x[0] + c, x[1] + w
+            return v
+
+        peak, loaded, wrote, fill = 0, None, None, None
         while True:
             time.sleep(1)
             if d.pid() is None:
@@ -203,21 +248,62 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 peak = max(peak, d.rss_kb())
             except (OSError, TypeError):  # 正在退出:下一轮就看得到没了
                 continue
-            if loaded is None and inj().get("phase") == "churn":
+            if loaded is None and inj().get("phase") == ("quiet" if o.kernel else "churn"):
+                if o.kernel:
+                    # 内核里的路由也记在这个组的账上,没写完就限等于上限定低了
+                    end = time.monotonic() + 300
+                    while len(fib()) < o.routes * 0.99 and time.monotonic() < end and d.pid():
+                        time.sleep(3)
+                    wrote = round(time.monotonic() - t0, 1)
                 loaded = time.monotonic() - t0
+                if d.pid():
+                    # 剩下的是自己在歇:没活干,或到了自己的限额
+                    fill = {k: {"CPU": round(c, 1), "等核": round(w, 1), "歇着": round(max(loaded - c - w, 0), 1)} for k, (c, w) in sorted(sched().items(), key=lambda x: -x[1][0]) if c >= 0.1}
+                if o.fill:
+                    print("灌表", json.dumps({"实现": o.impl, "秒": round(loaded, 1), "对端宣告过": inj().get("ann"), "CPU 合计": fill and round(sum(x["CPU"] for x in fill.values()), 1), "各线程": fill}, ensure_ascii=False), flush=True)
+                    l.close()
+                    os._exit(0)
+                if o.kernel:
+                    with open(state + ".cmd", "w") as fh:
+                        fh.write("churn")
                 if o.squeeze:
-                    hog = a.ask(op="spawn", argv=["python3", "-c", MEMHOG % int(o.room * 0.95)], cwd="/", output="/dev/null")["pid"]
                     with open(f"{cg}/memory.current") as fh:
                         used = int(fh.read()) >> 20
-                    lim = used + o.room
-                    for k, v in (("memory.max", f"{lim}M"), ("cgroup.procs", str(hog))):
-                        with open(f"{cg}/{k}", "w") as fh:
-                            fh.write(v)
-            if (loaded and time.monotonic() - t0 > loaded + o.secs) or time.monotonic() - t0 > 600:
+                    lim = o.cap or used + o.room
+                    room = max(lim - used, 20)
+                    with open(f"{cg}/memory.max", "w") as fh:
+                        fh.write(f"{lim}M")
+                    a.ask(op="spawn", argv=["python3", "-c", MEMHOG, cg, str(int(room * (1 if o.brim else 0.95))), *(["once"] if o.once else [])], cwd="/", output=f"{a.dir}/errhog")
+            if (loaded and time.monotonic() - t0 > loaded + o.secs) or time.monotonic() - t0 > 900:
                 break
         alive, squeezed = d.pid() is not None, {}
         if o.squeeze:
-            print("OOM 记录:", json.dumps(lab.oom_report(cg, began), ensure_ascii=False), flush=True)
+            oom = lab.oom_report(cg, began)
+            print("OOM 记录:", json.dumps(oom, ensure_ascii=False), flush=True)
+            for k, x in enumerate(kills := oom.get("OOM", [])):
+                if x.get("进程号") == pid:
+                    prev = next((y for y in reversed(kills[:k]) if y.get("进程号") != pid and "时刻" in y), None)
+                    share = round(x["用量 MB"] / x["上限 MB"] * 100, 1) if x.get("上限 MB") else None
+                    gap = round((x["时刻"] - prev["时刻"]) * 1000, 1) if prev else None
+                    kind = "空当" if share is not None and share < 90 and gap is not None and gap <= 1000 else "其余"
+                    print("主进程被杀:", json.dumps({"归类": kind, "用量占上限 %": share if share is not None else "没记下", "前一个被杀的": prev and prev["杀了"], "隔几毫秒": gap}, ensure_ascii=False), flush=True)
+            if not alive:
+                # 像服务管理器那样马上重起,上限不动:能不能自己回来
+                again = time.monotonic()
+                with open(state + ".cmd", "w") as fh:
+                    fh.write("quiet")  # 对端一边改一边撤的话,条数永远对不齐
+                try:
+                    with open(f"{cg}/cgroup.procs", "w") as fh:
+                        fh.write(str(a.p.pid))
+                    os.sched_setaffinity(a.p.pid, cpus)
+                    d.start()
+                    os.sched_setaffinity(a.p.pid, whole)
+                    with open(f"{home}/cgroup.procs", "w") as fh:
+                        fh.write(str(a.p.pid))
+                    lab.wait_until("路由全回来", lambda: d.pid() is None or d("show route protocol full count").text.startswith(f"{o.routes} of"), 120, 0.5)
+                    print("被杀后重起:", "又没了" if d.pid() is None else f"{time.monotonic() - again:.1f} 秒路由全回来", flush=True)
+                except (OSError, lab.Fail) as e:
+                    print("被杀后重起:没回来", str(e)[:200], flush=True)
             with open(f"{cg}/memory.events") as fh:
                 squeezed = {k: int(v) for k, v in (x.split() for x in fh)}
             with open(f"{cg}/cpu.stat") as fh:
@@ -246,6 +332,14 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             n = d("show route protocol full count").text.split("\n")[0]
             if o.squeeze:
                 back = recover(o, d, a, f, state, inj, released)
+        same = None
+        if alive and o.kernel:
+            want = {".".join(map(str, x[1:])) + ".0/24" for x in nets(o.routes)}
+            end = time.monotonic() + 60
+            while (same := fib()) != want and time.monotonic() < end:
+                time.sleep(2)
+            print("内核里缺", len(want - same), "条,多", len(same - want), "条")
+            same = same == want
         time.sleep(2)
         extra = {}
         if alive:
@@ -294,8 +388,19 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 print("压力阶段的过载状态:", d("show status load").text.replace("\n", " ; "))
                 threading.Thread(target=watch, daemon=True).start()
             k0 = threads()
-            lab.wait_until("重算完", lambda: d("show route where bgp_local_pref = 100 && proto = \"full\" count").text.startswith("0 of"), 200, 1)
-            wall = time.monotonic() - t1
+
+            def redone():
+                # 限着 CPU 时这条命令自己就可能几十秒没答:当作还没算完,不能让后面的判定都没了
+                try:
+                    return d("show route where bgp_local_pref = 100 && proto = \"full\" count").text.startswith("0 of")
+                except OSError:
+                    return False
+
+            try:
+                lab.wait_until("重算完", redone, 200, 1)
+                wall = time.monotonic() - t1
+            except lab.Fail:
+                wall = float("inf")
             halt.set()
             time.sleep(1.2)
             i2, w1 = inj(), time.time() - (time.monotonic() - t1)
@@ -334,12 +439,18 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             res["真断了日志里看得到"] = (all(seen.values()), "OVL-021…023")
             res["关闭 ≤ 90 秒"] = (extra["关闭耗时"] <= 90 and rc == 0, "LIFE-018")
             res["客户端走后不再算"] = (extra["客户端走后 3 秒里的 CPU 秒数"] < 0.5, "RIB-009")
+        if o.kernel:
+            res["写完内核才限的内存"] = (bool(wrote) and wrote < 300, "OVL-025")
+            res["压力过后内核逐前缀补齐"] = (bool(same), "OVL-024")
         if o.squeeze:
             # 没顶到上限就等于没测
-            res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
+            if o.brim:
+                res["真的有进程因内存不足被杀"] = (squeezed.get("oom_kill", 0) > 0, "OVL-025")
+            else:
+                res["真的顶到了内存上限"] = (squeezed.get("max", 0) > 100, "OVL-020")
             if o.quota:
                 res["真的被 cpu.max 限住过"] = (squeezed["被限 CPU 的次数"] > 10, "OVL-025")
-        info = {"实现": o.impl, "核": o.cpus, "线程数": nthr, "灌完秒数": loaded and round(loaded, 1), "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if o.squeeze else {}), "过载记录": [re.sub(r"^\S+ (\S+) .*?Load level", r"\1", x) for x in d.log().split("\n") if "Load level" in x][:40]}
+        info = {"实现": o.impl, "核": o.cpus, "线程数": nthr, "灌完秒数": loaded and round(loaded, 1), "写完内核秒数": wrote, "灌表段各线程秒数": fill, "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if o.squeeze else {}), "过载记录": [re.sub(r"^\S+ (\S+) .*?Load level", r"\1", x) for x in d.log().split("\n") if "Load level" in x][:40]}
         for k, (cmd, lim, _, rid) in enumerate(PROBES):
             v = lat[k]
             worst = max((x for x, _ in v), default=None)

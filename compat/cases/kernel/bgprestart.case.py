@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["KRN-024"]
+COVERS = ["KRN-024", "M6-krt-graceful-restart"]
 # 没有它,带 -R 也得先清再学:带 -R 的那几格必须比出差异
 MUTATE = ("graceful restart on;", "")
 N, SCAN = 2000, 10

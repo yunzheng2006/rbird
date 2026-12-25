@@ -11,6 +11,8 @@
   again  kill -9 之后在新的组里再起(带 -R),期间对端换了一版:内核里还留着上一轮的路由,要逐条改写
   calm   静置 --calm 秒
 每一步记组的账(memory.current)和分项的最高值与收尾值:anon 是进程自己的,slab 里绝大部分是内核路由,sock 是套接字。
+--lose v4:v6 另加两路 iBGP,各送来这么多落选的(进表,不进内核);--dead N 另有 N 条会话一直连不上。边缘节点就是这个形状。
+有会话连不上时,again 那步内核协议要等平滑重启的时限到了才放开,这里把时限定成 30 秒。
 峰值一律看 memory.peak。旧进程留在内核里的路由记在旧组上,新组和两组之和分开给。
 官方启动时自己关掉透明大页,rbird 照系统设置;每遍都记下,比的时候要看清。
 最后核对内核里的路由与该有的逐条相同(前缀、下一跳),一条不多一条不少。
@@ -178,8 +180,17 @@ def once(o, name, prog, n4, n6, cap):
         a, f = l.node("a"), l.node("f")
         ips = [hops(k, 0) for k in range(o.peers)]
         link(a, f, "f0", "f0", ["192.0.2.1/24", "2001:db8::1/64"], [y for x in ips for y in (x[0] + "/24", x[1] + "/64")], 1)
-        conf = head(1) + "protocol kernel k4 { ipv4 { import none; export all; }; }\nprotocol kernel k6 { ipv6 { import none; export all; }; }\n"
+        conf = head(1) + "protocol kernel k4 { graceful restart yes; ipv4 { import none; export all; }; }\nprotocol kernel k6 { graceful restart yes; ipv6 { import none; export all; }; }\n"
         conf += "".join(f"protocol bgp s{k} {{ local 192.0.2.1 as 64500; neighbor {ips[k][0]} as {64510 + k}; hold time 240; graceful restart yes; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 {{ import all; export none; }}; ipv6 {{ import all; export none; }}; }}\n" for k in range(o.peers))
+        if o.dead:
+            conf += "graceful restart wait 30;\n"
+        for p, addr in [(f"r{k}", 210 + k) for k in (1, 2) if o.lose] + [(f"off{k}", 230 + k) for k in range(o.dead)]:
+            conf += f"protocol bgp {p} {{ local 192.0.2.1 as 64500; neighbor 192.0.2.{addr} as 64500; direct; hold time 240; graceful restart yes; error wait time 1, 2; connect retry time 1; connect delay time 1; " + " ".join(f"ipv{x} {{ gateway direct; import filter {{ if net ~ [ {own} ] then reject; accept; }}; export none; }};" for x, own in ((4, "198.19.0.0/16+"), (6, "3ffe::/16+"))) + " }\n"
+        far = {f"r{k}": f"{f.dir}/r{k}" for k in (1, 2)} if o.lose else {}
+        for k, p in enumerate(far, 1):
+            f.ip(f"addr add 192.0.2.{210 + k}/24 dev f0")
+            f.ip(f"addr add 2001:db8::{210 + k}/64 dev f0 nodad")
+            f.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "edge.py"), "feeder", f"192.0.2.{210 + k}", "64500", *map(str, o.lose), str(k), far[p]], cwd="/", output=f"{f.dir}/err{p}")
         states = [f"{f.dir}/s{k}" for k in range(o.peers)]
         load = lambda k: json.load(open(states[k])) if os.path.exists(states[k]) else {"sent": {}, "ups": 0, "drops": 0}
         for k, s in enumerate(states):
@@ -208,8 +219,10 @@ def once(o, name, prog, n4, n6, cap):
                     raise lab.Fail(f"{most} 秒还没{what}")
                 time.sleep(every)
 
-        def settle(v, ups):
+        def settle(v, ups, since=0.0):
             begun = time.monotonic()
+            if since:
+                wait("落选的也发完", lambda: all(os.path.exists(x) and json.load(open(x))["发完于"] > since for x in far.values()), every=0.5)
             wait("发完", lambda: all(load(k)["ups"] > ups[k] - 1 and f"{load(k)['ups']}.{v}" in load(k)["sent"] for k in range(o.peers)), every=0.1)
             # 旁听通知,静下来才整表核对:紧着倒整张表会把写内核拖慢
             wait("写完内核", lambda: last_write(f"{a.dir}/fib", [g for g, n in zip(hops(0, v), (n4, n6)) if n], begun, lambda: written(v)) is not None, every=0.2)
@@ -224,7 +237,7 @@ def once(o, name, prog, n4, n6, cap):
                 ups = [load(k)["ups"] for k in range(o.peers)]
                 if step == "load":
                     d.start()
-                    settle(v, [1] * o.peers)
+                    settle(v, [1] * o.peers, t0)
                 elif step == "swap":
                     v += 1
                     cmd()
@@ -232,8 +245,10 @@ def once(o, name, prog, n4, n6, cap):
                 elif step == "drop":
                     for k in range(o.peers):
                         d(f"restart s{k}")
+                    for p in far:
+                        d(f"restart {p}")
                     asked += o.peers
-                    settle(v, [x + 1 for x in ups])
+                    settle(v, [x + 1 for x in ups], t0)
                 elif step == "again":
                     os.kill(d.pid(), signal.SIGKILL)
                     lab.wait_until("停掉", gone, 60)
@@ -249,7 +264,7 @@ def once(o, name, prog, n4, n6, cap):
                     extra["停掉后旧组还剩"] = {k: round(x / MB, 1) for k, x in w.now([old]).items()}
                     d.start()
                     asked += o.peers
-                    settle(v, [x + 1 for x in ups])
+                    settle(v, [x + 1 for x in ups], t0)
                     extra["收尾时旧组"] = {k: round(x / MB, 1) for k, x in w.now([old]).items()}
                     extra["收尾时新组"] = {k: round(x / MB, 1) for k, x in w.now([g]).items()}
                     extra["新组峰值"] = round(int(g.get("memory.peak")) / MB, 1)
@@ -307,6 +322,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", default="1000000:220000")
     ap.add_argument("--peers", type=int, default=2)
+    ap.add_argument("--lose", type=lambda x: tuple(map(int, x.split(":"))))
+    ap.add_argument("--dead", type=int, default=0)
     ap.add_argument("--steps", default="load,swap,swap,drop,again,calm")
     ap.add_argument("--calm", type=int, default=30)
     ap.add_argument("--cap", type=float)

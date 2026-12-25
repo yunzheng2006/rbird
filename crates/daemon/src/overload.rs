@@ -31,6 +31,19 @@ pub fn last() -> Option<Report> {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 级别日志里写哪一份用量:判级取进程和控制组里占比高的,日志也写那一份。只写进程的话,
+/// 同组别的程序把上限占满时会写成"危急,400 MB 里用了 9 MB"。
+pub fn usage(s: &Sample) -> String {
+    // 比 用量/上限 谁大,交叉相乘;没有上限时 cg_limit 是 0
+    let times = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    if s.cg_limit > 0 && times(s.cg_used, s.limit) > times(s.used, s.cg_limit) {
+        let (used, limit) = (s.cg_used >> 20, s.cg_limit >> 20);
+        format!("{used} of {limit} MB used by the control group")
+    } else {
+        format!("{} of {} MB used", s.used >> 20, s.limit >> 20)
+    }
+}
+
 pub fn monitor(
     l: &Limits,
     p: Arc<Pressure>,
@@ -443,6 +456,29 @@ mod tests {
     const S: i64 = 1_000_000;
     fn ids(v: &[u16]) -> Vec<ChannelId> {
         v.iter().map(|i| ChannelId(*i as _)).collect()
+    }
+
+    #[test]
+    fn the_level_line_shows_the_usage_that_set_the_level() {
+        let mb = |used: u64, limit: u64, cg_used: u64, cg_limit: u64| {
+            usage(&Sample {
+                limit: limit << 20,
+                used: used << 20,
+                cg_used: cg_used << 20,
+                cg_limit: cg_limit << 20,
+                ..Sample::default()
+            })
+        };
+        // 同组别的程序占满了上限
+        assert_eq!(
+            mb(9, 400, 390, 400),
+            "390 of 400 MB used by the control group"
+        );
+        // 进程自己的占比更高、一样高,或控制组没有上限
+        assert_eq!(mb(300, 320, 310, 400), "300 of 320 MB used");
+        assert_eq!(mb(300, 400, 300, 400), "300 of 400 MB used");
+        assert_eq!(mb(300, 400, 0, 0), "300 of 400 MB used");
+        assert_eq!(mb(300, 400, 900, 0), "300 of 400 MB used");
     }
 
     #[test]
