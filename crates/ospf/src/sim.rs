@@ -999,9 +999,17 @@ fn first_routes_are_the_final_ones() {
             s.run(60);
             check_routes(&s, &m, &format!("v2={v2} seed={seed}"));
             for (net, r) in &s.n[i].routes {
-                assert_eq!(first.get(net), Some(r), "v2={v2} seed={seed}:算完之后又改了 {net}");
+                assert_eq!(
+                    first.get(net),
+                    Some(r),
+                    "v2={v2} seed={seed}:算完之后又改了 {net}"
+                );
             }
-            assert_eq!(first.len(), s.n[i].routes.len(), "v2={v2} seed={seed}:算完时多出来的");
+            assert_eq!(
+                first.len(),
+                s.n[i].routes.len(),
+                "v2={v2} seed={seed}:算完时多出来的"
+            );
         }
     }
     assert!(
@@ -1077,6 +1085,25 @@ fn parallel_links_are_each_waited_for() {
             s.run(30);
             assert_eq!(s.n[0].routes[&far].metric1, 11);
         }
+    }
+}
+
+/// 算完之后邻居又断了(停机前的 BFD 会话这时才超时):重新算没好,等它连回来、再算完才好。
+#[test]
+fn losing_a_neighbor_starts_the_wait_again() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.run(30);
+        take_over(&mut s, 0);
+        assert!(until_first(&mut s, 0, 30_000).is_some());
+        let want = s.n[0].routes.clone();
+        // 对方那头断开:它把我们删掉,再从 hello 重来
+        let (now, id) = (s.now, *s.n[1].p.neighs.keys().next().unwrap());
+        s.n[1].p.handle(now, Input::BfdDown(id));
+        s.run(3);
+        assert!(!s.n[0].p.first_done(s.now), "v2={v2}:邻居重来了还算好");
+        assert!(until_first(&mut s, 0, 30_000).is_some());
+        assert!(s.n[0].routes == want);
     }
 }
 

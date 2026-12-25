@@ -173,6 +173,8 @@ struct Inst {
     recover: bool,
     /// 下次什么时候看算完没有;接口还没给它时是 `None`。
     first_at: Option<BTime>,
+    /// 上次报的是不是算完了。
+    learnt: bool,
     err_at: Option<BTime>,
 }
 
@@ -403,7 +405,7 @@ impl Worker {
         self.learnt(i, now);
     }
 
-    /// 恢复期里每隔 `FIRST` 看一次 OSPF 学来的路由算完没有,算完并且都送进路由表就报一次。
+    /// 恢复期里每隔 `FIRST` 看一次 OSPF 学来的路由算完没有,算完并且都送进路由表就报,又没好也报。
     fn learnt(&mut self, i: usize, now: BTime) {
         let Some(x) = self.insts.get_mut(i) else {
             return;
@@ -412,10 +414,12 @@ impl Worker {
             return;
         }
         x.first_at = Some(BTime(now.0 + FIRST));
-        // `import` 刚把结果取完;分片忙时没取完,下次再看
-        if x.p.first_done(now) && !x.importer.is_blocked() {
-            x.first_at = None;
-            self.back.give(Back::Notice(x.proto, IgpNotice::Learnt));
+        // `import` 刚把结果取完;分片忙时没取完,下次再看。
+        // 报过算完也接着看,直到恢复期真的结束:别的协议还没好时邻居可能又断了(旧 BFD 会话超时就在这时候)
+        let ok = x.p.first_done(now) && (x.learnt || !x.importer.is_blocked());
+        if ok != x.learnt {
+            x.learnt = ok;
+            self.back.give(Back::Notice(x.proto, IgpNotice::Learnt(ok)));
         }
     }
 
@@ -642,7 +646,7 @@ impl Worker {
                 let mut l = Vec::new();
                 for x in &mut self.insts {
                     x.recover = false;
-                    if x.first_at.take().is_some() {
+                    if x.first_at.take().is_some() && !x.learnt {
                         let w = x.p.first_waits(now);
                         let w = w.unwrap_or_else(|| "routing table calculation".into());
                         l.push(format!(
@@ -786,6 +790,7 @@ impl Worker {
             pending: true,
             recover: false,
             first_at: None,
+            learnt: false,
             err_at: None,
         });
         self.outputs(self.insts.len() - 1);

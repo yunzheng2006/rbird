@@ -1802,6 +1802,7 @@ impl Daemon {
     }
 
     fn igp_notice(&mut self, id: ProtoId, n: IgpNotice) {
+        let active = self.gr.active;
         let Some(p) = self.proto(id) else { return };
         if n == IgpNotice::State(ProtoState::Down) {
             p.waiting = false;
@@ -1835,9 +1836,10 @@ impl Daemon {
                 let c = p.chans.first().map(|c| c.id);
                 c.into_iter().for_each(|c| self.fed(c));
             }
-            IgpNotice::Learnt => {
+            IgpNotice::Learnt(ok) => {
                 for c in &mut p.chans {
-                    c.gr_lock = false;
+                    // 放开之后才送到的不算
+                    c.gr_lock = active && !ok;
                 }
                 self.gr_check();
             }
