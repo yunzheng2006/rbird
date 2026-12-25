@@ -2881,3 +2881,31 @@ fn early_roas_leave_no_trace() {
             .all(|k| at(*k, 1) == RoaResult::Unknown)
     });
 }
+
+/// 加了马上又撤,表里从头到尾没有变化。可这期间收到的路由可能已经照它判了,要通知开了 `import table` 的重判。
+#[test]
+fn a_roa_seen_only_briefly_is_still_reported() {
+    let (rib, log) = rib(1, Tuning::default());
+    let mut c = TableConfig::new("r4", NetType::Roa4);
+    c.min_settle = BTime(20_000);
+    rib.create_table(T1, c).unwrap();
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let n = || log.roa.lock().unwrap().len();
+    // 一直有的那条:重报不算变
+    give(&mut r, &a, 1, 1, true);
+    r.flush_wait();
+    until("头一次的通知", || n() == 1);
+    give(&mut r, &a, 1, 1, true);
+    r.flush_wait();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n(), 1, "重报不该通知");
+    give(&mut r, &a, 2, 1, true);
+    give(&mut r, &a, 2, 1, false);
+    r.flush_wait();
+    until("闪过一下的也要通知", || n() == 2);
+    assert_eq!(env.roa_check(T1, &covered(2), 1), RoaResult::Unknown);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n(), 2, "只通知一次");
+}

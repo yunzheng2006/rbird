@@ -24,6 +24,8 @@ const HOST_WAIT: Duration = Duration::from_millis(500);
 const CACHE: usize = 1024;
 /// 协议给的原件,按地址直接寻址。真实的更新流里相邻两条属性相同的极少,隔几十上百条再来的却很多。
 const RECENT: usize = 256;
+/// 收下的 ROA 攒到这么多条就先生效,不等这一轮收完:收一轮的工夫里别的线程照样在过滤路由。
+const EARLY: usize = 4096;
 /// 扩展属性超过这么多字节的,上面两处只留最近一份:份数有上限而每份多大由对端说了算,开了扩展
 /// 报文时一份能到 64 KB,全留着一个会话能攒一百多兆。正常的只有一两百字节。
 const BIG: usize = 2048;
@@ -199,6 +201,9 @@ impl Importer {
                     && self.ch.intake.get() == Intake::Open
                 {
                     self.fresh.push(u.net);
+                    if self.fresh.len() >= EARLY {
+                        self.show_early();
+                    }
                 }
                 let last = self.recent.get(self.at).and_then(Option::as_ref);
                 raw = match (replay, last) {

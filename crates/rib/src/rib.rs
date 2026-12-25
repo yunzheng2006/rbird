@@ -502,7 +502,7 @@ impl Rib {
         }
         put(&mut g, id.index(), None);
         if let Some((t, sub)) = write(&self.inner.roa).remove(&id) {
-            t.closed.store(true, Relaxed);
+            t.close();
             self.inner.control(|| Msg::SubStop(sub, None));
             lock(&self.inner.subs).0.push(sub);
         }
