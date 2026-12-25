@@ -188,45 +188,53 @@ def foreign(t):
         t.rec(how, "通过")
 
 
-def other_user(t):
-    """带 `-u` 起:属主按换过之后的用户查。先查后换的话,自己建的目录会被当成别人的。"""
-    uid = 65534
+UID = 65534
 
-    def make(name, state=None):
-        d = t.dut(t.lab.node(name), BASE, args=["-u", str(uid)], start=False)
-        for p in (t.lab.dir, d.node.dir):
-            os.chmod(p, 0o755)
-        for p in (d.dir, d.conf_path):
-            os.chown(p, uid, -1)
-        state = state(d) if state else f"{d.dir}/state"
-        d.write(f"state-dir = {state}\n", "rbird.limits")
-        d.start()
-        # 不看 /proc/<进程号> 的属主:换过用户的进程,那里可能仍归 root
-        with open(f"/proc/{d.pid()}/status") as fh:
-            ids = re.search(r"^Uid:\s+(.*)$", fh.read(), re.M)[1].split()
-        need(ids == [str(uid)] * 4, f"没有换用户,后面都不算数:{ids}")
-        return d, state
 
-    def plain(d, what):
-        """原有命令照常:与存档好用时的应答相同。"""
-        d.write(V2)
-        got = d("configure").raw.replace(d.conf_path, "CONF")
-        need(got == good, f"{what}:应答是 {got!r},应是 {good!r}")
-        need(d(f"show route {MARK2}").code != 8001, f"{what}:configure 没生效")
+def as_user(t, name, state=None):
+    """带 `-u` 起。属主按换过之后的用户查;先查后换的话,自己建的目录会被当成别人的。"""
+    d = t.dut(t.lab.node(name), BASE, args=["-u", str(UID)], start=False)
+    for p in (t.lab.dir, d.node.dir):
+        os.chmod(p, 0o755)
+    for p in (d.dir, d.conf_path):
+        os.chown(p, UID, -1)
+    state = state(d) if state else f"{d.dir}/state"
+    d.write(f"state-dir = {state}\n", "rbird.limits")
+    d.start()
+    # 不看 /proc/<进程号> 的属主:换过用户的进程,那里可能仍归 root
+    with open(f"/proc/{d.pid()}/status") as fh:
+        ids = re.search(r"^Uid:\s+(.*)$", fh.read(), re.M)[1].split()
+    need(ids == [str(UID)] * 4, f"没有换用户,后面都不算数:{ids}")
+    return d, state
 
-    # 自己的目录:连着启动两次都能用
-    d, state = make("h1")
-    d.write(V2)
-    good = d("configure").raw.replace(d.conf_path, "CONF")
+
+def plain(t, d):
+    """原有命令照常:应答与存档好用的那个实例相同。"""
+    ok = C(t, t.lab.node(d.node.name + "z"), BASE)
+    got = []
+    for x in (ok.d, d):
+        x.write(V2)
+        got.append(x("configure").raw.replace(x.conf_path, "CONF"))
+        need(x(f"show route {MARK2}").code != 8001, "configure 没生效")
+    need(os.path.exists(f"{ok.state}/state"), "对照的存档没写成")
+    need(got[0] == got[1], f"应答是 {got[1]!r},应是 {got[0]!r}")
+
+
+def user_own(t):
+    """自己的目录:连着启动两次都能用。"""
+    d, state = as_user(t, "h1")
     d.stop()
     d.start()
     need(d("configure history").code < 8000, "第二次启动用不了自己的存档")
-    need({os.lstat(p).st_uid for p in (state, f"{state}/state")} == {uid}, "存档不归运行用户")
+    need({os.lstat(p).st_uid for p in (state, f"{state}/state")} == {UID}, "存档不归运行用户")
     need("belongs to user" not in d.log(), "把自己的目录当成了别人的")
     t.rec("换用户,自己的目录", "通过")
 
-    # 先以 root 起过,后来才换用户
-    def root_made(d):
+
+def user_root_dir(t):
+    """先以 root 起过,后来才换用户:照常启动,报一次,目录原样。"""
+
+    def made(d):
         s = f"{d.dir}/state"
         os.mkdir(s, 0o755)
         for f, x in (("1", "old"), ("state", "confirmed 1\n")):
@@ -234,22 +242,25 @@ def other_user(t):
                 fh.write(x)
         return s
 
-    d, state = make("h2", root_made)
+    d, state = as_user(t, "h2", made)
     was, own = tree(state), os.stat(state)
     need(d.log().count("belongs to user 0") == 1, f"启动时应报一次:{d.log()}")
-    plain(d, "目录归 root")
+    plain(t, d)
     now = os.stat(state)
     need(tree(state) == was and (now.st_uid, now.st_mode, now.st_mtime_ns) == (own.st_uid, own.st_mode, own.st_mtime_ns), "动了 root 的目录")
     t.rec("换用户,目录归 root", "通过")
 
-    # 上一级归 root,里面没有自己的
-    def no_room(d):
+
+def user_no_room(t):
+    """上一级归 root,里面没有自己的:用磁盘上的配置。"""
+
+    def up(d):
         os.mkdir(f"{d.dir}/up", 0o755)
         return f"{d.dir}/up/mine"
 
-    d, state = make("h3", no_room)
+    d, state = as_user(t, "h3", up)
     need(d("show route 198.51.100.0/24").code != 8001, "没用磁盘上的配置")
-    plain(d, "上一级归 root")
+    plain(t, d)
     need(not os.path.lexists(state), "不该建得出来")
     t.rec("换用户,上一级归 root", "通过")
 
@@ -293,5 +304,12 @@ def strict(t):
 
 
 def run(t):
-    for f in (absent, default_place, leftover, said, foreign, other_user, same_as_bird, strict):
-        f(t)
+    # 一段不过也接着跑别的:反证要看清是哪几段红
+    bad = []
+    for f in (absent, default_place, leftover, said, foreign, user_own, user_root_dir, user_no_room, same_as_bird, strict):
+        try:
+            f(t)
+        except Exception as e:
+            bad.append(f"[{f.__name__}] {type(e).__name__}: {e}")
+            print("不过", bad[-1][:300], flush=True)
+    need(not bad, f"{len(bad)} 段不过:\n" + "\n".join(bad))
