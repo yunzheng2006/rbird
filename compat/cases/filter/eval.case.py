@@ -27,6 +27,12 @@ EXPR = [f"{n} ~ SET4" for n in NETS] + [f"{n} ~ SET6" for n in NETS6] + [
     "(1, 2) ~ add(-empty-, (1, 2))", "add(-empty-, (1, 2)) ~ [(1, *)]", "delete(add(-empty-, (1, 2)), [(*, *)])",
     "add(add(---empty---, (N, 33, 501)), (N, 33, 505))", "delete(add(add(---empty---, (N, 33, 501)), (N, 33, 505)), [(N, 33, 501..504), (N, 44, *)])",
     "delete(add(---empty---, (N, 33, 501)), [(0..64499, *, *)])", "delete(add(---empty---, (1, 33, 501)), [(0..64499, *, *)])", "add(---empty---, (N, 1, 7)) ~ [(N, 1, *)]",
+    # 按单个值删、按列表删、删没有的;三种团体各一套。上面都是按集合删
+    "delete(add(add(-empty-, (1, 2)), (3, 4)), (1, 2))", "delete(add(-empty-, (1, 2)), (5, 6))", "delete(add(add(-empty-, (1, 2)), (3, 4)), add(-empty-, (3, 4)))",
+    "filter(add(add(-empty-, (1, 2)), (3, 4)), [(1, *)])", "filter(add(add(-empty-, (1, 2)), (3, 4)), add(-empty-, (3, 4)))",
+    "delete(add(add(--empty--, (rt, 1, 2)), (ro, 3, 4)), (rt, 1, 2))", "delete(add(--empty--, (rt, 1, 2)), [(rt, 1, *)])",
+    "delete(add(add(---empty---, (N, 33, 501)), (N, 33, 505)), (N, 33, 501))", "delete(add(---empty---, (N, 1, 7)), (N, 1, 8))",
+    "delete(add(add(---empty---, (N, 1, 7)), (N, 1, 8)), add(---empty---, (N, 1, 8)))", "filter(add(add(---empty---, (N, 1, 7)), (N, 2, 8)), [(N, 1, *)])",
     '"cond4_1" ~ "cond*"', '"xcond" ~ "cond*"', "RTS_OSPF ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP ~ [ RTS_OSPF, RTS_OSPF_IA ]", "RTS_BGP = RTD_UNICAST", "NET_IP4", "ROA_INVALID"]
 
 
