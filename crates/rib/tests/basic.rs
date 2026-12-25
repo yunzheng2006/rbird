@@ -2659,6 +2659,50 @@ fn a_pipe_that_never_passed_anything_exported_nothing() {
     }
 }
 
+/// `debug routes`:送出的一侧也写,在对端表收下那一行之前,与 BIRD 的 `do_rt_notify()` 一样。
+#[test]
+fn a_pipe_traces_what_it_sends() {
+    let (rib, log) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "other", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    rib.add_proto(ProtoId(9), "pp", ProtoClass::Pipe);
+    rib.open_pipe(PipeConfig {
+        proto: ProtoId(9),
+        router_id: RouterId(1),
+        primary: ChannelId(10),
+        primary_table: T0,
+        peer: ChannelId(11),
+        peer_table: T1,
+        import: FilterSpec::Reject,
+        export: filter("low", |_, r| r.attrs.preference < 1000),
+        import_limit: None,
+        export_limit: None,
+        trace_routes: true,
+        trace_filters: false,
+    })
+    .unwrap();
+    // 首次灌完再送,不然同一条会经两条路到
+    rib.settle();
+    let mut step = |pref: Option<u16>| {
+        let to = pref.map(|p| attrs(p, "198.51.100.1"));
+        send(&mut a, "10.0.0.0/24", to);
+        rib.settle();
+        std::mem::take(&mut *log.traces.lock().unwrap())
+    };
+    let line = |s: &str| format!("{s} 10.0.0.0/24 unicast");
+    let [out, back] = ["10 <", "11 >"];
+    let both = |x: &str, y: &str| [line(&format!("{out} {x}")), line(&format!("{back} {y}"))];
+    assert_eq!(step(Some(100)), both("added", "added [best]"));
+    assert_eq!(step(Some(200)), both("replaced", "added [best]"));
+    assert_eq!(step(None), both("removed", "removed [sole]"));
+    assert_eq!(step(Some(100)), both("added", "added [best]"));
+    // 变得过不去了,也是撤
+    assert_eq!(step(Some(2000)), both("removed", "removed [sole]"));
+    // 本来就没送过去
+    assert!(step(None).is_empty());
+}
+
 /// 取的一方歇着时:内核里那条走不通了(撤了、被过滤掉、换了下一跳),哪怕有别的顶上,也要马上叫,
 /// 更好的那条已经送出、还没取走时也一样;来了更好的、同一来源只换属性,旧的还走得通,攒着等它自己回来。
 #[test]
