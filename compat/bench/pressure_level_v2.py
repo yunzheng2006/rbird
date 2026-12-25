@@ -11,6 +11,7 @@
 退出码:0 跑完;3 作废(环境、参数、形状不对)。
 """
 import argparse
+import atexit
 import ctypes
 import json
 import os
@@ -777,6 +778,8 @@ def main():
     p.add_argument("--inject", default=os.path.join(HERE, "..", "cases", "load", "inject.py"),
                     help="inject.py 路径")
     a = p.parse_args()
+    import onelock
+    onelock.need()
 
     # 路径规范化
     a.rtr_server = os.path.abspath(a.rtr_server)
@@ -790,10 +793,29 @@ def main():
     if not os.path.exists(a.inject):
         die(f"inject.py 不存在: {a.inject}")
 
-    import onelock
-    lock = onelock.need()  # noqa: F841 退出前一直拿着
+    # 换页区与 swappiness 是整机的:拿到锁之后才动,退出时(包括作废、被 TERM)还原
+    old = open("/proc/sys/vm/swappiness").read().strip()
+    had = "/root/lab/swap" in open("/proc/swaps").read()
+    group = f"/sys/fs/cgroup/pressure2-{os.getpid()}"
 
-    # 准备换页区
+    def restore():
+        if os.path.isdir(group):
+            with open(group + "/cgroup.kill", "w") as f:
+                f.write("1")
+            for _ in range(100):
+                if not open(group + "/cgroup.procs").read().strip():
+                    break
+                time.sleep(0.1)
+        if not had:
+            subprocess.run(["swapoff", "/root/lab/swap"], capture_output=True)
+        with open("/proc/sys/vm/swappiness", "w") as f:
+            f.write(old)
+        try:
+            os.rmdir(group)
+        except OSError:
+            pass
+    atexit.register(restore)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
     setup_swap(SWAP_LIMIT + 512)
 
     # CPU 亲和
