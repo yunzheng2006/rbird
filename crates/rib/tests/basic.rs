@@ -1337,11 +1337,15 @@ fn next_hop_changes_go_first() {
     assert_eq!(ev.len(), 101);
 }
 
-fn learnt(pref: u16) -> RouteAttrs {
-    let mut a = attrs(pref, "198.51.100.1");
+/// 从 BGP 对端学来的。别的来源一律当要紧的发,测普通变化时不能用。
+fn from_peer(mut a: RouteAttrs) -> RouteAttrs {
     a.source = RtsSource::Bgp;
     a.bgp = Some(some_peer(1));
     a
+}
+
+fn learnt(pref: u16) -> RouteAttrs {
+    from_peer(attrs(pref, "198.51.100.1"))
 }
 
 /// 去邻居的路(不是从 BGP 对端学来的)和默认路由不排在整表后面;再多也不把撤销挤慢,
@@ -1414,6 +1418,164 @@ fn routes_to_neighbours_do_not_wait_behind_a_full_table() {
     let end = ev.iter().rposition(|a| *a == 12).unwrap() + 1;
     let got = [13, 10].map(|a| count(&ev[end..][..800], a));
     assert!(near(got[0], 150) && near(got[1], 650), "{got:?}");
+}
+
+/// 取的一方歇着时:普通变化只攒不叫;急的一来就叫,而且把攒着的一起带走,同一前缀先后不乱,
+/// 最后一次一定是最新的样子。
+#[test]
+fn urgent_changes_take_the_gathered_ones_along() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    // 只换属性,下一跳不动;换了几回看度量
+    let to = |g: u8| {
+        let mut a = from_peer(attrs(200, "198.51.100.1"));
+        a.igp_metric = g as u32;
+        Some(a)
+    };
+    // 这个前缀另有一条次优的:最优撤了它顶上
+    let mut spare = chan(&rib, 3, T0, |_| {}).importer();
+    send(
+        &mut spare,
+        "10.0.5.0/24",
+        to(8).map(|mut a| {
+            a.preference = 100;
+            a
+        }),
+    );
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), to(1));
+    }
+    let n = Arc::new(AtomicUsize::new(0));
+    let m = n.clone();
+    let wake: Waker = Arc::new(move || {
+        m.fetch_add(1, Relaxed);
+    });
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    collect(&rib, &mut e);
+    for (urgent, then) in [
+        ("10.0.3.0/24", None),
+        ("10.0.5.0/24", Some(8)),
+        ("0.0.0.0/0", Some(9)),
+    ] {
+        assert!(e.rest());
+        n.store(0, Relaxed);
+        // 先攒着:每个前缀来回改,包括马上要撤的那个
+        for g in [2, 3, 4] {
+            for k in 0..20 {
+                send(&mut i, &format!("10.0.{k}.0/24"), to(g));
+            }
+            rib.settle();
+        }
+        assert_eq!(n.load(Relaxed), 0, "普通变化不该叫");
+        send(&mut i, urgent, if then == Some(9) { to(9) } else { None });
+        rib.settle();
+        assert_eq!(n.load(Relaxed), 1);
+        let mut now: BTreeMap<Net, Vec<Option<u32>>> = BTreeMap::new();
+        for x in collect(&rib, &mut e) {
+            if let ExportEvent::Route(c) = x {
+                let g = c.new.map(|r| r.attrs.igp_metric);
+                now.entry(c.net).or_default().push(g);
+            }
+        }
+        let g = |g: u8| Some(g as u32);
+        let u = now.remove(&net(urgent)).unwrap();
+        assert_eq!(u.last(), Some(&then.and_then(g)));
+        assert!(now.len() >= 19, "攒着的没有一起带走");
+        for (k, v) in now {
+            assert!(v.is_sorted() && v.last() == Some(&g(4)), "{k}: {v:?}");
+        }
+        // 前一轮撤掉的加回来,取干净再歇
+        for back in ["10.0.3.0/24", "10.0.5.0/24"] {
+            send(&mut i, back, to(1));
+        }
+        rib.settle();
+        collect(&rib, &mut e);
+    }
+}
+
+/// 取的一方歇着时:下一跳换了、失效了,靠它的路由都要马上叫,一条都不能等。
+#[test]
+fn a_changed_or_lost_next_hop_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp", NetType::Ip4);
+    let mut igp = chan(&rib, 1, T1, |_| {}).importer();
+    let mut i = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.1")));
+    let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+    a.recursive = Some(Arc::new(Recursive {
+        table: T1,
+        via: "203.0.113.7".parse().unwrap(),
+        ll: None,
+        labels: Default::default(),
+    }));
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), Some(a.clone()));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let wake: Waker = Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    });
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    rib.settle();
+    collect(&rib, &mut e);
+    for (what, to) in [
+        ("换了", Some(attrs(200, "198.51.100.2"))),
+        ("失效", None),
+        ("又有了", Some(attrs(200, "198.51.100.3"))),
+    ] {
+        assert!(e.rest());
+        calls.store(0, SeqCst);
+        send(&mut igp, "203.0.113.0/24", to);
+        rib.settle();
+        assert!(calls.load(SeqCst) > 0, "下一跳{what}没叫");
+        assert_eq!(collect(&rib, &mut e).len(), 20, "下一跳{what}");
+    }
+}
+
+/// 取的一方歇着时会话断了:成批切到备份,马上叫,一条不落。
+#[test]
+fn a_lost_session_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const N: usize = 500;
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut im = [1, 2].map(|k| chan(&rib, k, T0, |_| {}).importer());
+    for k in 0..N {
+        let n = format!("10.{}.{}.0/24", k >> 8, k & 255);
+        send(&mut im[0], &n, Some(from_peer(attrs(200, "198.51.100.1"))));
+        send(&mut im[1], &n, Some(from_peer(attrs(100, "198.51.100.2"))));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let wake: Waker = Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    });
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    collect(&rib, &mut e);
+    assert!(e.rest());
+    calls.store(0, SeqCst);
+    im[0].op(ChannelOp::Flush);
+    rib.settle();
+    assert!(calls.load(SeqCst) > 0, "没叫");
+    let back = |x: &ExportEvent| {
+        let ExportEvent::Route(c) = x else {
+            return false;
+        };
+        let r = c.new.as_ref().unwrap();
+        r.attrs.dest.next_hops()[0].gw == Some("198.51.100.2".parse().unwrap())
+    };
+    assert_eq!(collect(&rib, &mut e).iter().filter(|x| back(x)).count(), N);
 }
 
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
@@ -2493,5 +2655,103 @@ fn a_pipe_that_never_passed_anything_exported_nothing() {
         };
         assert_eq!(rib.query_count(q.clone()).shown, 0, "{peer:?}");
         assert_eq!(rib.query(q).unwrap().count(), 0, "{peer:?}");
+    }
+}
+
+/// 取的一方歇着时:内核里那条走不通了(撤了、被过滤掉、换了下一跳),哪怕有别的顶上,也要马上叫,
+/// 更好的那条已经送出、还没取走时也一样;来了更好的、同一来源只换属性,旧的还走得通,攒着等它自己回来。
+#[test]
+fn losing_the_best_route_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    struct Low;
+    impl RouteFilter for Low {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            match r.attrs.preference < 1000 {
+                true => Verdict::Accept,
+                false => Verdict::Reject,
+            }
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "low"
+        }
+    }
+    // (第几个对端, 优先级和下一跳的末位);空的是撤销。一开始 0 号是 200、走 1,1 号是 100、走 2。
+    // 最后一步叫不叫看第三栏,之前的都不该叫
+    type Step = (usize, Option<(u16, u8)>);
+    let cases: [(&str, &[Step], bool); 13] = [
+        ("最优撤了,次优顶上", &[(0, None)], true),
+        ("最优被过滤掉,次优顶上", &[(0, Some((1000, 1)))], true),
+        ("最优只换属性", &[(0, Some((210, 1)))], false),
+        ("最优换了下一跳", &[(0, Some((210, 3)))], true),
+        ("最优变差,让给次优", &[(0, Some((50, 1)))], false),
+        ("最优换了下一跳,让给次优", &[(0, Some((50, 3)))], true),
+        ("来了更好的", &[(1, Some((300, 2)))], false),
+        ("撤的是落选的", &[(1, None)], false),
+        ("落选的换下一跳", &[(1, Some((90, 3)))], false),
+        (
+            "更好的攒着时,内核里那条撤了",
+            &[(1, Some((300, 2))), (0, None)],
+            true,
+        ),
+        (
+            "更好的攒着时,内核里那条换下一跳",
+            &[(1, Some((300, 2))), (0, Some((200, 3)))],
+            true,
+        ),
+        (
+            "更好的攒着时,内核里那条只换属性",
+            &[(1, Some((300, 2))), (0, Some((210, 1)))],
+            false,
+        ),
+        ("更好的攒着,又撤了", &[(1, Some((300, 2))), (1, None)], true),
+    ];
+    for mode in [ExportMode::Optimal, ExportMode::Any] {
+        for (what, steps, urgent) in cases {
+            let (rib, _) = rib(2, Tuning::default());
+            table(&rib, T0, "master4", NetType::Ip4);
+            let mut im = [1, 2].map(|k| {
+                let c = chan(&rib, k, T0, |c| {
+                    c.in_filter = FilterSpec::Filter(Arc::new(Low));
+                });
+                c.importer()
+            });
+            let n = "10.0.0.0/24";
+            send(&mut im[0], n, Some(from_peer(attrs(200, "198.51.100.1"))));
+            send(&mut im[1], n, Some(from_peer(attrs(100, "198.51.100.2"))));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let mut e = chan(&rib, 9, T0, |c| {
+                c.mode = mode;
+                // 必拒的不叫醒,要看叫不叫得放行
+                c.out_filter = FilterSpec::Accept;
+            })
+            .exporter(Arc::new(move || {
+                c.fetch_add(1, SeqCst);
+            }));
+            e.gather();
+            e.start();
+            rib.settle();
+            let mut v = vec![];
+            while e.poll(100, &mut v) {}
+            assert!(e.rest());
+            // 逐条导出的不写内核,落选的变化另算,只看最优的
+            if mode == ExportMode::Any && steps.len() > 1 {
+                continue;
+            }
+            for (i, &(who, to)) in steps.iter().enumerate() {
+                let from = calls.load(SeqCst);
+                let to = to.map(|(p, g)| from_peer(attrs(p, &format!("198.51.100.{g}"))));
+                send(&mut im[who], n, to);
+                rib.settle();
+                let want = urgent && i + 1 == steps.len();
+                assert_eq!(calls.load(SeqCst) > from, want, "{mode:?} {what} 第 {i} 步");
+            }
+        }
     }
 }
