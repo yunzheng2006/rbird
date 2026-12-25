@@ -7,6 +7,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import every  # noqa: E402
 from igpnet import B, C, ONLY_B, OSPF, First, Watch, dut, kern, start  # noqa: E402
 from ospfnet import full, settle  # noqa: E402
 
@@ -17,7 +18,7 @@ MUTATE = ("gw = 192.0.2.6;", "gw = 192.0.2.10;")
 
 def run(t):
     ns, d, ps = start(t, dut(kern=kern()))
-    a, both = ns["a"], lambda k: all(full(d, i, k) for i in OSPF)
+    a, both = ns["a"], lambda k: every(OSPF, lambda i: full(d, i, k), 2)
     settle(t, d, "收敛", lambda: both(2))
     snap = Watch(t, ns, d)  # 起动途中先写成什么样,取决于各会话谁先到,不比
     snap("开始", back=True)  # 官方有时把 v6 原样重写一遍,首跳没变

@@ -18,7 +18,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 DUT = head(1) + """
 protocol bfd { interface "*" { min rx interval 200 ms; min tx interval 200 ms; multiplier 5; }; }
@@ -198,7 +198,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
         lat, stop, dead = {i: [] for i in range(len(PROBES))}, threading.Event(), []
 
         def probe(i):
-            cmd, _, every, _ = PROBES[i]
+            cmd, _, gap, _ = PROBES[i]
             while not stop.is_set():
                 t0 = time.monotonic()
                 try:
@@ -208,7 +208,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                     ok = False
                     dead.append(f"{' '.join(cmd)}: {type(e).__name__}")
                 lat[i].append((time.monotonic() - t0, ok))
-                stop.wait(every)
+                stop.wait(gap)
 
         ths = [threading.Thread(target=probe, args=(i,), daemon=True) for i in range(len(PROBES))]
         t0 = time.monotonic()
@@ -433,10 +433,10 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             rc = d.stop(timeout=120)
             extra["关闭耗时"], extra["退出码"] = round(time.monotonic() - t1, 1), rc
             end = time.monotonic() + 60
-            while not all((seen := count((dp.log()[marks["p"]:], ds.log()[marks["s"]:]))).values()) and time.monotonic() < end:
+            while not every((seen := count((dp.log()[marks["p"]:], ds.log()[marks["s"]:]))).values(), bool, len(CUT)) and time.monotonic() < end:
                 time.sleep(0.5)
             extra["关闭后对端日志里"] = seen
-            res["真断了日志里看得到"] = (all(seen.values()), "OVL-021…023")
+            res["真断了日志里看得到"] = (every(seen.values(), bool, len(CUT)), "OVL-021…023")
             res["关闭 ≤ 90 秒"] = (extra["关闭耗时"] <= 90 and rc == 0, "LIFE-018")
             res["客户端走后不再算"] = (extra["客户端走后 3 秒里的 CPU 秒数"] < 0.5, "RIB-009")
         if o.kernel:
@@ -451,11 +451,13 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
             if o.quota:
                 res["真的被 cpu.max 限住过"] = (squeezed["被限 CPU 的次数"] > 10, "OVL-025")
         info = {"实现": o.impl, "核": o.cpus, "线程数": nthr, "灌完秒数": loaded and round(loaded, 1), "写完内核秒数": wrote, "灌表段各线程秒数": fill, "峰值内存 MB": peak // 1024, "收尾计数": n, "没答的": dead[:5], **extra, **({"cgroup": squeezed} if o.squeeze else {}), "过载记录": [re.sub(r"^\S+ (\S+) .*?Load level", r"\1", x) for x in d.log().split("\n") if "Load level" in x][:40]}
-        for k, (cmd, lim, _, rid) in enumerate(PROBES):
+        for k, (cmd, lim, gap, rid) in enumerate(PROBES):
             v = lat[k]
             worst = max((x for x, _ in v), default=None)
+            # 灌完以后还要问 --secs 秒;每次都卡着上限才答,也该问到这么多次
+            least = max(2, int(o.secs / (gap + lim)))
             info["birdc " + " ".join(cmd)[:60]] = f"{len(v)} 次,最慢 {worst:.2f} 秒,没答 {sum(not ok for _, ok in v)}" if v else "没跑"
-            res[f"{' '.join(cmd)[:40]} ≤ {lim} 秒"] = (bool(v) and all(ok and x <= lim for x, ok in v), rid)
+            res[f"{' '.join(cmd)[:40]} ≤ {lim} 秒"] = (len(v) >= least and every(v, lambda y: y[1] and y[0] <= lim, least), rid)
         for k, v in info.items():
             print(f"{k}:{v}")
         for k, (ok, rid) in res.items():
@@ -472,7 +474,7 @@ protocol bgp a { local 192.0.2.10 as 64502; neighbor 192.0.2.9 as 64500; hold ti
                 except OSError:
                     time.sleep(0.1)
         sys.stdout.flush()
-        os._exit(0 if all(ok for ok, _ in res.values()) else 1)
+        os._exit(0 if every(res.values(), lambda y: y[0], 5 + len(PROBES)) else 1)
 
 
 if __name__ == "__main__":
