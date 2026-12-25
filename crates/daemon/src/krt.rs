@@ -40,6 +40,8 @@ pub enum KrtMsg {
     Debug(ProtoId, u32),
     /// 平滑重启恢复结束。
     GrDone,
+    /// 起动时本地协议的第一批路由、下一跳都算完了。在这之前收到的 [`KrtMsg::Start`] 都先不导出。
+    Started,
     /// 出方向过滤器换了,重新下发。
     Refeed(ProtoId),
     /// `learn`:入方向过滤器换了,重新扫描并全部重报。
@@ -145,6 +147,8 @@ struct Proto {
     /// 扫描途中又要扫:扫完马上再来一遍。
     again: bool,
     gr_wait: bool,
+    /// 还没开始导出。
+    held: bool,
     /// 导出队列里还没取完的:标记,和放标记的时刻。
     oldest: Option<(u64, BTime)>,
 }
@@ -254,6 +258,8 @@ struct Worker<K> {
     cache: HashMap<usize, (Arc<RouteAttrs>, u32, Arc<KAttrs>)>,
     learned: Vec<Sender<()>>,
     syncing: Vec<Syncing>,
+    /// 收到过 [`KrtMsg::Started`]。
+    started: bool,
     backlog: Arc<Backlog>,
     /// 清空、补缺这样的大活从什么时候起没做完。
     busy_since: Option<BTime>,
@@ -312,6 +318,7 @@ pub fn spawn(
         cache: HashMap::new(),
         learned: Vec::new(),
         syncing: Vec::new(),
+        started: false,
         backlog,
         busy_since: None,
     };
@@ -702,7 +709,7 @@ impl<K: KernelIo> Worker<K> {
                 if ok {
                     let slot = s.handle.slot;
                     self.slots.insert(slot, s.proto);
-                    let mut p = Proto {
+                    let p = Proto {
                         name: s.name,
                         metric: s.metric,
                         scan_time: s.scan_time,
@@ -722,18 +729,12 @@ impl<K: KernelIo> Worker<K> {
                         }),
                         again: false,
                         gr_wait: s.gr_wait,
+                        held: true,
                         oldest: None,
                     };
-                    if !p.gr_wait {
-                        // 不攒时队列的上限也照原样
-                        if self.gather.time > 0 {
-                            p.exporter.gather();
-                        }
-                        p.exporter.start();
-                    }
                     self.protos.insert(s.proto, p);
                     self.watch();
-                    self.export(s.proto);
+                    self.release();
                 }
             }
             KrtMsg::Stop {
@@ -771,17 +772,12 @@ impl<K: KernelIo> Worker<K> {
                 }
             }
             KrtMsg::GrDone => {
-                let v = self.protos.iter_mut().filter(|(_, p)| p.gr_wait);
-                let ids: Vec<_> = v
-                    .map(|(id, p)| {
-                        p.gr_wait = false;
-                        p.exporter.start();
-                        *id
-                    })
-                    .collect();
-                for p in ids {
-                    self.export(p);
-                }
+                self.protos.values_mut().for_each(|p| p.gr_wait = false);
+                self.release();
+            }
+            KrtMsg::Started => {
+                self.started = true;
+                self.release();
             }
             KrtMsg::Refeed(p) => {
                 if let Some(x) = self.protos.get_mut(&p) {
@@ -924,6 +920,29 @@ impl<K: KernelIo> Worker<K> {
         let at = BTime(BTime::now().0 + after);
         for (id, _) in self.protos.iter().filter(|(_, p)| p.learn.is_some()) {
             self.r.timers.set(TimerId(id.0.into()), at);
+        }
+    }
+
+    /// 该等的都等到了的,开始导出;首次扫描在完整下发之后。从内核学路由的也一样:首次扫描晚了,学到的跟着
+    /// 晚,起动时通常是几毫秒。
+    fn release(&mut self) {
+        if !self.started {
+            return;
+        }
+        let v = self.protos.iter_mut().filter(|(_, p)| p.held && !p.gr_wait);
+        let ids: Vec<_> = v
+            .map(|(id, p)| {
+                p.held = false;
+                // 不攒时队列的上限也照原样
+                if self.gather.time > 0 {
+                    p.exporter.gather();
+                }
+                p.exporter.start();
+                *id
+            })
+            .collect();
+        for p in ids {
+            self.export(p);
         }
     }
 
@@ -1218,15 +1237,46 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
+            let mut r = Self::open(true, false);
+            let end = BTime::now().0 + 20_000_000;
+            while r.kernel.0.get().0 < N {
+                assert!(BTime::now().0 < end, "{:?}", r.kernel.0.get());
+                r.round(&[]);
+            }
+            assert_eq!(r.kernel.0.get(), (N, 0));
+            r
+        }
+
+        /// 走一轮;要扫描就答,内核里原来有 `left` 这些。返回要了几次扫描。
+        fn round(&mut self, left: &[KRoute]) -> usize {
+            let mut ev = events(&mut self.w.r);
+            self.w.turn(&mut ev);
+            let mut n = 0;
+            for e in events(&mut self._scan) {
+                if let Event::Msg(ScanMsg::Scan(q)) = e {
+                    n += 1;
+                    let mb = self.w.r.mailbox();
+                    let all = KrtMsg::Scanned(q, left.to_vec());
+                    assert!(mb.send_wait(Lane::Data, all).is_ok());
+                    let m = KrtMsg::ScanDone(q, Ok(true));
+                    assert!(mb.send_wait(Lane::Data, m).is_ok());
+                }
+            }
+            events(&mut self._main);
+            n
+        }
+
+        /// 起了一个内核协议,一轮还没走。`started`:起动的那批早就定下来了。
+        fn open(started: bool, gr_wait: bool) -> Self {
             use rbird_rib::*;
-            let (mut main_r, main) = Reactor::new(ReactorSize::default()).unwrap();
+            let (main_r, main) = Reactor::new(ReactorSize::default()).unwrap();
             let (r, mb) = Reactor::new(ReactorSize {
                 queue: 256,
                 flags: 8,
                 preallocate: false,
             })
             .unwrap();
-            let (mut scan_r, scanner) = Reactor::new(ReactorSize::default()).unwrap();
+            let (scan_r, scanner) = Reactor::new(ReactorSize::default()).unwrap();
             let mut c = RibConfig::new(Arc::new(crate::msg::Hooks(main.clone())));
             c.shards = 2;
             let rib = Rib::new(c);
@@ -1253,7 +1303,7 @@ mod tests {
             c.policy = Arc::new(KrtPolicy(KRT));
             let wake = mb.clone();
             let ch = rib.open_channel(c).unwrap();
-            let (reply, up) = std::sync::mpsc::channel();
+            let (reply, _) = std::sync::mpsc::channel();
             let start = Start {
                 proto: KRT,
                 name: "kernel1".into(),
@@ -1266,12 +1316,12 @@ mod tests {
                 handle: handle.clone(),
                 debug: 0,
                 exporter: ch.exporter(Arc::new(move || wake.set_flag(3))),
-                gr_wait: false,
+                gr_wait,
                 learn: None,
                 reply,
             };
             let kernel = Counts::default();
-            let mut w = Worker {
+            let w = Worker {
                 r,
                 main,
                 s: Syncer::new(kernel.clone()),
@@ -1285,28 +1335,13 @@ mod tests {
                 cache: HashMap::new(),
                 learned: Vec::new(),
                 syncing: Vec::new(),
+                started,
                 backlog: Arc::default(),
                 busy_since: None,
                 gather: Gather::new(0),
             };
             let m = KrtMsg::Start(Box::new(start));
             assert!(mb.send_wait(Lane::Control, m).is_ok());
-            let end = BTime::now().0 + 20_000_000;
-            while kernel.0.get().0 < N {
-                assert!(BTime::now().0 < end, "{:?}", kernel.0.get());
-                let mut ev = events(&mut w.r);
-                w.turn(&mut ev);
-                for e in events(&mut scan_r) {
-                    if let Event::Msg(ScanMsg::Scan(q)) = e {
-                        // 内核里原来是空的
-                        let m = KrtMsg::ScanDone(q, Ok(true));
-                        assert!(mb.send_wait(Lane::Data, m).is_ok());
-                    }
-                }
-                events(&mut main_r);
-            }
-            assert!(up.recv().unwrap().is_ok());
-            assert_eq!(kernel.0.get(), (N, 0));
             Self {
                 w,
                 kernel,
@@ -1360,6 +1395,83 @@ mod tests {
         r.timers.cancel(WAKE);
         ev.retain(|e| !matches!(e, Event::Timer(WAKE)));
         ev
+    }
+
+    /// 起动的那批路由还没定下来时不对账:上一个进程留在内核里的,不会先当成多余的删掉再加回来。
+    #[test]
+    fn the_kernel_is_left_alone_until_the_first_routes_settle() {
+        // 早就定下来的那种就是原来的样子:这份测试要能看出差别
+        for early in [false, true] {
+            let mut r = Rig::open(early, false);
+            // 默认路由此刻还没算出来,内核里有上一个进程写的
+            let zero = Net::Ip4(Prefix4::new([0, 0, 0, 0].into(), 0).unwrap());
+            let via = Dest::via([192, 0, 2, 1].into(), IfIndex(2));
+            let left = [KRoute {
+                new: true,
+                net: zero,
+                table: 100,
+                protocol: RTPROT_BIRD,
+                attrs: KAttrs::new(via.clone(), 32),
+            }];
+            let mut scans = 0;
+            (0..20).for_each(|_| scans += r.round(&left));
+            let (_, del) = r.kernel.0.get();
+            assert_eq!((scans, del), if early { (1, 1) } else { (0, 0) });
+            let attrs = Some(Arc::new(RouteAttrs::new(RtsSource::Bgp, via, 100)));
+            let src = r.bgp.source(0);
+            let net = zero;
+            r.bgp.update(RouteUpdate { net, src, attrs });
+            r.bgp.flush_wait();
+            r.rib.settle();
+            let mb = r.w.r.mailbox();
+            assert!(mb.send_wait(Lane::Control, KrtMsg::Started).is_ok());
+            (0..40).for_each(|_| scans += r.round(&left));
+            assert_eq!(scans, 1, "只扫一次");
+            let (add, del) = r.kernel.0.get();
+            // 已经在内核里、又一样的不重写
+            let want = if early { (N + 1, 1) } else { (N, 0) };
+            assert_eq!((add, del), want);
+        }
+    }
+
+    /// 没放开之前就停掉、或者换了导出过滤器:内核里旧的不动;放开之后,停掉的不会又导出来。
+    #[test]
+    fn stopping_or_refeeding_early_leaves_the_kernel_alone() {
+        for stop in [Some(true), Some(false), None] {
+            let mut r = Rig::open(false, false);
+            r.round(&[]);
+            let mb = r.w.r.mailbox();
+            match stop {
+                Some(flush) => r.handle.stop(&mb, KRT, flush, false),
+                None => assert!(mb.send_wait(Lane::Control, KrtMsg::Refeed(KRT)).is_ok()),
+            }
+            let mut scans = 0;
+            (0..20).for_each(|_| scans += r.round(&[]));
+            assert_eq!((scans, r.kernel.0.get()), (0, (0, 0)), "{stop:?}");
+            assert!(mb.send_wait(Lane::Control, KrtMsg::Started).is_ok());
+            (0..40).for_each(|_| scans += r.round(&[]));
+            let want = if stop.is_some() {
+                (0, (0, 0))
+            } else {
+                (1, (N, 0))
+            };
+            assert_eq!((scans, r.kernel.0.get()), want, "{stop:?}");
+        }
+    }
+
+    /// 参加平滑重启恢复的,两样都等到了才导出,谁先谁后都行。
+    #[test]
+    fn recovery_and_the_first_routes_are_both_waited_for() {
+        for order in [[true, false], [false, true]] {
+            let mut r = Rig::open(false, true);
+            let mb = r.w.r.mailbox();
+            for (i, gr) in order.into_iter().enumerate() {
+                let m = if gr { KrtMsg::GrDone } else { KrtMsg::Started };
+                assert!(mb.send_wait(Lane::Control, m).is_ok());
+                (0..40).for_each(|_| _ = r.round(&[]));
+                assert_eq!(r.kernel.0.get().0, [0, N][i]);
+            }
+        }
     }
 
     #[test]

@@ -454,23 +454,26 @@ impl Daemon {
         Ok(())
     }
 
-    /// 本地协议的第一批路由都交出去了:等它们和引出的后果都定下来,平局恢复先到先得。
+    /// 本地协议的第一批路由都交出去了:等它们和引出的后果都定下来,平局恢复先到先得,内核才开始对账:
+    /// 早了的话,下一跳还没算出来的会先写成不可达,上一个进程留下的好路由会先删后加。
     /// 在别的线程里等,主线程照常工作。
     fn end_starting(&self) {
-        let rib = self.rib.clone();
+        let (rib, krt) = (self.rib.clone(), self.krt.clone());
         let wait = move || {
             if !rib.fence().wait(std::time::Duration::from_secs(10)) {
                 log!(
                     Warn,
-                    "Initial routes are still being processed, equal static routes are now chosen by arrival"
+                    "Initial routes are still being processed, equal static routes are now chosen by arrival, and kernel routes are written now"
                 );
             }
             rib.set_starting(false);
+            let _ = krt.send_wait(Lane::Control, KrtMsg::Started);
         };
         let t = std::thread::Builder::new().name("starting".into());
         if let Err(e) = t.spawn(wait) {
             log!(Err, "Cannot start a thread: {e}");
             self.rib.set_starting(false);
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::Started);
         }
     }
 
