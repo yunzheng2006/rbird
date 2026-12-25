@@ -63,4 +63,6 @@ def run(t):
     # 第 5 次的 stderr 不该包含 conservative;
     # 但 stderr 文件可能跨启动追加,所以用 err5 比 err4 多出来的部分判断
     new_err = err5[len(err4):]
-    t.rec("窗口过期后不再保守", "conservative" not in new_err.lower())
+    if "conservative" in new_err.lower():
+        raise AssertionError(f"窗口过期后仍然保守: {new_err[:200]}")
+    t.rec("窗口过期后不再保守", True)

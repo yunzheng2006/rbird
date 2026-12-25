@@ -1,7 +1,8 @@
-"""撤销与下一跳失效先于新增处理(OVL-002)。只跑 rbird。
+"""撤销先于新增处理(OVL-002)。只跑 rbird。
 
-做法:两个 eBGP 对端,各有路由;一端正在猛灌新路由的同时,另一端的下一跳消失;
-量下一跳失效引起的路由从内核消失的延迟:应该在灌还没结束时就生效。
+做法:两个 eBGP 对端,各有路由;一端正在猛灌新路由的同时,在另一端用 birdc
+禁用静态协议触发真正的 BGP 撤销(而不是断链路——断链路会让内核自行删路由,
+测不到 rbird 的处理);量撤销路由从内核消失的延迟:应该在灌还没结束时就生效。
 
 灌路由用 inject.py(最小 BGP 发送端),不经过 bird;exist 端用 bird 预装静态路由。
 existing 路由是 /16,灌的是 /24,靠子网掩码区分。
@@ -67,9 +68,10 @@ def run(t):
         json.load(open(state)).get("sent", 0) > N // 4
     ), 120, 0.5)
 
-    # 此时大量路由在积压;断掉 exist 对端的接口制造下一跳失效
+    # 此时大量路由在积压;用 birdc 禁用 exist 端的静态协议,触发 BGP 撤销。
+    # 不用 ip link set e0 down: 断链路会让内核自行删路由,测不到 rbird 的处理。
     t0 = time.monotonic()
-    a.sh(["ip", "link", "set", "e0", "down"])
+    exist("disable many")
 
     # 量 existing /16 路由从内核消失的延迟
     lab.wait_until("existing 路由消失",
@@ -81,6 +83,10 @@ def run(t):
     flood_now = int(a.sh(["sh", "-c", "ip route show proto bird | grep -c '/24' || true"]))
     flood_done = flood_now >= N
 
-    t.rec("下一跳失效延迟(秒)", round(delay, 2))
-    t.rec("失效时灌还没结束", not flood_done)
-    t.rec("失效延迟合理(10 秒内)", delay < 10)
+    t.rec("撤销延迟(秒)", round(delay, 2))
+    if flood_done:
+        raise AssertionError(f"灌的 {N} 条已全部到达({flood_now}),积压不够,撤销优先无法验证")
+    t.rec("撤销时灌还没结束", True)
+    if delay >= 10:
+        raise AssertionError(f"撤销延迟 {delay:.2f}s >= 10s,撤销没有优先于新增")
+    t.rec("撤销延迟合理(10 秒内)", True)

@@ -13,7 +13,11 @@ from common import head, link  # noqa: E402
 
 COVERS = ["OVL-007"]
 N = 5000  # 路由数
-# 阈值设得低:rbird 基础 ~7 MB + 5000 路由 ~7.5 MB;memory-limit=9M → 83% > elevated(70%) < high(85%)
+# 生产环境一般用 memory-limit = 80M、memory-elevated = 10% 之类的大限额,
+# 但 rbird 基础 RSS 仅 ~7 MB,在 80M/10%=8 MB 下刚好不到阈值——用例要验的
+# 恰恰是偏高级别的行为,所以刻意用 9M/70% 让它一加载路由就过 elevated:
+#   7 MB(基础) + 5000 路由 ~0.5 MB ≈ 7.5 MB / 9 MB = 83% → elevated(70%) 且 < high(85%)
+# 将来 rbird 基础 RSS 显著增长,这组阈值需要跟着调。
 LIMITS = "memory-limit = 9M\nmemory-elevated = 70%\nmemory-high = 85%\nmemory-critical = 95%\n"
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head() + f"""protocol bgp src {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ipv4 {{ import all; export all; }}; }}
@@ -68,11 +72,18 @@ def run(t):
     )
     got = int(re.search(r"(\d+) of", dst("show route count").text)[1])
     t.rec("下游收到路由数", got)
-    t.rec("下游收全", got >= N)
+    if got < N:
+        raise AssertionError(f"下游只收到 {got}/{N} 条路由")
+    t.rec("下游收全", True)
 
     # 验证查询能跑完
     q = d("show route count")
-    t.rec("查询不被拒绝", q.code != 8003)
+    if q.code == 8003:
+        raise AssertionError("查询被拒绝(8003)")
+    t.rec("查询不被拒绝", True)
 
     # 仍在偏高级别
-    t.rec("查询后仍在偏高", _level(d) != "normal")
+    final_level = _level(d)
+    if final_level == "normal":
+        raise AssertionError(f"查询后级别回到 normal,应该仍在偏高")
+    t.rec("查询后仍在偏高", True)
