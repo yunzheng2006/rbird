@@ -365,6 +365,9 @@ static void inflate(void) {
 def _build_red(real_bin, tmpdir):
     """生成红反证包装:延时脚本 + (如可能)LD_PRELOAD 加内存。
     返回 (wrapper_path, preload_path_or_None)。
+
+    环境变量 RED_SO 指向预编译的 inflate.so 时跳过本地编译,
+    适用于没有 gcc 的虚拟机(在编译机上编好后带过来)。
     """
     # 检查动态链接
     preload = None
@@ -376,22 +379,28 @@ def _build_red(real_bin, tmpdir):
         is_dyn = False
 
     if is_dyn:
-        c_src = os.path.join(tmpdir, "inflate.c")
-        so_path = os.path.join(tmpdir, "inflate.so")
-        with open(c_src, "w") as f:
-            f.write(_INFLATE_C)
-        for cc in ("cc", "gcc"):
-            try:
-                r = subprocess.run([cc, "-shared", "-fPIC", "-O2",
-                                    "-o", so_path, c_src],
-                                   capture_output=True, text=True, timeout=30)
-                if r.returncode == 0:
-                    preload = so_path
-                    break
-            except FileNotFoundError:
-                continue
-        if not preload:
-            print(f"  警告:编译 LD_PRELOAD 失败(需要 cc 或 gcc),跳过内存红反证")
+        # 优先用预编译的 .so(没有编译器的环境)
+        pre = os.environ.get("RED_SO")
+        if pre and os.path.isfile(pre):
+            preload = pre
+            print(f"  使用预编译 inflate.so: {pre}")
+        else:
+            c_src = os.path.join(tmpdir, "inflate.c")
+            so_path = os.path.join(tmpdir, "inflate.so")
+            with open(c_src, "w") as f:
+                f.write(_INFLATE_C)
+            for cc in ("cc", "gcc"):
+                try:
+                    r = subprocess.run([cc, "-shared", "-fPIC", "-O2",
+                                        "-o", so_path, c_src],
+                                       capture_output=True, text=True, timeout=30)
+                    if r.returncode == 0:
+                        preload = so_path
+                        break
+                except FileNotFoundError:
+                    continue
+            if not preload:
+                print(f"  警告:编译 LD_PRELOAD 失败(需要 cc 或 gcc),跳过内存红反证")
     else:
         print(f"  注意:静态链接,LD_PRELOAD 不适用,跳过内存红反证")
 
