@@ -172,6 +172,10 @@ impl Inst {
 
     /// 压着没送的最晚什么时候开始送。对端之后可能一直安静,不能只靠它来叫醒。
     fn deadline(&self) -> Option<BTime> {
+        // 内存级别随时会变:可能这一轮按没到上限没送,末了却判成该停读。马上再来一轮,那时一定会送
+        if self.full && !self.waiting.contains(&true) {
+            return Some(BTime::now());
+        }
         let of = |(c, waiting): (&Option<Importer>, &bool)| {
             // 分片腾出位置会叫醒;到时了还定时就是空转
             if *waiting {
