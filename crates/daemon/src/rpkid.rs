@@ -15,6 +15,7 @@ use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub enum RpkiMsg {
     Start {
@@ -35,6 +36,8 @@ pub enum RpkiMsg {
     Ifaces(Snapshot),
     Show(ProtoId, Sender<Vec<(u16, String)>>),
     Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
+    /// 此刻收下的都往表里送完了再答。普通的查询不等。
+    Sync(Sender<()>),
     /// 主机名解析完了。内部用。
     Resolved(u32, SockId, Result<IpAddr, String>),
 }
@@ -91,6 +94,52 @@ struct Inst {
     stopping: bool,
     /// 上次启动以来连上过。
     up: bool,
+    /// 套接字里还有没读的:先接着读,已经收下的晚点再进表。
+    more: bool,
+    /// 收下还没进表的太多,先不读了。
+    full: bool,
+    /// 因为内存紧张而停读,已经说过一次。
+    warned: bool,
+}
+
+/// 来源一直有数据来时,收下的最多压这么久就开始进表:撤销要等进了表才生效。
+/// 比首次灌表读完要的时间长一点,更短就又成了边读边进表,抢同一个核。
+const HOLD: Duration = Duration::from_millis(500);
+
+impl Inst {
+    /// 刚收下的先生效;套接字读空了、或者攒多了,才往表里送。分片忙时不等,腾出位置会叫醒本线程。
+    ///
+    /// 首次灌表时先读完最要紧:路由不等 ROA,收到就过滤,还在套接字里的 ROA 帮不上忙。
+    /// `asked`:有人等着进表。
+    fn hand_over(&mut self, asked: bool) {
+        let (mut full, mut tight) = (false, false);
+        // 连接没了就不会再有可读的来叫醒,别压着
+        let more = self.more && self.conn.is_some();
+        for c in self.chans.iter_mut().flatten() {
+            c.take_effect();
+            let b = c.behind();
+            let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
+            if !more || self.full || asked || late || b.len >= b.max {
+                c.flush();
+            }
+            // 停下之后降到一半再读,免得读读停停
+            let b = c.behind();
+            if b.len >= if self.full { b.max / 2 } else { b.max } {
+                full = true;
+                tight |= b.tight;
+            }
+        }
+        self.full = full;
+        if tight && !self.warned {
+            self.warned = true;
+            log!(
+                Warn,
+                "{}: Memory is low, reading ROAs slowly; routes may be checked before their ROAs arrive",
+                self.name
+            );
+        }
+        self.warned &= full;
+    }
 }
 
 struct Worker {
@@ -101,6 +150,8 @@ struct Worker {
     ifaces: Snapshot,
     next: u64,
     serial: u32,
+    /// 等着送完的:(答给谁, 还差哪些:实例、第几个通道、送到第几条)。
+    syncs: Vec<(Sender<()>, Vec<(u32, usize, u64)>)>,
 }
 
 pub fn spawn(
@@ -121,6 +172,7 @@ pub fn spawn(
         ifaces: Arc::default(),
         next: 0,
         serial: 0,
+        syncs: Vec::new(),
     };
     let warn = |w: &str| log!(Warn, "{w}");
     spawn_thread("rpki", Class::Worker, policy, warn, move || w.run())?;
@@ -167,7 +219,25 @@ impl Worker {
                 }
                 self.settle(i);
             }
+            self.answer();
         }
+    }
+
+    /// 答复等着送完的人。
+    fn answer(&mut self) {
+        let insts = &self.insts;
+        self.syncs.retain_mut(|(tx, left)| {
+            // 实例没了就没有可等的:停下时已经送完
+            left.retain(|&(s, k, to)| {
+                let x = insts.iter().find(|x| x.serial == s);
+                let c = x.and_then(|x| x.chans.get(k)?.as_ref());
+                c.is_some_and(|c| c.progress().1 < to)
+            });
+            if left.is_empty() {
+                let _ = tx.send(());
+            }
+            !left.is_empty()
+        });
     }
 
     fn at(&self, p: ProtoId) -> Option<usize> {
@@ -239,7 +309,7 @@ impl Worker {
                 Output::Route(w, net, attrs) => {
                     if let Some(c) = x.chans.get_mut(index(w)).and_then(Option::as_mut) {
                         let src = c.source(0);
-                        c.update(RouteUpdate { net, src, attrs });
+                        c.put_off(RouteUpdate { net, src, attrs });
                     }
                 }
                 Output::Channel(w, op) => {
@@ -250,10 +320,7 @@ impl Worker {
             }
         }
         if let Some(x) = self.insts.get_mut(i) {
-            for c in x.chans.iter_mut().flatten() {
-                // ROA 表不大,分片忙就等一等;本线程没有别的线程在等它
-                c.flush_wait();
-            }
+            x.hand_over(!self.syncs.is_empty());
         }
         self.write(i);
     }
@@ -272,7 +339,7 @@ impl Worker {
             }
         }
         let want = Interest {
-            read: !c.connecting,
+            read: !c.connecting && !x.full,
             write: c.connecting || !c.out.is_empty(),
         };
         if want != c.interest && self.r.modify(&c.stream, Token(c.token), want).is_ok() {
@@ -357,6 +424,7 @@ impl Worker {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
+        x.more = false;
         let Some(c) = x.conn.as_mut() else { return };
         let id = c.id;
         if c.connecting {
@@ -400,6 +468,7 @@ impl Worker {
                 }
             }
         }
+        x.more = true;
     }
 
     fn msg(&mut self, m: RpkiMsg) {
@@ -418,7 +487,11 @@ impl Worker {
                 for (c, to) in channels.into_iter().zip(&mut chans) {
                     let Some(c) = c else { continue };
                     match self.rib.open_channel(*c) {
-                        Ok(h) => *to = Some(h.importer()),
+                        Ok(h) => {
+                            let (mut i, mb) = (h.importer(), self.r.mailbox());
+                            i.set_waker(Arc::new(move || mb.set_flag(0)));
+                            *to = Some(i);
+                        }
                         Err(e) => log!(Err, "{name}: Cannot open channel: {e}"),
                     }
                 }
@@ -435,6 +508,9 @@ impl Worker {
                     vrf,
                     stopping: false,
                     up: false,
+                    more: false,
+                    full: false,
+                    warned: false,
                 });
             }
             RpkiMsg::Stop(proto) => {
@@ -470,6 +546,16 @@ impl Worker {
                     x.p.show(now, &mut |c, t| v.push((c, t.to_string())));
                 }
                 let _ = reply.send(v);
+            }
+            RpkiMsg::Sync(tx) => {
+                let left = self.insts.iter().flat_map(|x| {
+                    let v = x.chans.iter().enumerate();
+                    v.filter_map(|(k, c)| Some((x.serial, k, c.as_ref()?.progress())))
+                        .filter(|(_, _, (all, done))| done < all)
+                        .map(|(s, k, (all, _))| (s, k, all))
+                });
+                let left = left.collect();
+                self.syncs.push((tx, left));
             }
             RpkiMsg::Status(v, reply) => {
                 let one = |p: ProtoId| {

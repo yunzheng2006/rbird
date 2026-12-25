@@ -2882,6 +2882,131 @@ fn early_roas_leave_no_trace() {
     });
 }
 
+fn later(i: &mut Importer, a: &Arc<RouteAttrs>, k: u32, asn: u32, on: bool) {
+    let src = i.source(0);
+    i.put_off(RouteUpdate {
+        net: roa(k, asn),
+        src,
+        attrs: on.then(|| a.clone()),
+    });
+}
+
+/// 先收下、后进表:生效不等进表,也不往分片送;进表的次序与收到的一样。随机增删、刷新、随时送一点,
+/// 和逐条照做的比。
+#[test]
+fn roas_read_ahead_keep_their_order() {
+    let (rib, _) = rib(3, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    // 属性换了要另起一段
+    let b = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 101));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    later(&mut r, &a, 9999, 1, true);
+    assert_eq!(at(9999, 1), RoaResult::Unknown, "还没说这一轮收完了");
+    r.take_effect();
+    assert_eq!(at(9999, 1), RoaResult::Valid);
+    assert_eq!((r.behind().len, r.progress()), (1, (1, 0)), "不该送出去");
+    r.flush_wait();
+    assert_eq!((r.behind().len, r.progress()), (0, (1, 1)));
+
+    const KEYS: u32 = 400;
+    let mut rng = Rng(11);
+    // 值是"这一次刷新里报过没有"
+    let mut want = std::collections::HashMap::from([((9999, 1), true)]);
+    let mut fresh = false;
+    for step in 0..40_000 {
+        let (k, asn) = (rng.below(KEYS as u64) as u32, 1 + rng.below(3) as u32);
+        match rng.below(1000) {
+            0 if !fresh => {
+                fresh = true;
+                want.values_mut().for_each(|v| *v = false);
+                r.op(ChannelOp::RefreshBegin);
+            }
+            1..4 if fresh => {
+                fresh = false;
+                want.retain(|_, v| *v);
+                r.op(ChannelOp::RefreshEnd);
+            }
+            4..8 => drop(r.flush()),
+            8..20 => r.take_effect(),
+            x => {
+                let on = x % 5 < 3;
+                let with = if x % 7 == 0 { &b } else { &a };
+                // 混着走原路的,也不能抢先
+                let f = if x % 11 == 0 { give } else { later };
+                f(&mut r, with, k, asn, on);
+                if on {
+                    want.insert((k, asn), true);
+                } else {
+                    want.remove(&(k, asn));
+                }
+            }
+        }
+        if step % 4000 == 3999 {
+            r.flush_wait();
+            let (all, done) = r.progress();
+            assert_eq!(all, done);
+            until("和逐条照做的一样", || {
+                (0..KEYS).all(|k| {
+                    let any = (1..4).any(|n| want.contains_key(&(k, n)));
+                    (1..4).all(|n| {
+                        let to = match (want.contains_key(&(k, n)), any) {
+                            (true, _) => RoaResult::Valid,
+                            (_, true) => RoaResult::Invalid,
+                            _ => RoaResult::Unknown,
+                        };
+                        at(k, n) == to
+                    })
+                })
+            });
+        }
+    }
+}
+
+/// 灌到一半协议停了、句柄没了:排着的和提前生效的都不留。
+#[test]
+fn roas_read_ahead_vanish_with_the_channel() {
+    const N: u32 = 100_000;
+    let (rib, _) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let env = rib.filter_env();
+    let at = |k: u32| env.roa_check(T1, &covered(k), 1);
+    let gone = |what| {
+        until(what, || {
+            (0..N).step_by(997).all(|k| at(k) == RoaResult::Unknown)
+        })
+    };
+    let load = |id| {
+        let mut r = chan(&rib, id, T1, |_| {}).importer();
+        (0..N).for_each(|k| later(&mut r, &a, k, 1, true));
+        r.take_effect();
+        assert_eq!(at(N - 1), RoaResult::Valid);
+        assert!(!r.flush() && r.behind().len > 0, "一次就送完了,测不出东西");
+        r
+    };
+    let mut r = load(1);
+    r.op(ChannelOp::Flush);
+    r.flush_wait();
+    gone("停掉之后");
+    // 还能照常用
+    later(&mut r, &a, 5, 1, true);
+    r.take_effect();
+    r.flush_wait();
+    until("重新来的", || at(5) == RoaResult::Valid);
+    r.op(ChannelOp::Flush);
+    drop(r);
+    gone("再清一次");
+    // 没清空就放手:收下的照样进表
+    drop(load(2));
+    rib.settle();
+    until("放手的也进表", || {
+        (0..N).step_by(997).all(|k| at(k) == RoaResult::Valid)
+    });
+}
+
 /// 加了马上又撤,表里从头到尾没有变化。可这期间收到的路由可能已经照它判了,要通知开了 `import table` 的重判。
 #[test]
 fn a_roa_seen_only_briefly_is_still_reported() {

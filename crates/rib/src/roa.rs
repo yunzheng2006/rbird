@@ -22,6 +22,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 const BUCKETS: usize = 1024;
+/// 估内存时一条按这么多字节算(IPv6 的)。
+const COST: usize = 13;
 
 /// 地址左对齐成 4 个字,IPv4 只用第一个。
 type Addr = [u32; 4];
@@ -335,6 +337,8 @@ struct Gen {
     open: Vec<u64>,
     /// 送完的各轮里最晚的标记:过了它,这一代就都在底层里了。
     mark: u64,
+    /// 往里放过多少条,估内存用(重复的也算)。
+    len: usize,
 }
 impl Gen {
     fn new(snap: RoaSnap) -> Self {
@@ -342,6 +346,7 @@ impl Gen {
             snap,
             open: Vec::new(),
             mark: 0,
+            len: 0,
         }
     }
     fn unused(&self) -> bool {
@@ -358,6 +363,7 @@ struct Layers {
     round: u64,
     mark: u64,
     empty: RoaSnap,
+    mem: Arc<MemAccount>,
     /// 表删了。订阅编号会给别人用,再放标记就放到别人那里去了。
     closed: bool,
 }
@@ -368,6 +374,10 @@ impl Layers {
             base: self.base.clone(),
             early: [of(&self.now), self.old.as_ref().and_then(of)],
         }
+    }
+    fn account(&self) {
+        let n = self.now.len + self.old.as_ref().map_or(0, |g| g.len);
+        self.mem.store(n * COST);
     }
     /// 前一代没了,正在攒的接上,开始等标记。
     fn turn(&mut self) {
@@ -403,7 +413,7 @@ pub(crate) struct RoaTable {
 }
 
 impl RoaTable {
-    fn new(empty: RoaSnap) -> Self {
+    fn new(empty: RoaSnap, mem: Arc<MemAccount>) -> Self {
         let l = Layers {
             base: empty.clone(),
             now: Gen::new(empty.clone()),
@@ -411,6 +421,7 @@ impl RoaTable {
             round: 0,
             mark: 0,
             empty,
+            mem,
             closed: false,
         };
         Self {
@@ -451,6 +462,8 @@ impl RoaTable {
         for n in nets {
             l.now.snap.set(n, true);
         }
+        l.now.len += nets.len();
+        l.account();
         self.show(l);
         r
     }
@@ -495,6 +508,7 @@ impl RoaTable {
         }
         let (any, lost) = l.passed(m);
         if new || any {
+            l.account();
             self.show(&l);
         }
         lost
@@ -531,9 +545,10 @@ impl RoaBuild {
         cfg: Arc<TableConfig>,
         q: Arc<SubQueue>,
         shards: Vec<Arc<Mailbox<Tagged<Urgent>, Tagged<Msg>>>>,
+        mem: Arc<MemAccount>,
     ) -> (Self, Arc<RoaTable>) {
         let work = RoaSnap::new(cfg.net_type);
-        let out = Arc::new(RoaTable::new(work.clone()));
+        let out = Arc::new(RoaTable::new(work.clone(), mem));
         let b = Self {
             id,
             cfg,
@@ -673,7 +688,7 @@ mod tests {
         use RoaResult::*;
         let r = |k: u8| roa(&format!("198.51.{k}.0"), 24, 24, 1);
         let n = |k: u8| net(&format!("198.51.{k}.0"), 24);
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4));
+        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
         let at = |k: u8| t.get().check(&n(k), 1);
         let slow = t.early(None, &[r(1)]);
         assert_eq!((at(1), at(2)), (Valid, Unknown));
@@ -718,7 +733,7 @@ mod tests {
     fn a_round_across_two_generations_is_dropped_and_shown() {
         use RoaResult::*;
         let r = |k: u8| roa(&format!("198.51.{k}.0"), 24, 24, 1);
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4));
+        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
         let at = |k: u8| t.get().check(&net(&format!("198.51.{k}.0"), 24), 1);
         let long = t.early(None, &[r(1)]);
         // 别人送完一轮,把攒着的这一代推成"等标记的"
@@ -743,7 +758,7 @@ mod tests {
     #[test]
     fn a_deleted_table_sends_no_marks() {
         let mb = [Arc::new(Mailbox::new(8))];
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4));
+        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
         let x = t.early(None, &[roa("198.51.100.0", 24, 24, 1)]);
         t.close();
         t.hand_in(&mb, 7, x);

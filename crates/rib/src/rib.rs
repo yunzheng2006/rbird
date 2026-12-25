@@ -470,7 +470,8 @@ impl Rib {
                 self.inner.tuning.export_window,
             ));
             q.set_waker(Some(aux_waker(self.inner.aux.clone())));
-            let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone());
+            let mem = self.inner.pressure.account(format!("{} early", cfg.name));
+            let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone(), mem);
             lock(&self.inner.roa_new).push(b);
             write(&self.inner.roa).insert(id, (t, sub));
             let gen = self.inner.next_gen();

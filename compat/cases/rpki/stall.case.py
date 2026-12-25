@@ -13,7 +13,7 @@ from common import head, link  # noqa: E402
 COVERS = ["RPKI-005", "RPKI-011"]
 MUTATE = ("if roa_check(r4, net, bgp_path.last) = ROA_INVALID then reject;", "")
 N, ROAS = 2000, 3000
-nth = lambda k: f"11.{k >> 8}.{k & 255}.0/24"
+nth = lambda k: f"10.{k >> 8}.{k & 255}.0/24"
 
 DUT = head(1) + """
 roa4 table r4;

@@ -193,11 +193,11 @@ impl Waiter {
                 && self.p.ospf.send_wait(c, OspfMsg::Sync(tx.clone())).is_ok()
                 && self.p.krt.send_wait(c, KrtMsg::Learned(tx)).is_ok()
         })?;
-        // RPKI 线程收下就送完,问一句就知道前面的都处理过了
+        // 答复的一刻,问之前收下的都送进表了
         self.ask(|tx| {
             self.p
                 .rpki
-                .send_wait(Lane::Control, RpkiMsg::Status(Vec::new(), tx))
+                .send_wait(Lane::Control, RpkiMsg::Sync(tx))
                 .is_ok()
         })?;
         (v.len() == n).then_some(())
