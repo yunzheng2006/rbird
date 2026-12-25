@@ -109,7 +109,7 @@ def main():
         got = [rbird.get("cases/" + n) for n in cover.get(i, [])]
         if "fail" in got or "error" in got:
             return "不一致"
-        return "通过" if got and all(g == "pass" for g in got) else "未测"
+        return "通过" if set(got) == {"pass"} else "未测"
 
     stat, out = {}, []
     for l in text.split("\n"):

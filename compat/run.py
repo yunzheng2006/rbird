@@ -14,7 +14,8 @@
 用例放 compat/cases/(某个模块专用的可以放 crates/<模块>/tests/interop/),文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
 只用 rbird 跑,不符合就抛异常;--impl bird、--twice、--mutate 时跳过。顶部可以写:
   COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
-  MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动
+  MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动(只改启动时那份;中途重写的要自己跟上,见 t.mutate)
+  EMPTY_OK = {"记录项": "为什么空的是对的"}   记下来是空的、或里头有 0 条的记录项,不写在这里就判"待看",不算过;名字末尾可以用 *
 里面有 `run(t)`:
   t.lab        实验网(harness/lab.py 的 Lab)
   t.dut(node, conf, …)   起被测守护进程(官方 bird 或 rbird,由运行器决定)
@@ -23,6 +24,7 @@
   t.cmd(d, "show …")     执行并记录原始应答(编号 + 文字)
 """
 import argparse
+import ast
 import concurrent.futures
 import difflib
 import glob
@@ -141,6 +143,39 @@ def find(args):
     return r
 
 
+def hollow(text):
+    """记录的值是空的,或是列表、元组、字典而里头(任意一层)有空的或 0:多半是没量到东西,两边一样也说明不了什么。"""
+    x = text.strip()
+    if x in ("", "0", "None"):
+        return True
+    if x[0] not in "([{":
+        return False
+    try:
+        v = ast.literal_eval(x)
+    except (ValueError, SyntaxError):
+        return False
+
+    def bad(v):
+        if isinstance(v, bool):
+            return False
+        if v is None or v == 0 or isinstance(v, (str, list, tuple, dict, set)) and not v:
+            return True
+        return any(map(bad, v.values() if isinstance(v, dict) else v)) if isinstance(v, (list, tuple, dict, set)) else False
+
+    return bad(v)
+
+
+def empties(p, items):
+    """用例没交代过为什么会空的那些记录项。"""
+    ok = {}
+    with open(p) as f:
+        for n in ast.parse(f.read()).body:
+            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "EMPTY_OK":
+                ok = ast.literal_eval(n.value)
+    fine = lambda n: any(n == k or k.endswith("*") and n.startswith(k[:-1]) for k in ok)
+    return [(n, x) for n, x in items if hollow(x) and not fine(n)]
+
+
 def title(p):
     return os.path.relpath(p, HERE).removesuffix(".py").removesuffix(".case")
 
@@ -200,7 +235,7 @@ def judge(p, name, o):
                 got.append(one(p, i, o.mutate and k == 1))
     except Exception as e:
         # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
-        if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):
+        if o.mutate and len(got) == 1 and isinstance(e, (lab.Timeout, lab.Short)):
             print(f"有效 {name}:{e}")
             return "pass"
         print(f"出错 {name}\n{traceback.format_exc()}")
@@ -208,6 +243,9 @@ def judge(p, name, o):
     if got[-1] is None:
         print(f"跳过 {name}:没有写 MUTATE")
         return None
+    if not only and not all([got[0], got[-1]]):
+        print(f"出错 {name}:一项都没记录,没东西可比")
+        return "error"
     if o.v:
         for n, x in got[-1]:
             print(f"[{n}]\n{x}")
@@ -220,7 +258,10 @@ def judge(p, name, o):
     print(f"{what} {name}{took}")
     for d in diff:
         print(d)
-    return "fail" if diff else "pass"
+    empty = empties(p, got[0])
+    for n, x in empty:
+        print(f"空值待看 {name} [{n}]:{x.strip()[:120] or '(空)'}")
+    return "fail" if diff else "look" if empty else "pass"
 
 
 def main():
@@ -252,7 +293,7 @@ def main():
             # 同一个用例可以写多遍(查偶发);有一次不过就算不过
             name = title(p)
             times[r] = times.get(r, 0) + 1
-            if result.get(name, "pass") == "pass":
+            if result.get(name, "pass") in ("pass", "look") and r != "pass" or name not in result:
                 result[name] = r
 
     if os.environ.get("COMPAT_CHILD"):
@@ -274,6 +315,10 @@ def main():
             note(p, judge(p, title(p), o))
             sys.stdout.flush()
     bad = sum(v != "pass" for v in result.values())
+    look = sum(v == "look" for v in result.values())
+    bad -= look
+    if look:
+        print(f"待看 {look} 个:有记录项是空的,不算过。确实该空的在用例里写 EMPTY_OK 说明原因,否则是没量到东西")
     print(f"共 {len(cases)} 个,{bad} 个有问题" + (f";逐次:{times}" if len(set(cases)) < len(cases) else ""))
     if o.json:
         with open(o.json, "w") as f:
@@ -282,7 +327,7 @@ def main():
         print("没跑(要独占,请用独占档另跑):", *map(title, left))
     if bad and os.environ.get("Q_LANE") == "shared" and not os.environ.get("COMPAT_CHILD"):
         print("共享档里没过的,先用独占档单独重跑再判:", *(k for k, v in result.items() if v != "pass"))
-    sys.exit(1 if bad else 4 if left else 0)
+    sys.exit(1 if bad else 5 if look else 4 if left else 0)
 
 
 if __name__ == "__main__":
