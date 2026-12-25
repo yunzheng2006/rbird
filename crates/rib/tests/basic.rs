@@ -2978,6 +2978,7 @@ fn a_stuck_shard_stops_the_reading() {
     ] {
         let p = Arc::new(Pressure::default());
         p.set(level, PressureLevel::Normal);
+        p.set_now(level, PressureLevel::Normal);
         let rib = Rib::new(RibConfig {
             shards: 1,
             pressure: p.clone(),
@@ -3007,6 +3008,17 @@ fn a_stuck_shard_stops_the_reading() {
         let held = gate.lock().unwrap();
         // 照收报文的线程那样:停读之前一轮接一轮
         let (mut k, mut full) = (0, false);
+        // 排着的都取出来了、只堵着半路上的:照样算有没送完的,收的一方靠这个定时
+        while r.flush() {
+            assert_eq!(r.behind().since, None);
+            for _ in 0..1000 {
+                later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);
+                k += 1;
+            }
+            assert!(k < 100_000, "堵不住");
+        }
+        let b = r.behind();
+        assert!(b.len > 0 && b.len <= 1000 && b.since.is_some(), "{b:?}");
         while !full {
             for _ in 0..TURN {
                 later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);

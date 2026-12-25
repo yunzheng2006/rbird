@@ -99,6 +99,8 @@ pub struct Importer {
     /// 一共收下多少条(操作也算一条)、其中已经往分片送完多少。
     taken: u64,
     handed: u64,
+    /// 整理好了、分片还没全收下的,最早是什么时候来的。
+    started: Option<Instant>,
 }
 
 /// 先收下、还没往分片送的有多少,见 [`Importer::behind`]。
@@ -108,13 +110,15 @@ pub struct Behind {
     pub len: usize,
     /// 到了这么多就先别读,降到一半再读。
     pub max: usize,
-    /// 是因为内存紧张才只让攒这么多。
+    /// 是因为内存紧张才只让攒这么多。看此刻的级别,压力一过就照常读。
     pub tight: bool,
+    /// 紧张已经过去一阵了(降级有延时),再紧张就算另一次。
+    pub calm: bool,
     /// 不能先读着(导入过滤器要逐条算),而分片又没收完:先别读。
     pub stuck: bool,
     /// 每读一轮就该送一次。
     pub direct: bool,
-    /// 最早的一条什么时候收下的。
+    /// 没送完的里头,最早的一条什么时候收下的;堵在半路的也算。
     pub since: Option<Instant>,
 }
 impl Behind {
@@ -170,6 +174,7 @@ impl Importer {
             ahead_mem: None,
             taken: 0,
             handed: 0,
+            started: None,
             rib,
             ch,
         }
@@ -279,14 +284,15 @@ impl Importer {
 
     /// 收下了、还没往分片送的。
     pub fn behind(&self) -> Behind {
-        let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
+        let tight = self.rib.pressure.now().0 > PressureLevel::Normal;
         Behind {
             len: self.ahead.len() + self.pending(),
             max: if tight { AHEAD_TIGHT } else { AHEAD },
             tight,
+            calm: self.rib.pressure.parts().0 == PressureLevel::Normal,
             stuck: self.blocked && !self.reads_ahead(),
             direct: !self.reads_ahead(),
-            since: self.ahead.since(),
+            since: self.started.or_else(|| self.ahead.since()),
         }
     }
 
@@ -749,10 +755,12 @@ impl Importer {
         self.take_effect();
         loop {
             if !self.send_all(owed.as_deref_mut()) {
+                self.started.get_or_insert_with(Instant::now);
                 self.note_mem();
                 return false;
             }
             // 一段全送出去了才接下一段:标记不受收件箱上限约束,放早了会跑到还没送的前头
+            self.started = None;
             self.handed = self.taken - self.ahead.len() as u64;
             if !self.next_ahead() {
                 self.note_mem();
@@ -763,10 +771,13 @@ impl Importer {
 
     /// 排着的取一段出来往分片送。返回假:没有了。
     fn next_ahead(&mut self) -> bool {
-        match self.ahead.pop() {
-            None => return false,
-            Some(Step::Op(op)) => self.queue_op(op),
-            Some(Step::Chunk(c)) => {
+        let Some(s) = self.ahead.pop() else {
+            return false;
+        };
+        self.started = Some(s.at());
+        match s {
+            Step::Op(op, _) => self.queue_op(op),
+            Step::Chunk(c) => {
                 self.round = c.round;
                 let shown = c.round.is_some();
                 c.updates().for_each(|u| self.submit(u, None, shown));

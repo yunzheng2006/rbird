@@ -77,7 +77,7 @@ pub(crate) struct Chunk {
     src: RouteSrc,
     attrs: Option<Arc<RouteAttrs>>,
     /// 第一条什么时候来的。
-    at: Instant,
+    pub at: Instant,
     items: Vec<Packed>,
     /// 前多少条已经看过要不要提前生效。
     seen: usize,
@@ -105,7 +105,15 @@ impl Chunk {
 
 pub(crate) enum Step {
     Chunk(Chunk),
-    Op(ChannelOp),
+    Op(ChannelOp, Instant),
+}
+impl Step {
+    pub fn at(&self) -> Instant {
+        match self {
+            Step::Chunk(c) => c.at,
+            Step::Op(_, at) => *at,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -122,10 +130,7 @@ impl Ahead {
     }
     /// 最早的一条什么时候来的。
     pub fn since(&self) -> Option<Instant> {
-        self.q.iter().find_map(|s| match s {
-            Step::Chunk(c) => Some(c.at),
-            Step::Op(_) => None,
-        })
+        self.q.front().map(Step::at)
     }
     /// 放不进来(不是 ROA)就退回。
     pub fn push(&mut self, u: RouteUpdate) -> Result<(), RouteUpdate> {
@@ -160,13 +165,13 @@ impl Ahead {
     }
     pub fn push_op(&mut self, op: ChannelOp) {
         self.len += 1;
-        self.q.push_back(Step::Op(op));
+        self.q.push_back(Step::Op(op, Instant::now()));
     }
     pub fn pop(&mut self) -> Option<Step> {
         let s = self.q.pop_front()?;
         self.len -= match &s {
             Step::Chunk(c) => c.items.len(),
-            Step::Op(_) => 1,
+            Step::Op(..) => 1,
         };
         Some(s)
     }
@@ -176,7 +181,7 @@ impl Ahead {
         let from = self.q.iter().rposition(new).map_or(0, |i| i + 1);
         self.q.range_mut(from..).filter_map(|s| match s {
             Step::Chunk(c) => Some(c),
-            Step::Op(_) => None,
+            Step::Op(..) => None,
         })
     }
 }

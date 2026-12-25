@@ -98,6 +98,8 @@ struct Inst {
     more: bool,
     /// 收下还没进表的太多,先不读了。
     full: bool,
+    /// 各通道这一轮送过、分片没收完:腾出位置会叫醒。叫醒只有一次,没再送过就不能指望它。
+    waiting: [bool; 2],
     /// 因为内存紧张而停读,已经说过一次。
     warned: bool,
 }
@@ -112,17 +114,20 @@ impl Inst {
     /// 首次灌表时先读完最要紧:路由不等 ROA,收到就过滤,还在套接字里的 ROA 帮不上忙。
     /// `asked`:有人等着进表。
     fn hand_over(&mut self, asked: bool) {
-        let (mut full, mut tight) = (false, false);
+        let (mut full, mut tight, mut calm) = (false, false, true);
         // 连接没了就不会再有可读的来叫醒,别压着
         let more = self.more && self.conn.is_some();
-        for c in self.chans.iter_mut().flatten() {
+        for (c, waiting) in self.chans.iter_mut().zip(&mut self.waiting) {
+            *waiting = false;
+            let Some(c) = c else { continue };
             c.take_effect();
             let b = c.behind();
             let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
             if !more || self.full || asked || late || b.direct || b.len >= b.max {
-                c.flush();
+                *waiting = !c.flush();
             }
             let b = c.behind();
+            calm &= b.calm;
             if b.full(self.full) {
                 full = true;
                 tight |= b.tight && !b.stuck;
@@ -137,18 +142,21 @@ impl Inst {
                 self.name
             );
         }
-        self.warned &= full;
+        // 停停读读会有很多次,同一阵紧张只说一次
+        self.warned &= !calm;
     }
 
     /// 压着没送的最晚什么时候开始送。对端之后可能一直安静,不能只靠它来叫醒。
     fn deadline(&self) -> Option<BTime> {
-        let of = |c: &Importer| {
-            let left = HOLD.saturating_sub(c.behind().since?.elapsed());
-            // 已经到时、分片还没收下的,腾出位置会叫醒;再定时就是空转
-            let wait = !(left.is_zero() && c.is_blocked());
-            wait.then(|| BTime(BTime::now().0 + left.as_micros() as i64))
+        let of = |(c, waiting): (&Option<Importer>, &bool)| {
+            // 分片腾出位置会叫醒;到时了还定时就是空转
+            if *waiting {
+                return None;
+            }
+            let left = HOLD.saturating_sub(c.as_ref()?.behind().since?.elapsed());
+            Some(BTime(BTime::now().0 + left.as_micros() as i64))
         };
-        self.chans.iter().flatten().filter_map(of).min()
+        self.chans.iter().zip(&self.waiting).filter_map(of).min()
     }
 }
 
@@ -316,6 +324,8 @@ impl Worker {
                 Output::Connect(id) => self.connect(i, id),
                 Output::Close(id) => {
                     if x.conn.as_ref().is_some_and(|c| c.id == id) {
+                        // 说的是这条连接,不能留给下一条
+                        x.more = false;
                         if let Some(mut c) = x.conn.take() {
                             // 里面可能是 Error 报文,尽力写一次
                             let _ = c.stream.write(&c.out);
@@ -400,6 +410,7 @@ impl Worker {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
+        x.more = false;
         let cfg = x.p.config().clone();
         self.next += 1;
         let token = self.next;
@@ -533,6 +544,7 @@ impl Worker {
                     up: false,
                     more: false,
                     full: false,
+                    waiting: [false; 2],
                     warned: false,
                 });
             }
@@ -678,6 +690,7 @@ mod tests {
             up: true,
             more: false,
             full: false,
+            waiting: [false; 2],
             warned: false,
         };
         let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
@@ -770,6 +783,10 @@ mod tests {
             asked = w.insts[0].chans[0].as_ref().unwrap().progress().0;
         }
         assert_eq!(asked, 1);
+        // 换了连接,旧的那条"还有没读的"不能留着:新的还在握手,等不来可读
+        w.insts[0].more = true;
+        w.connect_to(0, SockId(99), [127, 0, 0, 1].into());
+        assert!(!w.insts[0].more);
     }
 
     /// 来源把数据切成小截发,发完就不吭声(连结束标记也没有):一秒内新增、撤销都要管用;

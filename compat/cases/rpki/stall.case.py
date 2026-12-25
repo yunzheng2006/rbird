@@ -12,6 +12,12 @@ from common import head, link  # noqa: E402
 
 COVERS = ["RPKI-005", "RPKI-011"]
 MUTATE = ("if roa_check(r4, net, bgp_path.last) = ROA_INVALID then reject;", "")
+# 没出错、没请重发就该是 0;能不能数出来,由最后手工重载那一次证明
+EMPTY_OK = {
+    "ROA 来源卡住 12 秒:对端看到的": "没出错、没请重发就该是 0",
+    "ROA 整个换过:对端看到的": "没出错、没请重发就该是 0",
+    "手工重载:对端看到的": "出错该是 0;请求重发这次不是 0",
+}
 N, ROAS = 2000, 3000
 nth = lambda k: f"10.{k >> 8}.{k & 255}.0/24"
 
