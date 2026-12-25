@@ -5,7 +5,7 @@
   python3 -B compat/cases/load/firstkrt.py --judge 文件 …          只按已有的数判
 
 形状:被测连同全部线程绑在 0 号核,同一个核上另有每 100 毫秒忙 10 毫秒的旁路负载。一家上游两族各一路全表,几乎全是最优;
-骨干 iBGP 10 条,每条只往外发 12 条,其中两条是反射器,另送来几十万条落选的;还有 3 条会话一直连不上。整张表写进主表。
+骨干 iBGP 若干条(--bone),每条只往外发十来条(--sent),其中两条是反射器,另送来几十万条落选的;还有 3 条会话一直连不上。整张表写进主表。
 OSPF 邻居在另一个接口上。对端、旁听都在别的核。每遍每份程序重新搭一次,次序轮换。
 
 每遍依次量:
@@ -38,7 +38,8 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOSTS, FEW, BONE, SENT = 240, 3000, 10, 12
+HOSTS, FEW = 240, 3000
+BONE, SENT = 8, 10  # 骨干 iBGP 几条、每条往外发几条;--bone、--sent 可改
 FLAPS = {"瞬断": "", "断 1 秒": "sleep 1;", "两条一起到": ""}
 WHAT = {"192.0.2.102": "OSPF 学来的", "192.0.2.202": "静态的", "192.0.2.103": "OSPF 优先静态兜底"}
 NEED = {"重灌": 30, "撤销": 5, "平时": 15, "忙时": 5}
@@ -373,14 +374,18 @@ def judge(rows):
 
 
 def main():
+    global BONE, SENT
     ap = argparse.ArgumentParser()
-    for k, v in (("v4", 1120000), ("v6", 260000), ("refl", 197000), ("refl6", 76500), ("times", 5), ("pulls", 2)):
+    for k, v in (("v4", 1000000), ("v6", 220000), ("refl", 200000), ("refl6", 70000), ("bone", BONE), ("sent", SENT), ("times", 5), ("pulls", 2)):
         ap.add_argument("--" + k, type=int, default=v)
     ap.add_argument("--freeze", type=float, default=0, help="反证:rbird 每 3 秒停住这么多秒")
     ap.add_argument("--json", default="", help="每遍的数追加到这里")
     ap.add_argument("--judge", action="store_true")
     ap.add_argument("progs", nargs="+")
     o = ap.parse_args()
+    if o.bone < 3 or o.sent < 1:
+        ap.error("--bone 至少 3(头两条是反射器),--sent 至少 1")
+    BONE, SENT = o.bone, o.sent
     if o.judge:
         rows = [json.loads(x) for p in o.progs for x in open(p)]
     else:

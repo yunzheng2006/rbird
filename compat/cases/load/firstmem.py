@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """首台形状的内存:1 条上游 eBGP 灌全表 + 2 条反射 iBGP 各灌非最优,骨干会话只发十几条(OVL-008 补测场一)。
 
-  python3 -B compat/cases/load/firstmem.py [--v4 1120000] [--v6 260000]
-     [--refl 197000] [--refl-v6 76500] [--roa 0] [--roa-v6 0] [--bone 12]
+  python3 -B compat/cases/load/firstmem.py [--v4 1000000] [--v6 220000]
+     [--refl 200000] [--refl-v6 70000] [--roa 0] [--roa-v6 0] [--bone 10]
      [--secs 60] [--times 3] [--impl rbird,bird] [--json 文件]
 
 拓扑:
@@ -602,13 +602,13 @@ protocol bgp small {{
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--v4", type=int, default=1120000)
-    ap.add_argument("--v6", type=int, default=260000)
-    ap.add_argument("--refl", type=int, default=197000, help="每条反射的 v4 条数")
-    ap.add_argument("--refl-v6", type=int, default=76500, dest="refl_v6", help="每条反射的 v6 条数")
+    ap.add_argument("--v4", type=int, default=1000000)
+    ap.add_argument("--v6", type=int, default=220000)
+    ap.add_argument("--refl", type=int, default=200000, help="每条反射的 v4 条数")
+    ap.add_argument("--refl-v6", type=int, default=70000, dest="refl_v6", help="每条反射的 v6 条数")
     ap.add_argument("--roa", type=int, default=0, help="RPKI 灌几条 v4 授权")
     ap.add_argument("--roa-v6", type=int, default=0, dest="roa_v6", help="RPKI 灌几条 v6 授权")
-    ap.add_argument("--bone", type=int, default=12, help="骨干 export 只放几条静态")
+    ap.add_argument("--bone", type=int, default=10, help="骨干 export 只放几条静态")
     ap.add_argument("--secs", type=float, default=60, help="灌完后观察多久")
     ap.add_argument("--times", type=int, default=3)
     ap.add_argument("--impl", default="rbird,bird")

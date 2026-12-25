@@ -104,16 +104,16 @@ def _first(scale):
     """
     from common import head
 
-    n_v4 = scale.get("n_v4_sets", 10)
-    n_v6 = scale.get("n_v6_sets", 10)
-    max4 = scale.get("max_v4", 180)
+    n_v4 = scale.get("n_v4_sets", 8)
+    n_v6 = scale.get("n_v6_sets", 8)
+    max4 = scale.get("max_v4", 200)
     max6 = scale.get("max_v6", 400)
     tot = scale.get("total", 800)
-    n_sess = scale.get("sessions", 14)
-    n_filt = scale.get("filters", 28)
-    n_func = scale.get("functions", 45)
-    n_static = scale.get("static_routes", 56)
-    n_protos = scale.get("protocols", 45)
+    n_sess = scale.get("sessions", 12)
+    n_filt = scale.get("filters", 24)
+    n_func = scale.get("functions", 40)
+    n_static = scale.get("static_routes", 50)
+    n_protos = scale.get("protocols", 40)
 
     # ── 前缀集大小分配 ──
     def alloc(n, biggest, budget):
@@ -163,7 +163,7 @@ def _first(scale):
         v6_names.append(name)
 
     # 额外定义(凑到 scale 给的 define 总数)
-    n_extra_def = max(0, scale.get("defines", 22) - n_v4 - n_v6)
+    n_extra_def = max(0, scale.get("defines", 20) - n_v4 - n_v6)
     for i in range(n_extra_def):
         def_parts.append(f"define CONST_{i} = {64500 + i};")
     defines_conf = "\n".join(def_parts) + "\n"
