@@ -179,10 +179,7 @@ impl Inst {
                         Sent::Some => least -= 1,
                     }
                     let unread = |c: &Conn| !c.connecting && c.stream.readable();
-                    if least <= 0
-                        && !over(&c.behind())
-                        && self.conn.as_ref().is_some_and(unread)
-                    {
+                    if least <= 0 && !over(&c.behind()) && self.conn.as_ref().is_some_and(unread) {
                         // 没有登记叫醒:还有没读的,马上又会轮到;万一没有,也有 `deadline` 的定时
                         self.more = true;
                         break;
@@ -825,8 +822,7 @@ mod tests {
             assert!(held <= 24, "攒了 {held} 字节");
             assert!(n < 50_000_000, "一直没堵住,测不出东西");
         }
-        peer.set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut last, mut got) = (0, 0);
         let mut one = [0; 12];
         while last < n {

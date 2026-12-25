@@ -1,6 +1,6 @@
 //! 导入:校验、填递归下一跳、入方向过滤、去重、按分片攒批。在收报文的线程里跑。
 
-use crate::ahead::{Ahead, Step, COST};
+use crate::ahead::{Ahead, Step};
 use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::drive::Owed;
