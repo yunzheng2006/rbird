@@ -154,9 +154,11 @@ while True:
         cmd = ""
 
     if cmd == "withdraw":
+        s.setblocking(True)
         t0 = time.monotonic()
         for msg in withdraw_msgs:
             s.sendall(msg)
+        s.setblocking(False)
         save({"phase": "withdrawn", "t0": t0, "count": len(PREFIXES)})
         with open(A.state_file + ".cmd", "w") as f:
             f.write("done")
