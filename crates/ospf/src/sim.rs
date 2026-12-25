@@ -1398,7 +1398,7 @@ fn fix(v2: bool, d: &mut Vec<u8>) {
     }
 }
 
-/// 缺省的合计上限。写死在这里:拿掉上限的程序也要能跑这几个测试,并且判不过。
+/// 缺省的应答合计上限。写死在这里:拿掉上限的程序也要能跑这几个测试,并且判不过。
 const PENDING_MAX: usize = 32 << 20;
 /// 缺省的单个邻居上限。
 const REPLY_MAX: usize = 8 << 20;
@@ -1602,7 +1602,7 @@ fn the_limit_only_holds_back_replies() {
     let all = request(true, (0..300).map(|i| FAR + i));
     forge(&mut s, 3, &all);
     assert!(s.n[0].p.out_stats.dropped > 0);
-    s.n[0].p.limits.out_bytes = 0;
+    s.n[0].p.limits.reply_total = 0;
     let kinds = |s: &Sim| {
         let mut n = [0; 6];
         for o in &s.n[0].p.out {
@@ -1690,16 +1690,20 @@ fn seven_neighbors_syncing_at_once_lose_nothing() {
             s.batch = true;
             s.run(150);
             assert_eq!(s.fulls(), [7, 1, 1, 1, 1, 1, 1, 1]);
+            // 只在一条链路上传的(v3)各家本来就不同,不比
+            let shared = |n: &Node| {
+                let l = n.p.db.iter();
+                l.filter(|(_, e)| lsa_scope(e.key.ty) != S_LINK).count()
+            };
             for n in &s.n {
-                assert_eq!(n.p.db.len(), s.n[0].p.db.len());
+                assert_eq!(shared(n), shared(&s.n[0]));
                 assert_eq!((n.p.out_stats.dropped, n.p.db.external), (0, lsas));
             }
             let o = s.n[0].p.out_stats;
-            assert!(o.neigh_peak > 4096, "{o:?}");
-            assert!(o.peak < REPLY_MAX, "{o:?}");
-            // 确实一起要过,不是一个个来
-            let together = if lsas > 1000 { 5 } else { 1 };
-            assert!(o.peak > together * o.neigh_peak, "{o:?}");
+            println!("v{} {lsas} 条:{o:?}", if v2 { 2 } else { 3 });
+            // 确实一起要过,不是一个个来:一批里答的比单个邻居的几倍还多
+            assert!(o.neigh_peak > 0 && o.reply_peak >= 5 * o.neigh_peak, "{o:?}");
+            assert!(o.reply_peak < REPLY_MAX, "{o:?}");
         }
     }
 }
@@ -1716,8 +1720,11 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
         let big = foreign(true, FAR + i, SN, 65_400);
         forge(&mut s, 4, &update(&[big]));
         s.drain(0);
-        s.q.clear();
     }
+    // 等它们都确认:欠着确认的要重传,重传不归这个上限管,混进来就分不清是谁占的
+    s.run(10);
+    let owed: usize = s.n[0].p.neighs.values().map(|n| n.lsrt.len()).sum();
+    assert_eq!(owed, 0, "还有没确认的");
     // 原来六台从此只由这里冒充:停掉,不收不发。发来的请求也让 0 号认为它们还在
     let now = s.now;
     for n in &mut s.n[1..=OLD] {
@@ -1741,11 +1748,12 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
         assert!(s.now.0 - now.0 < 300 * S, "{bad} 个坏邻居:一直到不了 Full");
     }
     let o = s.n[0].p.out_stats;
-    assert!(o.peak <= PENDING_MAX, "{o:?}");
+    println!("{bad} 个坏邻居:{o:?}");
+    assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
     assert_eq!(s.n[0].p.full_neighbors(), GOOD, "原来的邻居掉了,没测到");
     assert_eq!(s.n[GOOD].p.db.len(), s.n[0].p.db.len());
     if bad > 0 {
-        assert!(o.dropped > 0 && o.peak > PENDING_MAX / 2, "没占满:{o:?}");
+        assert!(o.dropped > 0 && o.reply_peak > PENDING_MAX / 2, "没占满:{o:?}");
     }
     (s.now.0 - now.0) / S
 }
@@ -1801,6 +1809,8 @@ fn a_database_beyond_the_limit_still_reaches_everyone() {
             let o = s.n[0].p.take_out_stats();
             batches += (o.neigh_peak > 0) as u32;
             total.peak = total.peak.max(o.peak);
+            total.neigh_peak = total.neigh_peak.max(o.neigh_peak);
+            total.reply_peak = total.reply_peak.max(o.reply_peak);
             total.dropped += o.dropped;
             assert!(s.now.0 - start < 300 * S, "{links} 个邻居:到不了 Full");
         }
@@ -1815,8 +1825,89 @@ fn a_database_beyond_the_limit_still_reaches_everyone() {
     let n = bytes.div_ceil(REPLY_MAX) as i64;
     println!("库 {bytes} 字节,一个邻居 {alone} 秒 {one} 批,七个 {all} 秒 {many} 批,界是多 {} 秒;{o:?}", n * 5);
     assert!(o.dropped > 0, "没碰到上限,没测到");
-    assert!(o.peak <= PENDING_MAX, "{o:?}");
+    assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
     assert!(all - alone <= n * 5, "一个 {alone} 秒,七个 {all} 秒");
+}
+
+/// 一个邻居一直不确认、每次重传超过 32 MiB,正常邻居的首次同步照样到 Full,而且不比没有它时慢。
+#[test]
+fn a_neighbor_that_never_acks_does_not_hold_back_others() {
+    const LSAS: u32 = 600;
+    let time = |silent: bool| {
+        // 1 号灌库,2 号不确认,3 号是后接上的正常邻居
+        let mut s = star(true, 3);
+        // 一次重传 2 × (发送长度 ÷ 24) 条:这条链路按巨帧算才够 32 MiB
+        s.reconfigure(0, |c| c.areas[0].ifaces[1].tx_length = 9000);
+        s.up[2] = false;
+        s.run(30);
+        assert_eq!(s.n[0].p.full_neighbors(), 2);
+        if silent {
+            // 停掉、不收不发:光标成停掉的话,模拟器还会替它发 hello
+            let now = s.now;
+            s.n[2].p.shutdown(now);
+            while s.n[2].p.pop_output().is_some() {}
+            s.n[2].dead = true;
+        }
+        let ids: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
+        // 只由这里让 0 号认为 2 号还在:每秒来要一条
+        let alive = |s: &mut Sim| {
+            if silent {
+                let (_, mut k) = forged(s, 2, 3, &request(true, std::iter::once(FAR)));
+                k.at = std::cmp::Reverse((BTime((s.now.0 / S + 1) * S), 0));
+                s.q.push(k);
+            }
+            s.run(1);
+        };
+        for i in 0..LSAS {
+            let big = foreign(true, FAR + i, SN, 65_400);
+            forge(&mut s, 4, &update(&[big]));
+            s.drain(0);
+        }
+        for _ in 0..10 {
+            alive(&mut s);
+        }
+        let owed: Vec<usize> = ids.iter().map(|n| s.n[0].p.neighs[n].lsrt.len()).collect();
+        assert_eq!(owed.iter().any(|n| *n >= LSAS as usize), silent, "{owed:?}");
+        s.batch = true;
+        s.up[2] = true;
+        s.n[0].p.out_stats = OutStats::default();
+        let start = s.now.0;
+        while s.n[3].p.full_neighbors() == 0 {
+            alive(&mut s);
+            assert!(s.now.0 - start < 300 * S, "到不了 Full");
+        }
+        assert_eq!(s.n[3].p.db.len(), s.n[0].p.db.len());
+        ((s.now.0 - start) / S, s.n[0].p.out_stats)
+    };
+    let ((alone, _), (beside, o)) = (time(false), time(true));
+    println!("都确认 {alone} 秒,有一个不确认 {beside} 秒;{o:?}");
+    assert!(o.peak > PENDING_MAX, "重传没到 32 MiB,没测到:{o:?}");
+    assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
+    assert!(beside <= alone + 1, "{alone} → {beside} 秒");
+}
+
+/// 同一批里先有一个邻居灌来大 LSA、泛洪已经攒过 32 MiB,别人随后来要的照答。
+#[test]
+fn flooding_does_not_use_up_the_replies() {
+    let mut s = star(true, 7);
+    s.run(30);
+    assert_eq!(s.n[0].p.full_neighbors(), 7);
+    for i in 0..100 {
+        forge(&mut s, 4, &update(&[foreign(true, FAR + i, SN, 65_400)]));
+    }
+    let (bytes, had) = pending(&s, 0);
+    assert!(bytes > PENDING_MAX, "泛洪只有 {bytes} 字节,没测到");
+    let (iface, k) = forged(&s, 7, 3, &request(true, (0..100).map(|i| FAR + i)));
+    let r = Rx {
+        iface,
+        src: k.src,
+        dst: k.dst,
+        ttl: Some(1),
+        data: &k.data,
+    };
+    s.n[0].p.rx(s.now, r);
+    assert_eq!(pending(&s, 0).1 - had, 100, "要了 100 条");
+    assert_eq!(s.n[0].p.out_stats.dropped, 0);
 }
 
 /// 本线程手上还没释放的堆字节数。

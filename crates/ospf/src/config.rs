@@ -479,8 +479,9 @@ pub struct Limits {
     /// 一批里给同一个邻居的数据库应答最多攒多少字节:整库的 [`REPLY_DB`] 倍,夹在这两个数之间。
     pub reply_min: usize,
     pub reply_max: usize,
-    /// 待发报文合计到这么多字节,数据库应答就不再往里放。hello、确认、泛洪、重传不受限。
-    pub out_bytes: usize,
+    /// 一批里给各邻居的数据库应答合计最多多少字节。只数应答:把泛洪、重传也算进来的话,
+    /// 一个邻居灌的大 LSA 就能把别人的应答挡掉。
+    pub reply_total: usize,
 }
 
 /// 整库按"LSA 头加正文"算,占的内存是报文缓冲,小报文也占 2 KiB,最浪费时(一包只装得下一条)
@@ -502,7 +503,7 @@ impl Default for Limits {
             // 所以不管 LSA 多大都碰不到。库可以被邻居灌到 64 MiB,倍数管不住,靠这个封顶
             reply_max: 8 << 20,
             // 三个邻居各到上限,还剩 8 MiB 给别人。一千个邻居各来一个装满的请求、LSA 都是平常大小时约 15 MB,也碰不到
-            out_bytes: 32 << 20,
+            reply_total: 32 << 20,
         }
     }
 }

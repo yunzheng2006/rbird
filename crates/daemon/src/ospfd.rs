@@ -197,6 +197,8 @@ struct Worker {
 pub struct Pending {
     pub peak: AtomicUsize,
     pub neigh_peak: AtomicUsize,
+    /// 给各邻居的数据库应答之和的峰值,上限管的是它。
+    pub reply_peak: AtomicUsize,
     /// 累计:到上限没答的、同一批里重复没再答的 LSA 条数。
     pub dropped: AtomicU64,
     pub repeated: AtomicU64,
@@ -205,6 +207,7 @@ pub struct Pending {
 pub static PENDING: Pending = Pending {
     peak: AtomicUsize::new(0),
     neigh_peak: AtomicUsize::new(0),
+    reply_peak: AtomicUsize::new(0),
     dropped: AtomicU64::new(0),
     repeated: AtomicU64::new(0),
 };
@@ -396,6 +399,7 @@ impl Worker {
         if s.peak > 0 {
             PENDING.peak.fetch_max(s.peak, Relaxed);
             PENDING.neigh_peak.fetch_max(s.neigh_peak, Relaxed);
+            PENDING.reply_peak.fetch_max(s.reply_peak, Relaxed);
         }
         if s.dropped + s.repeated > 0 {
             PENDING.dropped.fetch_add(s.dropped, Relaxed);

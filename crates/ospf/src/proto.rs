@@ -73,6 +73,8 @@ pub struct OutStats {
     pub peak: usize,
     /// 其中给同一个邻居的数据库应答,最多到过多少字节。
     pub neigh_peak: usize,
+    /// 给各邻居的数据库应答之和,最多到过多少字节。上限管的是这个。
+    pub reply_peak: usize,
     /// 到上限没有答的条数;对方过一个重传间隔会再来要。
     pub dropped: u64,
     /// 同一批里已经答过、没有再答的条数。
@@ -127,10 +129,12 @@ pub struct Ospf {
     /// 最近一次调用给的时刻。
     clock: BTime,
     pub(crate) out: VecDeque<Output>,
-    /// `out` 里各报文的缓冲容量之和。
+    /// `out` 里各报文的缓冲容量之和,只用来计数。
     pub(crate) out_bytes: usize,
     /// 其中给各邻居的数据库应答。`out` 取空时清掉,中途取走的不减。
     pub(crate) reply_bytes: BTreeMap<NeighId, usize>,
+    /// `reply_bytes` 各项之和。
+    pub(crate) reply_total: usize,
     /// 这一批里已经答过谁哪一条的哪一版(序号、校验和、是不是撤销)。与 `reply_bytes` 同时清。
     pub(crate) answered: BTreeMap<(NeighId, Key), (i32, u16, bool)>,
     pub(crate) out_stats: OutStats,
@@ -212,6 +216,7 @@ impl Ospf {
             out: VecDeque::with_capacity(256),
             out_bytes: 0,
             reply_bytes: BTreeMap::new(),
+            reply_total: 0,
             answered: BTreeMap::new(),
             out_stats: OutStats::default(),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
@@ -428,10 +433,11 @@ impl Ospf {
             self.out_bytes = self.out_bytes.saturating_sub(data.capacity());
         }
         if self.out.is_empty() {
-            // 记账要是漂了,会从此不答,邻接起不来,所以取空就归零
+            // 应答的账每次取空都从零记起:漂了会从此不答,邻接起不来
             debug_assert_eq!(self.out_bytes, 0);
             self.out_bytes = 0;
             self.reply_bytes.clear();
+            self.reply_total = 0;
             self.answered.clear();
         }
         o

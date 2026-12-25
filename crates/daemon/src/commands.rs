@@ -769,11 +769,12 @@ impl Daemon {
         row(
             "OSPF pending:",
             format!(
-                "peak {} bytes, {} for one neighbor; {} LSAs dropped, {} repeated",
+                "peak {} bytes, {} for one neighbor; {} LSAs dropped, {} repeated; replies peak {} bytes",
                 get(&p.peak),
                 get(&p.neigh_peak),
                 p.dropped.load(std::sync::atomic::Ordering::Relaxed),
-                p.repeated.load(std::sync::atomic::Ordering::Relaxed)
+                p.repeated.load(std::sync::atomic::Ordering::Relaxed),
+                get(&p.reply_peak)
             ),
         );
         let waiting = self.clients.list.values().filter(|c| c.queued.is_some());
