@@ -5,14 +5,14 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 230 | 215 | 5 | 0 | 202 | 3 |
-| 2 | 111 | 91 | 2 | 0 | 79 | 5 |
+| 1 | 231 | 215 | 5 | 0 | 201 | 5 |
+| 2 | 111 | 91 | 2 | 0 | 78 | 6 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 108 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 454 | 314 (69%) | 62 | 0 | 335 | 16 |
-| 全部 | 880 | 431 (49%) | 63 | 0 | 452 | 16 |
+| **1–4 合计(替换前必须全绿)** | 455 | 314 (69%) | 62 | 0 | 333 | 19 |
+| 全部 | 881 | 431 (49%) | 63 | 0 | 450 | 19 |
 
 用例 98 个已在官方 bird 上跑通且两遍一致,16 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts、cases/static/metric。
 <!-- 统计结束 -->
@@ -219,7 +219,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 旧版结果 |
 | BGP-007 | 2 | `interpret communities off;` 与默认开(no-export、no-advertise 在哪些情况下拦截)。默认 `yes`(config.Y:75),不写时也靠它让 no-export 生效,**默认那一档必测**(含第三方节点验证 NO_EXPORT 不转 eBGP 且照发 iBGP,关掉时转出作对照) | 上层系统;B/proto/bgp/attrs.c:1740 | 用例:两种设置 | bgp | bgp/options | 待核 |
 | BGP-008 | 1 | `local as X; neighbor A as Y;`、`local IP as X;`、`source address IP;`、`neighbor A port P as Y;` | 上层系统 | 用例 | bgp | bgp/options<br>bgp/edges(官方未跑通) | 待核 |
-| BGP-009 | 1 | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | 上层系统 | 用例:抓 TTL | bgp, sys | bgp/options | 待核 |
+| BGP-009 | 1 | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | 上层系统 | 用例:抓 TTL | bgp, sys | bgp/options | 不一致 |
 | BGP-010 | 1 | `strict bind;`:只监听自己的地址;不写时监听通配地址;同一地址多个会话共用监听 | 上层系统 | 用例:`ss -ltn` 对照 | bgp, sys | bgp/bind | 旧版结果 |
 | BGP-011 | 2 | `strict bind` 的会话在本机地址还没配上时启动:停在 `down`,Info 为 `Error: No listening socket`,**地址配上后也不自己恢复**;`reload`、`restart` 答 `0008 …: already disabled`,`enable` 才能救回来。同机已有具体地址的监听时,不写 `strict bind` 的会话同样起不来,反之亦然。日志先 `<ERR> 名: Socket error: bind: 原因` 再 `<ERR> 名: Cannot open listening socket` | 上层系统;实跑 | 用例:先起进程后加地址 | bgp, sys | bgp/bind | 旧版结果 |
 | BGP-012 | 2 | link-local 邻居:`neighbor fe80::x%if as Y; interface "if";` | 上层系统 | 用例 | bgp, sys | bgp/options | 旧版结果 |
@@ -296,13 +296,14 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RPKI-002 | 2 | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | B/proto/rpki/packets.c | 用例 | rpki | rpki/rtr | 旧版结果 |
 | RPKI-003 | 2 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | B/proto/rpki/rpki.c:512 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-004 | 2 | 两个以上 rpki 协议共用同一对 ROA 表;一个断开不影响另一个提供的记录 | 上层系统 | 用例 | rpki, rib | rpki/rtr | 旧版结果 |
-| RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 必须一样,不得自作主张重载(会多向对端发刷新请求) | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr | 旧版结果 |
+| RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 平时必须一样,不得自作主张重载(会多向对端发刷新请求)。**有意与官方不同(协调方 12-26 定),唯一例外:** 本次进程首次灌 ROA 期间收下的路由,在该来源首次收齐或到时限时,用当时完整的 ROA 在本机重判一次,只对结论变了的路由动内核与邻居,判完即释放留存,不向对端发请求;见 RPKI-013 | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr | 旧版结果 |
 | RPKI-008 | 6 | 配了 `import table on` 的 BGP 通道、以及 pipe 等非 BGP 通道:ROA 变化后在安定时间(1–20 秒)后自动重新过滤 | B/nest/proto.c:315-345;B/doc/bird.sgml:780 | 用例 | rib | — | 未测 |
 | RPKI-009 | 5 | **可选,默认关闭**(关着时行为与 RPKI-005 完全一致):不配 `import table on`,也能在 ROA 变化后只重新判定受影响的前缀(被变化的 ROA 覆盖的那些),不全表重载、不影响其他路由。开关不写进 bird 配置语法。需要保留过滤前属性的代价(内存)要写明并实测 | rbird 新增 | 用例:开关两种状态;判定从有效变无效、从无效变有效、从未知变有效;统计被重算的条数 | rib, rpki, bgp | — | 未测 |
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 旧版结果 |
 | RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-010 | 1 | ROA 变化时,会自动重判的通道(BGP 开了 `import table on`)正在建立或刚建立也不能漏,最终都按新 ROA 判 | B/nest/proto.c channel_roa_subscribe;上层系统(来源校验) | 用例:反复许多遍,改 ROA 落在会话建立前后的不同位置 | sys, rib, rpki | bgp/roarush | 不一致 |
 | RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏。漏的原因有两种,都要修:ROA 读出来了还没生效;ROA 还没从套接字读出来。多拒是同一件事的另一面:一条路由有几条 ROA 覆盖,只到了对不上的那条就会判成无效 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方六遍都不漏,rbird 五遍每遍都多收同一条;官方那条 ROA 比路由早约半秒进表。没带修法的程序在首台规模带 `-R` 重启里,三遍有一遍少了 3 条有效路由,官方同场都在;这 3 条都是两条 ROA 覆盖、对不上的先到,没有拒收名单,原因是推断 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少,官方没拒的也一条不得多拒,有一条就算不过;另量余量:两边都把余量最小的那条路由逐档提早发,rbird 开始漏判或多拒的那档不得早于官方;不得靠拖慢收路由 | rib, rpki | — | 不一致 |
+| RPKI-013 | 1 | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判过的路由留一份过滤前的,该来源首次收齐或到时限时全部重判,之后与官方一样。留不下的(到内存上限)按当时的 ROA 判一次再释放,没重判的条数要在日志和 `show` 里看得见。`rpki reload off` 的通道不做;运行中新加的来源不触发 | rbird 新增,**有意与官方不同**。原因:ROA 比路由晚到时漏判、误拒会一直留着,彩排里(ROA 晚 5 秒、限速)rbird 漏判 12、18 条而官方 0 条 | 用例:ROA 与路由任意交错,收齐后与先灌完 ROA 再收路由完全一样;全速、晚 5 秒且限速两种来源下漏判、误拒都是 0;判完内存归还;抓包没有刷新请求 | rib, rpki, bgp | — | 未测 |
 
 ## 8. 控制口与命令
 
@@ -359,7 +360,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-047 | 2 | `show ospf topology 协议`:空行分段,`\trouter R`、`\t\tdistance N`、`\t\trouter R metric N`、`unreachable` | 上层系统 | 用例 | cli, ospf | ospf/basic<br>ospf/leave | 旧版结果 |
 | CMD-048 | 2 | `show ospf topology all 协议`、`show ospf state [all]`、`show ospf interface`、`show ospf`、`show ospf lsadb` | 上层系统 | 用例 | cli, ospf | ospf/basic | 旧版结果 |
 | CMD-049 | 2 | `show bfd sessions [协议]`(含表头列宽)与 `all` | 上层系统;B/proto/bfd/bfd.c:1189-1285 | 用例 | cli, bfd | bfd/ospf | 旧版结果 |
-| CMD-050 | 1 | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必须一致,且同一份配置多次执行、重启之后次序固定 | 上层系统 | 用例 | cli | cli/show<br>cli/symbols<br>static/pin | 旧版结果 |
+| CMD-050 | 1 | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必须一致(12-26 查出:`via 地址%接口` 里的接口名,官方会多登记一行 undefined,rbird 没有,要补),且同一份配置多次执行、重启之后次序固定 | 上层系统 | 用例 | cli | cli/show<br>cli/symbols<br>static/pin | 不一致 |
 | CMD-051 | 2 | `eval 表达式` | 上层系统 | 用例 | cli, filter | filter/eval | 旧版结果 |
 
 ### 8.3 写命令
@@ -379,7 +380,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-070 | 1 | `reload in 协议`、`reload out 协议`、`reload 协议\|"通配"\|all`:`名: reloading`;协议没 up 时**没有任何输出**、退出码 0 | 上层系统;实跑 | 用例 | cli, rib | cli/write | 旧版结果 |
 | CMD-071 | 1 | `disable static` 协议:路由立即撤、pipe 与内核表同步撤;`enable` 后恢复 | 上层系统 | 用例 | rib, sys | cli/write | 旧版结果 |
 | CMD-072 | 1 | `down`:`Shutdown requested`,进程退出(systemd `ExecStop`) | 上层系统 | 用例 | daemon | daemon/unit | 旧版结果 |
-| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict` | 上层系统 | 用例 | cli | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 旧版结果 |
+| CMD-073 | 2 | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict`(12-26 查出:pipe 的 routes、filters 跟踪行一行没记,`pipe/log` 只验过 states) | 上层系统 | 用例 | cli | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log | 不一致 |
 | CMD-075 | 1 | 对端没有路由刷新能力(本端也没配 `import table`)时,`reload in` / `reload` 答 `8006 名: reload failed`、退出码 1,路由不动;`reload out` 照常。此时改导入过滤器,重配置会重启该会话 | B/nest/proto.c:838-960、2229-2266 | 用例 | cli, bgp | bgp/refresh | 旧版结果 |
 | CMD-074 | 6 | `graceful restart`、`dump …`、`mrtdump …`、`mrt dump` | B/sysdep/unix/config.Y | M6 | daemon | — | 未测 |
 

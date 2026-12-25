@@ -3,7 +3,7 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 392 条:绿 0,红 15,待核 56,旧版结果 297,有用例无有效结果 15,没有用例 9**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
+**必需 393 条:绿 0,红 18,待核 55,旧版结果 295,有用例无有效结果 15,没有用例 10**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
@@ -22,7 +22,7 @@
 | BGP-007 | 待核 | bgp † | bgp | 补第三方节点:带 NO_EXPORT 的不转给 eBGP、照发 iBGP;反证:关掉开关时会转出 |
 | OSPF-003 | 待核 | igp † | igp | 抓 hello 核掩码,ptp netmask 写 yes、写 no、不写三档都与官方比 |
 | OSPF-020 | 没有有效结果 | bgp | igp | 两种造出来的报文各量应答字节、常驻峰值,合计上限比的是各邻居应答之和;约 130 条和十倍于此的 LSDB,7 个邻居同时初次同步都不碰上限;这两档用时≤同场官方加一个重传周期;另一个邻居的 hello、BFD 不受影响;反证:去掉去重与上限的程序,repeat、old、distinct、合计四段各自必须判不过,换装前要补齐;没有上限也该过的正常同步那段,用上限改小的程序证 |
-| RPKI-011 | 不一致 | igp | rib | 整机放进 2 GB、单核的组,真实全表加真实规模的 ROA 同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少;对照:ROA 先收齐时两边逐条相同 |
+| RPKI-011 | 不一致 | igp | rib | 整机放进 2 GB、单核的组,真实全表加真实规模的 ROA 同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少,官方没拒的也一条不得多拒;对照:ROA 先收齐时两边逐条相同 |
 | CMD-083 | 待核 | sys | rib | 先查上层系统会不会敲这两种命令;会,就在满表单核上各敲多遍,≤8 秒、≤30 秒 |
 | CMD-084 | 不一致 | sys | conf | 满表单核热 configure,分别记命令返回和生效两个时刻,与官方同场;冷启动只作参考 |
 | CMD-089 | 待核 | sys | rib | load/ask.py 五路同时重连途中敲三样命令,中位差≤0.1 秒、最长≤0.5 秒;反证用第四批程序 |
@@ -45,15 +45,18 @@
 | OVL-034 | 待核 | igp | rib、sys | 单核,抢 CPU、限内存各触发 Elevated、High,100 万条到对端收齐、内核写齐≤官方 1.5 倍;Critical 要一直前进;日志证明到了级别 |
 | CMT-056 | 没有用例 | 验收 | conf | commit/archive.only:关着存档时目录不存在、缺省位置、留有旧存档各一场,inotify 盯着不许打开,同一目录开着作对照;原有命令的应答与官方逐字相同 |
 
-## 红(15)
+## 红(18)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | CFG-010 | conf | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | — |
 | RIB-014 | rib | 改**导入**过滤器,没开 `import table`,请对端重发(路由刷新)后全表重算完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 … | — |
+| BGP-009 | bgp, sys | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | bgp/options |
 | OSPF-021 | ospf | 故意造的、碰得到 OSPF-020 那道上限的大库(约 8 MB、约 20 MB,七个邻居同时初次同步):每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限… | — |
 | OSPF-022 | ospf, conf | 协议里写 `graceful restart yes`:要能接受,不得拒绝整份配置;带 `-R` 起来时占住恢复期,等首次算完才放开(与 KRN-026 同一套等待,上限也同)。停… | — |
-| RPKI-011 | rib | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多。漏判的一条不会自动重判(RPKI-005),会一直留到 … | — |
+| RPKI-011 | rib | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005… | — |
+| CMD-050 | cli | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必… | cli/show<br>cli/symbols<br>static/pin |
+| CMD-073 | conf | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict`(12-26 查出:pipe 的 … | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log |
 | CMD-084 | conf | `configure` 不比 bird 慢 | — |
 | CMD-090 | cli, rib | `show route` 的前缀可以是 ROA:`show route <前缀> max N as 号码 table <ROA 表>`(v4、v6),`for`、`in` 后面能写… | — |
 | KRN-026 | igp | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没… | — |
@@ -65,7 +68,7 @@
 | OVL-030 | bgp | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | — |
 | OVL-033 | conf | 反复断线重灌之后,常驻要停在一个水平:至少 20 轮,每轮静止后取数,后 10 轮没有上升趋势(三条都过才算:斜率不到误差的 2 倍;斜率加 2 倍误差推 10 轮不超过均值的 5… | — |
 
-## 待核(56)
+## 待核(55)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
@@ -80,7 +83,6 @@
 | BGP-005 | bgp | iBGP 学来的不再发给普通 iBGP 邻居 | bgp/edges(官方未跑通) |
 | BGP-007 | bgp | `interpret communities off;` 与默认开(no-export、no-advertise 在哪些情况下拦截)。默认 `yes`(config.Y:75),不… | bgp/options |
 | BGP-008 | bgp | `local as X; neighbor A as Y;`、`local IP as X;`、`source address IP;`、… | bgp/options<br>bgp/edges(官方未跑通) |
-| BGP-009 | bgp, sys | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | bgp/options |
 | BGP-013 | bgp, sys | `password "…";` 与 `authentication md5;`(TCP MD5);密码错时连不上;改密码后的行为 | bgp/options<br>bgp/edges(官方未跑通) |
 | BGP-015 | bgp | 计时器:`hold time` `keepalive time`(协商取小)、默认 240 / 三分之一、`connect retry time`(默认 120,config.Y:… | bgp/session |
 | BGP-021 | bgp | UPDATE 编码:属性次序、标志位、同属性合并、撤销、MP_REACH / UNREACH、End-of-RIB | bgp/open<br>bgp/edges(官方未跑通) |
@@ -146,13 +148,14 @@
 | OVL-004 | conf | 内存上限取 配置 / cgroup `memory.max` / 物理内存比例 的最小;PSI 与换页计入 | daemon/memlimit.only(专有) |
 | OVL-007 | rib | "偏高":完整下发 / 重载 / 大查询改成小步慢走,**不完全停**(压力长期偏高时新会话也要能收到路由);归还空闲内存 | daemon/elevated.only(专有) |
 
-## 没有用例(9)
+## 没有用例(10)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | RIB-015 | rib | 改**导出**过滤器,本地重放,全表重新下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,… | — |
 | RIB-016 | rib | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性… | — |
 | OSPF-019 | ospf, sys | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down… | — |
+| RPKI-013 | rib, rpki, bgp | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判… | — |
 | KRN-029 | sys | `merge paths` 默认关(no,krt.h:48 zeroed):同前缀两条等价候选时,内核只写单下一跳,与官方一致。不写时按默认关生效。**默认那一档必测**:两条等价… | — |
 | EXC-008 | 谁的问题谁改 | 上层系统自己的集成实验在换成 rbird 后结果不变 | — |
 | OVL-002 | rib | 撤销与下一跳失效先于新增处理 | — |
@@ -160,9 +163,9 @@
 | CMT-057 | daemon | 启动日志说清用的是哪一份:用存档时写明原因、版本、时间、目录;用磁盘而最后确认的那份与它不同时同样写明;不带配置内容 | — |
 | CMT-058 | daemon, sys | 存档目录或里面的文件不是运行它的用户自己的,或是符号链接:不写,记错误日志,属主、权限、内容原样留着;bird 原有的命令照常。属主按换用户(`-u`)之后的身份判,自己建的不得判… | — |
 
-## 旧版结果(297)
+## 旧版结果(295)
 
-以前过了,要用当前候选重跑:CFG-003、CFG-004、CFG-005、CFG-006、CFG-007、CFG-008、CFG-009、CFG-011、CFG-012、CFG-013、CFG-014、CFG-015、CFG-016、CFG-030、CFG-031、CFG-032、CFG-033、CFG-034、CFG-035、CFG-036、CFG-050、CFG-051、CFG-052、CFG-053、CFG-054、CFG-055、CFG-056、CFG-057、CFG-070、CFG-071、CFG-072、CFG-073、CFG-074、CFG-075、CFG-077、CFG-078、CFG-079、CFG-090、CFG-091、CFG-092、CFG-094、CFG-095、SW-001、SW-002、SW-005、SW-006、SW-007、SW-008、SW-009、SW-010、SW-011、SW-012、SW-013、SW-014、SW-017、FLT-001、FLT-002、FLT-003、FLT-004、FLT-005、FLT-006、FLT-007、FLT-008、FLT-009、FLT-010、FLT-011、FLT-012、FLT-013、FLT-014、FLT-015、FLT-016、FLT-017、FLT-018、FLT-019、FLT-020、FLT-021、FLT-022、FLT-023、FLT-024、FLT-025、FLT-026、FLT-027、FLT-028、FLT-029、FLT-030、FLT-034、FLT-031、FLT-032、FLT-033、RIB-001、RIB-002、RIB-003、RIB-004、RIB-005、RIB-006、RIB-007、RIB-010、RIB-012、RIB-013、RIB-018、RIB-019、RIB-020、BGP-001、BGP-002、BGP-003、BGP-047、BGP-050、BGP-051、BGP-052、BGP-053、BGP-054、BGP-055、BGP-056、BGP-057、BGP-010、BGP-011、BGP-016、BGP-017、BGP-018、BGP-019、BGP-020、BGP-023、BGP-024、BGP-026、BGP-028、BGP-040、BGP-041、BGP-042、BGP-046、OSPF-005、OSPF-006、OSPF-007、OSPF-008、OSPF-009、OSPF-010、OSPF-012、OSPF-013、OSPF-016、OSPF-017、BFD-001、BFD-002、BFD-003、BFD-004、BFD-005、BFD-006、RPKI-001、RPKI-002、RPKI-003、RPKI-004、RPKI-005、RPKI-006、RPKI-007、CMD-001、CMD-002、CMD-003、CMD-004、CMD-005、CMD-006、CMD-007、CMD-008、CMD-009、CMD-010、CMD-011、CMD-012、CMD-020、CMD-021、CMD-022、CMD-023、CMD-024、CMD-025、CMD-026、CMD-027、CMD-028、CMD-029、CMD-030、CMD-031、CMD-032、CMD-033、CMD-034、CMD-035、CMD-036、CMD-037、CMD-038、CMD-039、CMD-040、CMD-041、CMD-043、CMD-044、CMD-045、CMD-046、CMD-047、CMD-048、CMD-049、CMD-050、CMD-051、CMD-060、CMD-061、CMD-062、CMD-063、CMD-064、CMD-065、CMD-066、CMD-067、CMD-068、CMD-069、CMD-070、CMD-071、CMD-072、CMD-073、CMD-075、CMD-085、CMD-086、RCF-001、RCF-002、RCF-003、RCF-004、RCF-005、RCF-006、RCF-007、RCF-010、RCF-011、RCF-012、RCF-013、RCF-014、RCF-015、RCF-016、RCF-018、RCF-019、KRN-001、KRN-002、KRN-004、KRN-005、KRN-006、KRN-008、KRN-010、KRN-011、KRN-012、KRN-013、KRN-014、KRN-015、KRN-016、KRN-018、KRN-019、KRN-020、KRN-021、KRN-022、KRN-023、KRN-024、KRN-025、LIFE-001、LIFE-002、LIFE-003、LIFE-004、LIFE-005、LIFE-006、LIFE-007、LIFE-009、LIFE-010、LIFE-012、LIFE-013、LIFE-015、LIFE-016、LIFE-017、LOG-001、LOG-002、LOG-003、LOG-004、LOG-005、LOG-006、LOG-007、LOG-008、EXC-001、EXC-002、EXC-003、EXC-004、EXC-005、EXC-007、EXC-009、OVL-011、OVL-016、OVL-019、OVL-027、OVL-028、OVL-029、CMT-010、CMT-011、CMT-028、CMT-031、CMT-032、CMT-035、CMT-036、CMT-037、CMT-041、CMT-044、CMT-052、CMT-053、CMT-054。
+以前过了,要用当前候选重跑:CFG-003、CFG-004、CFG-005、CFG-006、CFG-007、CFG-008、CFG-009、CFG-011、CFG-012、CFG-013、CFG-014、CFG-015、CFG-016、CFG-030、CFG-031、CFG-032、CFG-033、CFG-034、CFG-035、CFG-036、CFG-050、CFG-051、CFG-052、CFG-053、CFG-054、CFG-055、CFG-056、CFG-057、CFG-070、CFG-071、CFG-072、CFG-073、CFG-074、CFG-075、CFG-077、CFG-078、CFG-079、CFG-090、CFG-091、CFG-092、CFG-094、CFG-095、SW-001、SW-002、SW-005、SW-006、SW-007、SW-008、SW-009、SW-010、SW-011、SW-012、SW-013、SW-014、SW-017、FLT-001、FLT-002、FLT-003、FLT-004、FLT-005、FLT-006、FLT-007、FLT-008、FLT-009、FLT-010、FLT-011、FLT-012、FLT-013、FLT-014、FLT-015、FLT-016、FLT-017、FLT-018、FLT-019、FLT-020、FLT-021、FLT-022、FLT-023、FLT-024、FLT-025、FLT-026、FLT-027、FLT-028、FLT-029、FLT-030、FLT-034、FLT-031、FLT-032、FLT-033、RIB-001、RIB-002、RIB-003、RIB-004、RIB-005、RIB-006、RIB-007、RIB-010、RIB-012、RIB-013、RIB-018、RIB-019、RIB-020、BGP-001、BGP-002、BGP-003、BGP-047、BGP-050、BGP-051、BGP-052、BGP-053、BGP-054、BGP-055、BGP-056、BGP-057、BGP-010、BGP-011、BGP-016、BGP-017、BGP-018、BGP-019、BGP-020、BGP-023、BGP-024、BGP-026、BGP-028、BGP-040、BGP-041、BGP-042、BGP-046、OSPF-005、OSPF-006、OSPF-007、OSPF-008、OSPF-009、OSPF-010、OSPF-012、OSPF-013、OSPF-016、OSPF-017、BFD-001、BFD-002、BFD-003、BFD-004、BFD-005、BFD-006、RPKI-001、RPKI-002、RPKI-003、RPKI-004、RPKI-005、RPKI-006、RPKI-007、CMD-001、CMD-002、CMD-003、CMD-004、CMD-005、CMD-006、CMD-007、CMD-008、CMD-009、CMD-010、CMD-011、CMD-012、CMD-020、CMD-021、CMD-022、CMD-023、CMD-024、CMD-025、CMD-026、CMD-027、CMD-028、CMD-029、CMD-030、CMD-031、CMD-032、CMD-033、CMD-034、CMD-035、CMD-036、CMD-037、CMD-038、CMD-039、CMD-040、CMD-041、CMD-043、CMD-044、CMD-045、CMD-046、CMD-047、CMD-048、CMD-049、CMD-051、CMD-060、CMD-061、CMD-062、CMD-063、CMD-064、CMD-065、CMD-066、CMD-067、CMD-068、CMD-069、CMD-070、CMD-071、CMD-072、CMD-075、CMD-085、CMD-086、RCF-001、RCF-002、RCF-003、RCF-004、RCF-005、RCF-006、RCF-007、RCF-010、RCF-011、RCF-012、RCF-013、RCF-014、RCF-015、RCF-016、RCF-018、RCF-019、KRN-001、KRN-002、KRN-004、KRN-005、KRN-006、KRN-008、KRN-010、KRN-011、KRN-012、KRN-013、KRN-014、KRN-015、KRN-016、KRN-018、KRN-019、KRN-020、KRN-021、KRN-022、KRN-023、KRN-024、KRN-025、LIFE-001、LIFE-002、LIFE-003、LIFE-004、LIFE-005、LIFE-006、LIFE-007、LIFE-009、LIFE-010、LIFE-012、LIFE-013、LIFE-015、LIFE-016、LIFE-017、LOG-001、LOG-002、LOG-003、LOG-004、LOG-005、LOG-006、LOG-007、LOG-008、EXC-001、EXC-002、EXC-003、EXC-004、EXC-005、EXC-007、EXC-009、OVL-011、OVL-016、OVL-019、OVL-027、OVL-028、OVL-029、CMT-010、CMT-011、CMT-028、CMT-031、CMT-032、CMT-035、CMT-036、CMT-037、CMT-041、CMT-044、CMT-052、CMT-053、CMT-054。
 
 ## 第一台不挡、以后要做的(17)
 
