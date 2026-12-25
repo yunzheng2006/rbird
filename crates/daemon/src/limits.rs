@@ -22,7 +22,7 @@ pub struct Limits {
     pub thresholds: Thresholds,
     pub sched: SchedPolicy,
     pub lock_memory: LockMemory,
-    /// 透明大页照系统的设置来。关掉就和官方一样;默认值由 bgp 的 CPU 重跑结论定。
+    /// 默认关掉透明大页,和官方一样。打开就照系统的设置来。
     pub huge_pages: bool,
     /// 路由表分片数、BGP 线程数。默认各 1 个,与核数无关;什么时候该调高见 `docs/modules/daemon.md`。
     pub shards: usize,
@@ -62,7 +62,7 @@ impl Default for Limits {
             thresholds: Thresholds::default(),
             sched: SchedPolicy::default(),
             lock_memory: LockMemory::Critical,
-            huge_pages: true,
+            huge_pages: false,
             shards: 1,
             bgp_threads: 1,
             direct: 64,
