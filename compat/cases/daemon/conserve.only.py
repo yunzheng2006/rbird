@@ -1,124 +1,125 @@
 """10 分钟内异常退出 3 次进保守模式,稳定后同一个进程里自己恢复(OVL-014)。只跑 rbird。
 
-窗口按异常退出的时刻算。两种情形各用一个节点,同时跑:
-- 短:每次跑 0.4 个窗口就杀,连杀三次。杀 1、2 次不得进,第 3 次必须进;之后不再动它,等它自己恢复,进程号不得变
-- 长:每次跑满一个窗口多一点才杀,连杀三次。一次都不得进
+异常退出按退出的时刻数(程序在下次启动时补记)。四种情形各用一个节点,同时跑:
+- 短:每次跑 0.4 个窗口再杀,连杀三次。杀 1、2 次三样数值与平时完全相同,第 3 次三样都收紧;之后不再动它,
+  连续跑满一个窗口自己恢复,进程号不变
+- 长:每次跑满一个窗口多一点再杀,连杀三次,一次都不得进
+- 线程:分片、会话线程各配 3 个(默认就是 1,看不出少没少),保守时各剩 1 个;线程数下次启动才恢复
+除"线程"外不调 shards、bgp-threads。三样数值见 conservelib.py,是程序自己报的;另从对端量快慢在 conserve_feed.only。
 
-每次启动后都量正在用的参数,不只看日志:
-- `show status load` 里每一行 "名字: 现值 (normal 平时值)";日志只当旁证
-- 从 /proc 另数 rib-*、bgp-* 线程(别的有临时的,会抖)。分片和会话线程默认就是 1,看不出少没少,所以限额里各要 3 个
-
-默认窗口配成 60 秒。CONSERVE_DEFAULT=1 时不写 crash-window、crash-count,用程序自己的缺省值(600 秒、3 次),约 35 分钟。
-
-只有 rbird 一遍,没有对照:不符合的一律抛异常。没有测:现值是程序自己报的,批量在途中真有多大没有另量;eBGP 逐个放开。
+窗口配成 20 秒。CONSERVE_DEFAULT=1 时不写 crash-window、crash-count,用程序的缺省值(600 秒、3 次),约 35 分钟。
+只有 rbird 一遍,没有对照:不符合的一律抛异常。没有测 eBGP 逐个放开:程序还没做。
 """
 import concurrent.futures
 import os
-import re
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import every, head  # noqa: E402
+from common import head  # noqa: E402
+from conservelib import look, shown, threads, tight, usual  # noqa: E402
 
 COVERS = ["OVL-014"]
-ALONE = True  # 靠时间判:机器一忙,短的那种会跑出窗口
+ALONE = True  # 靠时间判:机器一忙,"短"会跑出窗口
 DEFAULT = os.environ.get("CONSERVE_DEFAULT") == "1"
-WINDOW, COUNT, THREADS = 600 if DEFAULT else 60, 3, 3
+WINDOW, COUNT = 600 if DEFAULT else 20, 3
 CONF = head() + "protocol static s1 { ipv4; route 198.18.1.0/24 unreachable; }\n"
-WARN = "starting in conservative mode"
-ROW = re.compile(r"^(?:\d{4}[- ])?[ \t]*(\S[^:\n]*):[ \t]+(.+?) \(normal (.+)\)[ \t]*$", re.M)
 
 
 def run(t):
     import lab
 
-    def make(name):
+    def make(name, more=""):
         d = t.lab.node(name).daemon("rbird", CONF, start=False)
         with open(f"{d.dir}/rbird.limits", "a") as f:
-            f.write(f"shards = {THREADS}\nbgp-threads = {THREADS}\n" + ("" if DEFAULT else f"crash-window = {WINDOW} s\ncrash-count = {COUNT}\n"))
+            f.write(more + ("" if DEFAULT else f"crash-window = {WINDOW} s\ncrash-count = {COUNT}\n"))
         return d
 
-    def text(d):
-        # 第一次启动之前两个文件都还没有
-        return "".join(open(p).read() if os.path.exists(p) else "" for p in (f"{d.dir}/stderr", d.log_path))
-
-    def params(d):
-        """({名字: (现值, 平时值)}, 分片与会话线程数)"""
-        s = d("show status load").text
-        rows = {m[1]: (m[2], m[3]) for m in ROW.finditer(s)}
-        if len(rows) < 3:
-            raise lab.Short(f"show status load 里带平时值的只有 {len(rows)} 行,至少要分片、会话线程、批量三行:\n{s}")
-        task = f"/proc/{d.pid()}/task"
-        names = [open(f"{task}/{x}/comm").read() for x in os.listdir(task)]
-        return rows, len([x for x in names if x.startswith(("rib-", "bgp-"))])
-
     def start(d):
-        """启动一次,返回 (有没有写警告, 参数)。"""
-        n = text(d).count(WARN)
+        """启动一次,返回 (起的时刻, 状态)。"""
+        began = time.monotonic()
         d.start()
         d.wait_route("198.18.1.0/24", timeout=30)
-        return text(d).count(WARN) > n, params(d)
+        return began, look(d)
 
-    def normal(got, base):
-        rows, threads = got
-        return every(rows.values(), lambda x: x[0] == x[1], 3) and got == base
-
-    def small(got, base):
-        """每一样都不比平时大,批量和线程确实比平时小。"""
-        rows, threads = got
-        num = lambda x: float(re.match(r"[\d.]+", x)[0])
-        if odd := {k: v for k, v in rows.items() if v[0].lstrip("0123456789.") != v[1].lstrip("0123456789.")}:
-            raise AssertionError(f"现值与平时值单位不同,没法比:{odd}")
-        batch = [v for k, v in rows.items() if "batch" in k.lower()]
-        return threads < base[1] and every(batch, lambda x: num(x[0]) < num(x[1]), 1) and every(rows.values(), lambda x: num(x[0]) <= num(x[1]), 3)
+    def first(d, who):
+        began, got = start(d)
+        t.rec(f"{who}:平时", shown(got))
+        if got[0] or got[1]:
+            raise AssertionError(f"{who}:头一次启动就数到了异常退出:{got}")
+        return began, got[3]
 
     def crash(d, k, began, hold):
-        """从 began 起跑满 hold 秒再杀,返回杀的时刻。"""
+        """从 began 起跑满 hold 秒再杀。"""
         time.sleep(max(0, began + hold - time.monotonic()))
         d.kill()
         lab.wait_until(f"第 {k} 次被杀", lambda: d.pid() is None, 10)
-        return time.monotonic()
 
     def often(d):
-        began = time.monotonic()
-        said, base = start(d)
-        t.rec("短:平时", base)
-        if said or not normal(base, base):
-            raise AssertionError(f"头一次启动就不是平时的样子:警告 {said},{base}")
-        died = []
+        began, base = first(d, "短")
+        marks = []
         for k in range(1, COUNT + 1):
-            died.append(crash(d, k, began, 0.4 * WINDOW))
-            began = time.monotonic()
-            said, got = start(d)
-            t.rec(f"短:杀 {k} 次之后", got)
-            if k < COUNT and (said or not normal(got, base)):
-                raise AssertionError(f"只杀了 {k} 次就变了:警告 {said},{base} -> {got}")
-        if began - died[0] >= WINDOW:
+            crash(d, k, began, 0.4 * WINDOW)
+            began, got = start(d)
+            marks.append(began)
+            t.rec(f"短:杀 {k} 次之后", shown(got))
+            if k < COUNT and not usual(got, base):
+                raise AssertionError(f"只杀了 {k} 次就变了:平时 {base},现在 {got}")
+        if marks[-1] - marks[0] >= WINDOW - 1:
             raise lab.Fail("机器太慢,三次没落在一个窗口里,这遍不作数")
-        if not said or not small(got, base):
-            raise AssertionError(f"杀了 {COUNT} 次没进保守模式:警告 {said},{base} -> {got}")
-        pid = d.pid()
-        # 最晚的一次退出也出了窗口,就没有理由再保守
-        lab.wait_until("自己恢复", lambda: d.pid() != pid or normal(params(d), base), WINDOW * 1.2 + 30)
-        after = time.monotonic() - began
+        if got[1] != COUNT or not tight(got, base):
+            raise AssertionError(f"杀了 {COUNT} 次没有收紧:平时 {base},现在 {got}")
+        pid, half = d.pid(), None
+        while time.monotonic() - began < WINDOW * 1.2 + 15:
+            now = look(d)
+            ran = time.monotonic() - began
+            if half is None and ran >= WINDOW / 2:
+                half = now
+                t.rec("短:窗口过半", shown(now))
+                if not tight(now, base):
+                    raise AssertionError(f"才跑了 {ran:.0f} 秒就放开了:{now}")
+            if not now[0]:
+                break
+            time.sleep(0.5)
         if d.pid() != pid:
             raise AssertionError(f"换了进程 {pid} -> {d.pid()}:不是自己恢复的")
-        t.rec("短:恢复之后", params(d))
-        print(f"启动后 {after:.0f} 秒恢复(窗口 {WINDOW} 秒)", flush=True)
+        if half is None or not usual(now, base):
+            raise AssertionError(f"跑了 {ran:.0f} 秒没有恢复:平时 {base},现在 {now}")
+        # 程序的时钟从它自己起来算,比这里晚,不会早
+        if ran < WINDOW - 1:
+            raise AssertionError(f"没跑满窗口就恢复了:{ran:.1f} 秒")
+        t.rec("短:恢复之后", shown(now))
+        print(f"启动后 {ran:.0f} 秒恢复(窗口 {WINDOW} 秒)", flush=True)
 
     def seldom(d):
-        began = time.monotonic()
-        _, base = start(d)
+        began, base = first(d, "长")
         for k in range(1, COUNT + 1):
             crash(d, k, began, 1.1 * WINDOW)
-            began = time.monotonic()
-            said, got = start(d)
-            t.rec(f"长:杀 {k} 次之后", got)
-            if said or not normal(got, base):
-                raise AssertionError(f"每次都跑满了窗口,杀 {k} 次却进了保守模式:警告 {said},{base} -> {got}")
+            began, got = start(d)
+            t.rec(f"长:杀 {k} 次之后", shown(got))
+            if not usual(got, base):
+                raise AssertionError(f"每次都跑满了窗口,杀 {k} 次却收紧了:平时 {base},现在 {got}")
 
-    a, b = make("a"), make("b")
-    with concurrent.futures.ThreadPoolExecutor(2) as ex:
-        for f in [ex.submit(often, a), ex.submit(seldom, b)]:
+    def fewer(d):
+        began, base = first(d, "线程")
+        full = threads(d)
+        if full != (3, 3):
+            raise AssertionError(f"配了 3 个分片、3 个会话线程,实际 {full}")
+        for k in range(1, COUNT + 1):
+            crash(d, k, began, 1)
+            began, got = start(d)
+            n = threads(d)
+            t.rec(f"线程:杀 {k} 次之后", n)
+            if n != (full if k < COUNT else (1, 1)):
+                raise AssertionError(f"杀 {k} 次之后线程数不对:{n},状态 {got}")
+        lab.wait_until("线程那份也恢复", lambda: usual(look(d), base), WINDOW * 1.2 + 30)
+        d.stop()
+        start(d)
+        t.rec("线程:恢复之后再启动", threads(d))
+        if threads(d) != full:
+            raise AssertionError(f"恢复之后再启动,线程数没回来:{threads(d)}")
+
+    a, b, c = make("a"), make("b"), make("c", "shards = 3\nbgp-threads = 3\n")
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        for f in [ex.submit(often, a), ex.submit(seldom, b), ex.submit(fewer, c)]:
             f.result()
