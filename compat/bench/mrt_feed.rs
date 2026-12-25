@@ -13,6 +13,7 @@
 //!   `lp=本地优先级`(iBGP)、`large=a:b:c,…`、`keep=1`(记下收到的每条路由,供 `dump`)、
 //!   `gr=1`(声明平滑重启能力,整表后发 End-of-RIB)、
 //!   `gr=120`(同上,并声明重启时限 120 秒、各地址族保留转发:它断开时被测会替它留着路由)、
+//!   `hops=N`(重放更新时每个前缀每次都换一个下一跳,在 N 个里轮;不带就一直是同一个),
 //!   `churn=1`(限了 `max` 也照样能按 `rate` 重放更新)。标准输入一行一个命令,见 [`peer`]。
 //! - `mrt_feed rtr <监听地址:端口> <vrp 文件>`:RTR 第 1 版缓存。
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -494,7 +495,18 @@ fn peer(a: &[String]) {
         });
     }
     {
-        let (seen, rate, send, opt) = (seen.clone(), rate.clone(), send.clone(), opt.clone());
+        let (seen, rate, send) = (seen.clone(), rate.clone(), send.clone());
+        // 换下一跳用的几个:只动后几位,和原来的在同一网段
+        let opts: Vec<Opts> = (0..o.get("hops").map_or(1, |x| x.parse::<u32>().unwrap().clamp(1, 16)))
+            .map(|k| {
+                let mut p = opt.clone();
+                p.nh4 = (u32::from(opt.nh4) ^ k << 1).into();
+                p.nh6 = (u128::from(opt.nh6) ^ u128::from(k) << 1).into();
+                p
+            })
+            .collect();
+        // 各前缀上次用的是第几个
+        let mut used: HashMap<(bool, Vec<u8>), usize> = HashMap::new();
         std::thread::spawn(move || {
             let (mut i, mut due, mut last) = (0, 0.0, Instant::now());
             loop {
@@ -506,7 +518,14 @@ fn peer(a: &[String]) {
                 let mut b = Vec::new();
                 while due > 0.0 && !feed.is_empty() {
                     let (v6, a, l, n) = &feed[i % feed.len()];
-                    b.extend(opt.update(*v6, a, l, (i / feed.len()) as u32 + 1));
+                    let mut k = 0;
+                    if opts.len() > 1 && !a.is_empty() {
+                        let keys: Vec<_> = nets(l).into_iter().map(|x| (*v6, x.to_vec())).collect();
+                        let old: Vec<_> = keys.iter().map(|x| used.get(x).copied().unwrap_or(0)).collect();
+                        k = (0..opts.len()).find(|k| !old.contains(k)).unwrap_or(i % opts.len());
+                        used.extend(keys.into_iter().map(|x| (x, k)));
+                    }
+                    b.extend(opts[k].update(*v6, a, l, (i / feed.len()) as u32 + 1));
                     due -= *n as f64;
                     seen[2].fetch_add(*n as u64, Relaxed);
                     i += 1;

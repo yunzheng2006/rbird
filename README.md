@@ -9,6 +9,16 @@
 - 协议:BGP(含反射、路由服务器)、OSPFv2 / v3、BFD、RPKI-RTR、static、direct、kernel、pipe
 - 计划中:内核下一跳对象、MPLS、BGP L3VPN、LDP
 
+## 编译正式版
+
+```sh
+tools/release.sh
+```
+
+正式程序只用这个脚本编,不要手敲 cargo 命令。工作区有没提交的改动、工具链版本不对、有额外的 cargo 配置时,它会拒绝编译。编完打印提交号、工具链版本、rbird 和 birdc 的 sha256,程序在 `target/formal/release/` 下。
+
+脚本用 `--remap-path-prefix` 改写了源码目录和依赖缓存的路径,所以同一个提交换个目录编,sha256 不变。验证过的:不同的源码目录、不同的并行度、重新下载依赖的空缓存目录。没验证过的:换一台机器。编译会用到系统的链接器和 C 库,脚本会打印它们的版本,换机器后对不上时先比这一行。
+
 ## 许可证
 
 GPL-2.0-or-later。行为和部分算法参照 BIRD Internet Routing Daemon(版权归其作者所有,同为 GPL)。

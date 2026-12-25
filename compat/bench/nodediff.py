@@ -472,6 +472,9 @@ def swap(a):
                 print("\n".join(x for x in ask("show protocols").splitlines() if " BGP " in x and "Established" not in x), flush=True)
                 raise
             note(f"{tag} BGP 全部建立")
+            if recover:  # 有会话一直连不上时要等满时限,这之前内核里还是旧路由,不能算停稳
+                shape.until("平滑重启的恢复期结束", lambda: "recovery in progress" not in ask("show status"), 330)
+                note(f"{tag} 恢复期结束")
             shape.quiet(d.pid, 8)
             note(f"{tag} 停稳(含判定用的 8 秒)")
             for t in re.findall(r"^\s*(?:roa[46]|ipv[46]) table (\w+)", c.text, re.M) + ["master4", "master6"]:
@@ -763,8 +766,8 @@ def run(a):
         with open(a.conf + "/shape.json") as f:
             want = json.load(f)
         c = shape.Conf(a.conf, tmp + "/conf")
-        if set(want) - set(c.bgp):
-            raise SystemExit(f"shape.json 里有配置里没有的会话:{set(want) - set(c.bgp)}")
+        if set(want) - set(c.bgp) - c.dead:
+            raise SystemExit(f"shape.json 里有配置里没有的会话:{set(want) - set(c.bgp) - c.dead}")
         if a.filtered:
             for p in __import__("glob").glob(tmp + "/conf/sessions/*.conf"):
                 with open(p) as f:
@@ -865,7 +868,9 @@ def run(a):
             for k, f in feeds.items():
                 f.cmd(f"dump {d}/to-{k}")
                 f.want("dumped", 300)
-            if a.pack:  # 全量表时每个时刻几个 GB;比的时候再逐个解开
+            if a.pack:  # 全量表时每个时刻几个 GB;比的时候再逐个解开,大小对不上就不比
+                with open(d + "/pack.json", "w") as f:
+                    json.dump({f"to-{k}": os.path.getsize(f"{d}/to-{k}") for k in feeds}, f)
                 subprocess.run(["zstd", "-q", "-T0", "--rm", *(f"{d}/to-{k}" for k in feeds)], check=True)
             alive()
             down = {k: info(k) for k in c.bgp if not info(k).startswith("Established")}
@@ -1091,6 +1096,10 @@ def diff(a):
             for d in (x, y):
                 if pack:
                     subprocess.run(["zstd", "-q", "-d", "-f", f"{d}/{f}.zst", "-o", f"{d}/{f}"], check=True)
+                    with open(d + "/pack.json") as g:
+                        want = json.load(g)[f]
+                    if os.path.getsize(f"{d}/{f}") != want:
+                        raise SystemExit(f"{d}/{f} 解开后大小不对:{os.path.getsize(f'{d}/{f}')},应是 {want}")
                 index_lines(f"{d}/{f}", f"{d}/{f}.idx", lambda ln: b" ".join(ln.split(b" ", 2)[:2]))
             diff_lines(r, f"{step} 发给 {f[3:]}", f"{x}/{f}.idx", f"{y}/{f}.idx")
             if pack:

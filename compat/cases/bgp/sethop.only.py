@@ -42,6 +42,8 @@ def run(t):
                 want = got.get(how[v.replace("只有它", "另有团体")])
                 if not want or got.get(net) != want:
                     bad.append(f"{kind}:{v} 发了 {got.get(net)},应与另有团体时一样是 {want}")
+    t.rec("有意差异", f"{len(bad)} 条不一致" if bad else "全部正确")
+    bad_before = len(bad)
 
     # 警告
     def bgp(name, asn, chan="export where proto = \"s1\";", opt=""):
@@ -77,5 +79,6 @@ def run(t):
         check(w + ",next hop keep", c + "\n" + bgp("peer1", 64501, 'export where proto = "s1"; next hop keep;'))
         check(w + ",不导出", c + "\n" + bgp("peer1", 64501, "export none;"))
     check("在导出过滤器里设", PLAIN + "\n" + bgp("peer1", 64501, f"export filter {{ {NH} accept; }};"))
+    t.rec("警告", f"{len(bad) - bad_before} 条不一致" if len(bad) > bad_before else "全部正确")
     if bad:
         raise AssertionError(f"{len(bad)} 条:\n" + "\n".join(bad))
