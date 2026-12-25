@@ -530,7 +530,7 @@ def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
         if c.count("import filter rpki_in;") != 2:
             die("上游通道的写法变了,开不了 import keep filtered")
         with open(conf_path, "w") as f:
-            f.write(c.replace("import filter rpki_in;", "import keep filtered; import filter rpki_in;"))
+            f.write(c.replace("import filter rpki_in;", "import keep filtered filter rpki_in;"))
     rtr = Feed([*dut_ns.pre, sys.executable, "-I", rtr_py, str(RTR_PORT), vrp])
     roas = [int(x) for x in rtr.want("ready", 180)[1:]]
     others = [rtr]
@@ -936,7 +936,21 @@ time.sleep(1e9)
 
     if a.only:
         for r in results:
-            print(f"{a.only} 第 {r['round']} 遍:内核 {r['kernel']},上游 {[x.split(':')[1].split() for x in r['imports']['upstream']]}", flush=True)
+            rej = f",被拒 {len(r['rejected'])} 条" if "rejected" in r else ""
+            print(f"{a.only} 第 {r['round']} 遍:内核 {r['kernel']},上游 {[x.split(':')[1].split() for x in r['imports']['upstream']]}{rej}", flush=True)
+        if a.rejected and len(results) > 1:
+            sets = [set(r["rejected"]) for r in results]
+            if all(s == sets[0] for s in sets[1:]):
+                print(f"被拒前缀 {len(sets[0])} 条,{len(results)} 遍完全一致", flush=True)
+            else:
+                sizes = [len(s) for s in sets]
+                union = set().union(*sets)
+                common = set.intersection(*sets)
+                print(f"被拒前缀各遍数量 {sizes},并集 {len(union)},交集 {len(common)}", flush=True)
+                for i, s in enumerate(sets):
+                    diff = sorted(s - common)
+                    if diff:
+                        print(f"  第 {i+1} 遍多出 {len(diff)} 条:{diff[:8]}", flush=True)
         for x in (active_ballast, *idle):
             x.kill()
             x.wait()
