@@ -3004,7 +3004,7 @@ fn a_stuck_shard_stops_the_reading() {
         let (mut k, mut full) = (0, false);
         // 排着的都取出来了、只堵着半路上的:照样算有没送完的,收的一方靠这个定时
         while r.flush() {
-            assert_eq!(r.behind().since, None);
+            assert_eq!(r.behind().due, None);
             for _ in 0..1000 {
                 later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);
                 k += 1;
@@ -3012,7 +3012,7 @@ fn a_stuck_shard_stops_the_reading() {
             assert!(k < 100_000, "堵不住");
         }
         let b = r.behind();
-        assert!(b.len > 0 && b.len <= 1000 && b.since.is_some(), "{b:?}");
+        assert!(b.len > 0 && b.len <= 1000 && b.due.is_some(), "{b:?}");
         while !full {
             for _ in 0..TURN {
                 later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);

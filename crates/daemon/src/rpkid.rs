@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum RpkiMsg {
     Start {
@@ -140,11 +140,6 @@ struct Inst {
     warned: bool,
 }
 
-/// 来源一直有数据来时,收下的最多压这么久就开始进表:撤销要等进了表才生效。只是开始:来源不停的话,
-/// 排在后面的还要更晚。
-/// 比首次灌表读完要的时间长一点,更短就又成了边读边进表,抢同一个核。
-const HOLD: Duration = Duration::from_millis(500);
-
 impl Inst {
     /// 刚收下的先生效;套接字读空了、或者攒多了,才往表里送。分片忙时不等,腾出位置会叫醒本线程。
     ///
@@ -166,7 +161,7 @@ impl Inst {
             let b = c.behind();
             let line = if self.full { b.max / 2 } else { b.max };
             let over = |b: &Behind| b.stuck || b.len >= line;
-            let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
+            let late = b.due.is_some_and(|t| t <= Instant::now());
             if !more || self.full || asked || late || b.direct || b.len >= b.max {
                 let mut least = if late || asked { 2 } else { 1 };
                 loop {
@@ -214,8 +209,10 @@ impl Inst {
             if *waiting {
                 return None;
             }
-            let left = HOLD.saturating_sub(c.as_ref()?.behind().since?.elapsed());
-            Some(BTime(BTime::now().0 + left.as_micros() as i64))
+            let due = c.as_ref()?.behind().due?;
+            let left = due.saturating_duration_since(Instant::now());
+            // 往上取整:早醒一点就又要等一次
+            Some(BTime(BTime::now().0 + left.as_micros() as i64 + 1))
         };
         self.chans.iter().zip(&self.waiting).filter_map(of).min()
     }
@@ -685,10 +682,9 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::msg::Hooks;
-    use rbird_rib::{RibConfig, TableConfig};
+    use rbird_rib::{Limit, LimitAction, RibConfig, TableConfig};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::Instant;
 
     const T: TableId = TableId(1);
 
@@ -795,11 +791,103 @@ mod tests {
         x.hand_over(false);
         assert!(valid(&rib, 1), "还压着");
         let left = x.deadline().unwrap().0 - BTime::now().0;
-        assert!(left <= HOLD.as_micros() as i64, "{left}");
+        assert!(left <= 500_001, "{left}");
         std::thread::sleep(Duration::from_micros(left.max(0) as u64));
         x.hand_over(false);
         within("撤销", Duration::from_secs(1), || !valid(&rib, 1));
         assert!(x.deadline().is_none());
+    }
+
+    /// 套接字里一直有没读的,照主循环那样只靠定时器醒,过这么久。返回醒了几次。
+    fn run_for(x: &mut Inst, d: Duration) -> u32 {
+        let (end, mut n) = (Instant::now() + d, 0);
+        x.more = true;
+        x.hand_over(false);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let due = x.deadline().map(|t| (t.0 - BTime::now().0).max(0) as u64);
+            let wait = due.map_or(left, |t| left.min(Duration::from_micros(t)));
+            std::thread::sleep(wait);
+            if Instant::now() >= end {
+                return n;
+            }
+            n += 1;
+            x.hand_over(false);
+        }
+    }
+
+    /// 压着的全是已经生效的新增:不因为压久了就去和读抢,读空了才送;来源一直不停的,到兜底的时限也送。
+    /// 等的时候不空转。
+    #[test]
+    fn additions_in_effect_wait_until_everything_is_read() {
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        for quiet in [true, false] {
+            let (_r, _main, rib) = table();
+            let (mut x, _peer) = inst(&rib);
+            put(&mut x, &a, 1, true);
+            let n = run_for(&mut x, Duration::from_millis(1500));
+            assert!(valid(&rib, 1), "当场生效");
+            assert_eq!(progress(&x), (1, 0), "不该送");
+            assert!(n <= 2, "空转了 {n} 次");
+            // 后来的不把时限往后推
+            put(&mut x, &a, 2, true);
+            if quiet {
+                x.more = false;
+                x.hand_over(false);
+            } else {
+                let n = run_for(&mut x, Duration::from_millis(9000));
+                assert!(n <= 4, "空转了 {n} 次");
+            }
+            assert_eq!(progress(&x), (2, 2), "{quiet}");
+            assert!(x.deadline().is_none());
+        }
+    }
+
+    /// 新增里夹了撤销:从撤销来的时候算,半秒就开始送;次序不变。
+    #[test]
+    fn a_withdrawal_among_additions_goes_out_on_time() {
+        let (_r, _main, rib) = table();
+        let (mut x, _peer) = inst(&rib);
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        put(&mut x, &a, 1, true);
+        put(&mut x, &a, 2, true);
+        run_for(&mut x, Duration::from_millis(700));
+        assert_eq!(progress(&x), (2, 0), "还没有撤销");
+        // 1 撤了又来,2 撤了;之后还有新增
+        for (k, on) in [(1, false), (1, true), (2, false), (3, true)] {
+            put(&mut x, &a, k, on);
+        }
+        x.hand_over(false);
+        let left = x.deadline().unwrap().0 - BTime::now().0;
+        assert!((300_000..=500_001).contains(&left), "{left}");
+        let n = run_for(&mut x, Duration::from_millis(800));
+        assert_eq!(progress(&x), (6, 6));
+        assert!(n <= 3, "空转了 {n} 次");
+        within("撤销", Duration::from_secs(1), || !valid(&rib, 2));
+        assert!(valid(&rib, 1) && valid(&rib, 3));
+    }
+
+    /// 限了条数的通道,新增也要进了表才管用:照撤销的时限送。
+    #[test]
+    fn additions_under_a_limit_go_out_on_time() {
+        let (_r, _main, rib) = table();
+        let (mut x, _peer) = inst(&rib);
+        let mut c = channel();
+        c.limits.import = Some(Limit {
+            max: 10,
+            action: LimitAction::Block,
+        });
+        rib.reconfigure_channel(c).unwrap();
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        put(&mut x, &a, 1, true);
+        x.more = true;
+        x.hand_over(false);
+        assert_eq!(progress(&x), (1, 0));
+        assert!(!valid(&rib, 1), "会不会超限还不知道");
+        let n = run_for(&mut x, Duration::from_millis(800));
+        assert_eq!(progress(&x), (1, 1));
+        assert!(n <= 3, "空转了 {n} 次");
+        within("进表", Duration::from_secs(1), || valid(&rib, 1));
     }
 
     /// 对方只发不收,逼着我们不停地回请求:没发出去的最多留两个报文;它肯收了以后,收到的个个完整,

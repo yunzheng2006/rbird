@@ -1,6 +1,6 @@
 //! 导入:校验、填递归下一跳、入方向过滤、去重、按分片攒批。在收报文的线程里跑。
 
-use crate::ahead::{Ahead, Step};
+use crate::ahead::{Ahead, Step, HOLD};
 use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::drive::Owed;
@@ -32,7 +32,8 @@ const EARLY: usize = 16 * 1024;
 /// [`Ahead::weight`]。
 const AHEAD: usize = 1 << 20;
 const AHEAD_TIGHT: usize = 32 * 1024;
-/// [`Importer::flush_some`] 一次送多少条(折合)。
+/// [`Importer::flush_some`] 一次送多少条(折合)。单核上这么多约占十毫秒 CPU,几个线程抢着跑时要等到
+/// 四五十毫秒才送完。
 const BITE: usize = 16 * 1024;
 /// 扩展属性超过这么多字节的,上面两处只留最近一份:份数有上限而每份多大由对端说了算,开了扩展
 /// 报文时一份能到 64 KB,全留着一个会话能攒一百多兆。正常的只有一两百字节。
@@ -102,7 +103,7 @@ pub struct Importer {
     /// 一共收下多少条(操作也算一条)、其中已经往分片送完多少。
     taken: u64,
     handed: u64,
-    /// 整理好了、分片还没全收下的,最早是什么时候来的。
+    /// 整理好了、分片还没全收下的,最晚什么时候该接着送。
     started: Option<Instant>,
 }
 
@@ -132,8 +133,9 @@ pub struct Behind {
     pub stuck: bool,
     /// 每读一轮就该送一次。
     pub direct: bool,
-    /// 没送完的里头,最早的一条什么时候收下的;堵在半路的也算。
-    pub since: Option<Instant>,
+    /// 没送完的最晚什么时候该开始送,堵在半路的也算;都送完了是 `None`。要不要送、定时器定到几时,
+    /// 都只看它:两处各算各的,对不上就空转。
+    pub due: Option<Instant>,
 }
 impl Behind {
     /// 该不该停读;`was` 是现在停着没有。停下之后降到一半再读,免得读读停停。
@@ -259,12 +261,15 @@ impl Importer {
     pub fn take_effect(&mut self) {
         self.show_early();
         let ok = self.shows_early() && self.reads_ahead();
+        if !ok {
+            self.ahead.not_early();
+        }
         let Some((t, _)) = &self.roa else { return };
         // 各段各有自己的一轮,但一起换上去:段切得很碎时,逐段换要慢几千倍
         let mut new: Vec<_> = (self.ahead.unseen())
             .map(|c| (c.fresh(), &mut c.round))
             .collect();
-        new.retain(|(n, _)| ok && !n.is_empty());
+        new.retain(|(n, _)| !n.is_empty());
         if !new.is_empty() {
             t.early_all(new.iter_mut().map(|(n, r)| (&mut **r, &n[..])));
         }
@@ -308,7 +313,7 @@ impl Importer {
             calm: self.rib.pressure.parts().0 == PressureLevel::Normal,
             stuck: self.blocked && !self.reads_ahead(),
             direct: !self.reads_ahead(),
-            since: self.started.or_else(|| self.ahead.since()),
+            due: self.started.into_iter().chain(self.ahead.due()).min(),
         }
     }
 
@@ -819,7 +824,7 @@ impl Importer {
             self.handed = self.taken - self.ahead.len() as u64;
             return true;
         }
-        self.started.get_or_insert_with(Instant::now);
+        self.started.get_or_insert_with(|| Instant::now() + HOLD);
         false
     }
 
@@ -828,7 +833,7 @@ impl Importer {
         let Some(s) = self.ahead.pop() else {
             return false;
         };
-        self.started = Some(s.at());
+        self.started = Some(s.due());
         match s {
             Step::Op(op, _) => self.queue_op(op),
             Step::Chunk(c) => {

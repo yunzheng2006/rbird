@@ -7,7 +7,7 @@ use rbird_core::*;
 use std::collections::VecDeque;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 一段最多这么多条。一段用一个标记,生效、送完都按段算。
 pub(crate) const CHUNK: usize = 16 * 1024;
@@ -17,6 +17,13 @@ pub(crate) const COST: usize = size_of::<Packed>();
 /// 每一步(一段、一次操作)另外顶多少条:内存是小头,分片做一次操作、提前生效一段都比一条费事得多。
 /// 来源不等我们查询就能连着报"整个重来",一次只花几十字节,只按条数算的话上限形同虚设。
 const STEP: usize = 64;
+
+/// 进了表才管用的(撤销、操作、没能提前生效的新增)最多压这么久就该开始送。只是开始:来源不停的话,
+/// 排在后面的还要更晚。
+pub(crate) const HOLD: Duration = Duration::from_millis(500);
+/// 前头全是已经生效的新增时放宽到这么久:早送没有好处,反而和读抢同一个核,后面的 ROA 生效得更晚。
+/// 晚到的只是 `show` 里的条数、经 pipe 转出去的,和 ROA 变化引起的重判。只防来源一直不停地发。
+const LAST: Duration = Duration::from_secs(10);
 
 /// 压紧的一条:首次灌表能攒上百万条,照收件箱里的样子放要占三四倍。IPv4 的地址放在 `lo`。
 struct Packed {
@@ -79,18 +86,20 @@ pub(crate) struct Chunk {
     src: RouteSrc,
     attrs: Option<Arc<RouteAttrs>>,
     /// 第一条什么时候来的。
-    pub at: Instant,
+    at: Instant,
+    /// 里头进了表才管用的,最早的一条什么时候来的。
+    need: Option<Instant>,
     items: Vec<Packed>,
     /// 前多少条已经看过要不要提前生效。
-    seen: usize,
+    seen: u32,
     /// 提前生效过的,是哪一轮。
     pub round: Option<u64>,
 }
 impl Chunk {
     /// 还没提前生效的新增。
     pub fn fresh(&mut self) -> Vec<Net> {
-        let from = std::mem::replace(&mut self.seen, self.items.len());
-        let new = self.items[from..].iter().filter(|p| p.on);
+        let from = std::mem::replace(&mut self.seen, self.items.len() as u32);
+        let new = self.items[from as usize..].iter().filter(|p| p.on);
         new.filter_map(Packed::net).collect()
     }
     pub fn updates(self) -> impl Iterator<Item = RouteUpdate> {
@@ -110,10 +119,17 @@ pub(crate) enum Step {
     Op(ChannelOp, Instant),
 }
 impl Step {
-    pub fn at(&self) -> Instant {
+    fn need(&self) -> Option<Instant> {
         match self {
-            Step::Chunk(c) => c.at,
-            Step::Op(_, at) => *at,
+            Step::Chunk(c) => c.need,
+            Step::Op(_, at) => Some(*at),
+        }
+    }
+    /// 最晚什么时候该开始送。
+    pub fn due(&self) -> Instant {
+        match self {
+            Step::Chunk(c) => c.need.map_or(c.at + LAST, |t| t + HOLD),
+            Step::Op(_, at) => *at + HOLD,
         }
     }
 }
@@ -124,6 +140,8 @@ pub(crate) struct Ahead {
     len: usize,
     /// 各段空着的格子。
     spare: usize,
+    /// 进了表才管用的,最早在第几步。
+    need: Option<usize>,
 }
 impl Ahead {
     pub fn len(&self) -> usize {
@@ -140,9 +158,10 @@ impl Ahead {
     pub fn bytes(&self) -> usize {
         (self.len + self.spare) * COST + self.q.capacity() * size_of::<Step>()
     }
-    /// 最早的一条什么时候来的。
-    pub fn since(&self) -> Option<Instant> {
-        self.q.front().map(Step::at)
+    /// 最晚什么时候该开始送。
+    pub fn due(&self) -> Option<Instant> {
+        let need = self.need.and_then(|i| self.q.get(i)).map(Step::due);
+        self.q.front().map(Step::due).into_iter().chain(need).min()
     }
     /// 放不进来(不是 ROA)就退回。
     pub fn push(&mut self, u: RouteUpdate) -> Result<(), RouteUpdate> {
@@ -157,6 +176,7 @@ impl Ahead {
             same && c.src.global == u.src.global && c.items.len() < CHUNK
         };
         self.len += 1;
+        let on = p.on;
         match self.q.back_mut() {
             Some(Step::Chunk(c)) if fits(c) => {
                 self.spare -= c.items.capacity() - c.items.len();
@@ -170,16 +190,24 @@ impl Ahead {
                 src: u.src,
                 attrs: u.attrs,
                 at: Instant::now(),
+                need: None,
                 items: vec![p],
                 seen: 0,
                 round: None,
             })),
+        }
+        if let (false, Some(Step::Chunk(c))) = (on, self.q.back_mut()) {
+            if c.need.is_none() {
+                c.need = Some(Instant::now());
+                self.need.get_or_insert(self.q.len() - 1);
+            }
         }
         Ok(())
     }
     pub fn push_op(&mut self, op: ChannelOp) {
         self.len += 1;
         self.q.push_back(Step::Op(op, Instant::now()));
+        self.need.get_or_insert(self.q.len() - 1);
     }
     pub fn pop(&mut self) -> Option<Step> {
         let s = self.q.pop_front()?;
@@ -190,20 +218,40 @@ impl Ahead {
             }
             Step::Op(..) => self.len -= 1,
         }
+        self.need = match self.need {
+            // 轮到它了才往后找下一个:每一步总共只看一遍
+            Some(0) => self.q.iter().position(|s| s.need().is_some()),
+            n => n.map(|i| i - 1),
+        };
         if self.q.is_empty() {
             // 攒过很多步的,别一直占着
             self.q.shrink_to(64);
         }
         Some(s)
     }
+    /// 从第几步起还没看过要不要提前生效。
+    fn unseen_from(&self) -> usize {
+        let done = |s: &Step| matches!(s, Step::Chunk(c) if c.seen as usize == c.items.len());
+        self.q.iter().rposition(done).map_or(0, |i| i + 1)
+    }
     /// 还没提前生效的那几段,从早到晚。它们总在队尾。
     pub fn unseen(&mut self) -> impl Iterator<Item = &mut Chunk> {
-        let new = |s: &Step| matches!(s, Step::Chunk(c) if c.seen == c.items.len());
-        let from = self.q.iter().rposition(new).map_or(0, |i| i + 1);
+        let from = self.unseen_from();
         self.q.range_mut(from..).filter_map(|s| match s {
             Step::Chunk(c) => Some(c),
             Step::Op(..) => None,
         })
+    }
+    /// 新来的不能提前生效:要进了表才管用。
+    pub fn not_early(&mut self) {
+        for i in self.unseen_from()..self.q.len() {
+            if let Some(Step::Chunk(c)) = self.q.get_mut(i) {
+                if !c.fresh().is_empty() {
+                    c.need = Some(c.at);
+                    self.need = Some(self.need.map_or(i, |n| n.min(i)));
+                }
+            }
+        }
     }
 }
 
@@ -249,6 +297,53 @@ mod tests {
             assert_eq!((q.len(), q.weight()), (0, 0));
             assert!(q.bytes() <= 128 * size_of::<Step>(), "{}", q.bytes());
         }
+    }
+
+    /// 到期时刻是顺手记的:随便怎么进、出,都和从头扫一遍算出来的一样。
+    #[test]
+    fn due_matches_a_full_scan() {
+        let src = RouteSrc {
+            proto: ProtoId(1),
+            private: 0,
+            global: 1,
+        };
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        let (mut q, mut seed, mut hit) = (Ahead::default(), 1u32, [0; 3]);
+        for k in 0..200_000u32 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let dice = seed >> 16 & 63;
+            match dice {
+                0 => q.push_op(ChannelOp::RefreshBegin),
+                1 => q.not_early(),
+                2..=9 => q.unseen().for_each(|c| drop(c.fresh())),
+                10..=13 => drop(q.pop()),
+                _ => {
+                    let net = Net::Roa4 {
+                        prefix: Prefix4::new((k << 8).into(), 24).unwrap(),
+                        max_len: 24,
+                        asn: 1,
+                    };
+                    // 换来源就另起一段
+                    let src = RouteSrc {
+                        global: seed >> 24 & 1,
+                        ..src
+                    };
+                    let attrs = (dice != 14).then(|| a.clone());
+                    assert!(q.push(RouteUpdate { net, src, attrs }).is_ok());
+                }
+            }
+            if k % 5000 == 0 {
+                while q.pop().is_some() {}
+            }
+            assert_eq!(q.need, q.q.iter().position(|s| s.need().is_some()));
+            assert_eq!(q.due(), q.q.iter().map(Step::due).min(), "{k}");
+            hit[match (q.is_empty(), q.need) {
+                (true, _) => 0,
+                (_, None) => 1,
+                _ => 2,
+            }] += 1;
+        }
+        assert!(hit.iter().all(|n| *n > 0), "{hit:?}");
     }
 
     #[test]
