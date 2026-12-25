@@ -52,6 +52,7 @@ libc = ctypes.CDLL(None)
 # --- 标记前缀 ---
 MARKER_SINGLE = "198.51.100.0/24"
 BULK_BASE = "100.64.0.0"
+BULK_BASE_INT = struct.unpack("!I", socket.inet_aton(BULK_BASE))[0]
 BULK_DEFAULT = 5000
 
 def spawn_proc(c, **kw):
