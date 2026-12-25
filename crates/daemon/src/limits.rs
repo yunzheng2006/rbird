@@ -45,6 +45,8 @@ pub struct Limits {
     pub kernel_lag: i64,
     /// 不经两次确认就应用配置的途径(脚本里的 `configure`、SIGHUP)一律拒绝。
     pub strict: bool,
+    /// 存不存配置版本。关掉时存档目录完全不碰:不建、不写,也不读里面已有的。
+    pub archive: bool,
     /// 配置版本存在哪里;不写按控制口的路径取默认位置。
     pub state_dir: Option<String>,
     /// 留多少份。
@@ -77,6 +79,7 @@ impl Default for Limits {
             kernel_gather: 0,
             kernel_lag: 10_000_000,
             strict: false,
+            archive: true,
             state_dir: None,
             history: 20,
             plan_time: 3_000_000,
@@ -100,6 +103,10 @@ pub fn parse(text: &str) -> Result<Limits, String> {
         r.map_err(|e| format!("{}: {e}", i + 1))?;
     }
     l.refuse |= l.shed;
+    if l.strict && !l.archive {
+        // 只许两段式提交,却又没有退路可存:什么都改不了
+        return Err("config-mode = strict needs config-archive = yes".into());
+    }
     let m = l.thresholds.memory;
     if !(m[0] < m[1] && m[1] < m[2] && m[2] <= 1000) {
         return Err("memory-elevated < memory-high < memory-critical <= 100% required".into());
@@ -140,6 +147,7 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
                 _ => return Err(format!("expected compat or strict, got `{v}`")),
             }
         }
+        "config-archive" => l.archive = boolean(v)?,
         "state-dir" if v.starts_with('/') => l.state_dir = Some(v.into()),
         "state-dir" => return Err("expected an absolute path".into()),
         "config-history" => l.history = num(v, 2, 1000)? as usize,
@@ -250,6 +258,20 @@ mod tests {
         // 0 以前表示"自动",留着不报错
         let l = parse("shards = 0\nbgp-threads = 3").unwrap();
         assert_eq!((l.shards, l.bgp_threads), (1, 3));
+    }
+
+    #[test]
+    fn the_archive_can_be_turned_off_but_not_in_strict_mode() {
+        assert!(parse("").unwrap().archive);
+        assert!(!parse("config-archive = no").unwrap().archive);
+        assert!(parse("config-archive = maybe").is_err());
+        for t in [
+            "config-mode = strict\nconfig-archive = no",
+            "config-archive = no\nconfig-mode = strict",
+        ] {
+            assert!(parse(t).is_err(), "{t}");
+        }
+        assert!(parse("config-mode = strict\nconfig-archive = yes").is_ok());
     }
 
     #[test]

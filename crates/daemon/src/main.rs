@@ -144,7 +144,15 @@ fn main() {
     // `-p` 只看指定的文件,不碰存档
     let (mut txn, boot) = if a.parse_only {
         let cfg = rbird_conf::parse(&a.config).unwrap_or_else(|e| die(e));
-        (None, txn::Boot { cfg, why: None })
+        (
+            None,
+            txn::Boot {
+                cfg,
+                why: None,
+                note: None,
+                problem: None,
+            },
+        )
     } else {
         let mut t = txn::Txn::new(&limits, &a.socket);
         let b = t.boot(&a.config).unwrap_or_else(|e| die(e));
@@ -199,6 +207,12 @@ fn main() {
     if let Some(w) = boot.why {
         // 日志目标到这时才按配置打开
         log!(Warn, "{w}");
+    }
+    if let Some(p) = boot.problem {
+        log!(Err, "{p}");
+    }
+    if let Some(n) = boot.note {
+        log!(Info, "{n}");
     }
     if let Err(e) = huge {
         let e = process::strerror(&e);

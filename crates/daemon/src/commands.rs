@@ -378,6 +378,9 @@ impl Daemon {
                 self.apply_reply(id, new, how, timeout, "configure", None, o);
             }
             Command::ConfigurePlan { soft, file } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let Some(new) = self.load(file.as_deref(), o) else {
                     return;
@@ -393,6 +396,9 @@ impl Daemon {
                 }
             }
             Command::ConfigureCommit { plan, timeout } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let t = timeout.unwrap_or(crate::txn::DEFAULT_CONFIRM);
                 if t == 0 {
@@ -410,6 +416,9 @@ impl Daemon {
                 self.apply_reply(id, p.cfg, how, Some(t), &origin, Some(p.id), o);
             }
             Command::ConfigureRollback(want) => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 self.rollback(want.as_deref(), o);
             }
