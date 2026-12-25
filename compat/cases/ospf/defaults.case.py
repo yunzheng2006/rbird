@@ -5,11 +5,14 @@
   graceful restart 缺省 aware:c 平滑重启,到它回到 Full 之前 a 的内核路由一条不动
     (停着的时候邻居仍显示 Full 证不了什么:dead 有 40 秒,不当帮手也是这样)
   check link 缺省开:c 那头的网卡放倒,a 立刻撤掉,不等 dead(缺省 40 秒)
+  hello 缺省 10、dead 缺省 40:报文里写的是这两个数,实际也每 10 秒发一次;b 强杀后(链路还通)从最后一个 hello 起满 40 秒才撤
 接口类型也是缺省(广播),要等满 40 秒的 wait 才选出 DR,所以这个用例要跑一分多钟。
 """
 import json
 import os
 import re
+import statistics
+import struct
 import sys
 import time
 
@@ -21,7 +24,7 @@ from ospfnet import KERN, full, lsadb  # noqa: E402
 import lab  # noqa: E402
 import routemon  # noqa: E402
 
-COVERS = ["OSPF-010", "OSPF-018", "M6-ospf-check-link"]
+COVERS = ["OSPF-002", "OSPF-010", "OSPF-018", "OSPF-019", "M6-ospf-check-link"]
 N = 18
 AREA = '  area 0 {\n    interface "l*";\n  };\n'
 BREAKS = [
@@ -29,6 +32,7 @@ BREAKS = [
     ("ecmp 缺省:到 b 的下一跳个数", "  area 0 {", "  ecmp yes limit 17;\n  area 0 {"),
     ("gr 缺省:c 回到 Full 之前 a 的内核里动过的路由", "  area 0 {", "  graceful restart no;\n  area 0 {"),
     ("export 缺省 none:b 学到的外部路由", "  ipv4;\n", "  ipv4 { export all; };\n"),
+    ("hello、dead 缺省:报文里写的", 'interface "l*";', 'interface "l*" { dead 41; };'),
     ("check link 缺省:2 秒之内撤掉", 'interface "l*";', 'interface "l*" { check link no; };'),
 ]
 MUTATE = BREAKS[0][1:]
@@ -85,6 +89,18 @@ def run(t):
     for v in (2, 3):
         mine = [o for i, sent, _, o in cap.packets() if sent and i == index and o[:2] == bytes([v, 1])]
         t.rec(f"v{v} hello 全文", mine[-1].hex() if mine else "没有")
+    # v2 的 dead 是 4 字节,v3 是 2 字节
+    said = []
+    for v in (2, 3):
+        o = [o for i, sent, _, o in cap.packets() if sent and i == index and o[:2] == bytes([v, 1])][-1]
+        said.append((*struct.unpack("!H", o[28:30] if v == 2 else o[24:26]), *struct.unpack("!I" if v == 2 else "!H", o[32:36] if v == 2 else o[26:28])))
+    must(t, "hello、dead 缺省:报文里写的", said, [(10, 40), (10, 40)])
+    gaps = []
+    for v in (2, 3):
+        at = [x for x, i, sent, _, o in cap.timed() if sent and i == index and o[:2] == bytes([v, 1])]
+        gaps.append([round(y - x, 2) for x, y in zip(at, at[1:])][1:])
+    print(f"{t.impl} hello 实际间隔:{gaps}", flush=True)
+    must(t, "hello 缺省:实际间隔", [len(g) >= 3 and round(statistics.median(g)) for g in gaps], [10, 10])
     t.rec("内核", a.routes(3100))
     for i in ("core4", "core6"):
         t.rec("数据库 " + i, lsadb(d("show ospf lsadb " + i).raw))
@@ -125,3 +141,20 @@ def run(t):
     must(t, "check link 缺省:2 秒之内撤掉", {k: gone.get(k, 99) < 2 for k in ("邻居", "路由")}, {"邻居": True, "路由": True})
     calm()
     t.rec("放倒之后的内核", a.routes(3100))
+
+    # 四、b 强杀,链路还通:只能等 dead
+    l0 = int(a.sh(["ip", "-o", "link", "show", "dev", "l0"]).split(":")[0])
+    must(t, "强杀之前 l0 上的邻居", state("l0"), [["Full"], ["Full"]])
+    pb.kill()
+    left, end = {}, time.monotonic() + 60
+    while len(left) < 2 and time.monotonic() < end:
+        for v, s in zip((2, 3), state("l0")):
+            if not s:
+                left.setdefault(v, time.time())
+        time.sleep(0.05)
+    took = []
+    for v in (2, 3):
+        last = [x for x, i, sent, _, o in cap.timed() if not sent and i == l0 and o[:2] == bytes([v, 1])][-1]
+        took.append(round(left[v] - last, 2) if v in left else 99)
+    print(f"{t.impl} dead 缺省:最后一个 hello 之后 {took} 秒撤掉邻居", flush=True)
+    must(t, "dead 缺省:最后一个 hello 之后 40 秒撤掉", [39.5 <= x <= 41.5 for x in took], [True, True])

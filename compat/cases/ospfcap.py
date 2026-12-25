@@ -30,6 +30,10 @@ class Cap:
 
     def packets(self):
         """[(接口号, 是否本机发出, 源地址, OSPF 报文)];只取完整的记录。v6 的源地址给空串。"""
+        return [x[1:] for x in self.timed()]
+
+    def timed(self):
+        """同上,最前面多一个抓到的时刻(time.time())。"""
         with open(self.path, "rb") as f:
             b = f.read()
         e = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}[b[:4]]
@@ -38,14 +42,15 @@ class Cap:
         out, p = [], 24
         while p + 16 <= len(b):
             n = struct.unpack(e + "I", b[p + 8:p + 12])[0]
+            sec, usec = struct.unpack(e + "II", b[p:p + 8])
             r, p = b[p + 16:p + 16 + n], p + 16 + n
             if len(r) < n:
                 break
             index, sent, x = struct.unpack("!I", r[4:8])[0], r[10] == 4, r[20:]
             if x[0] >> 4 == 4:
-                out.append((index, sent, ip4(x[12:16]), x[(x[0] & 15) * 4:struct.unpack("!H", x[2:4])[0]]))
+                out.append((sec + usec / 1e6, index, sent, ip4(x[12:16]), x[(x[0] & 15) * 4:struct.unpack("!H", x[2:4])[0]]))
             else:
-                out.append((index, sent, "", x[40:]))
+                out.append((sec + usec / 1e6, index, sent, "", x[40:]))
         return out
 
     def hello(self, src):

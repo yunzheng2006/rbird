@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 from ospfnet import settle  # noqa: E402
 
-COVERS = ["CMD-035", "CMD-047", "OSPF-015"]
+COVERS = ["CMD-035", "CMD-047"]
 MUTATE = ('interface "to-b"', 'interface "to-x"')
 
 
