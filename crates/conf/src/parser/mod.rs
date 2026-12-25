@@ -714,15 +714,20 @@ pub fn parse_cli_filter(cfg: &Config, text: &str) -> PResult<CliFilter> {
     .unwrap_or_else(|e| Err(plain_err(e.to_string())))
 }
 
-pub fn eval_cli(cfg: &Config, text: &str, env: Option<&dyn FilterEnv>) -> PResult<String> {
+pub fn eval_cli<E: FilterEnv>(
+    cfg: &Config,
+    text: &str,
+    env: impl FnOnce() -> E + Send,
+) -> PResult<String> {
     big_stack(|| {
+        let env = env();
         let mut p = cli_parser(cfg, text);
         let t = p.term()?;
         p.expect(&Tok::End)?;
         let ev = Eval {
             prog: &p.prog,
             sink: &p.msgs,
-            env,
+            env: Some(&env),
         };
         match inst::eval(&ev, t) {
             Ok(v) => Ok(v.format()),

@@ -529,16 +529,18 @@ impl Daemon {
                 }
                 o.end(0, "");
             }
-            Command::Eval(t) => match rbird_conf::cli::eval(&self.cfg, &t, Some(&self.rib.filter_env())) {
-                Ok(s) => o.end(23, s),
-                // 具体原因官方只写进日志
-                Err(e) if e.msg.starts_with("runtime error") => {
-                    let why = e.msg.rsplit_once(" (").map_or(&*e.msg, |x| x.1);
-                    log!(Err, "filters, {}", why.trim_end_matches(')'));
-                    o.end(8008, "runtime error");
+            Command::Eval(t) => {
+                match rbird_conf::cli::eval(&self.cfg, &t, || self.rib.filter_env()) {
+                    Ok(s) => o.end(23, s),
+                    // 具体原因官方只写进日志
+                    Err(e) if e.msg.starts_with("runtime error") => {
+                        let why = e.msg.rsplit_once(" (").map_or(&*e.msg, |x| x.1);
+                        log!(Err, "filters, {}", why.trim_end_matches(')'));
+                        o.end(8008, "runtime error");
+                    }
+                    Err(e) => o.end(9001, e.msg),
                 }
-                Err(e) => o.end(9001, e.msg),
-            },
+            }
             Command::Unsupported(n) => o.end(8010, format!("Command '{n}' is not supported")),
         }
     }
