@@ -523,6 +523,7 @@ def main():
         tiers.append(("5万条", conf, files, steps))
 
     total_bad = 0
+    total_untested = 0
     for name, conf, files, steps in tiers:
         print(f"\n{'=' * 50}")
         print(f"  {name}  ({min_rounds} 轮)")
@@ -587,9 +588,15 @@ def main():
                 print("  内存红反证失败:包装后仍达标")
                 total_bad += 1
         else:
-            print("  内存红反证跳过(LD_PRELOAD 不可用)")
+            print("  内存红反证未测(LD_PRELOAD 不可用)")
+            total_untested += 1
 
-    sys.exit(bool(total_bad))
+    if total_bad:
+        sys.exit(1)
+    if total_untested:
+        print(f"\n整场有 {total_untested} 项未测,不算通过")
+        sys.exit(2)
+    sys.exit(0)
 
 
 main()
