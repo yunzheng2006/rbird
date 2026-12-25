@@ -707,6 +707,71 @@ mod tests {
         assert!(x.deadline().is_none());
     }
 
+    /// 同一轮里先读了套接字、后处理"送完没有":刚读到的也要算在内。
+    #[test]
+    fn what_was_just_read_counts_when_asked() {
+        let (_m, main, rib) = table();
+        let (r, _mb) = Reactor::new(ReactorSize {
+            queue: 16,
+            flags: 1,
+            preallocate: false,
+        })
+        .unwrap();
+        let mut w = Worker {
+            r,
+            main,
+            rib,
+            insts: Vec::new(),
+            ifaces: Arc::default(),
+            next: 0,
+            serial: 0,
+            syncs: Vec::new(),
+        };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        w.msg(RpkiMsg::Start {
+            proto: ProtoId(1),
+            name: "rtr".into(),
+            cfg: Box::new(RpkiConfig {
+                host: "127.0.0.1".into(),
+                ip: Some([127, 0, 0, 1].into()),
+                port: l.local_addr().unwrap().port(),
+                max_version: 0,
+                roa4: true,
+                ..Default::default()
+            }),
+            channels: [Some(Box::new(channel())), None],
+            preference: [100; 2],
+            debug: 0,
+            vrf: IfIndex(0),
+        });
+        w.settle(0);
+        let (mut s, _) = l.accept().unwrap();
+        let token = w.insts[0].conn.as_ref().unwrap().token;
+        if w.insts[0].conn.as_ref().unwrap().connecting {
+            w.io(token, false, true);
+        }
+        w.settle(0);
+        s.read_exact(&mut [0; 8]).unwrap();
+        s.write_all(&[0, 3, 0, 7, 0, 0, 0, 8]).unwrap();
+        s.write_all(&[
+            0, 4, 0, 0, 0, 0, 0, 20, 1, 24, 24, 0, 10, 0, 1, 0, 0, 0, 0xfb, 0xf4,
+        ])
+        .unwrap();
+        // 两截可能分两次到
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut asked = 0;
+        while asked == 0 {
+            assert!(Instant::now() < end, "没读到");
+            w.io(token, true, false);
+            let had = w.insts[0].chans[0].as_ref().unwrap().progress().0;
+            assert_eq!(had, 0, "还没交给导入句柄,不然测不出东西");
+            let (tx, _rx) = std::sync::mpsc::channel();
+            w.msg(RpkiMsg::Sync(tx, BTime(BTime::now().0 + 5_000_000)));
+            asked = w.insts[0].chans[0].as_ref().unwrap().progress().0;
+        }
+        assert_eq!(asked, 1);
+    }
+
     /// 来源把数据切成小截发,发完就不吭声(连结束标记也没有):一秒内新增、撤销都要管用;
     /// 问"送完没有"时刚收下的也要算上。
     #[test]
