@@ -1,6 +1,7 @@
 """客户端发来的原文不保存、不外传(有意差异:官方把整条命令写进日志,日志又能经 echo 转给只读会话)。
 `debug commands` 与"最慢一次"只写固定的命令名,解析不了的写 invalid command;停用时附带的说明里控制字符换成空格。"""
 import os
+import re
 import sys
 import time
 
@@ -48,3 +49,9 @@ def run(t):
         raise AssertionError(f"控制字符原样出来了:{bad!r}")
     if "a [31mb c d" not in msg:
         raise AssertionError("说明没有显示出来:\n" + msg)
+    names = sorted(set(re.findall(r"CLI: (.*)", log)))
+    if not names:
+        raise lab.Fail("日志里没有命令那几行")
+    t.rec("日志里的命令名", names)
+    t.rec("转给只读会话的行数", heard.count("CLI: "))
+    t.rec("说明显示成", re.findall(r"a \[31mb c d", msg))

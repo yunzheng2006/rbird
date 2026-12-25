@@ -137,6 +137,7 @@ def one(t, name, more):
     r["断开过"] = len(re.findall(r"(?:big|small|watch): (?:Error|Received|Connection)", d.log()))
     print(name, json.dumps(r, ensure_ascii=False), flush=True)
     d.stop()
+    t.rec(name, json.dumps(r, ensure_ascii=False))
     return r
 
 

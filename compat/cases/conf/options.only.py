@@ -278,13 +278,15 @@ def run(t):
         r = subprocess.run([binary, "-p", "-c", "bird.conf"], cwd=d.dir, capture_output=True, text=True, timeout=20)
         return r.returncode, r.stderr.strip()
 
-    bad = []
+    bad, tried = [], {"不起作用但有提示": 0, "登记为不支持且报错": 0, "都接受且提示相同": 0}
     for name, text in NOOP.items():
         o, r = check(lab.BIRD, text), check(lab.rbird_path(), text)
         if o[0] != 0:
             bad.append(f"[用例写错,官方也不接受] {name}\n    {o[1]}")
         elif r[0] == 0 and name.split()[0] not in r[1]:
             bad.append(f"[静默忽略:没有实现,也不提示] {name}")
+        else:
+            tried["不起作用但有提示"] += 1
     for name, text in [*REFUSED.items(), *((x if isinstance(x, str) else str(x), x) for x in SAME)]:
         o, r = check(lab.BIRD, text), check(lab.rbird_path(), text)
         if o[0] != 0:
@@ -294,9 +296,17 @@ def run(t):
                 bad.append(f"[登记为不支持,却没有报错] {name}\n    {r[1]}")
             elif not re.search(r"bird\.conf:9:\d+", r[1]):
                 bad.append(f"[报错没有正确的行列] {name}\n    {r[1]}")
+            else:
+                tried["登记为不支持且报错"] += 1
         elif r[0] != 0:
             bad.append(f"[官方接受,rbird 拒绝] {name}\n    {r[1]}")
         elif r[1] != o[1].replace("bird: ", "rbird: ") and r[1] != o[1]:
             bad.append(f"[都接受,但提示不同] {name}\n    官方 {o[1]}\n    rbird {r[1]}")
+        else:
+            tried["都接受且提示相同"] += 1
     if bad:
         raise AssertionError(f"{len(bad)} 条不符:\n" + "\n".join(bad))
+    want = [len(NOOP), len(REFUSED), len(SAME)]
+    if list(tried.values()) != want:
+        raise lab.Fail(f"没有逐条试全:{tried},应是 {want}")
+    t.rec("试过几条", tried)
