@@ -15,6 +15,7 @@ use crate::mailbox::Taken;
 use crate::missing::Missing;
 use crate::nets::{covering, NetTab};
 use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
+use crate::recheck::{ENTRY, HELD};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
@@ -85,19 +86,26 @@ pub(crate) enum RawPart {
     New(u32),
     /// 从 `import table` 重放出来的,出自这一份属性。表里已经换了就作废:
     /// 取出来到送回来之间,对端可能又更新过。
-    ///
-    /// 后一个只对等重判的有用:ROA 还没收齐就重判,答案以后还可能变。被拒的接着留,放行的不再管。
-    Replay(Arc<RouteAttrs>, bool),
+    Replay(Arc<RouteAttrs>, After),
+}
+
+/// 重放之后,留的那份怎么办。只对等重判的有用。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum After {
+    /// 有定论了,释放。
+    Settled,
+    /// ROA 还没收齐就重判,答案以后还可能变:被拒的接着留,放行的释放,算没赶上。
+    Keep,
+    /// 同上,但是最后一次了:都释放,都算没赶上。
+    Lose,
 }
 
 #[derive(Clone)]
 pub(crate) enum DropKept {
-    /// 重判过了,剩下的是已经不算数的。做完报一声。
+    /// 到此为止,做完报一声。
     Done(Arc<Countdown>),
     /// 换了过滤器,不重判了;之后收到的接着留。
     Again,
-    /// 同上,但是已经到了收尾的时候。
-    Cancel(Arc<Countdown>),
 }
 
 /// 一批更新。平时一个报文只有一两个前缀,就放在消息里,不去申请内存:由一个线程申请、另一个
@@ -466,6 +474,8 @@ struct Raw {
     temp: bool,
     /// 其中当时判成被拒的,只对等重判的有意义。
     rejected: u32,
+    /// 等重判的用到了哪些属性、各几条:算占多少内存用。
+    held: HashMap<u32, u32, ahash::RandomState>,
 }
 impl Raw {
     fn new(t: &Table, seeds: &Seeds, temp: bool) -> Self {
@@ -474,7 +484,26 @@ impl Raw {
             count: 0,
             temp,
             rejected: 0,
+            held: HashMap::default(),
         }
+    }
+    /// 多留一条用到 `attr` 的,多占多少字节;`cost` 是这份属性多大。它在主表里也用着时算多了,宁可多算。
+    fn hold(&mut self, attr: u32, cost: usize) -> usize {
+        let n = self.held.entry(attr).or_insert(0);
+        *n += 1;
+        ENTRY + if *n == 1 { cost + HELD } else { 0 }
+    }
+    /// 少一条,少占多少。要在属性释放之前调。
+    fn unhold(&mut self, attr: u32, cost: usize) -> usize {
+        let Some(n) = self.held.get_mut(&attr) else {
+            return ENTRY;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return ENTRY;
+        }
+        self.held.remove(&attr);
+        ENTRY + cost + HELD
     }
 }
 impl Chan {
@@ -818,8 +847,8 @@ enum JobKind {
     Shed,
     /// `import table` 里主表没有对应的(被过滤、被上限挡住的):不转发流量,直接丢。
     ShedRaw,
-    /// 释放摘下来的、等重判的那些。
-    DropKept(Raw, Option<Arc<Countdown>>),
+    /// 释放摘下来的、等重判的那些。还在这一轮的算没重判;陈旧的要么会清掉,要么对端会重发。
+    DropKept(Raw, u8, Option<Arc<Countdown>>),
     PipeFeed {
         to: ChannelId,
         done: Arc<Countdown>,
@@ -923,8 +952,8 @@ pub(crate) struct Shard {
     unaccounted: usize,
     /// 正在处理的更新:原来就记在缺着的明细里。
     again: bool,
-    /// 正在放的是首次 ROA 收齐后的重判,见 `recheck.rs`。
-    quiet: bool,
+    /// 正在放的是首次 ROA 收齐后的重判(见 `recheck.rs`),那条是第几轮收到的。
+    quiet: Option<u8>,
     accounted: BTime,
     /// 什么时候该看看待发队列能不能缩([`rest`](Self::rest));没有撑大的就是空。
     tidy_at: Option<i64>,
@@ -1038,7 +1067,7 @@ impl Shard {
             given: Vec::new(),
             unaccounted: 0,
             again: false,
-            quiet: false,
+            quiet: None,
             accounted: BTime(0),
             tidy_at: None,
             loose: 0,
@@ -1263,9 +1292,12 @@ impl Shard {
                 // 正在释放的归它自己,通道没了就轮不到了
                 let mine = |j: &Job| j.ch == ch && matches!(j.kind, JobKind::DropKept(..));
                 while let Some(i) = self.jobs.iter().position(mine) {
-                    if let Some(JobKind::DropKept(raw, _)) = self.jobs.remove(i).map(|j| j.kind) {
-                        for n in (0..raw.nets.top()).filter(|n| raw.nets.live(*n)) {
-                            self.free_kept_net(ch, &raw, n);
+                    let j = self.jobs.remove(i).map(|j| j.kind);
+                    if let Some(JobKind::DropKept(mut raw, epoch, _)) = j {
+                        for n in 0..raw.nets.top() {
+                            if raw.nets.live(n) {
+                                self.free_kept_net(ch, &mut raw, epoch, n);
+                            }
                         }
                     }
                 }
@@ -1505,7 +1537,7 @@ impl Shard {
     /// 后台工作走的是哪份前缀。
     fn job_nets<'a>(&'a self, ch: ChannelId, t: TableId, k: &'a JobKind) -> Option<&'a NetTab> {
         match k {
-            JobKind::DropKept(r, _) => Some(&r.nets),
+            JobKind::DropKept(r, ..) => Some(&r.nets),
             JobKind::PurgeRaw { .. } | JobKind::ShedRaw => self.raw(ch).map(|r| &r.nets),
             _ => Some(&self.tab(t).nets),
         }
@@ -1872,14 +1904,10 @@ impl Shard {
     }
 
     fn put(&mut self, ch: ChannelId, t: TableId, it: Item, seen: u32) {
-        if !self.raw_update(ch, &it) {
-            return;
+        if self.raw_update(ch, &it) {
+            self.put_main(ch, t, it, seen);
         }
-        // 对端没有再发:结论没变的,统计和跟踪里不该又出现一次
-        self.quiet = matches!(it.raw, RawPart::Replay(..))
-            && matches!(self.chans.get(ch.index()), Some(Some(c)) if !c.import_table());
-        self.put_main(ch, t, it, seen);
-        self.quiet = false;
+        self.quiet = None;
     }
 
     fn put_main(&mut self, ch: ChannelId, t: TableId, it: Item, seen: u32) {
@@ -1948,6 +1976,10 @@ impl Shard {
             refs: 0,
         };
         let new = self.given_rte(ch, at, src, filtered);
+        if let Some(e) = self.quiet.filter(|_| new != NONE) {
+            // 对端没有再说起它:刷新途中该清的,刷新结束时照样要清掉
+            self.rtes.get_mut(new).set_epoch(e);
+        }
         self.recalc(ch, t, net, new, it.src);
         self.reap(t, net);
     }
@@ -2089,9 +2121,13 @@ impl Shard {
         while r != NONE && self.src(r).src != it.src {
             r = self.rtes.next(r);
         }
-        // 陈旧的不重放:要么马上被清掉,要么对端会重发,那时自然按新的判
+        // `import table` 里陈旧的不重放:要么马上被清掉,要么对端会重发,那时自然过新的过滤器。等重判的不能这样:
+        // 对端开始刷新却一直不说结束,判错的就一直留在主表里。
+        // 最后那一项没有测试能证明它必要(同一个句柄的更新和重放排在一条队里,撞不出"条目还在、属性换了"),
+        // 留着防几个句柄并用
+        let temp = c.raw.as_ref().is_some_and(|r| r.temp);
         r != NONE
-            && self.rtes.get(r).epoch() == c.epoch
+            && (temp || self.rtes.get(r).epoch() == c.epoch)
             && Arc::ptr_eq(self.attrs.arc(self.rtes.get(r).attr), a)
     }
 
@@ -2100,7 +2136,7 @@ impl Shard {
         let Some(Some(c)) = self.chans.get(ch.index()) else {
             return false;
         };
-        let l = c.l.clone();
+        let (epoch, l) = (c.epoch, c.l.clone());
         let Some(raw) = &c.raw else {
             return true;
         };
@@ -2114,7 +2150,7 @@ impl Shard {
         let was = old != NONE && self.rtes.get(old).filtered();
         let mut go = true;
         let new = match &it.raw {
-            RawPart::Replay(_, unsure) => {
+            RawPart::Replay(_, after) => {
                 // 取出来之后对端又更新、撤销过的,以对端的为准
                 if !self.replayable(ch, it) {
                     rc.void.fetch_add(1, Relaxed);
@@ -2126,9 +2162,20 @@ impl Shard {
                 }
                 // 本来就被拒了的,主表里没有它
                 go = !(was && it.rejected) || l.cfg.keep_filtered;
-                if *unsure && !it.rejected {
-                    rc.lost[0].fetch_add(1, Relaxed);
-                } else if *unsure {
+                let mine = self.rtes.get(old).epoch();
+                // 对端没有再发:结论没变的,统计和跟踪里不该又出现一次
+                self.quiet = Some(mine);
+                let lost = *after != After::Settled && !(*after == After::Keep && it.rejected);
+                if mine != epoch && !it.rejected && !self.in_main(ch, it) {
+                    // 刷新可能已经结束、主表那边先清过了:陈旧的只许改、只许删,不许又放回去
+                    match was {
+                        true => rc.lost[1].fetch_add(1, Relaxed),
+                        false => rc.void.fetch_add(1, Relaxed),
+                    };
+                    go = false;
+                } else if lost {
+                    rc.lost[it.rejected as usize].fetch_add(1, Relaxed);
+                } else if *after == After::Keep {
                     if !was {
                         self.rtes.get_mut(old).set_filtered();
                         self.kept_raw(ch, |r| r.rejected += 1);
@@ -2150,9 +2197,12 @@ impl Shard {
                     peer: None,
                     refs: 0,
                 };
-                let new = self.given_rte(ch, *at, src, it.rejected);
+                // 导入方问过一次,但它看不到还在路上的
+                let new = match self.rib.kept.room(rc, it.rejected) {
+                    true => self.given_rte(ch, *at, src, it.rejected),
+                    false => NONE,
+                };
                 if new == NONE {
-                    // 放不下
                     rc.lost[it.rejected as usize].fetch_add(1, Relaxed);
                 } else if net.is_none() {
                     let put = |r: &mut Raw| r.nets.get_or_insert_hashed(&it.net, it.hash);
@@ -2196,14 +2246,33 @@ impl Shard {
             }
         });
         if new != NONE {
-            rc.kept[it.rejected as usize].fetch_add(1, Relaxed);
-            self.rib.kept.fetch_add(1, Relaxed);
+            let (attr, cost) = self.attr_of(new);
+            let n = self.kept_raw(ch, |r| r.hold(attr, cost));
+            self.rib.kept.add(rc, it.rejected, n.unwrap_or(0));
         }
         if old != NONE {
-            self.rib.unkeep(rc, [!was as u32, was as u32]);
+            let (attr, cost) = self.attr_of(old);
+            let n = self.kept_raw(ch, |r| r.unhold(attr, cost));
+            let gone = [!was as u32, was as u32];
+            self.rib.kept.sub(rc, gone, n.unwrap_or(0));
             self.free_rte(old);
         }
         go
+    }
+
+    /// 它用的属性,和那份有多大。
+    fn attr_of(&self, r: u32) -> (u32, usize) {
+        let a = self.rtes.get(r).attr;
+        (a, attr_cost(self.attrs.arc(a)))
+    }
+
+    /// 主表里有没有这个来源的。
+    fn in_main(&self, ch: ChannelId, it: &Item) -> bool {
+        let there = self.table_of(ch).and_then(|t| {
+            let n = self.tab(t).nets.find_hashed(&it.net, it.hash)?;
+            self.find_src(t, n, it.src)
+        });
+        there.is_some()
     }
 
     fn kept_raw<R>(&mut self, ch: ChannelId, f: impl FnOnce(&mut Raw) -> R) -> Option<R> {
@@ -2216,17 +2285,14 @@ impl Shard {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return;
         };
-        let sh = c.l.sh.clone();
+        let epoch = c.epoch;
         let old = c.raw.take_if(|r| r.temp);
         if let (DropKept::Again, Some(Some(t))) = (&how, self.tables.get(c.table.index())) {
             c.raw = old.is_some().then(|| Raw::new(t, &self.seeds, true));
         }
-        if let (DropKept::Again | DropKept::Cancel(_), Some(r)) = (&how, &old) {
-            sh.recheck.dropped.fetch_add(r.count, Relaxed);
-        }
         let done = match how {
             DropKept::Again => None,
-            DropKept::Done(d) | DropKept::Cancel(d) => Some(d),
+            DropKept::Done(d) => Some(d),
         };
         let raw = match old {
             Some(r) if r.count > 0 => r,
@@ -2234,7 +2300,7 @@ impl Shard {
         };
         let span = raw.nets.top();
         self.jobs.push_back(Job {
-            kind: JobKind::DropKept(raw, done),
+            kind: JobKind::DropKept(raw, epoch, done),
             ch,
             at: 0,
             span,
@@ -2246,24 +2312,29 @@ impl Shard {
 
     fn kept_gone(&self, ch: ChannelId, done: Option<Arc<Countdown>>) {
         if let (Some(d), Some(Some(c))) = (done, self.chans.get(ch.index())) {
-            if d.done() {
-                c.l.sh.recheck.off();
+            if d.done() && c.l.sh.recheck.off() {
+                self.rib.kept.users.fetch_sub(1, Relaxed);
                 self.rib.hooks.rechecked(ch);
             }
         }
     }
 
-    fn free_kept_net(&mut self, ch: ChannelId, raw: &Raw, n: u32) {
+    fn free_kept_net(&mut self, ch: ChannelId, raw: &mut Raw, epoch: u8, n: u32) {
         let mut r = raw.nets.head(n);
-        let mut gone = [0; 2];
+        let (mut gone, mut bytes, mut missed) = ([0; 2], 0, 0);
         while r != NONE {
             let e = *self.rtes.get(r);
+            let (attr, cost) = self.attr_of(r);
             gone[e.filtered() as usize] += 1;
+            missed += (e.epoch() == epoch) as u32;
+            bytes += raw.unhold(attr, cost);
             self.free_rte(r);
             r = e.next;
         }
         if let Some(Some(c)) = self.chans.get(ch.index()) {
-            self.rib.unkeep(&c.l.sh.recheck, gone);
+            let rc = &c.l.sh.recheck;
+            rc.dropped.fetch_add(missed, Relaxed);
+            self.rib.kept.sub(rc, gone, bytes);
         }
     }
 
@@ -2306,7 +2377,13 @@ impl Shard {
             let r = |r: &&u32| self.rtes.get(**r).filtered();
             let rejected = gone.iter().filter(r).count() as u32;
             raw.rejected -= rejected;
-            self.rib.unkeep(&l.sh.recheck, [k - rejected, rejected]);
+            let of = |r: &u32| {
+                let a = self.rtes.get(*r).attr;
+                (a, attr_cost(self.attrs.arc(a)))
+            };
+            let bytes = gone.iter().map(of).map(|(a, c)| raw.unhold(a, c)).sum();
+            let rc = &l.sh.recheck;
+            self.rib.kept.sub(rc, [k - rejected, rejected], bytes);
         } else {
             l.sh.stats[self.id].raw_routes.store(raw.count, Relaxed);
             if count_rx {
@@ -2724,7 +2801,7 @@ impl Shard {
                         let o = self.own_tail(t, net, o);
                         self.rtes.get_mut(o).set_epoch(b.epoch());
                     }
-                    if !b.filtered() && !self.quiet {
+                    if !b.filtered() && self.quiet.is_none() {
                         inc(&st.imp_updates_ignored);
                         self.trace(cfg, new, net, t, "ignored");
                     }
@@ -3944,8 +4021,8 @@ impl Shard {
                 if !self.job_nets(ch, t, &j.kind).is_some_and(|x| x.live(n)) {
                     continue;
                 }
-                if let JobKind::DropKept(raw, _) = &j.kind {
-                    self.free_kept_net(ch, raw, n);
+                if let JobKind::DropKept(raw, epoch, _) = &mut j.kind {
+                    self.free_kept_net(ch, raw, *epoch, n);
                     continue;
                 }
                 self.job_net(&j, t, n);
@@ -3977,7 +4054,7 @@ impl Shard {
                 c.begins = c.epoch.wrapping_sub(*keep) as u32;
             }
         }
-        if let JobKind::DropKept(_, done) = &mut j.kind {
+        if let JobKind::DropKept(_, _, done) = &mut j.kind {
             let done = done.take();
             self.kept_gone(ch, done);
         }

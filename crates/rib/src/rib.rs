@@ -11,16 +11,16 @@ use crate::import::Importer;
 use crate::mailbox::{Mailbox, Waker};
 use crate::ops::{OspfOps, StaticOps};
 use crate::query::*;
-use crate::recheck::{Recheck, RecheckReport, COST};
+use crate::recheck::{Budget, RecheckNow, RecheckReport};
 use crate::roa::{RoaBuild, RoaTable};
-use crate::shard::{Msg, Shard, Urgent};
+use crate::shard::{DropKept, Msg, Shard, Urgent};
 use crate::sync::{lock, Mutex};
 use crate::trial::{Trial, TrialResult};
 use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -145,8 +145,8 @@ pub(crate) struct Inner {
     /// 正在启动,见 `Rib::set_starting`。
     pub starting: AtomicBool,
     pub roa_new: Mutex<Vec<RoaBuild>>,
-    /// 全部通道一共留着多少条等重判,见 `recheck.rs`。
-    pub kept: AtomicUsize,
+    /// 全部通道等重判的一共占多少,见 `recheck.rs`。
+    pub kept: Budget,
     hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
     ifaces: IfaceCell,
@@ -207,7 +207,10 @@ impl Inner {
             clock: Clock::default(),
             starting: AtomicBool::new(false),
             roa_new: Mutex::new(Vec::new()),
-            kept: AtomicUsize::new(0),
+            kept: Budget {
+                max: cfg.tuning.max_recheck,
+                ..Default::default()
+            },
             hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
             ifaces: IfaceCell::default(),
@@ -247,11 +250,14 @@ impl Inner {
     pub fn channel(&self, c: ChannelId) -> Option<Arc<ChannelShared>> {
         read(&self.chans).get(c.index())?.clone()
     }
-    /// 等重判的少了这么多条:[放行的, 被拒的]。
-    pub fn unkeep(&self, c: &Recheck, n: [u32; 2]) {
-        c.kept[0].fetch_sub(n[0], Relaxed);
-        c.kept[1].fetch_sub(n[1], Relaxed);
-        self.kept.fetch_sub((n[0] + n[1]) as usize, Relaxed);
+    /// 该重判了,却没有导入句柄来做:路由要么跟着会话清掉,要么等对端重发,留的那份没有用处。
+    pub fn abandon_kept(&self, c: &ChannelShared) {
+        if !c.recheck.unfinished() {
+            return;
+        }
+        c.recheck.freeing();
+        let done = Arc::new(Countdown::new(self.shards.len()));
+        self.control(|| Msg::DropKept(c.id, DropKept::Done(done.clone())));
     }
     pub fn next_gen(&self) -> u32 {
         self.gen.fetch_add(1, Relaxed).wrapping_add(1)
@@ -554,6 +560,7 @@ impl Rib {
         let filling = || read(&i.roa).values().any(|t| t.0.filling.load(Acquire));
         if c.recheck && !c.import_table && i.tuning.max_recheck > 0 && filling() {
             sh.recheck.start();
+            i.kept.users.fetch_add(1, Relaxed);
         }
         put(&mut g, id.index(), Some(sh.clone()));
         i.control(|| Msg::AddChannel(sh.clone()));
@@ -570,6 +577,9 @@ impl Rib {
     /// 关通道。要先 `ChannelOp::Flush` 并等到 [`RibHooks::flushed`],否则路由会留在表里。
     pub fn close_channel(&self, id: ChannelId) -> Result<(), RibError> {
         let c = put(&mut write(&self.inner.chans), id.index(), None).ok_or(RibError::NoChannel)?;
+        if c.recheck.off() {
+            self.inner.kept.users.fetch_sub(1, Relaxed);
+        }
         self.inner.control(|| Msg::SubStop(c.sub, None));
         self.inner.control(|| Msg::DelChannel(id));
         lock(&self.inner.subs).0.push(c.sub);
@@ -654,16 +664,24 @@ impl Rib {
         }
     }
     /// 收齐了,或者不再等了:还留着的都该重判了。导入方看到 [`Importer::recheck_due`] 才动手,要去叫它们。
-    /// `which`:哪些通道。返回有没有要做的。
-    pub fn recheck_now(&self, which: impl Fn(ChannelId) -> bool) -> bool {
+    /// `which`:哪些通道。没有导入句柄的没人来做,这里直接收掉。
+    pub fn recheck_now(&self, which: impl Fn(ChannelId) -> bool) -> RecheckNow {
         let g = read(&self.inner.chans);
-        let on = |c: &&Arc<ChannelShared>| c.recheck.on() && which(c.id);
-        let mut any = false;
-        for c in g.iter().flatten().filter(on) {
-            c.recheck.due.store(true, Release);
-            any = true;
+        let mut r = RecheckNow::default();
+        for c in g.iter().flatten().filter(|c| which(c.id)) {
+            let rc = &c.recheck;
+            rc.due.store(true, SeqCst);
+            let early = rc.early.swap(false, Relaxed);
+            if !rc.on() {
+                r.early.extend(early.then_some(c.id));
+                continue;
+            }
+            r.any = true;
+            if rc.users.load(SeqCst) == 0 {
+                self.inner.abandon_kept(c);
+            }
         }
-        any
+        r
     }
     /// 还有没做完的。
     pub fn rechecking(&self) -> bool {
@@ -676,7 +694,7 @@ impl Rib {
     }
     /// 留着的一共大约多少字节。
     pub fn recheck_bytes(&self) -> usize {
-        self.inner.kept.load(Relaxed) * COST
+        self.inner.kept.used.load(Relaxed)
     }
 
     /// 上限到了没有(`[HIT]`):接收、导入、导出。

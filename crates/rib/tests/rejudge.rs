@@ -112,6 +112,8 @@ fn run(seed: u64, steps: u32, again: bool) -> Result<(), String> {
     // 收齐得晚:之后只剩几十步,多数路由不会再被对端更新一遍,判错了的才留得到最后
     let load_by = steps - 5 - rng.below(60) as u32;
     let mut loaded = false;
+    // 重判途中对端在刷新的:收齐时就在刷新,或者还没重判完又开始刷新
+    let mut during = [false; PEERS];
     for step in 0..steps {
         // ROA 一点点来,到点收齐
         // 收齐前一百来步才开始来:之前的路由都是没见到 ROA 就判了的
@@ -131,11 +133,12 @@ fn run(seed: u64, steps: u32, again: bool) -> Result<(), String> {
         }
         if !loaded && step >= load_by {
             loaded = true;
+            during = fresh;
             roas.flush_wait();
             rib.settle();
             if again {
                 rib.set_roa_filling(T1, false);
-                assert!(rib.recheck_now(|_| true));
+                assert!(rib.recheck_now(|_| true).any);
             }
             for (i, r) in im.iter_mut().zip(&mut replay) {
                 *r = i.recheck_due();
@@ -156,6 +159,7 @@ fn run(seed: u64, steps: u32, again: bool) -> Result<(), String> {
             1..3 if !fresh[p] => {
                 fresh[p] = true;
                 want[p].values_mut().for_each(|v| v.2 = false);
+                during[p] |= replay[p];
                 im[p].op(ChannelOp::RefreshBegin);
             }
             3..7 if fresh[p] => {
@@ -204,8 +208,11 @@ fn run(seed: u64, steps: u32, again: bool) -> Result<(), String> {
         assert_eq!(rib.recheck_bytes(), 0);
         for p in 0..PEERS as u32 {
             let r = rib.recheck_report(ChannelId(2 + p)).unwrap();
-            let left = (r.waiting, r.kept, r.lost, r.dropped);
-            assert_eq!(left, (false, [0; 2], [0; 2], 0), "种子 {seed}");
+            let left = (r.waiting, r.kept, r.lost[0], r.dropped);
+            assert_eq!(left, (false, [0; 2], 0, 0), "种子 {seed}");
+            // 原来被拒、现在该放行的,对端正在刷新时不放回去,等它重发
+            let quiet = !during[p as usize];
+            assert!(r.lost[1] == 0 || !quiet, "种子 {seed} {r:?}");
         }
     }
 
@@ -307,10 +314,13 @@ fn wide(k: u32) -> Net {
     Net::Ip4(Prefix4::masked((0xc612_0000 + (k << 4)).into(), 28).unwrap())
 }
 
-/// 1000 条路由,每个前缀都有 AS 1 的 ROA;路由收下时 ROA 只到了前 `have` 条。编号是 10 的倍数的来自 AS 2,
-/// 是无效的。
-fn few(have: u32, max: usize) -> Few {
+/// 两边都接好了,什么都还没收。
+fn start(max: usize) -> Few {
     let tuning = Tuning {
+        // 后台清理一次只走几个前缀,才夹得进别的
+        quantum: 4,
+        inbox_limit: 32,
+        import_batch: 16,
         max_recheck: max,
         ..Default::default()
     };
@@ -332,14 +342,20 @@ fn few(have: u32, max: usize) -> Few {
     let roas = rib.open_channel(c).unwrap().importer();
     let ch = open(&rib, UP.0);
     let up = ch.importer();
-    let mut f = Few {
+    Few {
         rib,
         log,
         pressure,
         roas,
         ch,
         up,
-    };
+    }
+}
+
+/// 1000 条路由,每个前缀都有 AS 1 的 ROA;路由收下时 ROA 只到了前 `have` 条。编号是 10 的倍数的来自 AS 2,
+/// 是无效的。
+fn few(have: u32, max: usize) -> Few {
+    let mut f = start(max);
     f.roas(0..have);
     for k in 0..N {
         f.send(k, 100);
@@ -360,17 +376,20 @@ impl Few {
             let Net::Ip4(prefix) = wide(k) else {
                 unreachable!()
             };
-            let net = Net::Roa4 {
-                prefix,
-                max_len: 28,
-                asn: 1,
-            };
-            let ra = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
-            let (src, attrs) = (self.roas.source(0), Some(ra));
-            self.roas.update(RouteUpdate { net, src, attrs });
+            self.roa(prefix, 28, 1);
         }
         self.roas.flush_wait();
         self.rib.settle();
+    }
+    fn roa(&mut self, prefix: Prefix4, max_len: u8, asn: u32) {
+        let net = Net::Roa4 {
+            prefix,
+            max_len,
+            asn,
+        };
+        let ra = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        let (src, attrs) = (self.roas.source(0), Some(ra));
+        self.roas.update(RouteUpdate { net, src, attrs });
     }
     fn send(&mut self, k: u32, pref: u16) {
         let asn = 1 + u32::from(k.is_multiple_of(10));
@@ -591,4 +610,236 @@ fn when_memory_is_critical_nothing_is_kept() {
     let r = f.report();
     assert_eq!((r.waiting, r.kept), (false, [0; 2]));
     assert_eq!(f.table(), (450, 450, 50));
+}
+
+/// 危急时提前收了场,ROA 还没收齐:之后收下的留不住,但一条不差地数出来,收齐时补报。
+#[test]
+fn what_comes_after_an_early_end_is_counted() {
+    let mut f = few(500, 1 << 30);
+    f.pressure
+        .set(PressureLevel::Critical, PressureLevel::Normal);
+    f.judge();
+    let r = f.report();
+    // 重判时答案还不定的 500 条放行的、50 条被拒的,现在都没人管了
+    assert_eq!((r.waiting, r.lost), (false, [500, 50]), "{r:?}");
+    f.pressure.set(PressureLevel::Normal, PressureLevel::Normal);
+    // 内存松了也不再留。前 500 条里:有效的有定论,无效的 10 条没有;后面的 100 条都没有
+    (400..600).for_each(|k| f.send(k, 200));
+    f.up.flush_wait();
+    f.rib.settle();
+    let r = f.report();
+    assert_eq!((r.kept, r.lost), ([0; 2], [600, 60]), "{r:?}");
+    assert_eq!(r.missed(), 660);
+    assert_eq!(f.log.rechecked.lock().unwrap().len(), 1);
+    f.roas(500..N);
+    f.rib.set_roa_filling(T1, false);
+    let now = f.rib.recheck_now(|_| true);
+    assert_eq!((now.any, now.early), (false, vec![UP]));
+    // 只补报一次;收齐以后收下的不算
+    assert_eq!(f.rib.recheck_now(|_| true), RecheckNow::default());
+    (0..N).for_each(|k| f.send(k, 300));
+    f.up.flush_wait();
+    f.rib.settle();
+    assert_eq!(f.report().missed(), 660);
+    assert_eq!(f.table(), (900, 0, 0));
+}
+
+/// 最后一步还堵在句柄里没送出去,会话就断了:照样收得了尾,留的都放掉。
+#[test]
+fn a_session_lost_at_the_very_end_still_finishes() {
+    let mut stuck = 0;
+    for left in 0..60 {
+        let mut f = few(500, 1 << 30);
+        f.roas(500..N);
+        f.full();
+        let mut n = 0;
+        // 停在每一步试一遍,包括刚做完那一刻
+        while f.up.step_reload() && n < left {
+            n += 1;
+        }
+        stuck += f.up.is_blocked() as u32;
+        let Few { rib, up, .. } = f;
+        drop(up);
+        rib.settle();
+        let r = rib.recheck_report(UP).unwrap();
+        assert_eq!((r.waiting, r.kept), (false, [0; 2]), "第 {left} 步 {r:?}");
+        assert_eq!((rib.recheck_bytes(), rib.rechecking()), (0, false));
+    }
+    assert!(stuck > 0, "一次都没堵住,没试到要测的情形");
+}
+
+/// 该重判时没有会话在跑:没人来做,直接收掉,不能一直等着。
+#[test]
+fn without_a_session_nothing_waits() {
+    let f = few(500, 1 << 30);
+    let Few { rib, up, ch, .. } = f;
+    drop(up);
+    rib.settle();
+    // 还没收齐,不收:会话可能马上回来
+    assert_eq!(rib.recheck_report(UP).unwrap().kept, [500, 50]);
+    rib.set_roa_filling(T1, false);
+    assert!(rib.recheck_now(|_| true).any);
+    rib.settle();
+    let r = rib.recheck_report(UP).unwrap();
+    assert_eq!((r.waiting, r.kept, r.done), (false, [0; 2], 0), "{r:?}");
+    assert!(!rib.rechecking());
+    // 之后来的会话没有要做的
+    assert!(!ch.importer().recheck_due());
+}
+
+/// 一个对端拿各不相同的大属性占满额度,挤不掉别的会话那份:它照样都留、都重判。
+#[test]
+fn a_greedy_peer_cannot_take_what_others_need() {
+    const MAX: usize = 4 << 20;
+    const BIG: usize = 16 << 10;
+    let mut f = start(MAX);
+    let mut evil = open(&f.rib, 3).importer();
+    for k in 0..400u32 {
+        let mut a = given(2, 100);
+        let mut fat = vec![0xa5; BIG];
+        fat[..4].copy_from_slice(&k.to_le_bytes());
+        let flags = AttrFlags::OPTIONAL.with(AttrFlags::TRANSITIVE);
+        a.ext.set(AttrCode(0x04f0), flags, AttrRef::Opaque(&fat));
+        let (src, attrs) = (evil.source(0), Some(Arc::new(a)));
+        let net = net(&format!("10.{}.{}.0/24", k / 256, k % 256));
+        evil.update(RouteUpdate { net, src, attrs });
+        evil.flush_wait();
+        f.rib.settle();
+    }
+    // 记的是实际大小:只看条数的话,这 400 条才几万字节
+    let used = f.rib.recheck_bytes();
+    assert!((MAX / 2..MAX + 2 * BIG).contains(&used), "{used}");
+    let e = f.rib.recheck_report(ChannelId(3)).unwrap();
+    assert_eq!(e.kept[0] + e.lost[0], 400, "{e:?}");
+    assert!(e.lost[0] > 100, "{e:?}");
+    f.roas(0..500);
+    for k in 0..N {
+        f.send(k, 100);
+        if k % 50 == 49 {
+            f.up.flush_wait();
+            f.rib.settle();
+        }
+    }
+    let r = f.report();
+    assert_eq!((r.kept, r.lost), ([500, 50], [0; 2]), "{r:?}");
+    f.roas(500..N);
+    // 它那些也全是无效的
+    let all = Prefix4::masked(0x0a00_0000.into(), 8).unwrap();
+    f.roa(all, 24, 1);
+    f.roas.flush_wait();
+    f.rib.settle();
+    f.full();
+    f.judge();
+    while evil.step_reload() {}
+    evil.flush_wait();
+    f.rib.settle();
+    // 塞满以后放进来的没人重判,还留在主表里;报出来的条数正好是这些
+    let e = f.rib.recheck_report(ChannelId(3)).unwrap();
+    let left: Vec<_> = (dump(&f.rib, T0).into_iter())
+        .filter(|(_, v)| origin(&v[0].attrs) == 2)
+        .map(|(_, v)| v[0].sender)
+        .collect();
+    assert!(left.iter().all(|c| *c == ChannelId(3)), "别的会话有漏的");
+    assert_eq!(left.len() as u32, e.missed(), "{e:?}");
+    assert_eq!(e.changed[0] + e.missed(), 400, "{e:?}");
+    let r = f.report();
+    assert_eq!((r.done, r.missed()), (550, 0), "{r:?}");
+    assert_eq!(f.rib.recheck_bytes(), 0);
+}
+
+/// 对端开始刷新、一直不说结束:漏放的照样撤掉;判成放行的不算又收到一次,刷新结束时该清的照样清。
+#[test]
+fn a_refresh_in_progress_does_not_shield_anything() {
+    let mut f = few(500, 1 << 30);
+    // 装内核的那一头
+    f.rib.add_proto(ProtoId(4), "kernel1", ProtoClass::Kernel);
+    let mut c = ChannelConfig::new(ChannelId(4), ProtoId(4), "ipv4", T0);
+    c.out_filter = FilterSpec::Accept;
+    let mut out = f.rib.open_channel(c).unwrap().exporter(no_waker());
+    out.start();
+    let mut kernel = Peer::default();
+    let mut look = |f: &Few| {
+        kernel.apply(collect(&f.rib, &mut out));
+        let bad = |r: &&Route| origin(&r.attrs) == 2;
+        let bad = kernel.have.values().filter(bad).count();
+        let st = f.rib.channel_stats(UP).unwrap();
+        assert_eq!(kernel.have.len(), st.imp_routes as usize);
+        (kernel.have.len(), bad)
+    };
+    assert_eq!(look(&f), (950, 50));
+    f.up.op(ChannelOp::RefreshBegin);
+    f.up.flush_wait();
+    f.roas(500..N);
+    f.full();
+    f.judge();
+    assert_eq!(f.table(), (900, 0, 0));
+    assert_eq!(look(&f), (900, 0));
+    let r = f.report();
+    assert_eq!((r.done, r.missed()), (550, 0), "{r:?}");
+    // 撤掉的那些对端又发来同样的:按收齐后的 ROA 判,还是没有
+    (0..100).for_each(|k| f.send(k, 100));
+    (500..600).for_each(|k| f.send(k, 100));
+    f.up.flush_wait();
+    f.rib.settle();
+    assert_eq!((f.table(), look(&f)), ((900, 0, 0), (900, 0)));
+    f.up.op(ChannelOp::RefreshEnd);
+    f.up.flush_wait();
+    f.rib.settle();
+    // 这一轮没说起的都清掉,只剩重发的 200 条里有效的
+    assert_eq!((f.table(), look(&f)), ((180, 0, 0), (180, 0)));
+}
+
+/// 被拒而留的不算进接收上限(和官方一样),但留也不多留过它;多出来的算没重判。
+#[test]
+fn the_receive_limit_caps_what_is_kept_but_is_not_used_up() {
+    const MAX: u32 = 20;
+    let mut f = start(1 << 30);
+    let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
+    let action = LimitAction::Disable;
+    c.limits.receive = Some(Limit { max: MAX, action });
+    f.rib.reconfigure_channel(c).unwrap();
+    // 只有别的 AS 的 ROA:全被拒
+    for k in 1..100 {
+        let Net::Ip4(p) = wide(k) else { unreachable!() };
+        f.roa(p, 28, 7);
+    }
+    f.roas.flush_wait();
+    f.rib.settle();
+    for k in (1..100).filter(|k| k % 10 != 0) {
+        f.send(k, 100);
+        f.up.flush_wait();
+        f.rib.settle();
+    }
+    let r = f.report();
+    assert_eq!((r.kept, r.lost), ([0, MAX], [0, 90 - MAX]), "{r:?}");
+    assert!(f.log.limits.lock().unwrap().is_empty());
+    assert_eq!(f.rib.limit_state(UP), Some((false, false, false)));
+}
+
+/// 刷新刚结束、主表和留的那份各清各的:重判不许把清掉的又放回去。
+#[test]
+fn what_a_refresh_removed_does_not_come_back() {
+    for _ in 0..50 {
+        let mut f = start(1 << 30);
+        // 九成先被拒,只在留的那份里;主表里只有剩下的一成,清得快得多,留的那份还没清到
+        for k in 0..N / 10 * 9 {
+            let Net::Ip4(p) = wide(k) else { unreachable!() };
+            f.roa(p, 28, 7);
+        }
+        f.roas.flush_wait();
+        f.rib.settle();
+        for k in 0..N {
+            f.send(k, 100);
+        }
+        f.up.flush_wait();
+        f.rib.settle();
+        assert_eq!(f.table(), (0, 90, 10));
+        f.roas(0..N);
+        f.up.op(ChannelOp::RefreshBegin);
+        f.up.op(ChannelOp::RefreshEnd);
+        f.full();
+        f.judge();
+        assert_eq!(f.table(), (0, 0, 0));
+        assert_eq!((f.report().waiting, f.rib.recheck_bytes()), (false, 0));
+    }
 }

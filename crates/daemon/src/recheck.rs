@@ -173,14 +173,25 @@ impl Daemon {
                 }
             }
         }
-        if self.rib.recheck_now(|c| ids.contains(&c)) {
+        let r = self.rib.recheck_now(|c| ids.contains(&c));
+        if r.any {
             self.bgp.broadcast(|| BgpMsg::Recheck);
+        }
+        for c in r.early {
+            // 做完那时已经报过一次;之后又收下的,现在才数得全
+            self.report_recheck(c, true);
         }
         self.after(T_RECHECK, SECOND);
     }
 
     /// 一个通道重判完了。
     pub fn rechecked(&mut self, id: ChannelId) {
+        self.report_recheck(id, false);
+        self.gr_check();
+    }
+
+    /// `late`:内存危急时已经提前做完、报过了,这次只补说没重判的。
+    fn report_recheck(&self, id: ChannelId, late: bool) {
         let Some(r) = self.rib.recheck_report(id) else {
             return;
         };
@@ -188,7 +199,10 @@ impl Daemon {
             let c = p.conf.channels.iter().find(|c| c.id == id)?;
             Some(format!("{}.{}", p.name, c.name))
         };
-        let missed = r.lost[0] + r.lost[1] + r.dropped;
+        let missed = r.missed();
+        if late && missed == 0 {
+            return;
+        }
         if let Some(name) = self
             .protos
             .iter()
@@ -196,6 +210,13 @@ impl Daemon {
             .filter(|_| r.done + missed > 0)
         {
             let level = if missed > 0 { Level::Warn } else { Level::Info };
+            if late {
+                log!(
+                    Warn,
+                    "{name}: Memory was too low to keep routes until the first ROA load, {missed} not checked again"
+                );
+                return;
+            }
             rbird_sys::log::write(
                 level,
                 format_args!(
@@ -204,7 +225,6 @@ impl Daemon {
                 ),
             );
         }
-        self.gr_check();
     }
 
     pub fn recheck_waiting(&self) -> bool {

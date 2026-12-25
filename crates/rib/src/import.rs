@@ -9,10 +9,9 @@ use crate::hash::Seeds;
 use crate::host::{bare, Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
-use crate::recheck::COST;
 use crate::rib::Inner;
 use crate::roa::RoaTable;
-use crate::shard::{DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
+use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
@@ -179,6 +178,7 @@ fn put(v: &mut Gifts, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host
 impl Importer {
     pub(crate) fn new(rib: Arc<Inner>, ch: Arc<ChannelShared>) -> Self {
         let n = rib.shards.len();
+        ch.recheck.users.fetch_add(1, SeqCst);
         Self {
             env: RibEnv::new(rib.clone()),
             version: ch.version.load(Acquire),
@@ -382,7 +382,14 @@ impl Importer {
                 }
                 let last = self.recent.get(self.at).is_some_and(Option::is_some);
                 raw = match (replay, last) {
-                    (Some(a), _) => RawPart::Replay(a, unsure && self.recheck == Some(Pass::Early)),
+                    (Some(a), _) => {
+                        let after = match self.recheck {
+                            _ if !unsure => After::Settled,
+                            Some(Pass::Early) => After::Keep,
+                            _ => After::Lose,
+                        };
+                        RawPart::Replay(a, after)
+                    }
                     (None, true) if self.cfg.import_table || unsure && self.keeps(rejected) => {
                         RawPart::New(self.as_given(s))
                     }
@@ -436,20 +443,23 @@ impl Importer {
     fn keeps(&mut self, rejected: bool) -> bool {
         let rc = &self.ch.recheck;
         if !rc.unfinished() {
+            // 提前收了场,ROA 还没收齐:留不下了,但要数出来
+            if rc.early.load(Relaxed) {
+                rc.lost[rejected as usize].fetch_add(1, Relaxed);
+            }
             return false;
         }
-        let (used, max) = (
-            self.rib.kept.load(Relaxed) * COST,
-            self.rib.tuning.max_recheck,
-        );
         let (memory, _) = self.rib.pressure.parts();
-        // 被拒的通常很少,主表里又没有,另给一点余地
-        let room = match rejected {
-            true => used < max + max / 8 && memory < PressureLevel::Critical,
-            false => used < max && memory == PressureLevel::Normal,
+        let room = self.rib.kept.room(rc, rejected);
+        let calm = match rejected {
+            true => memory < PressureLevel::Critical,
+            false => memory == PressureLevel::Normal,
         };
-        self.over |= used >= max;
-        let ok = room && rc.keeps(rejected);
+        // 被拒的不算进接收上限(和官方一样),但留也不多留过它
+        let most = self.cfg.limits.receive.filter(|_| rejected);
+        let few = most.is_none_or(|l| rc.kept[1].load(Relaxed) < l.max);
+        self.over |= !room;
+        let ok = room && calm && few && rc.keeps(rejected);
         if !ok {
             rc.lost[rejected as usize].fetch_add(1, Relaxed);
         }
@@ -491,7 +501,7 @@ impl Importer {
         let ch = self.ch.id;
         self.queue_all(|| {
             let how = match ending {
-                true => DropKept::Cancel(done.clone()),
+                true => DropKept::Done(done.clone()),
                 false => DropKept::Again,
             };
             Msg::DropKept(ch, how)
@@ -1030,6 +1040,11 @@ impl Drop for Importer {
             if !self.next_ahead() {
                 break;
             }
+        }
+        let rc = &self.ch.recheck;
+        // 会话断在重判途中,别的句柄会接着做;没有别的,就收掉
+        if rc.users.fetch_sub(1, SeqCst) == 1 && rc.due.load(SeqCst) {
+            self.rib.abandon_kept(&self.ch);
         }
     }
 }
