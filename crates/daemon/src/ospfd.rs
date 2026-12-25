@@ -21,6 +21,7 @@ use rbird_sys::thread::{lock_stack, spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -190,6 +191,18 @@ struct Worker {
     /// 等着的人,和每个实例(按启动编号)的标记。
     syncs: Vec<(Sender<()>, HashMap<u32, u64>)>,
 }
+
+/// 起来以后待发报文的峰值(字节),各实例里最大的;`show status load` 看。
+/// 每批事件处理完 `out` 就发空,平时读到的当前值总是 0,所以只记峰值。
+pub struct Pending {
+    pub peak: AtomicUsize,
+    pub neigh_peak: AtomicUsize,
+}
+
+pub static PENDING: Pending = Pending {
+    peak: AtomicUsize::new(0),
+    neigh_peak: AtomicUsize::new(0),
+};
 
 /// 最多多少个实例。
 const SLOTS: usize = 1024;
@@ -374,6 +387,11 @@ impl Worker {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
+        let s = x.p.take_out_stats();
+        if s.peak > 0 {
+            PENDING.peak.fetch_max(s.peak, Relaxed);
+            PENDING.neigh_peak.fetch_max(s.neigh_peak, Relaxed);
+        }
         while let Some(o) = x.p.pop_output() {
             let mut err = None;
             match o {

@@ -204,6 +204,8 @@ impl Ospf {
             });
         }
         self.stats.tx += 1;
+        self.out_bytes += b.capacity();
+        self.out_stats.peak = self.out_stats.peak.max(self.out_bytes);
         self.out.push_back(Output::Send {
             iface: id,
             dst,
@@ -1113,7 +1115,7 @@ impl Ospf {
             };
             l.push(e);
         }
-        self.send_lsupd(id, &l, now);
+        self.send_reply(id, &l, now);
     }
 
     fn lsrq_down(&mut self, id: NeighId, k: &Key, now: BTime) {
@@ -1393,6 +1395,15 @@ impl Ospf {
         (b, n)
     }
 
+    /// 对方来要、或者拿着旧版本时,把库里的给它。
+    fn send_reply(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
+        let before = self.out_bytes;
+        self.send_lsupd(id, l, now);
+        let n = self.reply_bytes.entry(id).or_default();
+        *n += self.out_bytes - before;
+        self.out_stats.neigh_peak = self.out_stats.neigh_peak.max(*n);
+    }
+
     fn send_lsupd(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
         let Some(iface) = self.neighs.get(&id).map(|n| n.iface) else {
             return;
@@ -1576,7 +1587,7 @@ impl Ospf {
         let e = self.db.get(l);
         // 序号正在回绕,等撤完
         if !(e.maxage() && e.hdr.sn == MAXSEQ) {
-            self.send_lsupd(id, &[l], now);
+            self.send_reply(id, &[l], now);
         }
         Ok(())
     }

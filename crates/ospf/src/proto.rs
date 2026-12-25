@@ -66,6 +66,15 @@ pub struct Stats {
     pub tx: u64,
 }
 
+/// 待发报文的计数,见 [`Ospf::take_out_stats`]。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct OutStats {
+    /// 待发报文占的内存,最多到过多少字节(按缓冲的容量算)。
+    pub peak: usize,
+    /// 其中给同一个邻居的数据库应答,最多到过多少字节。
+    pub neigh_peak: usize,
+}
+
 /// 一个 `protocol ospf`。
 pub struct Ospf {
     pub(crate) cf: Arc<OspfConfig>,
@@ -114,6 +123,11 @@ pub struct Ospf {
     /// 最近一次调用给的时刻。
     clock: BTime,
     pub(crate) out: VecDeque<Output>,
+    /// `out` 里各报文的缓冲容量之和。
+    pub(crate) out_bytes: usize,
+    /// 其中给各邻居的数据库应答。`out` 取空时清掉,中途取走的不减。
+    pub(crate) reply_bytes: BTreeMap<NeighId, usize>,
+    pub(crate) out_stats: OutStats,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) scratch: Vec<u8>,
     pub(crate) log_pkt: Tbf,
@@ -190,6 +204,9 @@ impl Ospf {
             marks: Vec::new(),
             clock: now,
             out: VecDeque::with_capacity(256),
+            out_bytes: 0,
+            reply_bytes: BTreeMap::new(),
+            out_stats: OutStats::default(),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
             scratch: Vec::with_capacity(1 << 16),
             log_pkt: Tbf::new(1, 5),
@@ -399,7 +416,19 @@ impl Ospf {
     }
 
     pub fn pop_output(&mut self) -> Option<Output> {
-        self.out.pop_front()
+        let o = self.out.pop_front();
+        if let Some(Output::Send { data, .. }) = &o {
+            self.out_bytes -= data.capacity();
+        }
+        if self.out.is_empty() {
+            self.reply_bytes.clear();
+        }
+        o
+    }
+
+    /// 上次取过以来的计数,取走就清零。
+    pub fn take_out_stats(&mut self) -> OutStats {
+        std::mem::take(&mut self.out_stats)
     }
 
     /// 还回发完的缓冲。

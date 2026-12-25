@@ -764,6 +764,16 @@ impl Daemon {
                 Some(us) => format!("{} routes, oldest {} ms", self.backlog.pending(), us / 1000),
             },
         );
+        let p = &crate::ospfd::PENDING;
+        let get = |v: &std::sync::atomic::AtomicUsize| v.load(std::sync::atomic::Ordering::Relaxed);
+        row(
+            "OSPF pending:",
+            format!(
+                "peak {} bytes, {} for one neighbor",
+                get(&p.peak),
+                get(&p.neigh_peak)
+            ),
+        );
         let waiting = self.clients.list.values().filter(|c| c.queued.is_some());
         row(
             "Queries:",

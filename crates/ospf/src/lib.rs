@@ -21,5 +21,5 @@ mod sim;
 
 pub use api::*;
 pub use config::{Limits, OspfConfig};
-pub use proto::{Ospf, Stats};
+pub use proto::{Ospf, OutStats, Stats};
 pub use spf::SpfJob;
