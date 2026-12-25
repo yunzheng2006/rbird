@@ -9,6 +9,7 @@
 - 容易不稳定的地方:随机 MAC 会改变链路本地地址(用 `common.link`);非最优路由的先后取决于谁先到(对端逐个起);`show route P protocol X` 在前缀存在但不属于 X 时也不报 8001(用 `common.wait_from`)。
 - `results.json` 记录两边结果和是哪个程序、哪天、哪台虚拟机跑的,`coverage.py` 据此更新清单的"用例""状态"列与统计;`--check` 只检查。
 - 登记结果不要手抄:`run.py --record r.json --commit <提交> --vm VM1 …`,再 `coverage.py --take r.json`。换了候选先改 `results.json` 的 `candidate`,旧程序的结果随即变成"旧版结果"。
+- 用例只验了一部分的:缺一半的写进 `results.json` 的 `suspect`,状态变待核;只缺旁支的写进 `gaps.txt`,不改状态。
 - 改了 `run.py` 的判定跑 `compat/run_check.py`,改了 `coverage.py` 跑 `compat/cases/coverage_check.py`,都不用实验机。
 - `lint.py` 列出没量到东西也会算过的写法;`lint.py --gate origin/main` 拦新增的裸 `all(…)`。
 
