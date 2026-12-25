@@ -1755,7 +1755,7 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
 fn a_good_neighbor_syncs_while_bad_ones_fill_the_queue() {
     // 库 6.5 MB,每条 64 KB:比实际部署的大几百倍,一次补不完才看得出多花几回
     let alone = sync_beside(0, 100);
-    // 界的来历:按上限的算式逐个报文推,轮到正常邻居时,四个坏的给它剩得下 55 条,两次补完;
+    // 界的来历:按上限的算式逐个报文推。库里总共 100 条,坏邻居最多也只能要 100 条。轮到正常邻居时,四个坏的给它剩得下 55 条,两次补完;
     // 六个坏的先占去 100、100、100、100、56、28 条,只剩得下 14 条,八次补完。
     // 每多一次等一个重传间隔(5 秒);报文每秒才到一批,另留一个间隔
     for (bad, extra) in [(4, 1), (6, 7)] {
@@ -1792,22 +1792,28 @@ fn a_database_beyond_the_limit_still_reaches_everyone() {
         s.batch = true;
         s.up[..links].fill(true);
         let start = s.now.0;
+        let (mut total, mut batches) = (OutStats::default(), 0);
         while s.n[0].p.full_neighbors() < links
             || s.n[1..=links].iter().any(|n| n.p.full_neighbors() == 0)
         {
             s.run(1);
+            // 每秒正好一批
+            let o = s.n[0].p.take_out_stats();
+            batches += (o.neigh_peak > 0) as u32;
+            total.peak = total.peak.max(o.peak);
+            total.dropped += o.dropped;
             assert!(s.now.0 - start < 300 * S, "{links} 个邻居:到不了 Full");
         }
         for n in &s.n[1..=links] {
             assert_eq!(n.p.db.len(), s.n[0].p.db.len());
         }
         let bytes = s.n[0].p.db.bytes;
-        ((s.now.0 - start) / S, bytes, s.n[0].p.out_stats)
+        ((s.now.0 - start) / S, bytes, total, batches)
     };
-    let (alone, bytes, _) = time(1);
-    let (all, _, o) = time(7);
+    let (alone, bytes, _, one) = time(1);
+    let (all, _, o, many) = time(7);
     let n = bytes.div_ceil(REPLY_MAX) as i64;
-    println!("库 {bytes} 字节,一个邻居 {alone} 秒,七个 {all} 秒,界是多 {} 秒;{o:?}", n * 5);
+    println!("库 {bytes} 字节,一个邻居 {alone} 秒 {one} 批,七个 {all} 秒 {many} 批,界是多 {} 秒;{o:?}", n * 5);
     assert!(o.dropped > 0, "没碰到上限,没测到");
     assert!(o.peak <= PENDING_MAX, "{o:?}");
     assert!(all - alone <= n * 5, "一个 {alone} 秒,七个 {all} 秒");
