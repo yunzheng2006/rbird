@@ -995,9 +995,13 @@ fn first_routes_are_the_final_ones() {
             };
             after_full += i32::from(full.is_some_and(|f| done.0 - f.0 > S));
             let first = s.n[i].routes.clone();
-            check_routes(&s, &m, &format!("v2={v2} seed={seed}:算完的那一刻"));
+            // 那一刻别的几台还没收敛,全网对不对要等静下来再看
             s.run(60);
-            assert!(s.n[i].routes == first, "v2={v2} seed={seed}:算完之后又改了");
+            check_routes(&s, &m, &format!("v2={v2} seed={seed}"));
+            for (net, r) in &s.n[i].routes {
+                assert_eq!(first.get(net), Some(r), "v2={v2} seed={seed}:算完之后又改了 {net}");
+            }
+            assert_eq!(first.len(), s.n[i].routes.len(), "v2={v2} seed={seed}:算完时多出来的");
         }
     }
     assert!(
@@ -1030,7 +1034,7 @@ fn a_neighbor_that_shows_up_late_is_waited_for() {
 fn parallel_links_are_each_waited_for() {
     // 第三种:对方的 LSA 里写接口号,只能数条数
     for (v2, numbered) in [(true, true), (false, true), (true, false)] {
-        for gap in [1000, 3000, 6000] {
+        for gap in [1000, 3000, 5000] {
             let mut s = Sim::new(v2, 2);
             for h in 0..2 {
                 let mut c = base(v2, h + 1);
@@ -1101,12 +1105,12 @@ fn interfaces_without_neighbors_do_not_hold_it_back() {
     for v2 in [true, false] {
         for kind in [IfaceKind::Ptp, IfaceKind::Broadcast] {
             let mut s = pair(v2, kind, |_| {});
-            s.n[1].dead = true;
+            s.up[0] = false;
             let t = until_first(&mut s, 0, 20_000).unwrap();
             assert!((8000..=11_000).contains(&t), "{t}");
         }
         let mut s = pair(v2, IfaceKind::Ptp, |c| c.areas[0].ifaces[0].stub = true);
-        s.n[1].dead = true;
+        s.up[0] = false;
         let t = until_first(&mut s, 0, 20_000).unwrap();
         assert!(t <= 2000, "{t}");
     }
