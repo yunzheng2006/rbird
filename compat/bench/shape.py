@@ -6,7 +6,8 @@
 
 配置目录放 bird.conf 和它包含的文件,再加一份 `shape.json`,说明各会话的对端喂什么。都不进仓库:
   {"会话名": {"file": "54", "max": 3000, "lp": 100, "large": "64496:8:2", "first": 64511, "share": 0.4}, …}
-`file` 是数据目录里的对端编号(见 mrt_feed.rs 的 prep),没列的会话只收不发;`share` 是这个对端占更新速率的几成。
+`file` 是数据目录里的对端编号(见 mrt_feed.rs 的 prep),没列的会话只收不发;`share` 是这个对端占更新速率的几成;
+`{"dead": 1}` 的会话没有对端,报文石沉大海,一直连不上;`{"dead": "refuse"}` 的对端地址在,但每次都当场拒绝。
 
 环境全从配置里推:OSPF 的每个接口各接一个跑官方 bird 的邻居,iBGP 对端的环回地址由它宣告;上行网关和 eBGP 对端
 在另一个命名空间;其余提到的接口用 dummy。副本里只改三处:去掉密码、RPKI 改连本机、不写 syslog。
@@ -154,6 +155,15 @@ class Conf:
             s = re.search(r"source address (\S+);", b) or re.search(r"local (\S+) as", b)
             af = "".join(v for v in "46" if re.search(rf"\bipv{v}\s*\{{", b))
             self.bgp[m[1]] = dict(ip=IP(n[1]), port=int(n[2] or 179), asn=int(n[3]), src=IP(s[1]), af=af)
+        # 标了 dead 的会话留在配置里,但没有对端:一直连不上
+        with open(src + "/shape.json") as f:
+            dead = {k: v["dead"] for k, v in json.load(f).items() if v.get("dead")}
+        self.refuse = {k for k, v in dead.items() if v == "refuse"}  # 地址照搭,只是没人听,内核自己会拒绝
+        self.dead = set(dead) - self.refuse
+        assert self.refuse <= set(self.bgp), self.refuse - set(self.bgp)
+        assert self.dead <= set(self.bgp), self.dead - set(self.bgp)
+        for k in self.dead:
+            del self.bgp[k]
         self.names = set(re.findall(r'via "(\w+)"', text))
         for _, b in blocks(text, r"^protocol direct\s+\w+"):
             self.names |= {x for x in re.findall(r'"([\w*]+)"', b) if "*" not in x}
@@ -331,21 +341,29 @@ def spare(data):
 class Krt(threading.Thread):
     """盯着被测命名空间里的内核路由通知,记探针出现、消失的时刻。"""
 
-    def __init__(self, ns, probe):
+    def __init__(self, ns, probe, groups=0x40):
         super().__init__(daemon=True)
+        self.n, self.lost, self.go = {24: 0, 25: 0}, 0, True
         self.s = ns.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
         self.s.setsockopt(socket.SOL_SOCKET, 33, 256 << 20)  # SO_RCVBUFFORCE
-        self.s.bind((0, 0x40))  # RTMGRP_IPV4_ROUTE
+        self.s.bind((0, groups))  # RTMGRP_IPV4_ROUTE;0x400 是 v6
         self.at, self.want = {24: [], 25: []}, socket.inet_aton(probe)
 
     def run(self):
-        while True:
+        while self.go:
             try:
                 b = self.s.recv(1 << 16)
             except OSError:  # 积压太多丢了通知
+                self.lost += 1
                 continue
+            i = 0
+            while i + 16 <= len(b):
+                size, kind = struct.unpack_from("=IH", b, i)
+                self.n[kind] = self.n.get(kind, 0) + 1
+                i += max(size + 3 & ~3, 16)
             if self.want in b:
                 self.at.setdefault(struct.unpack_from("=H", b, 4)[0], []).append(time.time())
+        self.s.close()
 
 
 def ran(pid):
@@ -444,10 +462,12 @@ class Rig:
         with open(a.conf + "/shape.json") as f:
             self.shape = shape = json.load(f)
         self.c = c = Conf(a.conf, tmp + "/conf")
-        assert set(shape) <= set(c.bgp), set(shape) - set(c.bgp)
+        assert set(shape) <= set(c.bgp) | c.dead, set(shape) - set(c.bgp) - c.dead
         self.net = net = Net(c, tmp)
         self.roa = Feed(net.d, a.feed, "rtr", "127.0.0.1:3323", a.data + "/vrp")
         for k, s in c.bgp.items():
+            if k in c.refuse:
+                continue
             o = shape.get(k, {})
             at = f"[{s['ip']}]:{s['port']}" if s["ip"].version == 6 else f"{s['ip']}:{s['port']}"
             nh = [s["ip"] if s["ip"].version == 4 else "192.0.2.1", s["ip"] if s["ip"].version == 6 else "2001:db8::1"]
@@ -483,7 +503,7 @@ class Rig:
     def down(self):
         """没建立的 BGP 会话。"""
         t = ctl(self.sock, "show protocols")
-        s = {k: re.search(rf"^{k} .*", t, re.M)[0].split(None, 6)[-1].strip() for k in self.c.bgp}
+        s = {k: re.search(rf"^{k} .*", t, re.M)[0].split(None, 6)[-1].strip() for k in self.c.bgp if k not in self.c.refuse}
         return {k: v for k, v in s.items() if not v.startswith("Established")}
 
     def drops(self):
