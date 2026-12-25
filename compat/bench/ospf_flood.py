@@ -57,7 +57,7 @@ s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
 s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
 s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(A.src))
 s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(ALL) + socket.inet_aton(A.src))
-s.bind((A.src, 0))
+# 不绑地址:绑了单播地址,内核就不把发往组播地址的 hello 交给它。源地址由路由和 IP_MULTICAST_IF 定
 MTU = struct.unpack("16sI", fcntl.ioctl(s, 0x8921, struct.pack("16s16x", A.iface.encode()))[:20])[1]
 
 
