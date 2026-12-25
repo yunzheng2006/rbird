@@ -22,7 +22,8 @@ const STEP: usize = 64;
 /// 排在后面的还要更晚。
 pub(crate) const HOLD: Duration = Duration::from_millis(500);
 /// 前头全是已经生效的新增时放宽到这么久:早送没有好处,反而和读抢同一个核,后面的 ROA 生效得更晚。
-/// 晚到的只是 `show` 里的条数、经 pipe 转出去的,和 ROA 变化引起的重判。只防来源一直不停地发。
+/// 代价:`show` 里的条数、经 pipe 转出去的会晚到;比 ROA 先收下的路由当时判的是"没有 ROA",要等进了表
+/// 才重判,也跟着晚。平常是读完要多久就晚多久,来源一直不停地发时最多晚这么久。
 const LAST: Duration = Duration::from_secs(10);
 
 /// 压紧的一条:首次灌表能攒上百万条,照收件箱里的样子放要占三四倍。IPv4 的地址放在 `lo`。
@@ -128,7 +129,7 @@ impl Step {
     /// 最晚什么时候该开始送。
     pub fn due(&self) -> Instant {
         match self {
-            Step::Chunk(c) => c.need.map_or(c.at + LAST, |t| t + HOLD),
+            Step::Chunk(c) => c.need.map_or(c.at + LAST, |t| (t + HOLD).min(c.at + LAST)),
             Step::Op(_, at) => *at + HOLD,
         }
     }
@@ -165,6 +166,10 @@ impl Ahead {
     }
     /// 放不进来(不是 ROA)就退回。
     pub fn push(&mut self, u: RouteUpdate) -> Result<(), RouteUpdate> {
+        self.push_at(u, Instant::now)
+    }
+    /// `now` 用到才问:多数条目只是接在一段后面。
+    fn push_at(&mut self, u: RouteUpdate, now: impl Fn() -> Instant) -> Result<(), RouteUpdate> {
         let Some(p) = Packed::new(&u.net, u.attrs.is_some()) else {
             return Err(u);
         };
@@ -189,7 +194,7 @@ impl Ahead {
             _ => self.q.push_back(Step::Chunk(Chunk {
                 src: u.src,
                 attrs: u.attrs,
-                at: Instant::now(),
+                at: now(),
                 need: None,
                 items: vec![p],
                 seen: 0,
@@ -198,15 +203,18 @@ impl Ahead {
         }
         if let (false, Some(Step::Chunk(c))) = (on, self.q.back_mut()) {
             if c.need.is_none() {
-                c.need = Some(Instant::now());
+                c.need = Some(now());
                 self.need.get_or_insert(self.q.len() - 1);
             }
         }
         Ok(())
     }
     pub fn push_op(&mut self, op: ChannelOp) {
+        self.push_op_at(op, Instant::now());
+    }
+    fn push_op_at(&mut self, op: ChannelOp, now: Instant) {
         self.len += 1;
-        self.q.push_back(Step::Op(op, Instant::now()));
+        self.q.push_back(Step::Op(op, now));
         self.need.get_or_insert(self.q.len() - 1);
     }
     pub fn pop(&mut self) -> Option<Step> {
@@ -308,35 +316,49 @@ mod tests {
             global: 1,
         };
         let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
-        let (mut q, mut seed, mut hit) = (Ahead::default(), 1u32, [0; 3]);
+        let (mut q, mut seed, mut hit) = (Ahead::default(), 1u32, [0; 4]);
+        let mut now = Instant::now();
         for k in 0..200_000u32 {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let dice = seed >> 16 & 63;
+            // 两步之间最多隔半秒多,一段能拖上好几秒
+            now += Duration::from_millis((seed >> 22 & 511).into());
             match dice {
-                0 => q.push_op(ChannelOp::RefreshBegin),
+                0 => q.push_op_at(ChannelOp::RefreshBegin, now),
                 1 => q.not_early(),
                 2..=9 => q.unseen().for_each(|c| drop(c.fresh())),
-                10..=13 => drop(q.pop()),
+                10..=11 => drop(q.pop()),
                 _ => {
                     let net = Net::Roa4 {
                         prefix: Prefix4::new((k << 8).into(), 24).unwrap(),
                         max_len: 24,
                         asn: 1,
                     };
-                    // 换来源就另起一段
+                    // 偶尔换来源,就另起一段
                     let src = RouteSrc {
-                        global: seed >> 24 & 1,
+                        global: k / 40,
                         ..src
                     };
                     let attrs = (dice != 14).then(|| a.clone());
-                    assert!(q.push(RouteUpdate { net, src, attrs }).is_ok());
+                    let u = RouteUpdate { net, src, attrs };
+                    assert!(q.push_at(u, || now).is_ok());
                 }
             }
             if k % 5000 == 0 {
                 while q.pop().is_some() {}
             }
             assert_eq!(q.need, q.q.iter().position(|s| s.need().is_some()));
-            assert_eq!(q.due(), q.q.iter().map(Step::due).min(), "{k}");
+            // 照定义从头算
+            let due = q.q.iter().flat_map(|s| match s {
+                Step::Chunk(c) => [Some(c.at + LAST), c.need.map(|t| t + HOLD)],
+                Step::Op(_, t) => [Some(*t + HOLD), None],
+            });
+            assert_eq!(q.due(), due.flatten().min(), "{k}");
+            // 撤销来得太晚,先到的是整段的时限
+            let first = q.q.front();
+            hit[3] += first.is_some_and(|s| {
+                matches!(s, Step::Chunk(c) if c.need.is_some_and(|t| t + HOLD > c.at + LAST))
+            }) as u32;
             hit[match (q.is_empty(), q.need) {
                 (true, _) => 0,
                 (_, None) => 1,
