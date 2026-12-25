@@ -193,10 +193,20 @@ def run(t):
     settle(t, d, "收敛", lambda: full(d, "core4", 2) and full(d, "core6", 2) and "198.51.101.0/24" in d("show route").text and "2001:db8:101::/48" in d("show route").text)
     _ospf003(t, ns, d, ps)
 
+    # ---- OSPF-005:stubnet P { cost N; } 指令 ----
+    # ospf() 配置含 stubnet 198.18.255.1/32 { cost 10; };
+    # 应在 Router-LSA state 中出现为 stubnet 198.18.255.1/32 metric 10
+    state4 = d("show ospf state core4").text
+    t.rec("OSPF-005 loopback stubnet", "stubnet 198.18.255.1/32 metric 10" in state4)
+    assert "stubnet 198.18.255.1/32 metric 10" in state4, \
+        "stubnet 198.18.255.1/32 { cost 10; } 未出现在 Router-LSA state"
+    # 对端能路由到该 stubnet
+    b_lo = ps["b"]("show route for 198.18.255.1").text
+    t.rec("OSPF-005 b 达 stubnet", "198.18.255.1" in b_lo)
+
     # ---- OSPF-004:stub 接口宣告网段但不发 Hello ----
     # dmz 配了 stub; cost 3; → 应在 Router-LSA 有 stubnet 203.0.113.0/24 metric 3
     # 且 dmz 不出现在 ospf interface 列表(stub 口不跑 OSPF hello)
-    state4 = d("show ospf state core4").text
     t.rec("OSPF-004 dmz stubnet", "stubnet 203.0.113.0/24 metric 3" in state4)
     assert "stubnet 203.0.113.0/24 metric 3" in state4, \
         "stub 接口 dmz 的 203.0.113.0/24 不在 Router-LSA state 中"
