@@ -2755,3 +2755,123 @@ fn losing_the_best_route_wakes_a_resting_consumer() {
         }
     }
 }
+
+fn roa(k: u32, asn: u32) -> Net {
+    Net::Roa4 {
+        prefix: Prefix4::masked((0x0b00_0000 + (k << 8)).into(), 24).unwrap(),
+        max_len: 24,
+        asn,
+    }
+}
+fn covered(k: u32) -> Net {
+    Net::Ip4(Prefix4::masked((0x0b00_0000 + (k << 8)).into(), 24).unwrap())
+}
+fn give(i: &mut Importer, a: &Arc<RouteAttrs>, k: u32, asn: u32, on: bool) {
+    let src = i.source(0);
+    i.update(RouteUpdate {
+        net: roa(k, asn),
+        src,
+        attrs: on.then(|| a.clone()),
+    });
+}
+fn roa_table(rib: &Rib, settle: i64) {
+    let mut c = TableConfig::new("r4", NetType::Roa4);
+    c.min_settle = BTime::from_secs(settle);
+    c.max_settle = BTime::from_secs(settle);
+    rib.create_table(T1, c).unwrap();
+}
+
+/// 收下的 ROA 当场生效,不等分片;走原路的这时还没到(不然什么也没测到)。之后不管表里有没有变化,
+/// 结果都不倒退,也不因此多通知重载。
+#[test]
+fn accepted_roas_count_at_once() {
+    const N: u32 = 100_000;
+    let (rib, log) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    (0..N).for_each(|k| give(&mut r, &a, k, 1, true));
+    // 分片收不下这么多,送不完;看得见的不受影响
+    assert!(!r.flush(), "一次就送完了,用例测不出东西");
+    assert_eq!((at(N - 1, 1), at(N - 1, 2)), (RoaResult::Valid, RoaResult::Invalid));
+    r.flush_wait();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    rib.settle();
+    // 整表重报:分片那边一条变化也没有。这期间一直查,一刻都不能没有
+    for _ in 0..3 {
+        (0..N).for_each(|k| give(&mut r, &a, k, 1, true));
+        r.flush_wait();
+        for k in (0..N).step_by(997) {
+            assert_eq!(at(k, 1), RoaResult::Valid, "{k}");
+        }
+    }
+    rib.settle();
+    assert!((0..N).step_by(97).all(|k| at(k, 1) == RoaResult::Valid));
+    assert!(std::time::Instant::now() < end + std::time::Duration::from_secs(60));
+    // 撤掉的最后要没有
+    (0..N).for_each(|k| give(&mut r, &a, k, 1, false));
+    r.flush_wait();
+    until("撤销生效", || {
+        (0..N).step_by(97).all(|k| at(k, 1) == RoaResult::Unknown)
+    });
+    assert!(log.roa.lock().unwrap().is_empty(), "不能多通知重载");
+}
+
+/// 没被收下的,不留在过滤器看的那份里;另一个来源还有的,撤一个不受影响;句柄没送完就没了也一样收尾。
+#[test]
+fn early_roas_leave_no_trace() {
+    let (rib, _) = rib(2, Tuning::default());
+    roa_table(&rib, 1);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    let mut one = chan(&rib, 1, T1, |_| {}).importer();
+    let mut two = chan(&rib, 2, T1, |_| {}).importer();
+    // 加了马上撤
+    give(&mut one, &a, 1, 1, true);
+    give(&mut one, &a, 1, 1, false);
+    // 两个来源都有,撤一个
+    give(&mut one, &a, 2, 1, true);
+    give(&mut two, &a, 2, 1, true);
+    one.flush_wait();
+    two.flush_wait();
+    give(&mut one, &a, 2, 1, false);
+    one.flush_wait();
+    until("加了又撤的没了", || at(1, 1) == RoaResult::Unknown);
+    rib.settle();
+    assert_eq!(at(2, 1), RoaResult::Valid);
+    // 被过滤器拒的,`import keep filtered` 也不生效
+    let no = |c: &mut ChannelConfig| {
+        c.in_filter = FilterSpec::Reject;
+        c.keep_filtered = true;
+    };
+    let mut kept = chan(&rib, 3, T1, no).importer();
+    give(&mut kept, &a, 3, 1, true);
+    kept.flush();
+    assert_eq!(at(3, 1), RoaResult::Unknown);
+    // 有条数上限的走原路
+    let lim = |c: &mut ChannelConfig| {
+        c.limits.import = Some(Limit {
+            limit: 1,
+            action: LimitAction::Block,
+        });
+    };
+    let mut few = chan(&rib, 4, T1, lim).importer();
+    (10..13).for_each(|k| give(&mut few, &a, k, 1, true));
+    few.flush_wait();
+    rib.settle();
+    until("上限内的生效", || at(10, 1) == RoaResult::Valid);
+    assert_eq!((at(11, 1), at(12, 1)), (RoaResult::Unknown, RoaResult::Unknown));
+    // 句柄没送完就丢:送出去的照常,清空之后什么都不剩
+    (100..60_100).for_each(|k| give(&mut two, &a, k, 1, true));
+    two.flush();
+    two.op(ChannelOp::Flush);
+    drop(two);
+    until("清空", || {
+        [2, 100, 30_000, 60_099]
+            .iter()
+            .all(|k| at(*k, 1) == RoaResult::Unknown)
+    });
+}

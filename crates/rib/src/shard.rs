@@ -3253,7 +3253,11 @@ impl Shard {
                 self.subs[id as usize] = Some(s);
                 continue;
             }
-            let more = self.fill(&mut s, bulk);
+            let mut more = self.fill(&mut s, bulk);
+            // 给 ROA 快照的一次发满窗口:每步只发一批的话,进得比出得快,越落越远
+            while more && s.ch.is_none() && s.q.credit(self.id, tight) {
+                more = self.fill(&mut s, bulk);
+            }
             if more {
                 s.queued = true;
                 self.ready.push_back(id);

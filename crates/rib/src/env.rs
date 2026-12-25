@@ -2,7 +2,7 @@
 
 use crate::host::IfaceTable;
 use crate::rib::Inner;
-use crate::roa::{RoaSnap, RoaTable};
+use crate::roa::{RoaTable, RoaView};
 use rbird_core::*;
 use std::cell::RefCell;
 use std::net::IpAddr;
@@ -13,7 +13,7 @@ struct Cached {
     id: TableId,
     table: Arc<RoaTable>,
     version: u64,
-    snap: Arc<RoaSnap>,
+    snap: Arc<RoaView>,
 }
 
 /// 给过滤器用。非分片、非通道的场合(`eval`、`show route where`)用 `Rib::filter_env()` 取。

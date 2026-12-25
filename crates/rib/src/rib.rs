@@ -233,6 +233,10 @@ impl Inner {
     pub fn roa_table(&self, t: TableId) -> Option<Arc<RoaTable>> {
         read(&self.roa).get(&t).map(|x| x.0.clone())
     }
+    /// 同上,连同它的订阅编号。
+    pub fn roa_sub(&self, t: TableId) -> Option<(Arc<RoaTable>, u32)> {
+        read(&self.roa).get(&t).cloned()
+    }
     pub fn proto(&self, p: ProtoId) -> Option<ProtoInfo> {
         read(&self.protos).get(p.index())?.clone()
     }

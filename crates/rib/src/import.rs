@@ -9,6 +9,7 @@ use crate::host::{bare, Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
+use crate::roa::RoaTable;
 use crate::shard::{Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
@@ -79,6 +80,11 @@ pub struct Importer {
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
+    /// 往 ROA 表里交的才有:表、它的订阅编号。
+    roa: Option<(Arc<RoaTable>, u32)>,
+    /// 收下了、还没提前生效的 ROA;提前生效过、还没全送进分片的那一轮。
+    fresh: Vec<Net>,
+    round: Option<u64>,
 }
 
 /// 在这一批里排第几;刚用过的不再放一份(开了 `import table` 时过滤前后的两份交替出现,
@@ -120,6 +126,9 @@ impl Importer {
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
             replay: None,
+            roa: rib.roa_sub(ch.cfg().table),
+            fresh: Vec::new(),
+            round: None,
             rib,
             ch,
         }
@@ -176,6 +185,21 @@ impl Importer {
             Some(a) => {
                 self.counted[0] += 1;
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
+                // 被过滤掉、只是留着看的不算;会不会超限、收不收新的要分片才知道,这样的通道不抢先
+                if self.roa.is_some()
+                    && matches!(
+                        k,
+                        ItemKind::Route {
+                            filtered: false,
+                            ..
+                        }
+                    )
+                    && self.cfg.limits.import.is_none()
+                    && self.cfg.limits.receive.is_none()
+                    && self.ch.intake.get() == Intake::Open
+                {
+                    self.fresh.push(u.net);
+                }
                 let last = self.recent.get(self.at).and_then(Option::as_ref);
                 raw = match (replay, last) {
                     (Some(a), _) => RawPart::Replay(a),
@@ -567,13 +591,31 @@ impl Importer {
     fn flush_to(&mut self, mut owed: Option<&mut Owed>) -> bool {
         self.count();
         self.refresh();
+        self.show_early();
         let mut ok = true;
         for s in 0..self.batch.len() {
             self.seal(s);
             ok &= self.send(s, owed.as_deref_mut());
         }
         self.blocked = !ok;
+        if ok {
+            self.hand_in();
+        }
         ok
+    }
+
+    /// 收下的 ROA 先生效,再往分片送:分片忙时送出去也要等。
+    fn show_early(&mut self) {
+        if let (Some((t, _)), false) = (&self.roa, self.fresh.is_empty()) {
+            self.round = Some(t.early(self.round, &self.fresh));
+            self.fresh.clear();
+        }
+    }
+    /// 这一轮都送出去了:跟着放标记,过了标记就不用再替它们先生效。
+    fn hand_in(&mut self) {
+        if let (Some((t, sub)), Some(n)) = (&self.roa, self.round.take()) {
+            t.hand_in(&self.rib.shards, *sub, n);
+        }
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -598,6 +640,8 @@ impl Drop for Importer {
                 self.rib.shards[s].push_control(m);
             }
         }
+        // 没有标记的话,提前生效的就一直丢不掉
+        self.hand_in();
     }
 }
 
