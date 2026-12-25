@@ -255,10 +255,10 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | OSPF-001 | 2 | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
 | OSPF-002 | 2 | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | 上层系统 | 用例 | ospf | ospf/broadcast | 通过 |
-| OSPF-003 | 2 | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | 上层系统 | 用例:抓 hello 掩码 | ospf | ospf/basic | 通过 |
+| OSPF-003 | 2 | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | 上层系统 | 用例:抓 hello 掩码 | ospf | ospf/ptpopts | 通过 |
 | OSPF-004 | 2 | `stub; cost N;` 接口:宣告网段、不发 hello | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
 | OSPF-005 | 2 | `stubnet P { cost N; };` | 上层系统 | 用例 | ospf | ospf/basic | 通过 |
-| OSPF-006 | 2 | `stub router yes;`:router-LSA 度量取最大,自己的网段仍可达,别人不穿它 | 上层系统 | 用例:三节点 | ospf | ospf/change | 通过 |
+| OSPF-006 | 2 | `stub router yes;`:router-LSA 度量取最大,自己的网段仍可达,别人不穿它 | 上层系统 | 用例:三节点 | ospf | ospf/stubrouter | 通过 |
 | OSPF-007 | 2 | `bfd yes;`:BFD 断立即拆邻居,不等 dead | 上层系统 | 用例:计时 | ospf, bfd | bfd/ospf | 通过 |
 | OSPF-008 | 2 | 导入过滤器按 `net ~` 拒绝;导出 `none` 或只放主机路由作 E1(`ospf_metric1`) | 上层系统 | 用例 | ospf, rib | ospf/basic | 通过 |
 | OSPF-009 | 2 | 学到的路由来源区分 `OSPF / OSPF-IA / OSPF-E1 / OSPF-E2`,preference 150,度量与 `show route` 的写法 `(150/20)`、`E1` | 上层系统;B/proto/ospf/ospf.c:568 | 用例 | ospf, cli | ospf/basic | 通过 |
@@ -282,7 +282,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BFD-004 | 2 | UDP 3784;源端口在会话期间不变(官方 bird 由系统随机给,不保证在 49152 以上);发出的 TTL 255,收到的不是 255 就不认;单跳 | B/proto/bfd/packets.c | 用例:抓包 | bfd, sys | bfd/timing | 通过 |
 | BFD-005 | 2 | 改间隔不断会话(Poll / Final 序列) | B/proto/bfd/bfd.c:279-310、558 | 用例 | bfd | bfd/ospf | 通过 |
 | BFD-006 | 2 | 对端管理性关闭(AdminDown)与检测超时的区别 | B/proto/bfd/bfd.c:314-370 | 用例 | bfd | bfd/timing | 通过 |
-| BFD-007 | 2 | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | DESIGN 5.6 | 压力用例 | bfd, daemon | — | 通过 |
+| BFD-007 | 2 | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | DESIGN 5.6 | 压力用例 | bfd, daemon | — | 待核 |
 
 ## 7. RPKI
 

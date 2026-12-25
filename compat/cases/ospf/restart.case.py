@@ -78,6 +78,8 @@ def run(t):
         timed(w, d.start, ready, 25)
         settle(t, d, w, ready)
         now = mine()
+        if len(set(was) & set(now)) < 4:
+            raise AssertionError(f"没测到:重起前后都有的条目太少 {was} {now}")
         t.rec(w + ":每条的序号都比旧的大", [k for k in was if k in now and now[k][0] <= was[k][0]])
         t.rec(w + ":条目", sorted(set(was) ^ set(now)))
         snap(w)

@@ -2,7 +2,7 @@
 """针对性破坏:用例里的 BREAKS = [(该红的条目, 原文, 改坏[, 原文, 改坏 …]), …],每处单独改坏被测配置跑一遍官方 bird,
 与原样跑的一遍比,列出红了哪些条目;指名的那条不红就算无效。重新下发的配置(d.write)也一并改坏。
 
-  breaks.py 用例.case.py …      退出码:0 全部有效,1 有无效的,3 环境或用例出错
+  breaks.py [-k 起:止] 用例.case.py …   -k 只跑第几到第几处(共享锁有时限,慢的用例分批)      退出码:0 全部有效,1 有无效的,3 环境或用例出错
 """
 import importlib.util
 import sys
@@ -40,11 +40,14 @@ def one(path, pairs):
         return dict(t.items), m.BREAKS
 
 
+argv, part = sys.argv[1:], slice(None)
+if argv[:1] == ["-k"]:
+    part, argv = slice(*(int(x) if x else None for x in argv[1].split(":"))), argv[2:]
 bad = err = 0
-for p in sys.argv[1:]:
+for p in argv:
     base, breaks = one(p, None)
     print(f"== {run.title(p)}:原样 {len(base)} 项", flush=True)
-    for item, *pairs in breaks:
+    for item, *pairs in breaks[part]:
         if item not in base:
             sys.exit(f"没有这个条目:{item}")
         try:

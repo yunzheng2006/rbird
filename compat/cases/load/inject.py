@@ -15,6 +15,8 @@ import sys
 import time
 
 LOCAL, ASN, PEER, COUNT, STATE = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
+# iBGP 对端:路径里不带自己的 AS,否则对方按环路丢掉
+IBGP = os.environ.get("INJECT_IBGP") == "1"
 PATHS = int(sys.argv[6]) if len(sys.argv) > 6 else 1
 st = dict(phase="connect", sent=0, updates_in=0, withdraws_in=0, notify=None, drops=0, rounds=0)
 random.seed(1)
@@ -33,9 +35,11 @@ def msg(t, b=b""):
 def attrs(k, rnd):
     """真实全表里属性去重后约为路由数的 1/6;路径 3–6 段,带两个团体。"""
     r = random.Random(k)
-    path = [ASN] + [r.randrange(1000, 60000) for _ in range(r.randrange(2, 6))] + ([70000 + rnd % 10000] if rnd else [])
+    path = ([] if IBGP else [ASN]) + [r.randrange(1000, 60000) for _ in range(r.randrange(2, 6))] + ([70000 + rnd % 10000] if rnd else [])
     a = b"\x40\x01\x01\x00" + b"\x40\x02" + bytes([2 + 4 * len(path), 2, len(path)]) + b"".join(struct.pack("!I", x) for x in path)
     a += b"\x40\x03\x04" + socket.inet_aton(LOCAL)
+    if IBGP:
+        a += b"\x40\x05\x04\x00\x00\x00\x64"
     return a + b"\xc0\x08\x08" + struct.pack("!HHHH", 65010, k % 60000, 65011, r.randrange(1000))
 
 

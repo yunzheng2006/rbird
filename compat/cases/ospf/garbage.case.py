@@ -72,7 +72,7 @@ def run(t):
     time.sleep(0.5)
     got = [re.sub(r"^\S+ \S+ ", "", y) for y in d.log()[n:].split("\n") if "<RMT>" in y]
     t.rec("限速:出现过的行", "\n".join(sorted(set(got))))
-    t.rec("限速:没有记满 40 条", len(got) < 20)
+    t.rec("限速:记了,没有记满 40 条", 0 < len(got) < 20)
     time.sleep(2)
     t.rec("进程没换、都还在", (d.pid() == pid, up(d), up(p)))
     cut = lambda m, k: re.findall(rf"\w+: \S+ .*changed state from {k}.*", p.log()[m:])

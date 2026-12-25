@@ -9,9 +9,9 @@ ip4 = socket.inet_ntoa
 
 
 def must(t, name, got, want):
-    """记录实际值,并与按官方源码推出的期望值比。跑破坏时只记录,由比较来报红。"""
+    """记录实际值。官方跑出来的必须等于按源码推出的期望值,不等就是用例写错;rbird 不等时照常往下走,由比较逐条报红。"""
     t.rec(name, got)
-    if t.mutate is None and got != want:
+    if t.impl == "bird" and t.mutate is None and got != want:
         raise AssertionError(f"{name}:得到 {got!r},应为 {want!r}")
 
 

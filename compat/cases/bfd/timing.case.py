@@ -83,6 +83,7 @@ def run(t):
         time.sleep(1)
     # 对端管理性关闭:立刻 down,诊断不是超时
     s, _, log = play([{"for": 5}, {"for": 3, "state": 0, "diag": 7}, {"for": 4}])
+    t.rec("对端 AdminDown:之前确实建立了", s[0][1][-1]["state"] == 3)
     dn = next((x["t"] - s[1][0] for x in s[1][1] if x["state"] == 1), None)
     t.rec("对端 AdminDown:0.5 秒内跟着 down", dn is not None and dn < 0.5)
     t.rec("对端 AdminDown:报文", [fields(x) for x in s[1][1] if x["state"] == 1][:1])
@@ -90,6 +91,7 @@ def run(t):
     t.rec("恢复后又建立", any(x["state"] == 3 for x in s[2][1]))
     # TTL 不是 255 的不认:先建立,再改 TTL,应按超时断
     s, _, log = play([{"for": 5}, {"for": 3, "ttl": 254, "state": 3}])
+    t.rec("TTL 254:之前确实建立了", s[0][1][-1]["state"] == 3)
     t.rec("TTL 254:不认,判为断开", any(x["state"] == 1 for x in s[1][1]))
     t.rec("TTL 254:日志", "\n".join(sorted(set(log.split("\n")))))
     # Poll 要用 Final 回
@@ -109,4 +111,6 @@ def run(t):
     with open(f + ".out") as fh:
         rows = [json.loads(x) for x in fh][1:]
     i = next(k for k, x in enumerate(rows) if x["state"] == 3)
+    # 12 秒里每 0.3–0.5 秒一个,建立之后至少该有十几个
+    t.rec("我方改间隔:建立后收到的够数", len(rows[i:]) >= 12)
     t.rec("我方改间隔:发了 Poll、没断、最后按新值", (any(x["P"] for x in rows[i:]), all(x["state"] == 3 for x in rows[i:]), rows[-1]["tx"]))

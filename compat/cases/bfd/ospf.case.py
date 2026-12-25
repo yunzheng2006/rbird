@@ -57,4 +57,6 @@ def run(t):
     t.rec("改参数", d("configure").raw.replace(d.dir, "<目录>"))
     time.sleep(3)
     t.rec("改后会话", show("show bfd sessions"))
-    t.rec("改参数时没有断过", "session down" in d.log()[n0:])
+    # 正对照:前面真断那两次,同一句话在日志里
+    t.rec("真断时日志里有这句话", "session down" in d.log()[:n0])
+    t.rec("改参数时断过吗", "session down" in d.log()[n0:])

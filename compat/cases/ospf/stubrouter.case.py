@@ -47,5 +47,5 @@ def run(t):
     look("平时", [10, 20], "to-a 40")
     d.write(dut("stub router yes;"))
     t.rec("应答", d("configure").raw.replace(d.dir, "<目录>"))
-    settle(t, d, "stub router 收敛", lambda: up() and "metric 65535" in d("show ospf state core4").text or t.mutate and up(), quiet=10)
+    settle(t, d, "stub router 收敛", up, quiet=10)
     look("stub router", [65535, 65535], "to-c 110")

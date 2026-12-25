@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from ospfnet import *  # noqa: E402, F403
 
-COVERS = ["OSPF-006", "OSPF-013", "EXC-003"]
+COVERS = ["OSPF-013", "EXC-003"]
 MUTATE = ("cost 20;", "cost 20; stub;")
 
 IFS = {"to-b": PTP.format(10), "to-c": PTP.format(20)}
