@@ -199,6 +199,8 @@ pub struct ChannelConfig {
     pub keep_filtered: bool,
     /// `import table`:另存一份过滤前的路由,换过滤器时不用请对端重发。
     pub import_table: bool,
+    /// 首次 ROA 收齐后重判一次(见 `recheck.rs`)。开了 `import_table` 的不看它。
+    pub recheck: bool,
     /// `export table`:存一份过滤后宣告出去的路由;算出来和上次一样就不再发。
     pub export_table: bool,
     pub policy: Arc<dyn ExportPolicy>,
@@ -221,6 +223,7 @@ impl ChannelConfig {
             limits: Limits::default(),
             keep_filtered: false,
             import_table: false,
+            recheck: false,
             export_table: false,
             policy: Arc::new(NoPolicy),
             trace_routes: false,
@@ -264,6 +267,8 @@ pub trait RibHooks: Send + Sync {
     fn pipe_fed(&self, _from: ChannelId) {}
     /// ROA 表有变化并且已经安静下来(`rpki reload`)。
     fn roa_changed(&self, table: TableId);
+    /// 首次 ROA 收齐后的重判在所有分片都做完、留的都释放了,见 `Rib::recheck_report`。
+    fn rechecked(&self, _channel: ChannelId) {}
     /// `debug routes / filters` 的逐条跟踪。
     fn trace(&self, _t: &Trace<'_>) {}
 }
@@ -388,6 +393,8 @@ pub struct Tuning {
     pub direct: usize,
     /// 因内存压力没进表的路由,每个通道每个分片最多逐条记多少;再多只记"至少这么多、明细不全"。
     pub max_missing: usize,
+    /// 等首次 ROA 收齐期间,全部通道一共最多留多少字节的过滤前路由;0 是不留。
+    pub max_recheck: usize,
 }
 
 impl Default for Tuning {
@@ -401,6 +408,7 @@ impl Default for Tuning {
             direct: 64,
             // 散列表正好 4096 格
             max_missing: 3584,
+            max_recheck: 256 << 20,
         }
     }
 }

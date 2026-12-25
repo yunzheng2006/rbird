@@ -35,6 +35,9 @@ pub struct Limits {
     pub refuse: bool,
     /// 允许在内存危急时丢弃 eBGP 收到的路由;打开它就等于也打开 `refuse`,否则丢掉的马上又收回来。
     pub shed: bool,
+    /// 等首次 ROA 收齐期间,最多拿多少字节留着过滤前的路由,收齐后重判(见 `recheck.rs`)。0 是不重判;
+    /// 不写是可用内存的十分之一。
+    pub recheck: Option<u64>,
     /// 写内核路由最多占多少时间(千分之几):这把锁全机共用。
     pub kernel_share: u32,
     /// 每批写内核的目标耗时,微秒。
@@ -73,6 +76,7 @@ impl Default for Limits {
             refuse: false,
             dynamic: 1000,
             shed: false,
+            recheck: None,
             // 依据见 docs/DESIGN.md 5.7
             kernel_share: 250,
             kernel_batch: 2000,
@@ -152,6 +156,8 @@ fn set(l: &mut Limits, k: &str, v: &str) -> Result<(), String> {
         "state-dir" => return Err("expected an absolute path".into()),
         "config-history" => l.history = num(v, 2, 1000)? as usize,
         "plan-time" => l.plan_time = num(v, 1, 600_000)? as i64 * 1000,
+        "roa-recheck-memory" if v == "0" => l.recheck = Some(0),
+        "roa-recheck-memory" => l.recheck = Some(bytes(v)?),
         "refuse-new-routes" => l.refuse = boolean(v)?,
         "shed-received-routes" => l.shed = boolean(v)?,
         "crash-window" => l.crash_window = (time(v)? / 1_000_000) as u32,
@@ -288,6 +294,9 @@ mod tests {
         assert_eq!(l.thresholds.hold, 30_000_000);
         assert!(l.shed && l.lock_memory == LockMemory::All);
         assert!(l.refuse, "丢弃离不开拒收");
+        assert_eq!(parse("roa-recheck-memory = 0").unwrap().recheck, Some(0));
+        let m = parse("roa-recheck-memory = 64M").unwrap().recheck;
+        assert_eq!(m, Some(64 << 20));
         let d = parse("").unwrap();
         assert!(!d.shed && !d.refuse, "缺省一条都不能少");
         let r = parse("refuse-new-routes = yes").unwrap();

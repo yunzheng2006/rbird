@@ -18,6 +18,7 @@ mod missing;
 mod nets;
 mod ops;
 mod query;
+mod recheck;
 mod rib;
 mod roa;
 mod shard;
@@ -37,5 +38,6 @@ pub use ops::{OspfOps, StaticOps};
 pub use query::{
     ExportView, Overloaded, Pick, Query, QueryIter, Shown, ShownNet, Store, Totals, BIRD_ORDER_MAX,
 };
+pub use recheck::RecheckReport;
 pub use rib::{Changed, Channel, Fence, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};
 pub use trial::{Trial, TrialKind, TrialResult};

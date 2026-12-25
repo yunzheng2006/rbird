@@ -852,6 +852,13 @@ impl Rpki {
         Reconfigure::Applied
     }
 
+    /// 起动以来收到过 End of Data。之后断开重连、ROA 过期,仍然为真。
+    ///
+    /// 只说明收齐了:此前的 `Output` 可能还没取走,更不等于已经进了路由表。
+    pub fn loaded(&self) -> bool {
+        self.last_update.is_some()
+    }
+
     /// `show protocols` 的 info 栏。
     pub fn status(&self) -> &'static str {
         match self.proto {

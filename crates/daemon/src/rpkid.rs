@@ -138,9 +138,37 @@ struct Inst {
     waiting: [bool; 2],
     /// 因为内存紧张而停读,已经说过一次。
     warned: bool,
+    /// 起动以来头一次收齐。
+    loaded: Loaded,
+}
+
+#[derive(Clone, Copy)]
+enum Loaded {
+    No,
+    /// 收齐了,等着往表里送完:两个通道各要送到第几条。
+    Sending([u64; 2]),
+    Told,
 }
 
 impl Inst {
+    /// 头一次收齐、而且都往表里送完了,返回一次真。
+    fn just_loaded(&mut self) -> bool {
+        if matches!(self.loaded, Loaded::No) && self.p.loaded() {
+            let all = |c: &Option<Importer>| c.as_ref().map_or(0, |c| c.progress().0);
+            self.loaded = Loaded::Sending([all(&self.chans[0]), all(&self.chans[1])]);
+        }
+        let Loaded::Sending(to) = self.loaded else {
+            return false;
+        };
+        let done =
+            |(c, to): (&Option<Importer>, u64)| c.as_ref().is_none_or(|c| c.progress().1 >= to);
+        let done = self.chans.iter().zip(to).all(done);
+        if done {
+            self.loaded = Loaded::Told;
+        }
+        done
+    }
+
     /// 刚收下的先生效;套接字读空了、或者攒多了,才往表里送。分片忙时不等,腾出位置会叫醒本线程。
     ///
     /// 首次灌表时先读完最要紧:路由不等 ROA,收到就过滤,还在套接字里的 ROA 帮不上忙。
@@ -417,6 +445,12 @@ impl Worker {
         if let Some(x) = self.insts.get_mut(i) {
             x.hand_over(!self.syncs.is_empty());
         }
+        if let Some(x) = self.insts.get_mut(i).filter(|x| !x.stopping) {
+            if x.just_loaded() {
+                let p = x.proto;
+                let _ = self.main.send_wait(Lane::Control, Msg::RoaLoaded(p));
+            }
+        }
         self.write(i);
     }
 
@@ -604,6 +638,7 @@ impl Worker {
                     full: false,
                     waiting: [false; 2],
                     warned: false,
+                    loaded: Loaded::No,
                 });
             }
             RpkiMsg::Stop(proto) => {
@@ -756,6 +791,7 @@ mod tests {
             full: false,
             waiting: [false; 2],
             warned: false,
+            loaded: Loaded::No,
         };
         (x, l.accept().unwrap().0)
     }

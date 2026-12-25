@@ -407,6 +407,8 @@ pub(crate) struct RoaTable {
     /// 改的一方在这把锁里算好新的一份,再换上去:过滤的线程只在换的那一下碰得到锁。
     layers: Mutex<Layers>,
     pub closed: AtomicBool,
+    /// 起动以来首次还没收齐,见 `recheck.rs`。
+    pub filling: AtomicBool,
 }
 
 impl RoaTable {
@@ -426,6 +428,7 @@ impl RoaTable {
             cur: RwLock::new(Arc::new(l.view())),
             layers: Mutex::new(l),
             closed: AtomicBool::new(false),
+            filling: AtomicBool::new(false),
         }
     }
     pub fn get(&self) -> Arc<RoaView> {

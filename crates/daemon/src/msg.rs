@@ -15,6 +15,12 @@ pub enum Msg {
     /// 这个通道的完整下发做完了(pipe:往对面灌完了)。只用来写日志。
     Fed(ChannelId),
     RoaChanged(TableId),
+    /// 这个来源头一次收齐,都送进路由表了。
+    RoaLoaded(ProtoId),
+    /// 首次收下的 ROA 都生效了(或者不等了)。
+    RoaSettled(TableId),
+    /// 首次 ROA 收齐后的重判做完了。
+    Rechecked(ChannelId),
     Trace {
         channel: ChannelId,
         export: bool,
@@ -132,6 +138,9 @@ impl RibHooks for Hooks {
     }
     fn roa_changed(&self, table: TableId) {
         self.must(Msg::RoaChanged(table));
+    }
+    fn rechecked(&self, channel: ChannelId) {
+        self.must(Msg::Rechecked(channel));
     }
     fn trace(&self, t: &rbird_rib::Trace) {
         // 跟踪日志丢了就丢了,不能拖住分片

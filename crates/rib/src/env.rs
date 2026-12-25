@@ -4,7 +4,7 @@ use crate::host::IfaceTable;
 use crate::rib::Inner;
 use crate::roa::{RoaTable, RoaView};
 use rbird_core::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -20,6 +20,9 @@ struct Cached {
 pub struct RibEnv {
     rib: Arc<Inner>,
     roa: RefCell<Vec<Cached>>,
+    /// 问过的 ROA 里,有答案以后可能会变的:那张表首次还没收齐,答的又不是"有效"(首次灌表只加不减,
+    /// 有效的不会再变)。
+    unsure: Cell<bool>,
 }
 
 impl RibEnv {
@@ -27,7 +30,19 @@ impl RibEnv {
         Self {
             rib,
             roa: RefCell::new(Vec::new()),
+            unsure: Cell::new(false),
         }
+    }
+    /// 见 [`RibEnv::unsure`];取走就清掉。
+    pub(crate) fn take_unsure(&self) -> bool {
+        self.unsure.take()
+    }
+    /// `filling` 要在取快照之前读:先看到"收齐了",取到的就一定是收齐以后的。
+    fn note(&self, filling: bool, r: RoaResult) -> RoaResult {
+        if filling && r != RoaResult::Valid {
+            self.unsure.set(true);
+        }
+        r
     }
     fn ifaces(&self) -> Arc<IfaceTable> {
         self.rib.ifaces()
@@ -40,19 +55,21 @@ impl FilterEnv for RibEnv {
         let i = c.iter().position(|x| x.id == table);
         if let Some(i) = i {
             let x = &mut c[i];
+            let filling = x.table.filling.load(Acquire);
             let v = x.table.version.load(Acquire);
             if !x.table.closed.load(Relaxed) {
                 if v != x.version {
                     x.version = v;
                     x.snap = x.table.get();
                 }
-                return x.snap.check(net, asn);
+                return self.note(filling, x.snap.check(net, asn));
             }
             c.swap_remove(i);
         }
         let Some(t) = self.rib.roa_table(table) else {
             return RoaResult::Unknown;
         };
+        let filling = t.filling.load(Acquire);
         let version = t.version.load(Acquire);
         let snap = t.get();
         let r = snap.check(net, asn);
@@ -62,7 +79,7 @@ impl FilterEnv for RibEnv {
             version,
             snap,
         });
-        r
+        self.note(filling, r)
     }
     fn proto_name(&self, proto: ProtoId) -> Option<Arc<str>> {
         self.rib.proto(proto).map(|p| p.name)

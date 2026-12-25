@@ -11,6 +11,7 @@ use crate::import::Importer;
 use crate::mailbox::{Mailbox, Waker};
 use crate::ops::{OspfOps, StaticOps};
 use crate::query::*;
+use crate::recheck::{Recheck, RecheckReport, COST};
 use crate::roa::{RoaBuild, RoaTable};
 use crate::shard::{Msg, Shard, Urgent};
 use crate::sync::{lock, Mutex};
@@ -19,7 +20,7 @@ use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -144,6 +145,8 @@ pub(crate) struct Inner {
     /// 正在启动,见 `Rib::set_starting`。
     pub starting: AtomicBool,
     pub roa_new: Mutex<Vec<RoaBuild>>,
+    /// 全部通道一共留着多少条等重判,见 `recheck.rs`。
+    pub kept: AtomicUsize,
     hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
     ifaces: IfaceCell,
@@ -204,6 +207,7 @@ impl Inner {
             clock: Clock::default(),
             starting: AtomicBool::new(false),
             roa_new: Mutex::new(Vec::new()),
+            kept: AtomicUsize::new(0),
             hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
             ifaces: IfaceCell::default(),
@@ -242,6 +246,12 @@ impl Inner {
     }
     pub fn channel(&self, c: ChannelId) -> Option<Arc<ChannelShared>> {
         read(&self.chans).get(c.index())?.clone()
+    }
+    /// 等重判的少了这么多条:[放行的, 被拒的]。
+    pub fn unkeep(&self, c: &Recheck, n: [u32; 2]) {
+        c.kept[0].fetch_sub(n[0], Relaxed);
+        c.kept[1].fetch_sub(n[1], Relaxed);
+        self.kept.fetch_sub((n[0] + n[1]) as usize, Relaxed);
     }
     pub fn next_gen(&self) -> u32 {
         self.gen.fetch_add(1, Relaxed).wrapping_add(1)
@@ -540,6 +550,11 @@ impl Rib {
             i.shards.len(),
             mem,
         ));
+        let c = sh.cfg();
+        let filling = || read(&i.roa).values().any(|t| t.0.filling.load(Acquire));
+        if c.recheck && !c.import_table && i.tuning.max_recheck > 0 && filling() {
+            sh.recheck.start();
+        }
         put(&mut g, id.index(), Some(sh.clone()));
         i.control(|| Msg::AddChannel(sh.clone()));
         Ok(sh)
@@ -627,6 +642,41 @@ impl Rib {
     /// `show protocols all` 里的数字。只读原子量,不打扰分片。
     pub fn channel_stats(&self, id: ChannelId) -> Option<ChannelStats> {
         self.inner.channel(id).map(|c| c.stats())
+    }
+
+    // ---- 首次 ROA 收齐后的重判,见 `recheck.rs` ----
+
+    /// 这张 ROA 表起动以来首次还没收齐。要在加用到它的通道之前标上;去掉之前,要等收下的都生效
+    /// (见 [`fence`](Self::fence))。
+    pub fn set_roa_filling(&self, t: TableId, on: bool) {
+        if let Some(t) = self.inner.roa_table(t) {
+            t.filling.store(on, Release);
+        }
+    }
+    /// 收齐了,或者不再等了:还留着的都该重判了。导入方看到 [`Importer::recheck_due`] 才动手,要去叫它们。
+    /// `which`:哪些通道。返回有没有要做的。
+    pub fn recheck_now(&self, which: impl Fn(ChannelId) -> bool) -> bool {
+        let g = read(&self.inner.chans);
+        let on = |c: &&Arc<ChannelShared>| c.recheck.on() && which(c.id);
+        let mut any = false;
+        for c in g.iter().flatten().filter(on) {
+            c.recheck.due.store(true, Release);
+            any = true;
+        }
+        any
+    }
+    /// 还有没做完的。
+    pub fn rechecking(&self) -> bool {
+        let g = read(&self.inner.chans);
+        let any = g.iter().flatten().any(|c| c.recheck.on());
+        any
+    }
+    pub fn recheck_report(&self, id: ChannelId) -> Option<RecheckReport> {
+        self.inner.channel(id).map(|c| c.recheck.report())
+    }
+    /// 留着的一共大约多少字节。
+    pub fn recheck_bytes(&self) -> usize {
+        self.inner.kept.load(Relaxed) * COST
     }
 
     /// 上限到了没有(`[HIT]`):接收、导入、导出。
