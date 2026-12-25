@@ -2795,7 +2795,10 @@ fn accepted_roas_count_at_once() {
     (0..N).for_each(|k| give(&mut r, &a, k, 1, true));
     // 分片收不下这么多,送不完;看得见的不受影响
     assert!(!r.flush(), "一次就送完了,用例测不出东西");
-    assert_eq!((at(N - 1, 1), at(N - 1, 2)), (RoaResult::Valid, RoaResult::Invalid));
+    assert_eq!(
+        (at(N - 1, 1), at(N - 1, 2)),
+        (RoaResult::Valid, RoaResult::Invalid)
+    );
     r.flush_wait();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     rib.settle();
@@ -2863,7 +2866,10 @@ fn early_roas_leave_no_trace() {
     few.flush_wait();
     rib.settle();
     until("上限内的生效", || at(10, 1) == RoaResult::Valid);
-    assert_eq!((at(11, 1), at(12, 1)), (RoaResult::Unknown, RoaResult::Unknown));
+    assert_eq!(
+        (at(11, 1), at(12, 1)),
+        (RoaResult::Unknown, RoaResult::Unknown)
+    );
     // 句柄没送完就丢:送出去的照常,清空之后什么都不剩
     (100..60_100).for_each(|k| give(&mut two, &a, k, 1, true));
     two.flush();
