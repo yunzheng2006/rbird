@@ -5,14 +5,14 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 229 | 215 | 5 | 0 | 207 | 1 |
+| 1 | 230 | 215 | 5 | 0 | 207 | 1 |
 | 2 | 108 | 91 | 2 | 0 | 79 | 2 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 98 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 440 | 314 (71%) | 62 | 0 | 340 | 11 |
-| 全部 | 866 | 431 (50%) | 63 | 0 | 457 | 11 |
+| **1–4 合计(替换前必须全绿)** | 441 | 314 (71%) | 62 | 0 | 340 | 11 |
+| 全部 | 867 | 431 (50%) | 63 | 0 | 457 | 11 |
 
 用例 98 个已在官方 bird 上跑通且两遍一致,11 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -300,6 +300,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 旧版结果 |
 | RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-010 | 1 | ROA 变化时,会自动重判的通道(BGP 开了 `import table on`)正在建立或刚建立也不能漏,最终都按新 ROA 判 | B/nest/proto.c channel_roa_subscribe;上层系统(来源校验) | 用例:反复许多遍,改 ROA 落在会话建立前后的不同位置 | sys, rib, rpki | bgp/roarush | 不一致 |
+| RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多。漏判的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方五遍都不漏,rbird 出现过多收一条 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少 | rib, rpki | — | 未测 |
 
 ## 8. 控制口与命令
 
