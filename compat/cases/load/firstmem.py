@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """首台形状的内存:1 条上游 eBGP 灌全表 + 2 条反射 iBGP 各灌非最优,骨干会话只发十几条(OVL-008 补测场一)。
 
-  python3 -B compat/cases/load/firstmem.py [--v4 1120000] [--v6 260000] [--refl 550000] [--bone 12]
+  python3 -B compat/cases/load/firstmem.py [--v4 1120000] [--v6 260000]
+     [--refl 197000] [--refl-v6 76500] [--bone 12]
      [--secs 60] [--times 3] [--impl rbird,bird] [--json 文件]
 
 拓扑:
   - 1 条 eBGP 上游:发 v4 --v4 条 + v6 --v6 条(全表)
-  - 2 条 iBGP 反射:各发 --refl 条 v4 非最优(AS 路径更长)
+  - 2 条 iBGP 反射:各发 --refl 条 v4 + --refl-v6 条 v6 非最优(AS 路径更长)
   - 3 条 iBGP 骨干:export 过滤器只放出 --bone 条静态路由,其余拒绝
   三路同时灌。灌满后断开上游重连一次,等重灌收齐。
 
@@ -151,9 +152,9 @@ time.sleep(hold * 0.6)
 '''
 
 FEED_REFLECTOR = r'''
-"""反射 iBGP:各发 REFL 条 v4 非最优(AS 路径比上游长);不发 v6。"""
+"""反射 iBGP:各发 REFL 条 v4 + REFL6 条 v6 非最优(AS 路径比上游长)。"""
 import json, os, select, socket, struct, sys, time
-K, REFL, SECS, OUT = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+K, REFL, REFL6, SECS, OUT = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
 msg = lambda t, b=b"": b"\xff" * 16 + struct.pack("!HB", 19 + len(b), t) + b
 def ann4(k, ver, start, count):
     out = []
@@ -165,6 +166,29 @@ def ann4(k, ver, start, count):
         if n:
             out.append(msg(2, struct.pack("!HH", 0, len(a)) + a + n))
     return b"".join(out)
+def ann6(k, ver, count):
+    """v6 非最优:MP_REACH_NLRI,五条一组,AS 路径比上游长。"""
+    out = []
+    asn = 64510 + k
+    nh = b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" + bytes([20 + k])
+    for i in range(0, count, 5):
+        nlri = b"".join(b"\x30" + struct.pack("!IH", 0x3FFF0000 | (j >> 16), j & 0xFFFF) for j in range(i, min(i + 5, count)))
+        reach = b"\x00\x02\x01" + bytes([len(nh)]) + nh + nlri
+        a = b"\x40\x01\x01\x00\x40\x02\x0a\x02\x02" + struct.pack("!II", asn, 64599) + b"\xc0\x08\x04" + struct.pack("!HH", 65020, ver) + b"\x90\x0e" + struct.pack("!H", len(reach)) + reach
+        out.append(msg(2, struct.pack("!HH", 0, len(a)) + a))
+    return b"".join(out)
+def sendall(s, data):
+    mv = memoryview(data)
+    pos = 0
+    while pos < len(mv):
+        try:
+            n = s.send(mv[pos:pos + (1 << 17)])
+            pos += n
+        except BlockingIOError:
+            select.select([], [s], [], 0.1)
+        except OSError:
+            return pos
+    return pos
 me, asn, hold = f"192.0.2.{20 + K}", 64500, 90
 info = {"阶段": "准备"}
 def save():
@@ -172,7 +196,7 @@ def save():
 while True:
     try:
         s = socket.create_connection(("192.0.2.1", 179), 20, (me, 0))
-        caps = b"\x01\x04\x00\x01\x00\x01\x41\x04" + struct.pack("!I", asn)
+        caps = b"\x01\x04\x00\x01\x00\x01\x01\x04\x00\x02\x00\x01\x41\x04" + struct.pack("!I", asn)
         s.sendall(msg(1, struct.pack("!BHH", 4, 23456, hold) + socket.inet_aton(me) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
         buf = b""
         while buf.count(b"\xff" * 16) < 2: buf += s.recv(4096)
@@ -180,21 +204,15 @@ while True:
     except OSError:
         time.sleep(0.1)
 s.setblocking(False)
-tab = ann4(K, 1, 0, REFL)
+tab4 = ann4(K, 1, 0, REFL)
+tab6 = ann6(K, 1, REFL6) if REFL6 > 0 else b""
 info["阶段"] = "灌"
 save()
-mv = memoryview(tab)
-pos = 0
-while pos < len(mv):
-    try:
-        n = s.send(mv[pos:pos + (1 << 17)])
-        pos += n
-    except BlockingIOError:
-        select.select([], [s], [], 0.1)
-    except OSError:
-        break
+sent4 = sendall(s, tab4)
+sent6 = sendall(s, tab6) if tab6 else 0
 info["阶段"] = "灌完"
-info["发了字节"] = pos
+info["发了字节v4"] = sent4
+info["发了字节v6"] = sent6
 save()
 # 保活直到结束
 t0, gap, last = time.monotonic(), 0, time.monotonic()
@@ -330,7 +348,7 @@ def once(o, impl):
         all_addrs = ["192.0.2.10/24", "192.0.2.20/24", "192.0.2.21/24",
                      "192.0.2.30/24", "192.0.2.31/24", "192.0.2.32/24",
                      "192.0.2.40/24",
-                     "2001:db8::10/64"]
+                     "2001:db8::10/64", "2001:db8::14/64", "2001:db8::15/64"]
         link(a, f, "e0", "e0", ["192.0.2.1/24", "2001:db8::1/64"], all_addrs, 1)
 
         # 被测配置:
@@ -352,11 +370,13 @@ protocol bgp refl0 {{
     local 192.0.2.1 as 64500; neighbor 192.0.2.20 as 64500;
     passive; hold time 90; rr client;
     ipv4 {{ import all; export all; }};
+    ipv6 {{ import all; export all; }};
 }}
 protocol bgp refl1 {{
     local 192.0.2.1 as 64500; neighbor 192.0.2.21 as 64500;
     passive; hold time 90; rr client;
     ipv4 {{ import all; export all; }};
+    ipv6 {{ import all; export all; }};
 }}
 """ + "".join(f"""protocol bgp bone{k} {{
     local 192.0.2.1 as 64500; neighbor 192.0.2.{30 + k} as 64500;
@@ -391,7 +411,7 @@ protocol bgp small {{
 
         for k in range(2):
             refl_out = f"{f.dir}/refl{k}_res"
-            f.ask(op="spawn", argv=[sys.executable, "-c", FEED_REFLECTOR, str(k), str(o.refl), str(o.secs), refl_out], cwd="/", output=f"{f.dir}/refl{k}_err")
+            f.ask(op="spawn", argv=[sys.executable, "-c", FEED_REFLECTOR, str(k), str(o.refl), str(o.refl_v6), str(o.secs), refl_out], cwd="/", output=f"{f.dir}/refl{k}_err")
 
         small_out = f"{f.dir}/small_res"
         f.ask(op="spawn", argv=[sys.executable, "-c", FEED_SMALL, str(o.secs), small_out], cwd="/", output=f"{f.dir}/small_err")
@@ -414,7 +434,7 @@ protocol bgp small {{
 
         # 采集
         alive = d.pid() is not None
-        info = {"impl": impl, "v4": o.v4, "v6": o.v6, "refl": o.refl, "bone": o.bone}
+        info = {"impl": impl, "v4": o.v4, "v6": o.v6, "refl": o.refl, "refl_v6": o.refl_v6, "bone": o.bone}
 
         # 内存
         if alive:
@@ -528,7 +548,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--v4", type=int, default=1120000)
     ap.add_argument("--v6", type=int, default=260000)
-    ap.add_argument("--refl", type=int, default=550000)
+    ap.add_argument("--refl", type=int, default=197000, help="每条反射的 v4 条数")
+    ap.add_argument("--refl-v6", type=int, default=76500, dest="refl_v6", help="每条反射的 v6 条数")
     ap.add_argument("--bone", type=int, default=12, help="骨干 export 只放几条静态")
     ap.add_argument("--secs", type=float, default=60, help="灌完后观察多久")
     ap.add_argument("--times", type=int, default=3)
