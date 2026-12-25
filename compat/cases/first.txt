@@ -13,7 +13,7 @@ OVL-014 bgp conf 默认配置下,数值取自程序实际在用的量和对端�
 OVL-018 igp bgp、rib、sys bench/turns.py、idle.py:空闲和每秒 30、80、500 条四档,1、2、4 核,CPU 时间(不挂 perf)、周期、常驻都≤官方 1.0 倍
 OVL-020 igp conf、rib load/stress.py --squeeze:限 1 核、2 核各≥10 遍有效,与官方交替跑,数 OOM 次数、能否自己恢复;每遍碰上限要超过 100 次才算测到
 OVL-025 igp conf、rib load/memory.py --cpus 加抢占:020 到 024 五条逐条判,同场官方;020 过了再跑
-OVL-026 igp rib bench 整机放进 2 GB、单核的组,按首台实测条数重跑换装和灌表,量峰值、OOM 数、断线数;不许换页
+OVL-026 igp rib bench 整机放进 2 GB、单核的组,按首台实测条数重跑换装和灌表,量峰值、OOM 数、断线数;不许换页;另量断开重连、整表重过滤两种情形下各队列占的字节峰值,与估算的约 180 MB 对照(取数办法由 rib 提供,igp 跑)
 OVL-030 igp bgp load/rateflip.py 20 会话 60 秒,一个不断、都读得到保底;反证 --freeze 必须不过;加 pair.rs 那条单测
 OVL-032 igp rib bench/soak.py --live:≥20 轮断线重灌,每轮静止后读已分配字节,看斜率
 OVL-033 igp conf 同一场长跑读常驻,后 10 轮按条目写的三条判,官方同场;空闲未还的内存另列
@@ -27,3 +27,5 @@ CMD-084 sys conf 满表单核热 configure,分别记命令返回和生效两个�
 CMD-089 sys rib load/ask.py 五路同时重连途中敲三样命令,中位差≤0.1 秒、最长≤0.5 秒;反证用第四批程序
 CFG-010 conf conf load/bigconf.py 三臂,5 万条和首台两档,耗时、内存都不高于官方;反证 --redproof
 EXC-008 平台 谁的问题谁改 三步:渲染出的配置过 `rbird -p`;平台现有测试换程序双跑,结果相同;推送、重载、失败回滚、遥测整条走一遍,与官方相同。内容与判定由验收定
+OVL-015 igp、rib互测 rib、igp 收件箱等几项第七批才改。本候选上:首台形状实测的队列峰值与估算的约 180 MB 相符、OVL-026 也过,验收才在 results.json 里改记,第一台不再挡;OSPF 待发报文那项见 OSPF-020
+OSPF-020 bgp igp 两种造出来的报文各量待发字节、常驻峰值;真实大小的 LSDB 初次同步不碰上限;碰了上限的最终到 Full,用时≤同场官方加一个重传周期;另一个邻居的 hello、BFD 不受影响;反证:去掉去重与上限的程序,同一报文必须量到内存暴涨
