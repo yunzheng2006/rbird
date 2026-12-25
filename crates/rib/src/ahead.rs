@@ -356,9 +356,9 @@ mod tests {
             assert_eq!(q.due(), due.flatten().min(), "{k}");
             // 撤销来得太晚,先到的是整段的时限
             let first = q.q.front();
-            hit[3] += first.is_some_and(|s| {
-                matches!(s, Step::Chunk(c) if c.need.is_some_and(|t| t + HOLD > c.at + LAST))
-            }) as u32;
+            hit[3] += first.is_some_and(
+                |s| matches!(s, Step::Chunk(c) if c.need.is_some_and(|t| t + HOLD > c.at + LAST)),
+            ) as u32;
             hit[match (q.is_empty(), q.need) {
                 (true, _) => 0,
                 (_, None) => 1,
