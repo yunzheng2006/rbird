@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub enum RpkiMsg {
     Start {
@@ -685,6 +685,7 @@ mod tests {
     use rbird_rib::{Limit, LimitAction, RibConfig, TableConfig};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::time::Duration;
 
     const T: TableId = TableId(1);
 
