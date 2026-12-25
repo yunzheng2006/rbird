@@ -276,7 +276,8 @@ def run(o, impl, prog, case, g):
         r["收齐时各线程 CPU 秒"] = {k: round(v - used.get(k, 0), 2) for k, v in sorted(threads(pid).items()) if v - used.get(k, 0) >= 0.05}
 
         def fib():
-            return sum(int(x) for x in re.findall(r"Prefixes:\s+(\d+)", a.sh(["cat", "/proc/net/fib_triestat"])))
+            # 只取主表。没有自定义规则时本地表和主表共用一棵树,同一批路由两处各列一遍,加起来就数了两次
+            return int(re.search(r"^Main:.*?Prefixes:\s+(\d+)", a.sh(["cat", "/proc/net/fib_triestat"]), re.S | re.M)[1])
 
         if case != "一瞬":
             r["走到"] = "写内核"

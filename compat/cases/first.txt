@@ -2,7 +2,7 @@
 # 跑测与改程序是同一组的,验收要重跑一遍或核过原始数据才能绿:核过就在 results.json 的 review 里写 "编号": "程序 sha256"。
 # 格式:编号 跑测 改程序 测法
 KRN-026 sys sys 跑接手多遍,数旧程序的路由被自然接手的机会与出错次数,两边做单侧 Fisher;p<0.05 恢复必需
-KRN-027 sys sys 首台形状下单独一条和几千条末条(firstkrt,待合入):各量中位、最长,都≤1 秒,且中位不慢于同场官方;另跑 kernel/ifdown
+KRN-027 sys sys 首台形状下单独一条和几千条末条(load/firstkrt.py):各量中位、最长,都≤1 秒,且中位不慢于同场官方;另跑 kernel/ifdown
 BGP-007 bgp bgp 补第三方节点:带 NO_EXPORT 的不转给 eBGP、照发 iBGP;反证:关掉开关时会转出
 OSPF-003 igp igp 抓 hello 核掩码,ptp netmask 写 yes、写 no、不写三档都与官方比
 OVL-002 igp rib 撤销:一端灌全表途中,另一端发真的撤销报文(不用 birdc),量到内核里消失,1 条、5000 条两档,各 5 遍,≤同场官方;下一跳失效:灌表途中断开下一跳所在接口,同样量;对照:不灌表的基线
