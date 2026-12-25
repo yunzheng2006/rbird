@@ -1,6 +1,7 @@
 """起来以后先看后动(KRN-009),直接看 netlink 收发,逐个系统调用排先后:
-一、第一次整表扫描的结束标志(NLMSG_DONE)收到之前,一条路由写入都没发出去;
-二、首次装入完成之前,上一个进程留下的一条都没删。装入到哪了,看协议日志里逐条的"进了内核协议"。
+一、第一次整表扫描的请求发出之前,一条路由写入都没发出去;扫描途中(结束标志 NLMSG_DONE 收到之前)只许动已经扫到的前缀。
+   官方就是边扫边改的:收到一条,下一跳变了的当场换、不要的当场删,不等结束标志(2.17.5 实测);内核里没有的,扫完才加;
+二、首次装入完成之前,上一个进程留下的一条都没删。装入到哪了,看协议日志和已经发出的写入。
 看不到扫描结束标志、看不到写入、看不到装入日志,都算没测到,抛错,不算过。
 
 上一个进程(kill -9)留下三种:这次还要的、改了下一跳的、不要了的。另放几条别人写的。内核里的表故意小,
@@ -19,7 +20,7 @@ MUTATE = ("metric 640;", "metric 641;")
 KEEP, MOVED, GONE = "198.18.1.0/24", "198.18.2.0/24", "198.18.3.0/24"
 LEFT, N = (KEEP, MOVED, GONE), 3000
 ALL = N + 2  # 该装入的:N 条,加上还要的、改了下一跳的
-EMPTY_OK = {"扫描结束之前发出去的写入": "要的就是 0 条;扫描、写入都看到了才会记,没看到的抛错", "装入完成之前删过的": "要的就是 0 条;装入、删除都看到了才会记,没看到的抛错"}
+EMPTY_OK = {"扫描请求发出之前的写入": "要的就是 0 条;扫描、写入都看到了才会记,没看到的抛错", "扫描途中动了还没扫到的": "同上", "头一次删的时候还没装入的": "同上;装入、删除都看到了才会记"}
 MANY = [f"198.19.{i >> 8}.{i & 255}/32" for i in range(N)]
 
 
@@ -32,11 +33,12 @@ protocol kernel k4 {{ debug {{ states, events, routes }}; kernel table 3100; met
 
 
 def read(lines):
-    """strace -f -ttt 的输出 → 按先后排的 [(时刻, 什么, 内容)]:扫(发出整表请求)、完(收到它的结束标志)、写、删、日志。
+    """strace -f -ttt 的输出 → 按先后排的 [(时刻, 什么, 内容)]:扫(发出整表请求)、见(扫到的前缀)、完(收到它的结束标志)、写、删、日志。
 
     一个调用可能被别的线程隔成两行。发出去的按开始算,收进来的按收完算:都往不利的一边取。
     """
     out, dump, half = [], {}, {}
+    dst = lambda y: (re.search(r'nla_type=RTA_DST\}, inet_addr\("([^"]+)"\)', y) or [0, "?"])[1]
     for x in lines:
         m = re.match(r"(\d+) +(\d+\.\d+) (.*)", x)
         if not m:
@@ -55,8 +57,11 @@ def read(lines):
                 dump[fd] = True
                 out.append((at, "扫", ""))
             for kind, name in (("RTM_NEWROUTE", "写"), ("RTM_DELROUTE", "删")):
-                out += [(at, name, body)] * body.count("nlmsg_type=" + kind)
+                # 一次可能发好几条,逐条取前缀
+                out += [(at, name, dst(y)) for y in body.split("nlmsg_type=")[1:] if y.startswith(kind)]
         elif call in ("recvmsg", "recvfrom", "read"):
+            if fd in dump:
+                out += [(at, "见", dst(y)) for y in body.split("nlmsg_type=")[1:] if y.startswith("RTM_NEWROUTE")]
             if "NLMSG_DONE" in body and dump.pop(fd, None):
                 out.append((at, "完", ""))
         elif call in ("write", "writev") and not back:
@@ -105,7 +110,14 @@ def run(t):
     wrote = [i for i, x in enumerate(ev) if x[1] in ("写", "删")]
     if len(wrote) < N:
         raise lab.Fail(f"写内核只看到 {len(wrote)} 条,应有 {N} 条以上:没看全,没测到")
-    zero("扫描结束之前发出去的写入", sum(i < done for i in wrote))
+    ask = next(i for i, x in enumerate(ev) if x[1] == "扫")
+    if any(ev[i][2] == "?" for i in wrote):
+        raise lab.Fail("有写入认不出前缀:没测到")
+    seen = {x[2] for x in ev[ask:done] if x[1] == "见"}
+    if not {x.split("/")[0] for x in LEFT} <= seen:
+        raise lab.Fail(f"上一个进程留下的三条没都在扫描里看到,只有 {sorted(seen)[:9]}:没测到")
+    zero("扫描请求发出之前的写入", sum(i < ask for i in wrote))
+    zero("扫描途中动了还没扫到的", sum(ask < i < done and ev[i][2] not in {x[2] for x in ev[ask:i] if x[1] == "见"} for i in wrote))
     # 不要的那条是唯一该删的;改了下一跳的,官方和本程序都可能先删后加,也算删
     gone = [i for i in wrote if ev[i][1] == "删"]
     if not gone:
@@ -113,7 +125,10 @@ def run(t):
     fed = [i for i, x in enumerate(ev) if x[1] == "日志" and "k4" in x[2] and re.search(r"< (?:added|replaced)", x[2])]
     if len(fed) < ALL:
         raise lab.Fail(f"装入日志只看到 {len(fed)} 条,应有 {ALL} 条:不知道装到哪了,没测到")
-    # 停的时候也会清空,只看停之前的:装入都在清空之前
-    zero("装入完成之前删过的", sum(i < fed[ALL - 1] for i in gone))
-    print(f"{t.impl}:扫描结束标志后 {ev[wrote[0]][0] - ev[done][0]:.3f} 秒才头一次写,装完第 {ALL} 条后 {ev[gone[0]][0] - ev[fed[ALL - 1]][0]:.3f} 秒才头一次删", flush=True)
+    # 一条装进来了没有,两样证据有一样就算:日志里有了,或者已经发出去写它了。本程序的日志由别的线程写,会落在动作后面,不能只看它;
+    # 官方边扫边删,那时新增的还没写,只有日志
+    load = {x.split("/")[0] for x in (KEEP, MOVED, *MANY)}
+    known = {ev[i][2] for i in wrote if i < gone[0]} | {m[1] for i in fed if i < gone[0] and (m := re.search(r"< (?:added|replaced) ([\d.]+)/", ev[i][2]))}
+    zero("头一次删的时候还没装入的", len(load - known))
+    print(f"{t.impl}:扫描途中动了 {sum(ask < i < done for i in wrote)} 条,头一次删之前写出 {sum(i < gone[0] for i in wrote)} 条、日志 {sum(i < gone[0] for i in fed)} 条", flush=True)
     t.rec("对账之后", sorted(want.items())[:3])

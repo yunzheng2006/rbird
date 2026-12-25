@@ -7,6 +7,7 @@ from common import exits, head  # noqa: E402, F401
 
 COVERS = ["CFG-055", "KRN-004", "KRN-005", "KRN-006", "KRN-007", "KRN-014", "KRN-015", "FLT-013", "FLT-015"]
 MUTATE = ("dest = RTD_UNREACHABLE", "dest = RTD_BLACKHOLE")
+EMPTY_OK = {"退出码": "正常退出就是 0"}
 
 CONF = head() + """
 protocol static s1 {

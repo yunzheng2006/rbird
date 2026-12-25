@@ -13,6 +13,11 @@ from common import every, head, link, wait_from  # noqa: E402
 
 COVERS = ["KRN-007"]
 MUTATE = ("persist; ", "")
+EMPTY_OK = {
+    "down:退出码": "正常退出就是 0", "SIGTERM:退出码": "正常退出就是 0",
+    "down:停的途中删过的": "要的就是一条没删;停之前九条都在旁听的那张表里,另有一项核对", "SIGTERM:停的途中删过的": "同上",
+    "别人写的还在": "有内容,里头的 flags 本来就是空的", "日志里的告警": "正常起停没有告警",
+}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head(1) + f"""protocol static s4 {{ ipv4; route 198.18.1.0/24 via 192.0.2.2; route 198.18.2.0/24 blackhole; route 198.18.3.0/24 via 192.0.2.2 via 192.0.2.3; }}
 protocol static s6 {{ ipv6; route 2001:db8:1::/48 via 2001:db8::2; route 2001:db8:2::/48 unreachable; }}
