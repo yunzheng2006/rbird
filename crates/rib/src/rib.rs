@@ -875,7 +875,8 @@ impl Rib {
     ///
     /// 之后才提交的更新不会拖住它。不包括路由表之外的事:收到 `roa_changed` 之后由使用者
     /// 发起的重载、`import table` 没走完的重放;导入句柄因分片忙而积压、又没人再调 `flush` 的,
-    /// 会一直等到超时。
+    /// 会一直等到超时。导入句柄里先收下、还没往分片送的([`Importer::put_off`],以及排在它们后面的)
+    /// 也不算,要先等句柄送完(见 [`Importer::progress`])。
     pub fn fence(&self) -> Fence {
         Fence {
             pending: self.inner.clock.turn(),

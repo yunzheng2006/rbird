@@ -2979,25 +2979,13 @@ fn a_stuck_shard_stops_the_reading() {
         let p = Arc::new(Pressure::default());
         p.set(level, PressureLevel::Normal);
         p.set_now(level, PressureLevel::Normal);
+        let log = Arc::new(Log::default());
         let rib = Rib::new(RibConfig {
             shards: 1,
             pressure: p.clone(),
-            ..RibConfig::new(Arc::new(Log::default()))
+            ..RibConfig::new(log.clone())
         });
         roa_table(&rib, 60);
-        // 导出过滤在分片线程里跑,拿着锁它就停在那里
-        let gate = Arc::new(Mutex::new(()));
-        let g = gate.clone();
-        let wait = move |_: &FilterCtx<'_>, _: &mut Route| {
-            drop(g.lock().unwrap());
-            true
-        };
-        let mut e = chan(&rib, 2, T1, |c| {
-            c.out_filter = FilterSpec::Filter(Arc::new(F("wait", Box::new(wait))));
-        })
-        .exporter(no_waker());
-        e.start();
-        rib.settle();
         let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
         let mut r = chan(&rib, 1, T1, |c| {
             if filter {
@@ -3005,7 +2993,9 @@ fn a_stuck_shard_stops_the_reading() {
             }
         })
         .importer();
-        let held = gate.lock().unwrap();
+        // "清空做完了"是在分片线程里报的:拿着这把锁,它就停在那里
+        let held = log.flushed.lock().unwrap();
+        chan(&rib, 2, T1, |_| {}).importer().op(ChannelOp::Flush);
         // 照收报文的线程那样:停读之前一轮接一轮
         let (mut k, mut full) = (0, false);
         // 排着的都取出来了、只堵着半路上的:照样算有没送完的,收的一方靠这个定时
@@ -3044,7 +3034,6 @@ fn a_stuck_shard_stops_the_reading() {
         r.flush();
         assert!(r.behind().full(true), "没腾出位置,不能又去读");
         drop(held);
-        e.stop();
         r.flush_wait();
         assert!(!r.behind().full(true));
         assert_eq!(r.behind().len, 0);
