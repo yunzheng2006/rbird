@@ -211,7 +211,7 @@ impl Charge {
         if busy {
             wall
         } else {
-            wall / 8
+            0
         }
     }
 }
@@ -2200,24 +2200,24 @@ mod tests {
         assert_eq!(r.s.unsynced(ID), (0, 0));
     }
 
-    /// 一直是小批:看不出有没有人抢,也要记一部分。
+    /// 一直是小批:看不出有没有人抢,不记。
     #[test]
-    fn pace_small_batches_are_charged() {
+    fn pace_small_batches_zero_when_calm() {
         let mut c = Charge::default();
         assert_eq!(
             (0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(),
-            10_000
+            0
         );
         assert_eq!(c.of(4, 800, 8, true), 800, "睡过的小批全额记");
     }
 
-    /// 起来时就有人在抢:参考线偏高,认不出来,仍要记一部分;那人走了再来就认得出。
+    /// 起来时就有人在抢:参考线偏高,认不出来,不记;那人走了再来就认得出。
     #[test]
     fn pace_contended_from_the_start() {
         let mut c = Charge::default();
         assert_eq!(
             (0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(),
-            10_000
+            0
         );
         c.of(100, 200, 200, false);
         assert_eq!(c.of(100, 800, 600, false), 800);
@@ -2232,7 +2232,7 @@ mod tests {
         for _ in 0..5000 {
             c.of(100, 800, 600, false);
         }
-        assert_eq!(c.of(100, 800, 600, false), 100);
+        assert_eq!(c.of(100, 800, 600, false), 0);
         c.of(100, 200, 200, false);
         assert_eq!(c.of(100, 800, 600, false), 800);
     }
@@ -2251,10 +2251,7 @@ mod tests {
         struct Slow;
         impl KernelIo for Slow {
             fn exec(&mut self, _: &Builder) -> io::Result<Vec<(u32, i32)>> {
-                let t = Instant::now();
-                while t.elapsed().as_millis() < 8 {
-                    std::hint::spin_loop();
-                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
                 Ok(Vec::new())
             }
         }
@@ -2262,6 +2259,6 @@ mod tests {
         s.batch.begin(libc::RTM_NEWROUTE, 0, 0);
         s.batch.end();
         s.flush();
-        assert!(s.take_spent() >= 1000, "一条也要记");
+        assert!(s.take_spent() >= 1000, "睡过的就全额记");
     }
 }
