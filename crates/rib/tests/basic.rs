@@ -2854,7 +2854,7 @@ fn early_roas_leave_no_trace() {
     // 有条数上限的走原路
     let lim = |c: &mut ChannelConfig| {
         c.limits.import = Some(Limit {
-            limit: 1,
+            max: 1,
             action: LimitAction::Block,
         });
     };
