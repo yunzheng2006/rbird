@@ -168,7 +168,7 @@ def edge_doc(rows, ids, plan):
     out += [f"## 旧版结果({len(old)})", "", "以前过了,要用当前候选重跑:" + ("、".join(c[0] for c in old) or "无") + "。", ""]
     after = {i: w.removeprefix("后续:") for i, w in skip.items() if w.startswith("后续:")}
     text = {c[0]: c for c in rows}
-    out += [f"## 第一台不挡、第七批要做的({len(after)})", "", "| 编号 | 归谁 | 要求 | 什么时候 | 现状 |", "|---|---|---|---|---|"]
+    out += [f"## 第一台不挡、以后要做的({len(after)})", "", "| 编号 | 归谁 | 要求 | 什么时候 | 现状 |", "|---|---|---|---|---|"]
     out += [f"| {i} | {owner.get(i, text[i][5])} | {text[i][2]} | {w} | {text[i][7]} |" for i, w in after.items()] + [""]
     skip = {i: w for i, w in skip.items() if i not in after}
     out += [f"## 不需要的({len(skip)})", "", "| 编号 | 理由 |", "|---|---|"] + [f"| {i} | {w} |" for i, w in skip.items()]
