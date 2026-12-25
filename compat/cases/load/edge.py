@@ -78,7 +78,7 @@ def _mixed_filter_text(i, e, marks_v4, marks_v6, flip=False,
     tag_a = 65001
     tag_b = 65002 if flip else 65001
     accept_tag = tag_a if e % 2 == 1 else tag_b
-    reject_tag = tag_b if e % 2 == 1 else tag_a if flip else 0
+    reject_tag = (tag_b if e % 2 == 1 else tag_a) if flip else 0
     reject_line = f"\n  if (64500, 1, {reject_tag}) ~ bgp_large_community then reject;" if reject_tag else ""
     return f"""
 define ZONE4 = [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+,
