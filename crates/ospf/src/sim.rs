@@ -1,6 +1,7 @@
 //! 进程内模拟:多台路由器、虚拟时钟,可以丢包、重复、乱序、断链。几秒钟能跑完几小时。
 
 use crate::config::*;
+use crate::iface::IState;
 use crate::lsa::*;
 use crate::*;
 use rbird_bfd::auth::{Alg, Password};
@@ -574,6 +575,96 @@ fn pair(v2: bool, kind: IfaceKind, f: impl Fn(&mut OspfConfig)) -> Sim {
         s.add(c, &[("eth0", 0)], Limits::default());
     }
     s
+}
+
+/// 换 0 号 eth0 的地址:v3 再带上它的全局地址。
+fn set_addrs(s: &mut Sim, l: &[&str]) {
+    let d = &mut s.n[0].ports[0].dev;
+    let global = d.addrs.iter().find(|a| !is_link_local(a.ip)).cloned();
+    d.addrs = l.iter().map(|a| addr(ip(a), 64)).chain(global).collect();
+    let e = IfaceEvent::Update(Arc::new(d.clone()));
+    s.n[0].p.handle(s.now, Input::Iface(e));
+    s.drain(0);
+}
+
+/// 0 号 eth0 上各接口的 (地址, 启用没有),按先后。
+fn who(s: &Sim) -> Vec<(String, bool)> {
+    let l = s.n[0].p.ifaces.values().filter(|i| i.name == "eth0");
+    l.map(|i| (i.addr.ip.to_string(), i.state > IState::Loop))
+        .collect()
+}
+
+/// 1 号眼里的邻居地址。
+fn seen_from(s: &Sim) -> Vec<String> {
+    s.n[1].p.neighs.values().map(|n| n.ip.to_string()).collect()
+}
+
+const A: &str = "fe80::1:1";
+const B: &str = "fe80::1:99";
+
+/// 走 `secs` 秒,每件事之后都看:1 号那头的邻居一刻也没离开过 Full。
+fn stays_full(s: &mut Sim, secs: i64) {
+    let end = BTime(s.now.0 + secs * S);
+    while s.step(end) {
+        assert_eq!(s.fulls(), [1, 1], "{:?}", s.now);
+    }
+    s.now = end;
+}
+
+/// v3 一个接口两个链路本地地址:只用先来的;它撤掉了另一个才接上;撤掉又加回的排到后面。
+#[test]
+fn a_second_link_local_address_waits_for_the_first() {
+    let on = |a: &str| (a.to_string(), true);
+    let off = |a: &str| (a.to_string(), false);
+    for kind in [IfaceKind::Ptp, IfaceKind::Broadcast] {
+        let mut s = pair(false, kind, |_| {});
+        s.run(60);
+        assert_eq!((s.fulls(), who(&s)), (vec![1, 1], vec![on(A)]));
+        set_addrs(&mut s, &[A, B]);
+        stays_full(&mut s, 60);
+        assert_eq!(who(&s), [on(A), off(B)]);
+        assert_eq!(s.n[0].socks.len(), 1);
+        // 排队的撤掉:没有动静
+        set_addrs(&mut s, &[A]);
+        stays_full(&mut s, 30);
+        set_addrs(&mut s, &[A, B]);
+        // 在用的撤掉:换一个,重新连上
+        set_addrs(&mut s, &[B]);
+        s.run(60);
+        assert_eq!((s.fulls(), who(&s)), (vec![1, 1], vec![on(B)]));
+        assert_eq!(seen_from(&s), [B]);
+        // 加回来的不抢
+        set_addrs(&mut s, &[A, B]);
+        stays_full(&mut s, 60);
+        assert_eq!(who(&s), [on(B), off(A)]);
+        // 整个接口断开又接上:都重新来过,只启用一个
+        for up in [false, true] {
+            s.n[0].ports[0].dev.flags.up = up;
+            set_addrs(&mut s, &[A, B]);
+        }
+        s.run(60);
+        assert_eq!((s.fulls(), who(&s)), (vec![1, 1], vec![on(A), off(B)]));
+        // 重配置里要重来的:在用的重来时排队的接上,与 bird 相同
+        s.reconfigure(0, |c| c.areas[0].ifaces[0].tx_priority = 3);
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1]);
+        assert_eq!(who(&s).iter().filter(|x| x.1).count(), 1);
+        let bad: Vec<_> = s.n[1].logs.iter().filter(|l| l.1.contains("Bad")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+}
+
+/// 起来之前就有两个:也只用一个,接手时的恢复期不等排队的那个。
+#[test]
+fn two_link_local_addresses_from_the_start() {
+    let mut s = pair(false, IfaceKind::Ptp, |_| {});
+    s.run(60);
+    let d = &mut s.n[0].ports[0].dev;
+    d.addrs.insert(1, addr(ip(B), 64));
+    take_over(&mut s, 0);
+    assert!(until_first(&mut s, 0, 30_000).is_some());
+    stays_full(&mut s, 60);
+    assert_eq!(who(&s), [(A.to_string(), true), (B.to_string(), false)]);
 }
 
 #[test]

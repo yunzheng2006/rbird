@@ -26,7 +26,7 @@ OSPFv2(RFC 2328)与 OSPFv3(RFC 5340),同一套代码。行为对照 bird 2.17.5 
   5. pop_output() 直到没有;next_route() 取要写进路由表的变化,队列满就先停,下轮再取
 ```
 
-- `Output::Open(SocketSpec)` → 开原始套接字(协议号 89)→ `Input::SocketReady`。成功前接口停在 Down;失败则改为 stub。bird 的对象锁(同一接口、同一实例号只能有一个 OSPF 使用)由开套接字的一方负责:占用期间先不答复。
+- `Output::Open(SocketSpec)` → 开原始套接字(协议号 89)→ `Input::SocketReady`。成功前接口停在 Down;失败则改为 stub。同一接口、同一实例号(v2 还要网段地址相同)上只启用先来的那个地址,其余停在 Down 排队,在用的撤掉后由排第一的接上,与 bird 的对象锁相同;v3 一个接口有两个链路本地地址时就靠它。bird 的锁还跨协议实例(两个 v3 协议写了同一个接口、同一个实例号,后来的停在 Down),这里只管实例内,跨实例的没有做:两个都会启用(OSPF-023)。
 - 接收缓冲用 64 KiB;套接字 `SO_RCVBUF` 建议 1 MiB。`rx buffer` 选项只影响能发多大的单条 LSA。
 - `Rx.data` 不含 IP 头。`want_ttl` 时必须给出 TTL,**内核不替原始套接字拦 TTL**,由这里检查并记 `wrong TTL`。
 - `Output::RunSpf(job)`:交给**另一个线程**执行 `job.run()`,再用 `Input::SpfDone(job)` 送回。同一时刻最多一个;任务对象来回复用。
@@ -34,8 +34,8 @@ OSPFv2(RFC 2328)与 OSPFv3(RFC 5340),同一套代码。行为对照 bird 2.17.5 
 - `Input::Export`:只送过了出方向过滤器、且不是本实例产生的路由;`accepts_export()` 为假(主区是 stub)时不要送。完整下发前后送 `FeedBegin`、`FeedEnd`,中间没再出现的外部路由在结束时撤掉。
 - `reconfigure()` 返回 `false` 表示要重启实例。`shutdown()` 给邻居发空的 hello,让对方立刻知道;剩下的输出要取完。
 - 发完的缓冲用 `recycle()` 还回来。
-- `OspfRouteOps` 注册给路由表选路;`route_info()` 给控制口排 `show route`;`status()` 是 `show protocols` 的说明栏。
-- 墙上时间:启动和校时后调 `set_wall_base()`(口令有效期、v2 认证序号)。
+- `OspfRouteOps` 是选路规则。守护进程没有注册它,路由表自带一份内容相同的(`rib/src/ops.rs` 的 `OspfOps`),改规则要两处一起改;`route_info()` 给控制口排 `show route`;`status()` 是 `show protocols` 的说明栏。
+- 墙上时间:启动和校时后调 `set_wall_base()`(口令有效期、v2 认证序号)。守护进程只在启动时和接口有变化时调;单纯校时不触发,要等下一次接口变化才跟上。
 
 ## 查看
 
@@ -93,13 +93,13 @@ v3 的接口行是 `Interface l1 (IID 0)`,点对点地址是 `Interface l1 (peer
 与 bird 相同:每 `tick` 秒(缺省 1)调度一次,依次更新本机 LSA、老化与刷新、路由计算。拓扑变化要等到下一次调度。
 
 `OspfConfig::fast_spf`(**缺省关**,bird 没有)打开后,变化在 `initial`(20 ms)后就处理;连续变化时两次处理的间隔从 `hold`(200 ms)起加倍到 `max`(5 s),安静 `max` 之后复位。区别只在本机多快反应:
-报文内容、协议规定的最短间隔(同一 LSA 5 秒内不重发)都不变,可以和 bird 混用。它不是 BIRD 配置语法的一部分,放在 `rbird.limits` 或命令行里。代价是链路反复抖动时计算次数更多,靠加倍的间隔封顶。
+报文内容、协议规定的最短间隔(同一 LSA 5 秒内不重发)都不变,可以和 bird 混用。它不是 BIRD 配置语法的一部分;**守护进程没有给它留开关**,`rbird.limits` 和命令行里都打不开,现在只有单测用到。代价是链路反复抖动时计算次数更多,靠加倍的间隔封顶。
 
 ## 线程、调度与内存(给系统负责人)
 
-- **协议线程**:每个实例一个,`SCHED_FIFO` 优先级 40(比 BFD 低),拿不到时 nice -10。收发 hello、确认、泛洪都在这里,不做路由计算。
+- **协议线程**:守护进程里全部实例共用一个(`igpd` 是每个实例一个),`SCHED_FIFO` 优先级 50(与 BFD 相同),拿不到时 nice -20。收发 hello、确认、泛洪都在这里,不做路由计算。
 - **计算线程**:普通优先级,可以与别的实例共用;多核时不要和协议线程绑在同一个核。它被饿住只会让新路由来得晚,邻居不掉(有测试:压住 60 秒)。
-- 协议线程里最长的一步是落实计算结果,随路由条数增长;`Stats::hello_late` 常开,能看到实际迟了多久。
+- 协议线程里最长的一步是落实计算结果,随路由条数增长;`Stats::hello_late` 常开,记着实际迟了多久;守护进程没有显示它,只有 `igpd` 的 `stats` 看得到。
 - 栈 256 KiB,先碰一遍再锁。堆:建议进程启用 `mlockall(MCL_CURRENT)`,并对这两类线程用到的预留区 `mlock`;缺省上限下 LSA 库约 1 MiB 起,随 LSA 增长。需要 `CAP_IPC_LOCK` 或足够的 `RLIMIT_MEMLOCK`。
 - 与 bird 不同的一点:邻居失联只看 `dead`,报文积压在套接字里时先收再判,所以循环里必须先读套接字再 `poll()`。
 

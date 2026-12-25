@@ -11,6 +11,7 @@ use rbird_bfd::ifs::*;
 use rbird_bfd::util::Level;
 use rbird_core::time::BTime;
 use rbird_core::{IfIndex, Iface, IfaceAddr, IfaceEvent, RouterId};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -85,6 +86,8 @@ pub(crate) struct OIface {
     pub sock: bool,
     /// 等待 [`Input::SocketReady`]。
     pub opening: bool,
+    /// 同一把锁已经有别的接口占着,在排队:停在 Down,不开套接字、不收不发。见 [`Ospf::lock_key`]。
+    pub queued: bool,
     pub sk_dr: bool,
     pub all_routers: Option<IpAddr>,
     pub des_routers: Option<IpAddr>,
@@ -213,6 +216,7 @@ impl Ospf {
                 }
             }
         }
+        self.wake_queued(now);
     }
 
     fn tx_length(cf: &IfaceConfig, mtu: u32) -> usize {
@@ -377,7 +381,8 @@ impl Ospf {
             bdrip: none,
             dr_iface_id: 0,
             sock: false,
-            opening: !stub,
+            opening: false,
+            queued: false,
             sk_dr: false,
             all_routers: None,
             des_routers: None,
@@ -417,28 +422,70 @@ impl Ospf {
                 o.des_routers = Some(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 6).into());
             }
         }
-        if !stub {
-            self.out.push_back(Output::Open(SocketSpec {
-                iface: id,
-                ifindex: i.index,
-                local: a.ip,
-                join: o.all_routers.filter(|_| !o.cf.real_broadcast),
-                broadcast: o.cf.real_broadcast,
-                ttl: if o.cf.ttl_security == TtlSecurity::Off {
-                    1
-                } else {
-                    255
-                },
-                want_ttl: o.cf.ttl_security == TtlSecurity::On,
-                tos: o.cf.tx_tos,
-                priority: o.cf.tx_priority,
-                kernel_checksum: !v2 && o.cf.auth == AuthType::None,
-            }));
-        }
+        let key = self.lock_key(&o);
+        o.queued = self.ifaces.values().any(|x| self.lock_key(x) == key);
+        let queued = o.queued;
         self.ifaces.insert(id, o);
-        if stub {
-            self.iface_start(id, now);
+        if !queued {
+            self.iface_open(id, now);
         }
+    }
+
+    /// 同一个接口上键相同的只启用一个,先来的占着,后来的按先后排队。
+    /// 等同 bird 的对象锁(`ospf_iface_new()`):v3 不分地址,所以两个链路本地地址只用一个;v2 看网段地址,不看长度。
+    /// 都启用的话,对端按路由器号认成同一个邻居,两个接口轮流把它打回重来。
+    fn lock_key(&self, o: &OIface) -> (IfIndex, u8, Option<IpAddr>) {
+        let net = self.v2().then(|| net_addr(&o.addr.prefix()));
+        (o.ifindex, o.instance, net)
+    }
+
+    /// 占着的撤掉了,让排第一的接上。一批变化全处理完才调用:整个接口下线、
+    /// 或者重配置要撤掉一串时,不会刚接上又撤。
+    pub(crate) fn wake_queued(&mut self, now: BTime) {
+        if !self.ifaces.values().any(|i| i.queued) {
+            return;
+        }
+        let used = |q: bool| self.ifaces.values().filter(move |i| i.queued == q);
+        let mut held: HashSet<_> = used(false).map(|i| self.lock_key(i)).collect();
+        // 编号就是先后
+        let next: Vec<IfaceId> = used(true)
+            .filter(|i| held.insert(self.lock_key(i)))
+            .map(|i| i.id)
+            .collect();
+        for id in next {
+            if let Some(i) = self.ifaces.get_mut(&id) {
+                i.queued = false;
+            }
+            self.iface_open(id, now);
+        }
+    }
+
+    fn iface_open(&mut self, id: IfaceId, now: BTime) {
+        let v2 = self.v2();
+        let Some(o) = self.ifaces.get_mut(&id) else {
+            return;
+        };
+        if o.stub {
+            return self.iface_start(id, now);
+        }
+        o.opening = true;
+        let spec = SocketSpec {
+            iface: id,
+            ifindex: o.ifindex,
+            local: o.addr.ip,
+            join: o.all_routers.filter(|_| !o.cf.real_broadcast),
+            broadcast: o.cf.real_broadcast,
+            ttl: if o.cf.ttl_security == TtlSecurity::Off {
+                1
+            } else {
+                255
+            },
+            want_ttl: o.cf.ttl_security == TtlSecurity::On,
+            tos: o.cf.tx_tos,
+            priority: o.cf.tx_priority,
+            kernel_checksum: !v2 && o.cf.auth == AuthType::None,
+        };
+        self.out.push_back(Output::Open(spec));
     }
 
     /// 按配置增删 NBMA 邻居,保留已有的状态。

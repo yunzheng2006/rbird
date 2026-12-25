@@ -1115,6 +1115,7 @@ impl Ospf {
             self.iface_shutdown(i, now);
             self.iface_remove(i, now);
         }
+        self.wake_queued(now);
         let gone: Vec<u32> = self
             .areas
             .iter()
