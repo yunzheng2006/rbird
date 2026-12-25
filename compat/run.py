@@ -261,6 +261,9 @@ def judge(p, name, o):
         for n, x in got[-1]:
             print(f"[{n}]\n{x}")
     diff = compare(got[0], got[1], impls) if len(got) == 2 else []
+    if only:
+        # 没有对照,记下"假"没有谁会来比:当场判不过
+        diff = [f"  [{n}] 记的是假" for n, x in got[0] if x.strip() == "False"]
     took = f"({len(got[0])} 项,{time.monotonic() - t0:.1f} 秒)"
     if o.mutate:
         print(f"{'有效' if diff else '无效:改坏了也比不出来'} {name}{took}")

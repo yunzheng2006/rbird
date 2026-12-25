@@ -109,7 +109,7 @@ def owner(p):
 
 
 def files():
-    return sorted([p for d in ("cases", "smoke") for p in (ROOT / d).rglob("*.py") if p.name != "lint.py"])
+    return sorted([p for d in ("cases", "smoke", "bench") for p in (ROOT / d).rglob("*.py") if p.name != "lint.py"])
 
 
 def main():
