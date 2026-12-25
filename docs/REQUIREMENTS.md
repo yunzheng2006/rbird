@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 230 | 215 | 5 | 0 | 207 | 2 |
+| 1 | 230 | 215 | 5 | 0 | 206 | 2 |
 | 2 | 110 | 91 | 2 | 0 | 79 | 4 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 106 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 451 | 314 (70%) | 62 | 0 | 340 | 14 |
-| 全部 | 877 | 431 (49%) | 63 | 0 | 457 | 14 |
+| **1–4 合计(替换前必须全绿)** | 451 | 314 (70%) | 62 | 0 | 339 | 14 |
+| 全部 | 877 | 431 (49%) | 63 | 0 | 456 | 14 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,11 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
+用例 98 个已在官方 bird 上跑通且两遍一致,14 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -426,13 +426,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | KRN-001 | 1 | 写入的路由:`proto bird`(12)、指定 `metric`、指定表、直连写 `scope link`、经网关写 `scope global` | 上层系统;实跑 | 用例:`ip -N -d route` | sys | static/nexthop | 旧版结果 |
 | KRN-002 | 1 | `src`(prefsrc)、`onlink`、多下一跳(`nexthop … weight`)、`unreachable/blackhole/prohibit` 类型 | 上层系统 | 用例 | sys | static/nexthop | 旧版结果 |
-| KRN-003 | 1 | v6:替换用"先加后删"还是 replace、metric 相同的并存规则,与 bird 的可见结果一致(不出现重复、不丢) | B/sysdep/linux/netlink.c:1515-1560 | 用例 | sys | kernel/restart | 待核 |
+| KRN-003 | 1 | v6:替换用"先加后删"还是 replace、metric 相同的并存规则,与 bird 的可见结果一致(不出现重复、不丢) | B/sysdep/linux/netlink.c:1515-1560 | 用例 | sys | kernel/restart<br>kernel/samekey(官方未跑通) | 待核 |
 | KRN-004 | 1 | **只动自己的**:同表里 `proto boot/static` 的 throw、unreachable 默认(大 metric)、metric 100 的静态默认,任何时候都不删不改;同前缀不同 metric 并存 | 上层系统 | 用例:预先放好这些路由,跑完整个生命周期再比 | sys | kernel/foreign | 旧版结果 |
 | KRN-005 | 1 | 别的程序删了自己的路由:下一次扫描(按 `scan time`)补回;补回之前不告警不崩 | 上层系统 | 用例:scan time 2 | sys | kernel/foreign | 旧版结果 |
 | KRN-006 | 1 | 表里多出 `proto bird` 但自己没有的路由:扫描时删掉 | B/sysdep/unix/krt.c:633-720 | 用例 | sys | kernel/foreign | 旧版结果 |
-| KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 待核 |
+| KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign<br>kernel/persist(官方未跑通) | 待核 |
 | KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/relearn<br>kernel/restart<br>load/oom | 旧版结果 |
-| KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的。扫描途中可以动已经扫到的那条(官方收到一条就当场换或删),还没扫到的不许动 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 旧版结果 |
+| KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的。扫描途中可以动已经扫到的那条(官方收到一条就当场换或删),还没扫到的不许动 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap<br>kernel/firstscan(官方未跑通) | 未测 |
 | KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/restart<br>kernel/trouble | 旧版结果 |
 | KRN-011 | 2 | netlink 通知丢失(缓冲溢出):`Kernel dropped some netlink messages, will resync on next scan.`,之后状态正确 | B/sysdep/linux/netlink.c:2009 | 用例:大量外部改动 | sys | kernel/overrun | 旧版结果 |
 | KRN-012 | 1 | 按表扫描(不扫别的表);表里有别的程序的大量路由时不受影响 | 上层系统;B/netlink.c:127 | 用例 | sys | kernel/follow | 旧版结果 |
