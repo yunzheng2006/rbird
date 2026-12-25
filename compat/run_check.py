@@ -10,12 +10,14 @@ import io
 import os
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "harness"))
 A, B, C = [("x", "1")], [("x", "2")], [("x", "1"), ("y", "2")]
 TIMEOUT, SHORT, FAIL = "Timeout", "Short", "Fail"
-# 说明、选项、是否专有用例、依次每一份记下的东西(字符串是抛出的异常)、该判什么
+CLOCK = lambda: [("x", time.strftime("%H:%M:%S"))]
+# 说明、选项、是否专有用例、依次每一份记下的东西(字符串是抛出的异常,函数当场调)、该判什么
 CASES = [
     ("两边一致", {}, False, [A, A], "pass"),
     ("两边不同", {}, False, [A, B], "fail"),
@@ -43,6 +45,7 @@ CASES = [
     ("改坏后不够数", {"mutate": True}, False, [A, SHORT], "pass"),
     ("改坏后环境出错", {"mutate": True}, False, [A, FAIL], "error"),
     ("没写 MUTATE", {"mutate": True}, False, [A, None], None),
+    ("记了没规整的时刻,隔开跑", {"gap": 1.1}, False, [CLOCK, CLOCK], "fail"),
     ("记录项是空字符串", {}, False, [[("x", "")], [("x", "")]], "look"),
     ("记录项里有空列表", {}, False, [[("x", "[1, []]")], [("x", "[1, []]")]], "look"),
 ]
@@ -71,10 +74,10 @@ def main():
                 g = next(left)
                 if isinstance(g, str):
                     raise getattr(run.lab, g)("造的")
-                return g
+                return g() if callable(g) else g
 
             run.one = one
-            o = argparse.Namespace(**{"impl": "both", "twice": False, "mutate": False, "v": False, **opt})
+            o = argparse.Namespace(**{"impl": "both", "twice": False, "mutate": False, "v": False, "gap": 0, **opt})
             said = io.StringIO()
             try:
                 with contextlib.redirect_stdout(said):

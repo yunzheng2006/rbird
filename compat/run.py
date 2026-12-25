@@ -6,6 +6,7 @@
     --impl bird|rbird|both   只跑一种;默认 both
     --twice                  官方 bird 跑两遍,互相比较,证明用例本身稳定
     --mutate                 官方 bird 跑两遍,第二遍按 MUTATE 改坏被测配置,必须比出差异
+    --gap 秒                 第二份晚这么多秒再跑:记下的东西里有没规整的时刻时,同一秒跑完会碰巧一致,隔开就露馅。新写的用例都要这样跑一次
     --json 文件              写出每个用例的结果:pass / fail / error
     -j N                     同时跑 N 个用例
     -v                       打印全部记录
@@ -224,6 +225,11 @@ def child(p, argv):
         os.unlink(out)
 
 
+def later(wait, *a):
+    time.sleep(wait)
+    return one(*a)
+
+
 def judge(p, name, o):
     impls = ["bird", "bird"] if o.twice or o.mutate else ["bird", "rbird"] if o.impl == "both" else [o.impl]
     only = p.endswith(".only.py")
@@ -236,11 +242,11 @@ def judge(p, name, o):
         if flag(p, "PAIR") and len(impls) == 2 and not only:
             # 单遍就要十来分钟、又不占 CPU 的:两遍各用各的节点,同时跑
             with concurrent.futures.ThreadPoolExecutor(2) as ex:
-                for f in [ex.submit(one, p, i, o.mutate and k == 1) for k, i in enumerate(impls)]:
+                for f in [ex.submit(later, k and o.gap, p, i, o.mutate and k == 1) for k, i in enumerate(impls)]:
                     got.append(f.result())
         else:
             for k, i in enumerate(["rbird"] if only else impls):
-                got.append(one(p, i, o.mutate and k == 1))
+                got.append(later(k and o.gap, p, i, o.mutate and k == 1))
     except Exception as e:
         # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
         # 原样那遍一项都没记录的,坏了也证明不了什么
@@ -288,6 +294,7 @@ def main():
     ap.add_argument("--impl", default="both", choices=["bird", "rbird", "both"])
     ap.add_argument("--twice", action="store_true")
     ap.add_argument("--mutate", action="store_true")
+    ap.add_argument("--gap", type=float, default=0, metavar="秒")
     ap.add_argument("--json")
     ap.add_argument("--record", help="把结果连同程序 sha256、提交、日期、虚拟机写进这个文件,给 cases/coverage.py --take 收。要给 --commit、--vm")
     ap.add_argument("--commit", help="被测程序是哪个提交编的")
@@ -326,7 +333,7 @@ def main():
     if os.environ.get("COMPAT_CHILD"):
         lab.die_with_parent()
     if o.j > 1 and len(cases) > 1:
-        argv = ["--impl", o.impl] + [f"--{k}" for k in ("twice", "mutate") if getattr(o, k)] + ["-v"] * o.v
+        argv = ["--impl", o.impl] + [f"--{k}" for k in ("twice", "mutate") if getattr(o, k)] + ["-v"] * o.v + ["--gap", str(o.gap)]
         with concurrent.futures.ThreadPoolExecutor(o.j) as ex:
             todo = {ex.submit(child, p, argv): p for p in cases if not alone(p)}
             for f in concurrent.futures.as_completed(todo):
