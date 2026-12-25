@@ -63,8 +63,16 @@ impl CompiledFilter {
 impl RouteFilter for CompiledFilter {
     fn run(&self, ctx: &FilterCtx<'_>, route: &mut Route) -> Verdict {
         match self.id {
-            FILTER_ACCEPT => return Verdict::Accept,
-            FILTER_REJECT => return Verdict::Reject,
+            FILTER_ACCEPT => {
+                #[cfg(feature = "eval-count")]
+                rbird_conf::lang::eval_count::count_trivial();
+                return Verdict::Accept;
+            }
+            FILTER_REJECT => {
+                #[cfg(feature = "eval-count")]
+                rbird_conf::lang::eval_count::count_trivial();
+                return Verdict::Reject;
+            }
             _ => {}
         }
         let host = Host {

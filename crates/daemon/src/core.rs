@@ -1161,6 +1161,11 @@ impl Daemon {
                 }
             }
         }
+        #[cfg(feature = "eval-count")]
+        {
+            let (eval, memo, triv) = rbird_conf::lang::eval_count::take();
+            log!(Info, "Filter eval: run={eval} memo_hit={memo} trivial={triv}");
+        }
         log!(Info, "Reconfigured");
         if let Some((how, c)) = self.future.take() {
             log!(Info, "Reconfiguring to queued configuration");

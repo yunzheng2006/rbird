@@ -2,6 +2,8 @@
 
 mod clue;
 pub mod env;
+#[cfg(feature = "eval-count")]
+pub mod eval_count;
 pub mod exec;
 pub mod flow;
 pub mod inst;

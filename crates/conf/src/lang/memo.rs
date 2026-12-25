@@ -187,6 +187,8 @@ pub(super) fn with(
                 .is_some_and(|x| Arc::ptr_eq(x, &route.attrs))
             && e.trace.iter().all(ask);
         if hit {
+            #[cfg(feature = "eval-count")]
+            super::eval_count::count_memo_hit();
             if let Some(a) = &e.out {
                 route.attrs = a.clone();
             }
@@ -194,6 +196,8 @@ pub(super) fn with(
             cell.set(Some(e));
             return v;
         }
+        #[cfg(feature = "eval-count")]
+        super::eval_count::count_eval();
         e.trace.clear();
         let (verdict, out, whole) = run(route, &mut e.trace);
         let big = |a: &RouteAttrs| a.ext.heap_bytes() > MAX_BYTES;
