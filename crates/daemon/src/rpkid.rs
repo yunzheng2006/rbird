@@ -4,7 +4,7 @@ use crate::bfdd::IgpNotice;
 use crate::dev::device;
 use crate::msg::Msg;
 use rbird_core::*;
-use rbird_rib::{ChannelConfig, Importer, Rib, Sent};
+use rbird_rib::{Behind, ChannelConfig, Importer, Rib, Sent};
 use rbird_rpki::{Chan as Which, LogClass, Output, Reconfigure, Rpki, RpkiConfig, SockId};
 use rbird_sys::iface::Snapshot;
 use rbird_sys::log::{write, Level};
@@ -126,7 +126,10 @@ impl Inst {
             *waiting = false;
             let Some(c) = c else { continue };
             c.take_effect();
+            // 该不该停读,这一轮从头到尾按同一条线算:内存级别随时会变,中途换了线就可能停了读、又没送
             let b = c.behind();
+            let line = if self.full { b.max / 2 } else { b.max };
+            let over = |b: &Behind| b.stuck || b.len >= line;
             let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
             if !more || self.full || asked || late || b.direct || b.len >= b.max {
                 let mut least = if late || asked { 2 } else { 1 };
@@ -141,7 +144,7 @@ impl Inst {
                     }
                     let unread = |c: &Conn| !c.connecting && c.stream.readable();
                     if least <= 0
-                        && !c.behind().full(self.full)
+                        && !over(&c.behind())
                         && self.conn.as_ref().is_some_and(unread)
                     {
                         // 没有登记叫醒:还有没读的,马上又会轮到;万一没有,也有 `deadline` 的定时
@@ -152,7 +155,8 @@ impl Inst {
             }
             let b = c.behind();
             calm &= b.calm;
-            if b.full(self.full) {
+            if over(&b) {
+                debug_assert!(*waiting, "停读了却没有人会来叫醒");
                 full = true;
                 tight |= b.tight && !b.stuck;
             }
@@ -172,10 +176,6 @@ impl Inst {
 
     /// 压着没送的最晚什么时候开始送。对端之后可能一直安静,不能只靠它来叫醒。
     fn deadline(&self) -> Option<BTime> {
-        // 内存级别随时会变:可能这一轮按没到上限没送,末了却判成该停读。马上再来一轮,那时一定会送
-        if self.full && !self.waiting.contains(&true) {
-            return Some(BTime::now());
-        }
         let of = |(c, waiting): (&Option<Importer>, &bool)| {
             // 分片腾出位置会叫醒;到时了还定时就是空转
             if *waiting {

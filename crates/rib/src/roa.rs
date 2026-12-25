@@ -447,22 +447,29 @@ impl RoaTable {
     /// 这些 ROA 当场生效。`round` 是上次给的那一轮,头一次给 `None`;返回这一轮的编号,
     /// 送完之后用它放标记([`hand_in`](Self::hand_in))。
     pub fn early(&self, round: Option<u64>, nets: &[Net]) -> u64 {
+        let mut r = round;
+        self.early_all([(&mut r, nets)].into_iter());
+        r.unwrap_or_default()
+    }
+    /// 同上,几轮一起换上去。
+    pub fn early_all<'a>(&self, new: impl Iterator<Item = (&'a mut Option<u64>, &'a [Net])>) {
         let mut g = lock(&self.layers);
         let l = &mut *g;
-        let r = round.unwrap_or_else(|| {
-            l.round += 1;
-            l.round
-        });
-        if !l.now.open.contains(&r) {
-            l.now.open.push(r);
+        for (round, nets) in new {
+            let r = round.unwrap_or(l.round + 1);
+            // 新的一轮肯定不在里头,不用找
+            if round.is_none() || !l.now.open.contains(&r) {
+                l.now.open.push(r);
+            }
+            l.round = l.round.max(r);
+            *round = Some(r);
+            for n in nets {
+                l.now.snap.set(n, true);
+            }
+            l.now.len += nets.len();
         }
-        for n in nets {
-            l.now.snap.set(n, true);
-        }
-        l.now.len += nets.len();
         l.account();
         self.show(l);
-        r
     }
     /// 第 `round` 轮都送进分片了。
     pub fn hand_in(&self, shards: &Shards, sub: u32, round: u64) {

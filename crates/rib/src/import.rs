@@ -28,9 +28,12 @@ const RECENT: usize = 256;
 /// 收下的 ROA 攒到这么多条就先生效,不等这一轮收完:收一轮的工夫里别的线程照样在过滤路由。
 /// 每生效一次,碰到的桶都要重抄,不能太碎。
 const EARLY: usize = 16 * 1024;
-/// 先收下、还没往分片送的 ROA 最多攒这么多条,一条 24 字节;内存紧张时少攒。
+/// 先收下、还没往分片送的 ROA 最多攒这么多条,一条 24 字节;内存紧张时少攒。零碎的折算见
+/// [`Ahead::weight`]。
 const AHEAD: usize = 1 << 20;
 const AHEAD_TIGHT: usize = 32 * 1024;
+/// [`Importer::flush_some`] 一次送多少条(折合)。
+const BITE: usize = 16 * 1024;
 /// 扩展属性超过这么多字节的,上面两处只留最近一份:份数有上限而每份多大由对端说了算,开了扩展
 /// 报文时一份能到 64 KB,全留着一个会话能攒一百多兆。正常的只有一两百字节。
 const BIG: usize = 2048;
@@ -117,7 +120,7 @@ pub enum Sent {
 /// 先收下、还没往分片送的有多少,见 [`Importer::behind`]。
 #[derive(Clone, Copy, Debug)]
 pub struct Behind {
-    /// 连同正往分片送、还没收下的。
+    /// 折合多少条,连同正往分片送、还没收下的。
     pub len: usize,
     /// 到了这么多就先别读,降到一半再读。
     pub max: usize,
@@ -257,11 +260,13 @@ impl Importer {
         self.show_early();
         let ok = self.shows_early() && self.reads_ahead();
         let Some((t, _)) = &self.roa else { return };
-        for c in self.ahead.unseen() {
-            let new = c.fresh();
-            if ok && !new.is_empty() {
-                c.round = Some(t.early(c.round, &new));
-            }
+        // 各段各有自己的一轮,但一起换上去:段切得很碎时,逐段换要慢几千倍
+        let mut new: Vec<_> = (self.ahead.unseen())
+            .map(|c| (c.fresh(), &mut c.round))
+            .collect();
+        new.retain(|(n, _)| ok && !n.is_empty());
+        if !new.is_empty() {
+            t.early_all(new.iter_mut().map(|(n, r)| (&mut **r, &n[..])));
         }
         self.note_mem();
     }
@@ -271,7 +276,7 @@ impl Importer {
         if self.roa.is_none() {
             return;
         }
-        let n = self.ahead.len() * COST + self.pending() * size_of::<Item>();
+        let n = self.ahead.bytes() + self.pending() * size_of::<Item>();
         if n > 0 && self.ahead_mem.is_none() {
             let name = self.rib.proto(self.ch.proto).map(|p| p.name);
             let name = format!("{}.{} queue", name.as_deref().unwrap_or("?"), self.cfg.name);
@@ -297,7 +302,7 @@ impl Importer {
     pub fn behind(&self) -> Behind {
         let tight = self.rib.pressure.now().0 > PressureLevel::Normal;
         Behind {
-            len: self.ahead.len() + self.pending(),
+            len: self.ahead.weight() + self.pending(),
             max: if tight { AHEAD_TIGHT } else { AHEAD },
             tight,
             calm: self.rib.pressure.parts().0 == PressureLevel::Normal,
@@ -650,7 +655,8 @@ impl Importer {
     /// 它们后面,一定要再调。
     pub fn op(&mut self, op: ChannelOp) {
         self.taken += 1;
-        if !self.ahead.is_empty() {
+        // 正往分片送的还堵着时也排队:直接整理好的不算进上限
+        if !self.ahead.is_empty() || self.blocked && self.reads_ahead() {
             if matches!(op, ChannelOp::Flush) {
                 // 马上要清空,排着的不用再送
                 self.discard();
@@ -774,12 +780,19 @@ impl Importer {
         }
     }
 
-    /// 同 [`flush`](Self::flush),但排着的 ROA 只送一段(最多 16384 条)就回来,让收方先看看又来了
+    /// 同 [`flush`](Self::flush),但排着的 ROA 送够一口(折合约 16384 条)就回来,让收方先看看又来了
     /// 什么:单核上分片一边收、这里一边送,一直不堵,几十万条要送几百毫秒,这期间到的就都没读。
     pub fn flush_some(&mut self) -> Sent {
         self.refresh();
         self.take_effect();
-        self.step(None)
+        let to = self.ahead.weight().saturating_sub(BITE);
+        loop {
+            // 零碎的几步并成一口:一轮只送一步的话,来得比送得快
+            match self.step(None) {
+                Sent::Some if self.ahead.weight() > to => {}
+                x => return x,
+            }
+        }
     }
 
     fn step(&mut self, mut owed: Option<&mut Owed>) -> Sent {

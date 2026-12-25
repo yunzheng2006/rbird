@@ -3047,6 +3047,81 @@ fn a_stuck_shard_stops_the_reading() {
     }
 }
 
+/// 来源一轮里塞进来的:一对空刷新、一条零散的 ROA,重复 `n` 次。
+fn scraps(r: &mut Importer, a: &Arc<RouteAttrs>, k: &mut u32, n: u32) {
+    for _ in 0..n {
+        r.op(ChannelOp::RefreshBegin);
+        later(r, a, *k % 0xffff, 1, true);
+        r.op(ChannelOp::RefreshEnd);
+        *k += 1;
+    }
+}
+
+/// 来源不等我们查询,连着报"整个重来"和单条的 ROA,分片又卡住:很快就停读,不按条数攒到一百万步。
+#[test]
+fn a_flood_of_scraps_stops_the_reading() {
+    let p = Arc::new(Pressure::default());
+    let log = Arc::new(Log::default());
+    let rib = Rib::new(RibConfig {
+        shards: 1,
+        pressure: p.clone(),
+        ..RibConfig::new(log.clone())
+    });
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let held = log.flushed.lock().unwrap();
+    chan(&rib, 2, T1, |_| {}).importer().op(ChannelOp::Flush);
+    let mut k = 0;
+    // 一开头就排着,不走直接送的路
+    later(&mut r, &a, 0xffff, 1, true);
+    while !r.behind().full(false) {
+        scraps(&mut r, &a, &mut k, 2000);
+        r.take_effect();
+        r.flush_some();
+        assert!(k <= 10_000, "停不下来:{:?}", r.behind());
+    }
+    let used: usize = p
+        .accounts()
+        .iter()
+        .filter(|x| x.0.ends_with(" queue"))
+        .map(|x| x.1)
+        .sum();
+    // 一步至少几十字节,每次三步
+    assert!(used >= k as usize * 3 * 40 && used < 16 << 20, "{used} {k}");
+    drop(held);
+    r.flush_wait();
+    assert_eq!(r.behind().len, 0);
+}
+
+/// 同样的来源一直不停,分片不堵:中间夹的一条撤销几轮之内就送出去,不会一轮只送一步、排在后头等。
+#[test]
+fn a_withdrawal_among_scraps_is_not_left_behind() {
+    let (rib, _) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let mut k = 0;
+    later(&mut r, &a, 0xffff, 1, true);
+    scraps(&mut r, &a, &mut k, 500);
+    later(&mut r, &a, 0xffff, 1, false);
+    let to = r.progress().0;
+    let mut turns = 0;
+    let end = Instant::now() + Duration::from_secs(30);
+    while r.progress().1 < to {
+        assert!(Instant::now() < end, "{:?}", r.progress());
+        match r.flush_some() {
+            // 分片忙是另一回事,不算轮数
+            Sent::Stuck => std::thread::sleep(Duration::from_millis(1)),
+            _ => turns += 1,
+        }
+        if !r.behind().full(false) {
+            scraps(&mut r, &a, &mut k, 500);
+        }
+        assert!(turns <= 20, "{:?}", r.progress());
+    }
+}
+
 /// 灌到一半协议停了、句柄没了:排着的和提前生效的都不留。
 #[test]
 fn roas_read_ahead_vanish_with_the_channel() {
