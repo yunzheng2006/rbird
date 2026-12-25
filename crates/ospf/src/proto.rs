@@ -425,9 +425,12 @@ impl Ospf {
     pub fn pop_output(&mut self) -> Option<Output> {
         let o = self.out.pop_front();
         if let Some(Output::Send { data, .. }) = &o {
-            self.out_bytes -= data.capacity();
+            self.out_bytes = self.out_bytes.saturating_sub(data.capacity());
         }
         if self.out.is_empty() {
+            // 记账要是漂了,会从此不答,邻接起不来,所以取空就归零
+            debug_assert_eq!(self.out_bytes, 0);
+            self.out_bytes = 0;
             self.reply_bytes.clear();
             self.answered.clear();
         }

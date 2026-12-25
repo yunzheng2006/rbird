@@ -1416,20 +1416,38 @@ fn pending(s: &Sim, i: usize) -> (usize, usize) {
     )
 }
 
-/// 冒充 1 号节点发给 0 号一个报文,不取待发的。`body` 不含报头。
-fn forge(s: &mut Sim, ty: u8, body: &[u8]) {
+/// 冒充 `from` 号节点发给 0 号的报文,走它俩之间的链路。`body` 不含报头。
+fn forged(s: &Sim, from: usize, ty: u8, body: &[u8]) -> (IfaceId, Pkt) {
     let mut d = vec![0; if s.v2 { 24 } else { 16 }];
     d[0] = if s.v2 { 2 } else { 3 };
     d[1] = ty;
-    d[4..8].copy_from_slice(&0x0a00_0002u32.to_be_bytes());
+    d[4..8].copy_from_slice(&s.n[from].p.config().router_id.0.to_be_bytes());
     d.extend_from_slice(body);
     fix(s.v2, &mut d);
+    let link = s.n[from].ports[0].link;
+    let ix = s.n[0].ports.iter().find(|p| p.link == link).unwrap().dev.index;
+    let to = s.n[0].socks.values().find(|k| k.ifindex == ix).unwrap();
+    let k = Pkt {
+        at: std::cmp::Reverse((s.now, 0)),
+        link,
+        from,
+        src: s.n[from].socks.values().next().unwrap().local,
+        dst: to.local,
+        ttl: 1,
+        data: d,
+    };
+    (to.iface, k)
+}
+
+/// 冒充 1 号节点,直接交给 0 号,不取待发的。
+fn forge(s: &mut Sim, ty: u8, body: &[u8]) {
+    let (iface, k) = forged(s, 1, ty, body);
     let r = Rx {
-        iface: *s.n[0].socks.keys().next().unwrap(),
-        src: s.n[1].socks.values().next().unwrap().local,
-        dst: s.n[0].socks.values().next().unwrap().local,
-        ttl: Some(1),
-        data: &d,
+        iface,
+        src: k.src,
+        dst: k.dst,
+        ttl: Some(k.ttl),
+        data: &k.data,
     };
     s.n[0].p.rx(s.now, r);
 }
@@ -1631,29 +1649,34 @@ fn adjacency_completes_even_when_replies_are_dropped() {
     assert_eq!(s.n[1].p.db.len(), s.n[0].p.db.len());
 }
 
+/// 0 号接 `n` 条链路,另 `n` 台各接一条。
+fn star(v2: bool, n: usize) -> Sim {
+    let mut s = Sim::new(v2, n);
+    s.check = false;
+    let names: Vec<String> = (0..n).map(|l| format!("l{l}")).collect();
+    let links: Vec<(&str, usize)> = names.iter().map(|n| n.as_str()).zip(0..).collect();
+    for h in 0..=n {
+        let mut c = base(v2, h as u32 + 1);
+        let mut a = AreaConfig::new(RouterId(0));
+        let ports = match h {
+            0 => links.clone(),
+            _ => vec![links[h - 1]],
+        };
+        for (n, _) in &ports {
+            a.ifaces.push(iface_cf(n, IfaceKind::Ptp, 10));
+        }
+        c.areas.push(a);
+        s.add(c, &ports, Limits::default());
+    }
+    s
+}
+
 /// 七个邻居同时初次同步,库 130 条和 1300 条:一条不丢。
 #[test]
 fn seven_neighbors_syncing_at_once_lose_nothing() {
     for v2 in [true, false] {
         for lsas in [130, 1300] {
-            let mut s = Sim::new(v2, 7);
-            s.check = false;
-            let names: Vec<String> = (0..7).map(|l| format!("l{l}")).collect();
-            let links: Vec<(&str, usize)> = names.iter().map(|n| n.as_str()).zip(0..).collect();
-            for h in 0..8usize {
-                let mut c = base(v2, h as u32 + 1);
-                let mut a = AreaConfig::new(RouterId(0));
-                // 0 号接全部链路,其余各接一条
-                let ports = match h {
-                    0 => links.clone(),
-                    _ => vec![links[h - 1]],
-                };
-                for (n, _) in &ports {
-                    a.ifaces.push(iface_cf(n, IfaceKind::Ptp, 10));
-                }
-                c.areas.push(a);
-                s.add(c, &ports, Limits::default());
-            }
+            let mut s = star(v2, 7);
             s.up.fill(false);
             for i in 0..lsas {
                 let n = match v2 {
@@ -1678,6 +1701,64 @@ fn seven_neighbors_syncing_at_once_lose_nothing() {
             let together = if lsas > 1000 { 5 } else { 1 };
             assert!(o.peak > together * o.neigh_peak, "{o:?}");
         }
+    }
+}
+
+/// 0 号已有六个邻居,其中 `bad` 个每一批都抢在前面把库全要一遍;这时第七个才接上。返回它几秒到 Full。
+fn sync_beside(bad: usize, lsas: u32) -> i64 {
+    const OLD: usize = 6;
+    const GOOD: usize = 7;
+    let mut s = star(true, GOOD);
+    s.up[GOOD - 1] = false;
+    s.run(30);
+    assert_eq!(s.n[0].p.full_neighbors(), OLD);
+    for i in 0..lsas {
+        let big = foreign(true, FAR + i, SN, 65_400);
+        forge(&mut s, 4, &update(&[big]));
+        s.drain(0);
+        s.q.clear();
+    }
+    // 原来六台从此只由这里冒充:停掉,不收不发。发来的请求也让 0 号认为它们还在
+    let now = s.now;
+    for n in &mut s.n[1..=OLD] {
+        n.p.shutdown(now);
+        while n.p.pop_output().is_some() {}
+        n.dead = true;
+    }
+    s.batch = true;
+    s.up[GOOD - 1] = true;
+    s.n[0].p.out_stats = OutStats::default();
+    let all = request(true, (0..lsas).map(|i| FAR + i));
+    let one = request(true, std::iter::once(FAR));
+    while s.n[GOOD].p.full_neighbors() == 0 {
+        for from in 1..=OLD {
+            let (_, mut k) = forged(&s, from, 3, if from <= bad { &all } else { &one });
+            // 与别的报文同一刻到,排在最前
+            k.at = std::cmp::Reverse((BTime((s.now.0 / S + 1) * S), 0));
+            s.q.push(k);
+        }
+        s.run(1);
+        assert!(s.now.0 - now.0 < 300 * S, "{bad} 个坏邻居:一直到不了 Full");
+    }
+    let o = s.n[0].p.out_stats;
+    assert!(o.peak <= PENDING_MAX, "{o:?}");
+    assert_eq!(s.n[0].p.full_neighbors(), GOOD, "原来的邻居掉了,没测到");
+    assert_eq!(s.n[GOOD].p.db.len(), s.n[0].p.db.len());
+    if bad > 0 {
+        assert!(o.dropped > 0 && o.peak > PENDING_MAX / 2, "没占满:{o:?}");
+    }
+    (s.now.0 - now.0) / S
+}
+
+/// 坏邻居把合计占满,正常邻居的首次同步也要能到 Full。
+#[test]
+fn a_good_neighbor_syncs_while_bad_ones_fill_the_queue() {
+    // 库 6.5 MB,每条 64 KB:比实际部署的大几百倍,一次补不完才看得出多花几回
+    let alone = sync_beside(0, 100);
+    for bad in [4, 6] {
+        let t = sync_beside(bad, 100);
+        println!("没有坏邻居 {alone} 秒,{bad} 个坏邻居 {t} 秒,多 {} 秒", t - alone);
+        assert!(t - alone <= 75, "{bad} 个坏邻居:{t} 秒,没有时 {alone} 秒");
     }
 }
 

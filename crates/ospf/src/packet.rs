@@ -1430,8 +1430,10 @@ impl Ospf {
         let mut s = 0;
         while s < todo.len() {
             let have = self.reply_bytes.get(&id).copied().unwrap_or(0);
-            // 按最大的报文留位置,放进去之后也不超
-            if have + PKT_MAX > most || self.out_bytes + PKT_MAX > lim.out_bytes {
+            // 按最大的报文留位置,放进去之后也不超。合计快满时,自己占的不得多于还空着的:
+            // 几个邻居把合计占满也总剩一截,正常邻居照样能同步
+            let free = lim.out_bytes.saturating_sub(self.out_bytes);
+            if have + PKT_MAX > most.min(free) {
                 let n = todo.len() - s;
                 self.out_stats.dropped += n as u64;
                 self.warn_pkt(now, Level::Warn, || {
