@@ -530,7 +530,7 @@ def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
         if c.count("import filter rpki_in;") != 2:
             die("上游通道的写法变了,开不了 import keep filtered")
         with open(conf_path, "w") as f:
-            f.write(c.replace("import filter rpki_in;", "import keep filtered filter rpki_in;"))
+            f.write(c.replace("import filter rpki_in;", "import keep filtered; import filter rpki_in;"))
     rtr = Feed([*dut_ns.pre, sys.executable, "-I", rtr_py, str(RTR_PORT), vrp])
     roas = [int(x) for x in rtr.want("ready", 180)[1:]]
     others = [rtr]
