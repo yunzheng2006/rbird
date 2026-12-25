@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """在被测的命名空间里收下全部内核路由通知,停下后逐前缀还原经过。
 
-krtlog.py      准备好打印 "ready";标准输入关闭时打印一行 JSON。时刻是单调时钟。只看主表。
+krtlog.py [--list 文件] --before v4表 v6表      准备好打印 "ready";标准输入关闭时打印一行 JSON。时刻是单调时钟。只看主表。
   events 通知总数;lost 收丢几次(不为 0 则整场作废)
   touched 动过的前缀数;first / median / last 每个前缀最后一次写入的时刻(三个分位)
   outage 断过的前缀数(撤掉后隔 0.05 秒以上才又写入,或再没写入;更短的记在 brief),outage_from 最早、中位、最晚在何时撤掉,outage_median / outage_max 断了几秒,sample 几个例子
   detour 中途写过别的下一跳(既不是动之前的、也不是最后的)的前缀数;detour_median / detour_max 停留几秒,hops 都写过哪些下一跳各几个前缀
+  kinds 断过的按(地址族、动之前的下一跳、最后的下一跳)各多少
+--list:断过的前缀逐条写出:前缀、何时撤、断几秒、写了几次、动之前与最后的下一跳。
 动之前的样子由 --before 给:`ip route show table main` 的输出(v4、v6 两份)。
 """
 import array
@@ -19,8 +21,11 @@ import struct
 import sys
 import time
 
+argv, out = sys.argv[1:], None
+if argv[:1] == ["--list"]:
+    out, argv = open(argv[1], "w"), argv[2:]
 before = {}
-for p in sys.argv[2:]:
+for p in argv[1:]:
     for ln in open(p):
         w = ln.split()
         if not w or w[0] == "default":
@@ -83,7 +88,7 @@ for t, b in zip(at, raw):
             gw = {1: "直连", 6: "blackhole", 7: "unreachable", 8: "prohibit"}.get(b[m + 23], str(b[m + 23]))
         seen.setdefault(dst + bytes([plen]), []).append((t, gw if kind == 24 else None))
 name = lambda k: socket.inet_ntop(socket.AF_INET if len(k) == 5 else socket.AF_INET6, k[:-1]) + f"/{k[-1]}"
-wrote, outs, detours, sample, when = [], [], [], [], []
+wrote, outs, detours, sample, when, kinds = [], [], [], [], [], collections.Counter()
 REAL = 0.05  # 撤掉与再写之间隔这么久才算断,更短的是"先撤后写"
 stopped, brief = at[-1] if at else 0, 0
 for k, ev in seen.items():
@@ -108,6 +113,9 @@ for k, ev in seen.items():
     brief += 0 < gone < REAL
     if gone >= REAL:
         outs.append(gone)
+        kinds[f"v{4 if len(k) == 5 else 6} {before.get(k, '无')} → {final or '无'}"] += 1
+        if out:
+            print(name(k), f"{left:.3f} {gone:.3f} {sum(1 for _, g in ev if g)} {before.get(k, '无')} {final or '无'}", file=out)
         when.append(left)
         if len(outs) % 997 == 1 and len(sample) < 12:
             sample.append(f"{name(k)} {gone:.2f} 秒")
@@ -116,8 +124,10 @@ for k, ev in seen.items():
     if (x := [t for t, g in ev if g]):
         wrote.append(x[-1])
 when.sort()
+if out:
+    out.close()
 mid = lambda v: round(sorted(v)[len(v) // 2], 3) if v else 0
 print(json.dumps({"events": n, "lost": lost, "touched": len(seen), "first": min(wrote, default=0), "median": mid(wrote), "last": max(wrote, default=0),
-                  "outage": len(outs), "outage_median": mid(outs), "outage_max": round(max(outs, default=0), 3), "outage_from": [when[0], when[len(when) // 2], when[-1]] if when else [], "brief": brief, "sample": sample,
+                  "outage": len(outs), "outage_median": mid(outs), "outage_max": round(max(outs, default=0), 3), "outage_from": [when[0], when[len(when) // 2], when[-1]] if when else [], "brief": brief, "kinds": dict(kinds.most_common(12)), "sample": sample,
                   "detour": len(detours), "detour_median": mid(detours), "detour_max": round(max(detours, default=0), 3), "hops": dict(hops.most_common(5)),
                   "before": len(before)}, ensure_ascii=False))

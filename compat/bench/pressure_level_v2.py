@@ -519,11 +519,17 @@ def cpu_ticks(pid):
 
 def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
             feed_bin, data_dir, peer_id, inject_py, rtr_py, vrp,
-            pre_cpu, official_bird, start, asks=(), roa_first=False):
+            pre_cpu, official_bird, start, asks=(), roa_first=False, rejected=False, out_dir=""):
     """跑一遍完整形状,返回结果。"""
     ns = namespaces
     dut_ns = ns["dut"]
     conf_path = dut_conf(tmp, RTR_PORT, is_rbird)
+    if rejected:
+        c = open(conf_path).read()
+        if c.count("import filter rpki_in;") != 2:
+            die("上游通道的写法变了,开不了 import keep filtered")
+        with open(conf_path, "w") as f:
+            f.write(c.replace("import filter rpki_in;", "import keep filtered; import filter rpki_in;"))
     rtr = Feed([*dut_ns.pre, sys.executable, "-I", rtr_py, str(RTR_PORT), vrp])
     roas = [int(x) for x in rtr.want("ready", 180)[1:]]
     others = [rtr]
@@ -615,7 +621,7 @@ def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
     for v in (4, 6):
         snap.append(f"{tmp}/before.{v}")
         dut_ns.sh(f"ip -{v} route show table main > {snap[-1]}")
-    log_ = Feed([*dut_ns.pre, sys.executable, "-I", os.path.join(HERE, "krtlog.py"), "--before", *snap])
+    log_ = Feed([*dut_ns.pre, sys.executable, "-I", os.path.join(HERE, "krtlog.py"), "--list", f"{tmp}/outage.txt", "--before", *snap])
     log_.want("ready", 120)
     before = cg.available()
     t0 = time.monotonic()
@@ -654,6 +660,9 @@ def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
         die(f"内核通知收丢了,或动之前的样子没读全:{krt}")
     for x in ("first", "median", "last"):
         krt[x] = round(krt[x] - t0, 2) if krt["touched"] else None
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        subprocess.run(["gzip", "-c", f"{tmp}/outage.txt"], stdout=open(f"{out_dir}/outage-{'rbird' if is_rbird else 'bird'}-{os.path.basename(tmp)}.txt.gz", "wb"), check=True)
     krt["outage_from"] = [round(x - t0, 2) for x in krt["outage_from"]]
     imports = {n: re.findall(r"Import updates:.*", ctl(sock, f"show protocols all {n}", timeout=60)) for n in want}
     for x in imports["upstream"]:
@@ -675,6 +684,12 @@ def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
     }
     if [x for x in result["status"] if x.startswith(("rtr1", "upstream", "reflector", "backbone_a", "backbone_b")) and "Established" not in x]:
         die("有会话没建起:" + "\n".join(result["status"]))
+    if rejected:
+        got = [ln.split()[0] for t in ("master4", "master6") for ln in ctl(sock, f"show route filtered protocol upstream table {t}", timeout=300).split("\n") if re.match(r"[0-9a-f.:]+/\d+\s", ln)]
+        told = sum(int(re.search(r"(\d+) filtered", x)[1]) for x in re.findall(r"Routes:.*", ctl(sock, "show protocols all upstream", timeout=60)))
+        if not got or len(got) != told:
+            die(f"被拒的列出 {len(got)} 条,协议里记的是 {told} 条,对不上")
+        result["rejected"] = sorted(got)
     for q in asks:
         if q.startswith("sleep "):
             time.sleep(float(q[6:]))
@@ -754,6 +769,8 @@ def main():
     p.add_argument("--vrp", required=True, help="mrt_feed 写出的 vrp 文件")
     p.add_argument("--rtr-server", default=os.path.join(HERE, "rtr_static.py"),
                     help="rtr_static.py 路径")
+    p.add_argument("--only", choices=["rbird", "bird"], help="只跑一种程序")
+    p.add_argument("--rejected", action="store_true", help="上游通道开 import keep filtered,逐条列出被拒的前缀并比对;占内存会变,只用来查内容")
     p.add_argument("--roa-first", action="store_true", help="等 ROA 收齐再让对端开始灌;不加就是真实启动时的抢跑")
     p.add_argument("--ask", action="append", default=[], help="写满之后对被测问的命令,可多次;sleep N 表示等")
     p.add_argument("--start", choices=["empty", "keep", "keep-r"], default="empty")
@@ -772,6 +789,9 @@ def main():
         die(f"rtr_static.py 不存在: {a.rtr_server}")
     if not os.path.exists(a.inject):
         die(f"inject.py 不存在: {a.inject}")
+
+    import onelock
+    lock = onelock.need()  # noqa: F841 退出前一直拿着
 
     # 准备换页区
     setup_swap(SWAP_LIMIT + 512)
@@ -852,11 +872,10 @@ time.sleep(1e9)
     # 交替跑
     schedule = []
     for i in range(a.rounds):
-        schedule.append(("rbird", a.rbird, True))
-        schedule.append(("bird", a.bird, False))
+        schedule += [x for x in (("rbird", a.rbird, True), ("bird", a.bird, False)) if a.only in (None, x[0])]
 
     for idx, (name, program, is_rbird) in enumerate(schedule):
-        rnd = idx // 2 + 1
+        rnd = idx // (1 if a.only else 2) + 1
         print(f"\n=== 第 {rnd} 遍 {name} ===", flush=True)
 
         sock = os.path.join(tmp, f"dut-{idx}.ctl")
@@ -864,7 +883,7 @@ time.sleep(1e9)
 
         ns = build_topology()
         one = tempfile.mkdtemp(prefix=f"{idx}-", dir=tmp)
-        r = run_one(one, ns, cg, sock, log_file, program, is_rbird, a.feed, a.data, a.peer, a.inject, a.rtr_server, a.vrp, pre_cpu, a.bird, a.start, a.ask, a.roa_first)
+        r = run_one(one, ns, cg, sock, log_file, program, is_rbird, a.feed, a.data, a.peer, a.inject, a.rtr_server, a.vrp, pre_cpu, a.bird, a.start, a.ask, a.roa_first, a.rejected, a.out)
         for x in ns.values():
             x.kill()
         r["round"] = rnd
@@ -873,18 +892,35 @@ time.sleep(1e9)
             os.unlink(f"{one}/kernel.{v}")
             if is_rbird:
                 kept[v] = now
-            else:
+            elif v in kept:
                 more, less = sorted(kept[v] - now), sorted(now - kept[v])
                 r[f"diff{v}"] = {"only_rbird": len(more), "only_bird": len(less), "sample": more[:5] + less[:5]}
                 print(f"  内核 v{v} 逐条比:只有 rbird 有 {len(more)} 条,只有官方有 {len(less)} 条 {more[:3]} {less[:3]}", flush=True)
         results.append({k: v for k, v in r.items() if k != "samples"})
         print(f"  收完 {r['received_s']} 秒,写满内核 {r['converge_s']} 秒,内核 {r['kernel']},RSS {r['rss_mb']} MB,换页 {r['swap_pages']} 页\n"
               f"  组内 {r['cg_mem_mb']} MB,换页区 {r['cg_swap_mb']} MB,可用 {r['avail_before_mb']} → {r['avail_after_mb']} MB\n  抽样空窗 {r['gap']}\n  内核通知 {r['krt']}", flush=True)
+        if a.rejected:
+            print(f"  被拒 {len(r['rejected'])} 条", flush=True)
+            if is_rbird:
+                refused = set(r["rejected"])
+            elif not a.only:
+                now = set(r["rejected"])
+                print(f"  被拒逐条比:只有 rbird 拒 {sorted(refused - now)},只有官方拒 {sorted(now - refused)}", flush=True)
         if a.out:
             os.makedirs(a.out, exist_ok=True)
             with open(os.path.join(a.out, f"{name}-{rnd}.json"), "w") as f:
                 json.dump(r, f, ensure_ascii=False, indent=1)
         time.sleep(5)
+
+    if a.only:
+        for r in results:
+            print(f"{a.only} 第 {r['round']} 遍:内核 {r['kernel']},上游 {[x.split(':')[1].split() for x in r['imports']['upstream']]}", flush=True)
+        for x in (active_ballast, *idle):
+            x.kill()
+            x.wait()
+        cg.cleanup()
+        print("完毕", flush=True)
+        return
 
     mid = lambda n, f: sorted(f(r) for r in results if r["program"] == n)[a.rounds // 2]
     print(f"\n=== 汇总({a.start}) ===")

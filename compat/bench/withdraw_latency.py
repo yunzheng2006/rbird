@@ -396,6 +396,8 @@ def main():
     p.add_argument("--bulk-count", type=int, default=BULK_DEFAULT)
     a = p.parse_args()
 
+    import onelock
+    lock = onelock.need()  # noqa: F841 退出前一直拿着
     os.makedirs(a.out, exist_ok=True)
 
     # --- 情景组合 ---
