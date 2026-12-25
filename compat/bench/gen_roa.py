@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""生成合成 ROA 数据库(供 rtr_server.py 使用)。
+"""【不要配真实全表用】起源是编的,会把上游 v4 几乎全部判成无效。压力实测改用 rtr_static.py。
+
+生成合成 ROA 数据库(供 rtr_server.py 使用)。
 
   gen_roa.py <输出文件> [选项]
     --roa4 809629        roa4 条数

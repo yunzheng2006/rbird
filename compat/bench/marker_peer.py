@@ -171,7 +171,7 @@ while True:
         break
 
     # Keepalive
-    if now - last_ka > 20:
+    if now - last_ka > 3:  # 被测的 hold 可能只有 10 秒
         try:
             s.sendall(bgp_msg(4))
         except Exception:

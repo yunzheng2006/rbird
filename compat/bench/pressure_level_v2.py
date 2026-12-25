@@ -1,28 +1,14 @@
 #!/usr/bin/env python3
-"""压力级别实测 v2:完整拓扑(首台实际条件)。
+"""首台换装实测:完整会话形状、限内存单核、先有一批冷内存在换页区,量写满内核要多久、业务断多久。
 
-  pressure_level_v2.py <mrt_feed> <数据目录> <rbird> <bird> [选项]
-    --peer 81          MRT 对端编号(默认 81)
-    --rounds 3         每种程序跑几遍(默认 3)
-    --out 目录          结果 JSON 输出
-    --roa-json 路径     ROA 数据库 JSON(供 rtr_server.py)
-    --rtr-server 路径   rtr_server.py 脚本路径
-    --inject 路径       inject.py 脚本路径
+  pressure_level_v2.py <mrt_feed> <数据目录> <rbird> <bird> --vrp vrps.json [--start empty|keep|keep-r] [--rounds 3] [--out 目录]
 
-拓扑(首台真实条件):
-  1 upstream eBGP  — mrt_feed 灌全表(v4 ~1.1M / v6 ~264K)
-  2 reflector iBGP — inject.py(各 ~197K v4;仅 IPv4,见下)
-  2 backbone iBGP  — inject.py(各 13 条,下一跳经 OSPF 解析)
-  4 inactive BGP   — 有配置、无对端、持续重连
-  RPKI             — rtr_server.py(RTR 协议,~1M 条 ROA)
-
-  cgroup: memory.max=1968M, memory.swap.max=5632M, 单核 taskset
-  旁路: 362 MB 活跃(循环访问) + 790 MB 一次写入(分配后不再碰)
-  swappiness: 60
-
-已知偏差:
-  - 反射器仅 IPv4(inject.py 无 v6 支持),少约 150K 条 v6 adj-rib 条目,≈2% 内存。
-  - 反射器前缀顺序生成与上游部分重叠(实际是随机子集);属性因 nexthop 不同而不共用。
+会话:1 个上游 eBGP(整表 v4 + v6);2 个反射器 iBGP(v4 + v6,前缀是上游那份的子集,下一跳不同);2 个骨干 iBGP(下一跳经 OSPF);
+4 个配了但对端不在的;RPKI 灌公开的整份 VRP。
+内存:cgroup 上限 MEM_LIMIT / SWAP_LIMIT,单核。旁路三块:一直在访问的、写过一次就不碰的、事先换出去的。
+起法(--start):empty 内核里没有旧路由;keep 先用官方跑满再让它 `graceful restart` 退出(旧路由留在内核),被测普通启动;keep-r 同上,被测带 -R。
+三种都用 gapprobe.py 量抽样地址断了多久,从旧进程退出(empty 是被测启动)之前就开始。
+退出码:0 跑完;3 作废(环境、参数、形状不对)。
 """
 import argparse
 import ctypes
@@ -41,13 +27,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MEM_LIMIT = 1968     # MB
 SWAP_LIMIT = 5632    # MB
 BALLAST_MB = 362     # 活跃旁路
-WO_BALLAST_MB = 790  # 一次写入旁路
+WO_BALLAST_MB = 640  # 一次写入旁路
 SWAPPINESS = 60
 RTR_PORT = 8323      # RTR 服务端口
-REFL_COUNT = 196700  # 每反射器 IPv4 路由数
-BONE_COUNT = 13      # 每骨干路由数
+REFL_COUNT = (196700, 75000)  # 每个反射器的 v4、v6 条数
+BONE_COUNT = 13               # 每个骨干的条数
+COLD_MB = 1400                # 事先换出去的旁路
+PROBES = (300, 100)           # 空窗探针抽多少个 v4、v6 前缀
 
 libc = ctypes.CDLL(None)
+
+
+def die(why):
+    """环境或参数的问题:退出码 3,不与结论混用。"""
+    print("作废:" + why, flush=True)
+    sys.exit(3)
 
 
 def spawn(c, **kw):
@@ -58,7 +52,7 @@ def until(what, f, t=300):
     end = time.monotonic() + t
     while not f():
         if time.monotonic() > end:
-            sys.exit(f"等不到:{what}")
+            die(f"等不到:{what}")
         time.sleep(0.5)
 
 
@@ -123,6 +117,23 @@ def rss_mb(pid):
     return int(re.search(r"VmRSS:\s+(\d+)", s)[1]) / 1024
 
 
+def cpu_use(pid):
+    """全部线程累计:用户态、内核态 CPU 秒数,排队等 CPU 的秒数,主动 / 被动让出次数。"""
+    u = k = wait = vol = inv = 0
+    for t in os.listdir(f"/proc/{pid}/task"):
+        d = f"/proc/{pid}/task/{t}"
+        try:
+            w = open(d + "/stat").read().rsplit(")", 1)[1].split()
+            q = open(d + "/schedstat").read().split()
+            st = open(d + "/status").read()
+        except FileNotFoundError:
+            continue
+        u, k, wait = u + int(w[11]) / 100, k + int(w[12]) / 100, wait + int(q[1]) / 1e9
+        vol += int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)", st, re.M)[1])
+        inv += int(re.search(r"nonvoluntary_ctxt_switches:\s+(\d+)", st)[1])
+    return [round(u, 2), round(k, 2), round(wait, 2), vol, inv]
+
+
 class Ns:
     def __init__(self):
         self.p = spawn(["unshare", "-n", "sleep", "1000000"])
@@ -134,9 +145,9 @@ class Ns:
                 "net.ipv6.route.max_size=10000000; ip link set lo up")
 
     def sh(self, c):
-        r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True, timeout=180)
         if r.returncode:
-            sys.exit(f"命名空间命令失败:{c}\n{r.stderr}")
+            die(f"命名空间命令失败:{c}\n{r.stderr}")
         return r.stdout
 
     def kill(self):
@@ -155,11 +166,9 @@ class Cgroup:
         # cgroup v2 swappiness (memory.swap.high 和/或通过 sysctl)
         # 注: cgroup v2 没有直接的 per-cgroup swappiness,用全局 sysctl
         subprocess.run(["sysctl", "-qw", f"vm.swappiness={swappiness}"], check=False)
-        with open(f"{self.path}/cgroup.subtree_control", "w") as f:
-            f.write("+memory")
 
     def enter_cmd(self):
-        return f'echo $$ > {self.path}/cgroup.procs; exec "$@"'
+        return f'echo $$ > {self.path}/cgroup.procs || exit 97; exec "$@"'
 
     def memory_current(self):
         return int(open(f"{self.path}/memory.current").read()) >> 20
@@ -169,6 +178,11 @@ class Cgroup:
             return int(open(f"{self.path}/memory.swap.current").read()) >> 20
         except (FileNotFoundError, ValueError):
             return 0
+
+    def available(self):
+        """组里还能拿出多少 MB:离上限的余量加上能直接回收的文件页、slab 与 swap cache(与 MemAvailable 同一口径,近似)。"""
+        st = dict(x.split() for x in open(f"{self.path}/memory.stat"))
+        return MEM_LIMIT - self.memory_current() + (int(st["inactive_file"]) + int(st["active_file"]) + int(st["slab_reclaimable"]) + int(st.get("swapcached", 0)) >> 20)
 
     def events(self):
         return open(f"{self.path}/memory.events").read()
@@ -201,7 +215,7 @@ class Feed:
                         return self.lines.pop(i)
                 remain = end - time.monotonic()
                 if remain <= 0:
-                    raise SystemExit(f"mrt_feed: 等不到 {word}")
+                    die(f"mrt_feed: 等不到 {word}")
                 self.cv.wait(remain)
 
     def cmd(self, c):
@@ -236,6 +250,7 @@ class Monitor(threading.Thread):
                 s["cg_swap"] = cg_swap_pages(self.cg_path)
                 s["krt"] = kernel_routes(self.pid)
                 s["rss"] = round(rss_mb(self.pid), 1)
+                s["cpu"] = cpu_use(self.pid)
                 if self.is_rbird:
                     try:
                         raw = ctl(self.sock, "show status load", timeout=5)
@@ -285,7 +300,7 @@ def setup_swap(size_mb):
     if r.returncode != 0 and "busy" not in r.stderr.lower() and "already" not in r.stderr.lower():
         r2 = subprocess.run(["swapon", "--show=NAME", "--noheadings"], capture_output=True, text=True)
         if swapfile not in r2.stdout:
-            sys.exit(f"无法开启换页区 {swapfile}: {r.stderr.strip()}")
+            die(f"无法开启换页区 {swapfile}: {r.stderr.strip()}")
     print(f"换页区 {swapfile} 已就绪({size_mb} MB)", flush=True)
 
 
@@ -306,14 +321,14 @@ roa4 table roa4_tab;
 roa6 table roa6_tab;
 
 protocol device {{ scan time 10; }}
-protocol kernel k4 {{ ipv4 {{ export all; }}; }}
-protocol kernel k6 {{ ipv6 {{ export all; }}; }}
+protocol kernel k4 {{ graceful restart; ipv4 {{ export all; }}; }}
+protocol kernel k6 {{ graceful restart; ipv6 {{ export all; }}; }}
 
 # OSPF: 骨干邻居的下一跳解析
 protocol ospf v2 backbone_ospf {{
   area 0 {{
-    interface "eth3" {{ type pointtopoint; hello 2; dead 8; }};
-    interface "eth4" {{ type pointtopoint; hello 2; dead 8; }};
+    interface "eth3" {{ type ptp; hello 2; dead 8; }};
+    interface "eth4" {{ type ptp; hello 2; dead 8; }};
   }};
 }}
 
@@ -356,20 +371,24 @@ protocol bgp upstream {{
 protocol bgp reflector_a {{
   local 10.0.1.1 as 64500;
   neighbor 10.0.1.2 as 64500;
-  passive;
   connect delay time 1;
+  connect retry time 1;
+  error wait time 1, 2;
   hold time 90;
   ipv4 {{ import filter refl_in; export none; }};
+  ipv6 {{ import filter refl_in; export none; }};
 }}
 
 # 反射器乙 iBGP
 protocol bgp reflector_b {{
   local 10.0.2.1 as 64500;
   neighbor 10.0.2.2 as 64500;
-  passive;
   connect delay time 1;
+  connect retry time 1;
+  error wait time 1, 2;
   hold time 90;
   ipv4 {{ import filter refl_in; export none; }};
+  ipv6 {{ import filter refl_in; export none; }};
 }}
 
 # 骨干甲 iBGP(下一跳经 OSPF)
@@ -448,7 +467,7 @@ router id {router_id};
 protocol device {{ scan time 1; }}
 protocol ospf v2 {{
   area 0 {{
-    interface "eth0" {{ type pointtopoint; hello 2; dead 8; }};
+    interface "eth0" {{ type ptp; hello 2; dead 8; }};
     interface "lo" {{ stub; }};
   }};
 }}
@@ -462,239 +481,218 @@ protocol ospf v2 {{
 # ---------------------------------------------------------------------------
 # 单遍执行
 # ---------------------------------------------------------------------------
+def subset(src, dst, n):
+    """从一份整表里均匀抽 n 条前缀,存成同样格式。"""
+    b, recs, i, total = open(src, "rb").read(), [], 0, 0
+    while i < len(b):
+        k = int.from_bytes(b[i:i + 2], "big")
+        a, i = b[i + 2:i + 2 + k], i + 2 + k
+        k = int.from_bytes(b[i:i + 2], "big")
+        l, i = b[i + 2:i + 2 + k], i + 2 + k
+        nets, p = [], 0
+        while p < len(l):
+            q = p + 1 + (l[p] + 7) // 8
+            nets.append(l[p:q])
+            p = q
+        recs.append((a, nets))
+        total += len(nets)
+    seen = got = 0
+    with open(dst, "wb") as f:
+        for a, nets in recs:
+            keep = []
+            for x in nets:
+                seen += 1
+                if got < seen * n // total:
+                    keep.append(x)
+                    got += 1
+            if keep:
+                l = b"".join(keep)
+                f.write(len(a).to_bytes(2, "big") + a + len(l).to_bytes(2, "big") + l)
+    if got != n:
+        die(f"{dst}:抽到 {got} 条,要 {n}")
+    return [x for _, nets in recs for x in nets]
+
+
+def cpu_ticks(pid):
+    return sum(int(x) for x in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[11:13])
+
+
 def run_one(tmp, namespaces, cg, sock, log, program, is_rbird,
-            feed_bin, data_dir, peer_id, inject_py, rtr_py, roa_json,
-            pre_cpu, official_bird):
-    """跑一遍完整拓扑。返回 dict 或 None。"""
-    dut_ns = namespaces["dut"]
-    upstream_ns = namespaces["upstream"]
-    refl_a_ns = namespaces["refl_a"]
-    refl_b_ns = namespaces["refl_b"]
-    bone_a_ns = namespaces["bone_a"]
-    bone_b_ns = namespaces["bone_b"]
+            feed_bin, data_dir, peer_id, inject_py, rtr_py, vrp,
+            pre_cpu, official_bird, start, asks=(), roa_first=False):
+    """跑一遍完整形状,返回结果。"""
+    ns = namespaces
+    dut_ns = ns["dut"]
+    conf_path = dut_conf(tmp, RTR_PORT, is_rbird)
+    rtr = Feed([*dut_ns.pre, sys.executable, "-I", rtr_py, str(RTR_PORT), vrp])
+    roas = [int(x) for x in rtr.want("ready", 180)[1:]]
+    others = [rtr]
 
-    extra = []
-    if is_rbird:
-        lim = os.path.join(tmp, "limits")
-        with open(lim, "w") as f:
-            f.write(f"memory-limit = {MEM_LIMIT}M\n")
-        extra = ["--limits", lim]
+    # 对端都先起好
+    for name, rid in (("a", "10.255.0.1"), ("b", "10.255.0.2")):
+        x = ns["bone_" + name]
+        x.sh(f"ip addr add {rid}/32 dev lo")
+        others.append(spawn([*x.pre, official_bird, "-f", "-c", bone_conf(tmp, name, rid, None, rid + "/32"), "-s", f"{tmp}/bone_{name}.ctl", "-P", f"{tmp}/bone_{name}.pid"],
+                            stdout=open(f"{tmp}/bone_{name}.log", "w"), stderr=subprocess.STDOUT))
+        state = f"{tmp}/inject_bone_{name}.state"
+        with open(state + ".cmd", "w") as f:
+            f.write("quiet")  # 灌完就停,不持续改动
+        others.append(spawn(["env", "INJECT_IBGP=1", *x.pre, sys.executable, "-I", inject_py, rid, "64500", f"10.0.{3 + (name == 'b')}.1", str(BONE_COUNT), state],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    whole = f"{data_dir}/{peer_id}"
+    nets = {v: subset(f"{whole}.{v}", f"{tmp}/refl.{v}", REFL_COUNT[v == 6]) for v in (4, 6)}
+    feeds = {"upstream": Feed([*ns["upstream"].pre, feed_bin, "peer", "192.0.2.2:179", "64501", "46", "192.0.2.2", "2001:db8::2", f"file={whole}", "gr=1"])}
+    for k, x in ((1, "a"), (2, "b")):
+        feeds["reflector_" + x] = Feed([*ns["refl_" + x].pre, feed_bin, "peer", f"10.0.{k}.2:179", "64500", "46", f"10.0.{k}.2", f"2001:db8:{k}::2", f"file={tmp}/refl", "lp=50", "gr=1"])
+    want = {n: int(f.want("ready", 120)[1]) for n, f in feeds.items()}
+    want.update(backbone_a=BONE_COUNT, backbone_b=BONE_COUNT)
 
-    # 清理旧控制口
-    for f_old in [sock]:
+    # 探针地址:均匀抽,取网段里第一个可用地址
+    pick = []
+    for v, n in ((4, PROBES[0]), (6, PROBES[1])):
+        for x in nets[v][::len(nets[v]) // n][:n]:
+            a = bytearray(x[1:].ljust(4 if v == 4 else 16, b"\0"))
+            a[-1] |= x[0] < (32 if v == 4 else 128)
+            pick.append(socket.inet_ntop(socket.AF_INET if v == 4 else socket.AF_INET6, bytes(a)))
+    with open(f"{tmp}/probe.txt", "w") as f:
+        f.write("\n".join(pick))
+
+    def received(name):
+        return sum(int(x) for x in re.findall(r"Import updates:\s+(\d+)", ctl(sock, f"show protocols all {name}", timeout=60)))
+
+    def roa_have():
+        return [int(re.search(r"(\d+) of (\d+) routes", ctl(sock, f"show route count table {x}", timeout=60))[2]) for x in ("roa4_tab", "roa6_tab")]
+
+    def launch(prog, args, out):
         try:
-            os.unlink(f_old)
+            os.unlink(sock)
         except FileNotFoundError:
             pass
+        p = spawn(["sh", "-c", cg.enter_cmd(), "sh", *pre_cpu, *dut_ns.pre, prog, "-f", "-c", conf_path, "-s", sock, "-P", f"{tmp}/dut.pid", *args],
+                  stdout=open(out, "w"), stderr=subprocess.STDOUT)
+        until("控制口出现", lambda: os.path.exists(sock) or p.poll() is not None, 60)
+        if p.poll() is not None:
+            die("被测启动即退出:" + open(out).read()[-500:])
+        return p
 
-    # 生成配置
-    conf_path = dut_conf(tmp, RTR_PORT, is_rbird)
+    def fill(p):
+        """会话建起一个就让它开始灌,与真实对端一样;返回(收完, 内核不再变)的时刻。"""
+        if roa_first:
+            until("ROA 先收齐", lambda: roa_have() == roas, 300)
+        todo = dict(feeds)
+        end = time.monotonic() + 120
+        while todo:
+            for n in list(todo):
+                if "Established" in ctl(sock, f"show protocols {n}"):
+                    todo.pop(n).cmd("announce")
+            if time.monotonic() > end:
+                die(f"会话没建起:{list(todo)}")
+            time.sleep(0.05)
+        until("收齐路由", lambda: all(received(n) >= w for n, w in want.items()), 1800)
+        until("ROA 收齐", lambda: roa_have() == roas, 1800)
+        recv = time.monotonic()
+        # 内核条数不变,并且被测歇下来了(旧路由留着时条数一开始就是满的,只看条数不够)
+        last, still, ticks = kernel_routes(p.pid), time.monotonic(), cpu_ticks(p.pid)
+        end = still + 900
+        while time.monotonic() - still < 6:
+            if time.monotonic() > end:
+                die("内核条数或 CPU 一直静不下来")
+            time.sleep(1)
+            now, c = kernel_routes(p.pid), cpu_ticks(p.pid)
+            if now != last or c - ticks > 8:
+                still = time.monotonic()
+            last, ticks = now, c
+        return recv, still
 
-    # 启动 RTR 服务(在 DUT 命名空间的 loopback 上)
-    rtr_log = os.path.join(tmp, "rtr.log")
-    rtr_proc = spawn(
-        [*dut_ns.pre, sys.executable, "-I", rtr_py,
-         str(RTR_PORT), roa_json, "1", rtr_log],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1)
-    if rtr_proc.poll() is not None:
-        sys.exit("RTR 服务启动失败")
-    print("  RTR 服务已启动", flush=True)
-
-    # 启动骨干 Bird OSPF(各骨干命名空间)
-    bone_procs = []
-    for name, ns, rid, lo_ip in [("a", bone_a_ns, "10.255.0.1", "10.255.0.1/32"),
-                                   ("b", bone_b_ns, "10.255.0.2", "10.255.0.2/32")]:
-        # 配置 loopback
-        ns.sh(f"ip addr add {lo_ip} dev lo")
-        bone_sock = os.path.join(tmp, f"bone_{name}.ctl")
-        bone_pid_file = os.path.join(tmp, f"bone_{name}.pid")
-        bone_log = os.path.join(tmp, f"bone_{name}.log")
-        bc = bone_conf(tmp, name, rid, None, lo_ip)
-        bp = spawn(
-            [*ns.pre, official_bird,
-             "-f", "-c", bc, "-s", bone_sock, "-P", bone_pid_file],
-            stdout=open(bone_log, "w"), stderr=subprocess.STDOUT)
-        bone_procs.append(bp)
-    # 注意:上面对 official bird 路径的引用不对,会在 main 里修正
-
-    # 在 cgroup 里、单核上启动被测
-    dut = spawn(
-        ["sh", "-c", cg.enter_cmd(), "sh",
-         *pre_cpu, *dut_ns.pre,
-         program, "-f", "-c", conf_path, "-s", sock, "-P", os.path.join(tmp, "dut.pid"),
-         *extra],
-        stdout=open(log, "w"), stderr=subprocess.STDOUT)
-
-    until("控制口出现", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
-    if dut.poll() is not None:
-        rtr_proc.kill()
-        rtr_proc.wait()
-        for bp in bone_procs:
-            bp.kill()
-            bp.wait()
-        return None
-
-    # 等 OSPF 邻接(骨干)
-    def ospf_up():
-        try:
-            raw = ctl(sock, "show ospf neighbors", timeout=10)
-            return raw.count("Full") >= 2
-        except Exception:
-            return False
-    until("OSPF 邻接", ospf_up, 60)
-    print("  OSPF 邻接建立", flush=True)
-
-    # 启动反射器 inject.py(iBGP)
-    inject_procs = []
-    for name, ns, local, peer_addr, count in [
-        ("refl_a", refl_a_ns, "10.0.1.2", "10.0.1.1", REFL_COUNT),
-        ("refl_b", refl_b_ns, "10.0.2.2", "10.0.2.1", REFL_COUNT),
-    ]:
-        state = os.path.join(tmp, f"inject_{name}.state")
-        ip = spawn(
-            [*ns.pre, sys.executable, "-I", inject_py,
-             local, "64500", peer_addr, str(count), state],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        inject_procs.append((name, ip, state))
-
-    # 启动骨干 inject.py(iBGP, 少量路由)
-    for name, ns, local, peer_addr in [
-        ("bone_a", bone_a_ns, "10.255.0.1", "10.0.3.1"),
-        ("bone_b", bone_b_ns, "10.255.0.2", "10.0.4.1"),
-    ]:
-        state = os.path.join(tmp, f"inject_{name}.state")
-        ip = spawn(
-            [*ns.pre, sys.executable, "-I", inject_py,
-             local, "64500", peer_addr, str(BONE_COUNT), state],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        inject_procs.append((name, ip, state))
-
-    # 启动 mrt_feed(上游)
-    feed = Feed([*upstream_ns.pre, feed_bin, "peer", "192.0.2.2:179", "64501", "46",
-                 "192.0.2.2", "2001:db8::2", f"file={data_dir}/{peer_id}"])
-    total_line = feed.want("ready", 120)
-    total = int(total_line[1])
-    print(f"  mrt_feed 准备好,{total} 条路由", flush=True)
-
-    # 等上游 BGP 建立
-    until("上游 BGP 建立", lambda: "Established" in ctl(sock, "show protocols upstream"), 120)
-    print("  上游 BGP Established", flush=True)
-
-    # 记录基线
-    sw0 = cg_swap_pages(cg.path)
+    old = None
+    if start != "empty":
+        old = launch(official_bird, [], f"{tmp}/old.log")
+        fill(old)
+        old_kernel = kernel_routes(old.pid)
+        print(f"  旧进程(官方)跑满,内核 {old_kernel}", flush=True)
+    probe = spawn([*dut_ns.pre, sys.executable, "-I", os.path.join(HERE, "gapprobe.py"), f"{tmp}/probe.txt"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    snap = []
+    for v in (4, 6):
+        snap.append(f"{tmp}/before.{v}")
+        dut_ns.sh(f"ip -{v} route show table main > {snap[-1]}")
+    log_ = Feed([*dut_ns.pre, sys.executable, "-I", os.path.join(HERE, "krtlog.py"), "--before", *snap])
+    log_.want("ready", 120)
+    before = cg.available()
     t0 = time.monotonic()
-
-    # 启动监控
+    if old:
+        ctl(sock, "graceful restart")
+        until("旧进程退出", lambda: old.poll() is not None, 60)
+        left = kernel_routes(dut_ns.p.pid)
+        print(f"  旧进程退出用了 {time.monotonic() - t0:.1f} 秒,内核还留着 {left}", flush=True)
+        if left != old_kernel:
+            die("旧路由没有全留下")
+    sw0 = cg_swap_pages(cg.path)
+    extra = []
+    if is_rbird:
+        with open(f"{tmp}/limits", "w") as f:
+            f.write(f"memory-limit = {MEM_LIMIT}M\n")
+        extra = ["--limits", f"{tmp}/limits"]
+    dut = launch(program, extra + (["-R"] if start == "keep-r" else []), log)
+    if cg.path.rsplit("/", 1)[1] not in open(f"/proc/{dut.pid}/cgroup").read():
+        die("被测不在限内存的组里")
+    got = [int(open(f"{cg.path}/{f}").read()) >> 20 for f in ("memory.max", "memory.swap.max")]
+    if got != [MEM_LIMIT, SWAP_LIMIT]:
+        die(f"内存上限没生效:{got}")
     mon = Monitor(sock, dut.pid, is_rbird, cg.path)
     mon.start()
-
-    # 告诉 mrt_feed 发路由
-    feed.cmd("announce")
-
-    # 等收齐:各表不再增长
-    # 预期: upstream ~1.34M + refl_a ~197K + refl_b ~197K + bone_a 13 + bone_b 13
-    # 因前缀重叠,总路由数(去重后) ≈ upstream 路由数,但总条数(含多路径) > 1.34M
-    # 用 show route count 的总条数判断
-    expected_min = int(total * 0.90)  # 至少 90% 上游 + 其它
-
-    def converged():
-        try:
-            raw = ctl(sock, "show route count", timeout=10)
-            got = 0
-            for line in raw.split("\n"):
-                m = re.search(r"(\d+)\s+of\s+(\d+)", line)
-                if m:
-                    if "Total" in line or "total" in line:
-                        got = int(m.group(2))
-                        break
-                    got += int(m.group(2))
-            return got >= expected_min
-        except Exception:
-            pass
-        return False
-
-    until("收齐路由", converged, 1200)
-
-    # 等 CPU 安静(内核写完)
-    t_converge = time.monotonic()
-    pid = dut.pid
-    try:
-        c = sum(float(x) for x in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[11:13])
-    except (FileNotFoundError, ValueError):
-        c = 0
-    for _ in range(180):  # 更长等待:拓扑更大
-        time.sleep(1)
-        try:
-            n = sum(float(x) for x in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[11:13])
-        except (FileNotFoundError, ValueError):
-            break
-        if n - c < 0.5:
-            break
-        c = n
-
-    t1 = time.monotonic()
-    sw1 = cg_swap_pages(cg.path)
+    recv, still = fill(dut)
     mon.stop()
-
-    # 收集指标
-    final_rss = 0
-    try:
-        final_rss = round(rss_mb(dut.pid), 1)
-    except (FileNotFoundError, ValueError):
-        pass
-    krt = kernel_routes(dut.pid)
-    mem_events = cg.events()
-    cg_mem = cg.memory_current()
-    cg_swp = cg.swap_current()
-
-    # 收集各 BGP 会话状态
-    bgp_status = ""
-    try:
-        bgp_status = ctl(sock, "show protocols", timeout=10)
-    except Exception:
-        pass
-
-    rbird_log = []
-    if is_rbird:
-        try:
-            rbird_log = [l for l in open(log).read().split("\n")
-                         if re.search(r"overload|pressure|memory|elevated|high|critical|normal", l, re.I)]
-        except Exception:
-            pass
-
-    # 停掉所有组件
+    out = probe.communicate(input="", timeout=60)[0]
+    gap = json.loads(out)
+    log_.p.stdin.close()
+    end = time.monotonic() + 300
+    while log_.p.poll() is None and time.monotonic() < end:
+        time.sleep(0.5)
+    time.sleep(0.5)
+    krt = json.loads(" ".join(log_.lines[-1]))
+    if krt["lost"] or krt["before"] < (1000000 if old else 0):
+        die(f"内核通知收丢了,或动之前的样子没读全:{krt}")
+    for x in ("first", "median", "last"):
+        krt[x] = round(krt[x] - t0, 2) if krt["touched"] else None
+    krt["outage_from"] = [round(x - t0, 2) for x in krt["outage_from"]]
+    imports = {n: re.findall(r"Import updates:.*", ctl(sock, f"show protocols all {n}", timeout=60)) for n in want}
+    for x in imports["upstream"]:
+        n, no, filtered = (int(v) for v in x.split(":")[1].split()[:3])
+        if not 0 < no + filtered < n * 0.05:
+            die(f"RPKI 拒收比例不像真的:{x}")
+    ok = [i for i, x in enumerate(gap["seen"]) if x]  # 从没通过的是被 RPKI 拒掉的
+    lost = sorted(gap["gone"][i] for i in ok)
+    end_at = [gap["last"][i] or 0 for i in ok]
+    result = {
+        "program": "rbird" if is_rbird else "bird", "start": start,
+        "received_s": round(recv - t0, 1), "converge_s": round(still - t0, 1),
+        "gap": {"probes": len(ok), "never": len(pick) - len(ok), "broken": sum(x > 0 for x in lost), "median_s": lost[len(lost) // 2], "max_s": lost[-1], "last_back_s": round(max(end_at) - (t0 - gap["t0"]), 1) if any(end_at) else 0,
+                "sample_s": round((time.monotonic() - gap["t0"]) / max(1, gap["rounds"]), 2)},
+        "krt": krt, "swap_pages": cg_swap_pages(cg.path) - sw0, "kernel": kernel_routes(dut.pid), "want": want, "roas": roas, "imports": imports,
+        "rss_mb": round(rss_mb(dut.pid), 1), "cg_mem_mb": cg.memory_current(), "cg_swap_mb": cg.swap_current(),
+        "avail_before_mb": before, "avail_after_mb": cg.available(), "mem_events": cg.events().split("\n"),
+        "status": ctl(sock, "show protocols", timeout=10).split("\n"), "samples": mon.samples,
+    }
+    if [x for x in result["status"] if x.startswith(("rtr1", "upstream", "reflector", "backbone_a", "backbone_b")) and "Established" not in x]:
+        die("有会话没建起:" + "\n".join(result["status"]))
+    for q in asks:
+        if q.startswith("sleep "):
+            time.sleep(float(q[6:]))
+        else:
+            print(f"  问 {q}\n" + "\n".join("    " + x for x in ctl(sock, q, timeout=120).split("\n")[:14]), flush=True)
+    # 内核路由全倒出来,供比两种程序差在哪几条
+    for v in (4, 6):
+        dut_ns.sh(f"ip -{v} route show table main | sed 's/ expires.*//' | sort > {tmp}/kernel.{v}")
+        result[f"kernel_file{v}"] = f"{tmp}/kernel.{v}"
     dut.terminate()
     try:
-        dut.wait(timeout=15)
+        dut.wait(timeout=60)
     except subprocess.TimeoutExpired:
         dut.kill()
         dut.wait()
-    feed.kill()
-    rtr_proc.kill()
-    rtr_proc.wait()
-    for name, ip, _ in inject_procs:
-        ip.kill()
-        ip.wait()
-    for bp in bone_procs:
-        bp.kill()
-        bp.wait()
-
-    return {
-        "program": "rbird" if is_rbird else "bird",
-        "converge_s": round(t_converge - t0, 1),
-        "total_s": round(t1 - t0, 1),
-        "swap_pages": sw1 - sw0,
-        "kernel": krt,
-        "total_routes": total,
-        "rss_mb": final_rss,
-        "cg_mem_mb": cg_mem,
-        "cg_swap_mb": cg_swp,
-        "mem_events": mem_events.strip(),
-        "pressure_log": rbird_log[-30:],
-        "bgp_status": bgp_status.strip()[:2000],
-        "samples": mon.samples,
-    }
+    for x in [*feeds.values(), *others]:
+        x.kill()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -716,13 +714,13 @@ def build_topology():
 
     # veth: DUT eth1 <-> reflector_a eth0
     veth(dut, refl_a, "eth1", "eth0", k=2)
-    dut.sh("ip addr add 10.0.1.1/30 dev eth1")
-    refl_a.sh("ip addr add 10.0.1.2/30 dev eth0")
+    dut.sh("ip addr add 10.0.1.1/30 dev eth1; ip -6 addr add 2001:db8:1::1/64 dev eth1 nodad")
+    refl_a.sh("ip addr add 10.0.1.2/30 dev eth0; ip -6 addr add 2001:db8:1::2/64 dev eth0 nodad")
 
     # veth: DUT eth2 <-> reflector_b eth0
     veth(dut, refl_b, "eth2", "eth0", k=3)
-    dut.sh("ip addr add 10.0.2.1/30 dev eth2")
-    refl_b.sh("ip addr add 10.0.2.2/30 dev eth0")
+    dut.sh("ip addr add 10.0.2.1/30 dev eth2; ip -6 addr add 2001:db8:2::1/64 dev eth2 nodad")
+    refl_b.sh("ip addr add 10.0.2.2/30 dev eth0; ip -6 addr add 2001:db8:2::2/64 dev eth0 nodad")
 
     # veth: DUT eth3 <-> backbone_a eth0
     veth(dut, bone_a, "eth3", "eth0", k=4)
@@ -753,9 +751,12 @@ def main():
     p.add_argument("--peer", default="81", help="MRT 对端编号")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--out", default="", help="结果输出目录")
-    p.add_argument("--roa-json", required=True, help="ROA 数据库 JSON 路径")
-    p.add_argument("--rtr-server", default=os.path.join(HERE, "..", "cases", "rtr_server.py"),
-                    help="rtr_server.py 路径")
+    p.add_argument("--vrp", required=True, help="mrt_feed 写出的 vrp 文件")
+    p.add_argument("--rtr-server", default=os.path.join(HERE, "rtr_static.py"),
+                    help="rtr_static.py 路径")
+    p.add_argument("--roa-first", action="store_true", help="等 ROA 收齐再让对端开始灌;不加就是真实启动时的抢跑")
+    p.add_argument("--ask", action="append", default=[], help="写满之后对被测问的命令,可多次;sleep N 表示等")
+    p.add_argument("--start", choices=["empty", "keep", "keep-r"], default="empty")
     p.add_argument("--inject", default=os.path.join(HERE, "..", "cases", "load", "inject.py"),
                     help="inject.py 路径")
     a = p.parse_args()
@@ -763,14 +764,14 @@ def main():
     # 路径规范化
     a.rtr_server = os.path.abspath(a.rtr_server)
     a.inject = os.path.abspath(a.inject)
-    a.roa_json = os.path.abspath(a.roa_json)
+    a.vrp = os.path.abspath(a.vrp)
 
-    if not os.path.exists(a.roa_json):
-        sys.exit(f"ROA 数据库不存在: {a.roa_json}")
+    if not os.path.exists(a.vrp):
+        die(f"ROA 数据库不存在: {a.vrp}")
     if not os.path.exists(a.rtr_server):
-        sys.exit(f"rtr_server.py 不存在: {a.rtr_server}")
+        die(f"rtr_static.py 不存在: {a.rtr_server}")
     if not os.path.exists(a.inject):
-        sys.exit(f"inject.py 不存在: {a.inject}")
+        die(f"inject.py 不存在: {a.inject}")
 
     # 准备换页区
     setup_swap(SWAP_LIMIT + 512)
@@ -778,7 +779,7 @@ def main():
     # CPU 亲和
     cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 2:
-        sys.exit("至少需要 2 个核")
+        die("至少需要 2 个核")
     pre_cpu = ["taskset", "-c", str(cores[0])]
     os.sched_setaffinity(0, cores[1:])
 
@@ -787,46 +788,66 @@ def main():
     cg = Cgroup(cg_name, MEM_LIMIT, SWAP_LIMIT, SWAPPINESS)
 
     # 拓扑
-    ns = build_topology()
-    print("拓扑已搭建:DUT + upstream + 2 reflector + 2 backbone + 4 inactive(dummy)", flush=True)
+    print("拓扑每遍重建:DUT + upstream + 2 reflector + 2 backbone + 4 inactive(dummy)", flush=True)
 
     # 旁路进程(在 cgroup 里)
     # 活跃旁路:循环访问
     active_code = f"""
 import mmap, time, os
-os.write(1, b'ready\\n')
 size = {BALLAST_MB} * 1024 * 1024
 m = mmap.mmap(-1, size)
-m.write(b'\\x42' * size)
+for i in range(0, size, 1 << 20):
+    m.write(b'\\x42' * (1 << 20))
+os.write(1, b'ready\\n')
 while True:
     for i in range(0, size, 4096):
         _ = m[i]
     time.sleep(0.05)
 """
+    # 一次写入旁路:写过就不碰;冷旁路:写完主动换出去(MADV_PAGEOUT),首台换页区里本来就有这么多
+    cold_code = """
+import mmap, os, sys, time
+n, out = int(sys.argv[1]) << 20, sys.argv[2] == "out"
+m = mmap.mmap(-1, n)
+for i in range(0, n, 1 << 20):
+    m.write(os.urandom(4096) * 256)
+    if out and i % (64 << 20) == 0:
+        m.madvise(21)
+if out:
+    m.madvise(21)
+os.write(1, b"ready\\n")
+time.sleep(1e9)
+"""
+    idle = []
+    for size, how in ((COLD_MB, "out"), (WO_BALLAST_MB, "in")):
+        x = spawn(["sh", "-c", cg.enter_cmd(), "sh", sys.executable, "-c", cold_code, str(size), how], stdout=subprocess.PIPE)
+        if not x.stdout.readline():
+            die("旁路没起来")
+        idle.append(x)
+        if how == "out":
+            # 换出去的页还留在 swap cache 里占着额度:收掉
+            for _ in range(20):
+                if cg.memory_current() < 60:
+                    break
+                try:
+                    with open(f"{cg.path}/memory.reclaim", "w") as f:
+                        f.write(f"{cg.memory_current()}M")
+                except OSError:
+                    time.sleep(0.2)
     active_ballast = spawn(
         ["sh", "-c", cg.enter_cmd(), "sh", sys.executable, "-c", active_code],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     active_ballast.stdout.readline()
     print(f"活跃旁路已启动 ({BALLAST_MB} MB)", flush=True)
 
-    # 一次写入旁路:分配后不再访问(会被换出)
-    wo_code = f"""
-import mmap, time, os
-os.write(1, b'ready\\n')
-size = {WO_BALLAST_MB} * 1024 * 1024
-m = mmap.mmap(-1, size)
-m.write(b'\\x42' * size)
-while True:
-    time.sleep(3600)
-"""
-    wo_ballast = spawn(
-        ["sh", "-c", cg.enter_cmd(), "sh", sys.executable, "-c", wo_code],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    wo_ballast.stdout.readline()
-    print(f"一次写入旁路已启动 ({WO_BALLAST_MB} MB)", flush=True)
+    print(f"旁路就绪:常访问 {BALLAST_MB}、写过一次 {WO_BALLAST_MB}、已换出 {COLD_MB} MB;组内 {cg.memory_current()} MB,换页区 {cg.swap_current()} MB,可用 {cg.available()} MB", flush=True)
+    if cg.available() < MEM_LIMIT - BALLAST_MB - WO_BALLAST_MB - 150:
+        die("旁路占得比设定的多")
+    if cg.swap_current() < COLD_MB * 0.9:
+        die("冷内存没换出去")
 
     tmp = tempfile.mkdtemp(prefix="pressure2-")
-    results = []
+    results, kept = [], {}
 
     # 交替跑
     schedule = []
@@ -841,69 +862,36 @@ while True:
         sock = os.path.join(tmp, f"dut-{idx}.ctl")
         log_file = os.path.join(tmp, f"dut-{idx}.log")
 
-        result = run_one(tmp, ns, cg, sock, log_file, program, is_rbird,
-                         a.feed, a.data, a.peer, a.inject, a.rtr_server,
-                         a.roa_json, pre_cpu, a.bird)
-        if result is None:
-            print(f"  失败:被测启动即退出", flush=True)
-            results.append({"program": name, "error": "startup_failed", "round": rnd})
-            continue
-
-        samples_brief = []
-        for s in result["samples"]:
-            brief = {"t": s.get("t"), "krt": s.get("krt"), "rss": s.get("rss"), "cg_swap": s.get("cg_swap")}
-            if "level" in s:
-                brief["level"] = s["level"]
-            if "category" in s:
-                brief["category"] = s["category"]
-            samples_brief.append(brief)
-
-        summary = {
-            "program": name,
-            "round": rnd,
-            "converge_s": result["converge_s"],
-            "total_s": result["total_s"],
-            "swap_pages": result["swap_pages"],
-            "kernel": result["kernel"],
-            "total_routes": result["total_routes"],
-            "mem_events": result["mem_events"],
-            "pressure_log": result["pressure_log"],
-            "bgp_status": result["bgp_status"],
-        }
-        results.append(summary)
-        print(f"  收齐 {result['converge_s']}s, 总计 {result['total_s']}s, "
-              f"换页 {result['swap_pages']} 页, 内核 {result['kernel']}", flush=True)
-        print(f"  RSS {result['rss_mb']} MB, cg_mem {result['cg_mem_mb']} MB, "
-              f"cg_swap {result['cg_swap_mb']} MB", flush=True)
-
+        ns = build_topology()
+        one = tempfile.mkdtemp(prefix=f"{idx}-", dir=tmp)
+        r = run_one(one, ns, cg, sock, log_file, program, is_rbird, a.feed, a.data, a.peer, a.inject, a.rtr_server, a.vrp, pre_cpu, a.bird, a.start, a.ask, a.roa_first)
+        for x in ns.values():
+            x.kill()
+        r["round"] = rnd
+        for v in (4, 6):
+            now = set(open(r.pop(f"kernel_file{v}")))
+            os.unlink(f"{one}/kernel.{v}")
+            if is_rbird:
+                kept[v] = now
+            else:
+                more, less = sorted(kept[v] - now), sorted(now - kept[v])
+                r[f"diff{v}"] = {"only_rbird": len(more), "only_bird": len(less), "sample": more[:5] + less[:5]}
+                print(f"  内核 v{v} 逐条比:只有 rbird 有 {len(more)} 条,只有官方有 {len(less)} 条 {more[:3]} {less[:3]}", flush=True)
+        results.append({k: v for k, v in r.items() if k != "samples"})
+        print(f"  收完 {r['received_s']} 秒,写满内核 {r['converge_s']} 秒,内核 {r['kernel']},RSS {r['rss_mb']} MB,换页 {r['swap_pages']} 页\n"
+              f"  组内 {r['cg_mem_mb']} MB,换页区 {r['cg_swap_mb']} MB,可用 {r['avail_before_mb']} → {r['avail_after_mb']} MB\n  抽样空窗 {r['gap']}\n  内核通知 {r['krt']}", flush=True)
         if a.out:
             os.makedirs(a.out, exist_ok=True)
             with open(os.path.join(a.out, f"{name}-{rnd}.json"), "w") as f:
-                json.dump({"summary": summary, "samples": samples_brief}, f, ensure_ascii=False, indent=1)
-
+                json.dump(r, f, ensure_ascii=False, indent=1)
         time.sleep(5)
 
-    # 汇总
-    rbird_times = [r["converge_s"] for r in results if r.get("program") == "rbird" and "converge_s" in r]
-    bird_times = [r["converge_s"] for r in results if r.get("program") == "bird" and "converge_s" in r]
-
-    print(f"\n=== 汇总 ===", flush=True)
-    if rbird_times:
-        print(f"rbird 收齐: {rbird_times} 中位 {sorted(rbird_times)[len(rbird_times)//2]}", flush=True)
-    if bird_times:
-        print(f"bird  收齐: {bird_times} 中位 {sorted(bird_times)[len(bird_times)//2]}", flush=True)
-    rbird_swaps = [r["swap_pages"] for r in results if r.get("program") == "rbird" and "swap_pages" in r]
-    bird_swaps = [r["swap_pages"] for r in results if r.get("program") == "bird" and "swap_pages" in r]
-    if rbird_swaps:
-        print(f"rbird 换页: {rbird_swaps}", flush=True)
-    if bird_swaps:
-        print(f"bird  换页: {bird_swaps}", flush=True)
-
-    if rbird_times and bird_times:
-        rm = sorted(rbird_times)[len(rbird_times) // 2]
-        bm = sorted(bird_times)[len(bird_times) // 2]
-        verdict = "通过" if rm <= bm * 1.1 else "未通过"
-        print(f"判定: rbird 中位 {rm}s vs bird 中位 {bm}s -> {verdict}", flush=True)
+    mid = lambda n, f: sorted(f(r) for r in results if r["program"] == n)[a.rounds // 2]
+    print(f"\n=== 汇总({a.start}) ===")
+    for what, f in (("写满内核 秒", lambda r: r["converge_s"]), ("空窗中位 秒", lambda r: r["gap"]["median_s"]), ("空窗最长 秒", lambda r: r["gap"]["max_s"]), ("最后一个恢复 秒", lambda r: r["gap"]["last_back_s"])):
+        print(f"{what}:rbird {mid('rbird', f)},官方 {mid('bird', f)}", flush=True)
+    k = mid("rbird", lambda r: r["converge_s"]) / mid("bird", lambda r: r["converge_s"])
+    print(f"写满内核是官方的 {k:.2f} 倍(门槛 1.5):{'通过' if k <= 1.5 else '未通过'}", flush=True)
 
     if a.out:
         with open(os.path.join(a.out, "summary.json"), "w") as f:
@@ -912,10 +900,9 @@ while True:
     # 清理
     active_ballast.kill()
     active_ballast.wait()
-    wo_ballast.kill()
-    wo_ballast.wait()
-    for ns_obj in ns.values():
-        ns_obj.kill()
+    for x in idle:
+        x.kill()
+        x.wait()
     cg.cleanup()
     print("完毕", flush=True)
 

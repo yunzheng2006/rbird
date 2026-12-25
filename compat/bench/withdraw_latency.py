@@ -40,8 +40,10 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -55,6 +57,13 @@ BULK_BASE = "100.64.0.0"
 BULK_BASE_INT = struct.unpack("!I", socket.inet_aton(BULK_BASE))[0]
 BULK_DEFAULT = 5000
 
+
+def die(why):
+    """环境或参数的问题:退出码 3,不与结论混用。"""
+    print("作废:" + why, flush=True)
+    sys.exit(3)
+
+
 def spawn_proc(c, **kw):
     return subprocess.Popen(c, preexec_fn=lambda: libc.prctl(1, signal.SIGKILL), **kw)
 
@@ -63,7 +72,7 @@ def until(what, f, t=300, dt=0.5):
     end = time.monotonic() + t
     while not f():
         if time.monotonic() > end:
-            sys.exit(f"等不到:{what}")
+            die(f"等不到:{what}")
         time.sleep(dt)
 
 
@@ -115,7 +124,7 @@ class Ns:
     def sh(self, c):
         r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True, timeout=60)
         if r.returncode:
-            sys.exit(f"命名空间命令失败:{c}\n{r.stderr}")
+            die(f"命名空间命令失败:{c}\n{r.stderr}")
         return r.stdout
 
     def kill(self):
@@ -144,7 +153,7 @@ class Feed:
                         return self.lines.pop(i)
                 remain = end - time.monotonic()
                 if remain <= 0:
-                    raise SystemExit(f"mrt_feed: 等不到 {word}")
+                    die(f"mrt_feed: 等不到 {word}")
                 self.cv.wait(remain)
 
     def cmd(self, c):
@@ -172,18 +181,26 @@ def veth(a, b, an, bn, a_addrs, b_addrs, k=1):
 
 
 def has_route(dut_ns, prefix):
-    r = subprocess.run(
-        [*dut_ns.pre, "ip", "route", "list", "exact", prefix],
-        capture_output=True, text=True, timeout=5)
-    return bool(r.stdout.strip())
+    """内核里有没有正好这一条。用 fibmatch 单条查:`ip route list exact` 要倒出整张表,全表时一次就要一秒多。"""
+    r = subprocess.run([*dut_ns.pre, "ip", "route", "get", "fibmatch", prefix.split("/")[0]],
+                       capture_output=True, text=True, timeout=5)
+    return r.stdout.startswith(prefix + " ")
 
 
-def bulk_canaries(count):
-    """返回三个前缀用于检测批量撤销完成:第一条、中间、最后一条。"""
-    def pfx(i):
-        b = BULK_BASE_INT + (i << 8)
-        return f"{b >> 24}.{(b >> 16) & 0xff}.{(b >> 8) & 0xff}.0/24"
-    return [pfx(0), pfx(count // 2), pfx(count - 1)]
+def markers(tier, count):
+    """要看的标记前缀:单条一档就是那一条;几千条一档均匀取 64 条,含首尾。"""
+    if tier == "single":
+        return [MARKER_SINGLE]
+    pick = sorted({i * (count - 1) // 63 for i in range(64)})
+    return [socket.inet_ntoa(struct.pack("!I", BULK_BASE_INT + (i << 8))) + "/24" for i in pick]
+
+
+def build():
+    """每遍重建:上一遍的被测是强杀的,全表还留在内核里,接着用会一开始就"填够了"。"""
+    dut_ns, flood_ns, marker_ns = Ns(), Ns(), Ns()
+    veth(dut_ns, flood_ns, "eth0", "eth0", ["192.0.2.1/30", "2001:db8::1/64"], ["192.0.2.2/30", "2001:db8::2/64"], k=1)
+    veth(dut_ns, marker_ns, "eth1", "eth0", ["192.0.2.5/30"], ["192.0.2.6/30"], k=2)
+    return dut_ns, flood_ns, marker_ns
 
 
 def run_one(tmp, dut_ns, flood_ns, marker_ns,
@@ -191,7 +208,7 @@ def run_one(tmp, dut_ns, flood_ns, marker_ns,
             feed_bin, data_dir, peer_id, fill_pct, bulk_count):
     """跑一遍。返回 dict(含 delay_s, valid, ...);失败返回 None。"""
     # --- DUT 配置 ---
-    T = "connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 10;"
+    T = "connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 90;"
     dut_conf = f"""\
 log "{tmp}/dut.log" all;
 router id 192.0.2.1;
@@ -199,9 +216,9 @@ timeformat base iso long;
 timeformat log iso long;
 protocol device {{ scan time 10; }}
 protocol kernel k {{ ipv4 {{ export all; }}; }}
-protocol bgp flood {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; passive; {T}
+protocol bgp flood {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T}
   ipv4 {{ import all; export none; }}; }}
-protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; passive; {T}
+protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; passive; {T}
   ipv4 {{ import all; export none; }}; }}
 """
     with open(f"{tmp}/bird.conf", "w") as f:
@@ -246,7 +263,7 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
 
     marker_args = [
         *marker_ns.pre, sys.executable, "-B", MARKER_PEER_PY,
-        "192.0.2.10", "64502", "192.0.2.5", state_file,
+        "192.0.2.6", "64502", "192.0.2.5", state_file,
         "--gen-base", gen_base, "--gen-len", str(gen_len), "--gen-count", str(gen_count),
     ]
     marker_proc = spawn_proc(marker_args,
@@ -269,13 +286,9 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         return None
 
     # --- 等标记路由进 DUT 内核 ---
-    if tier == "single":
-        check_prefix = MARKER_SINGLE
-        until("marker 路由进内核", lambda: has_route(dut_ns, check_prefix), 30, 0.1)
-    else:
-        canaries = bulk_canaries(bulk_count)
-        until("marker 路由进内核", lambda: all(has_route(dut_ns, c) for c in canaries), 60, 0.2)
-    print(f"  marker 路由已进内核 ({tier})", flush=True)
+    watch = markers(tier, bulk_count)
+    until("marker 路由进内核", lambda: all(has_route(dut_ns, c) for c in watch), 60, 0.1)
+    print(f"  marker 路由已进内核 ({tier},看 {len(watch)} 条)", flush=True)
 
     feed = None
     total = 0
@@ -288,6 +301,7 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         total = int(total_line[1])
         print(f"  mrt_feed 准备好,{total} 条路由", flush=True)
 
+        until("灌表会话建立", lambda: "Established" in ctl(sock, "show protocols flood"), 60, 0.1)
         feed.cmd("announce")
 
         # 等内核 FIB 填充到目标百分比
@@ -299,6 +313,8 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
     else:
         fib_at_trigger = fib_v4(dut.pid)
         print(f"  无负载模式,FIB {fib_at_trigger} 条,立即触发撤销", flush=True)
+
+    held = all(has_route(dut_ns, c) for c in watch)  # 触发前标记必须都还在
 
     # --- 触发:写 "withdraw" 到 marker 的 cmd 文件 ---
     trigger_time = time.monotonic()
@@ -319,37 +335,20 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         t0 = json.load(f)["t0"]
 
     # --- 轮询标记路由消失 ---
-    if tier == "single":
-        deadline = t0 + 120
-        while has_route(dut_ns, MARKER_SINGLE):
-            if time.monotonic() > deadline:
-                print("  标记路由 120s 内未消失!", flush=True)
-                break
-            time.sleep(0.002)
-    else:
-        canaries = bulk_canaries(bulk_count)
-        deadline = t0 + 120
-        while any(has_route(dut_ns, c) for c in canaries):
-            if time.monotonic() > deadline:
-                print("  批量标记路由 120s 内未全部消失!", flush=True)
-                break
-            time.sleep(0.005)
-
+    left, deadline = list(watch), t0 + 120
+    while left and time.monotonic() < deadline:
+        left = left[1:] if not has_route(dut_ns, left[0]) else left
     t1 = time.monotonic()
     delay = t1 - t0
+    marker_gone = not left
 
-    # --- 检查有效性 ---
-    if tier == "single":
-        marker_gone = not has_route(dut_ns, MARKER_SINGLE)
-    else:
-        marker_gone = not any(has_route(dut_ns, c) for c in bulk_canaries(bulk_count))
-
+    # --- 有效性:撤完那一刻还在灌(之后内核条数还要涨),否则量的不是积压时的延迟 ---
     fib_at_done = fib_v4(dut.pid)
-
+    fib_later = fib_at_done
     if under_load:
-        valid = marker_gone and (fib_at_done < total)
-    else:
-        valid = marker_gone
+        time.sleep(3)
+        fib_later = fib_v4(dut.pid)
+    valid = held and marker_gone and (not under_load or fib_later > fib_at_done + 1000)
 
     result = {
         "tier": tier,
@@ -358,6 +357,7 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         "marker_gone": marker_gone,
         "fib_at_trigger": fib_at_trigger,
         "fib_at_done": fib_at_done,
+        "fib_3s_later": fib_later,
         "total": total,
         "valid": valid,
         "rss_mb": round(rss_mb(dut.pid), 1),
@@ -398,23 +398,6 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
 
-    # --- 建命名空间和网络(全局共用) ---
-    print("建命名空间...", flush=True)
-    dut_ns = Ns()
-    flood_ns = Ns()
-    marker_ns = Ns()
-
-    # DUT <-> flood: 192.0.2.0/30
-    veth(dut_ns, flood_ns, "eth0", "eth0",
-         ["192.0.2.1/30", "2001:db8::1/64"],
-         ["192.0.2.2/30", "2001:db8::2/64"], k=1)
-    # DUT <-> marker: 192.0.2.8/30
-    veth(dut_ns, marker_ns, "eth1", "eth0",
-         ["192.0.2.5/30"],
-         ["192.0.2.10/30"], k=2)
-
-    print(f"命名空间就绪 (DUT={dut_ns.p.pid}, flood={flood_ns.p.pid}, marker={marker_ns.p.pid})", flush=True)
-
     # --- 情景组合 ---
     tiers = ["single", "bulk"] if a.tiers == "both" else [a.tiers]
     conditions = [True, False]  # under_load, then no_load
@@ -441,12 +424,16 @@ def main():
                     round_num += 1
                     print(f"\n--- {scenario} 第 {round_num} 遍 ({name}) ---", flush=True)
 
-                    import tempfile
                     tmp = tempfile.mkdtemp(prefix=f"wl-{scenario}-{name}-{round_num}-")
 
-                    r = run_one(tmp, dut_ns, flood_ns, marker_ns,
+                    if round_num > 6 * a.rounds:
+                        die(f"{scenario}:作废太多")
+                    nss = build()
+                    r = run_one(tmp, *nss,
                                 tier, under_load, prog, is_rbird,
                                 a.mrt_feed, a.data_dir, a.peer, a.fill_pct, a.bulk_count)
+                    for ns in nss:
+                        ns.kill()
 
                     if r is None:
                         print(f"  启动失败,跳过", flush=True)
@@ -465,8 +452,8 @@ def main():
                         reason = []
                         if not r["marker_gone"]:
                             reason.append("标记未消失")
-                        if under_load and r.get("fib_at_done", 0) >= r.get("total", 0):
-                            reason.append("FIB 已满")
+                        if under_load and r["fib_3s_later"] <= r["fib_at_done"] + 1000:
+                            reason.append("撤完时已经灌完")
                         print(f"  作废: {', '.join(reason) or '未知'}", flush=True)
 
                     results[name].append(r)
@@ -530,9 +517,6 @@ def main():
                     print(f"  => rbird 负载下撤销更慢 ({rl:.6f}s vs {bl:.6f}s)", flush=True)
                 else:
                     print(f"  => 相同", flush=True)
-
-    for ns in (dut_ns, flood_ns, marker_ns):
-        ns.kill()
 
 
 if __name__ == "__main__":
