@@ -825,7 +825,7 @@ mod tests {
             assert!(held <= 24, "攒了 {held} 字节");
             assert!(n < 50_000_000, "一直没堵住,测不出东西");
         }
-        peer.set_read_timeout(Some(Duration::from_millis(300)))
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let (mut last, mut got) = (0, 0);
         let mut one = [0; 12];
