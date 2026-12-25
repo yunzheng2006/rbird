@@ -120,6 +120,9 @@ impl Handle {
 /// 内核协议的出方向规则(`krt_preexport`)。
 pub struct KrtPolicy(pub ProtoId);
 impl ExportPolicy for KrtPolicy {
+    fn prompt(&self) -> bool {
+        true
+    }
     fn preexport(&self, r: &Route) -> PreExport {
         // 自己从内核学来的不写回去;没有去向的内核表示不了
         if r.src.proto == self.0 || matches!(r.attrs.dest, Dest::None) {

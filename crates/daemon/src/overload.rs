@@ -432,7 +432,7 @@ fn read_turn(level: Level) -> usize {
 /// 限速只看内存:CPU 紧张时每轮少读一点,早些换别的会话,但不限速。
 pub fn reading(p: &Pressure, internal: bool) -> (usize, Option<u32>) {
     let (mem, cpu) = p.now();
-    (read_turn(mem.max(cpu)), read_rate(mem, internal))
+    (read_turn(p.sizing(mem.max(cpu))), read_rate(mem, internal))
 }
 
 /// 会话的读取速率(字节每秒),`None` 不限。`level` 只看内存:CPU 紧张时少读一点就换别的会话,不限速。
@@ -675,6 +675,20 @@ mod tests {
         // 压力一过马上恢复
         p.set_now(Level::Normal, Level::Normal);
         assert_eq!(reading(&p, false), calm);
+    }
+
+    /// 保守模式只收小批量:不限速,真实级别更高时照真实的来。
+    #[test]
+    fn conservative_mode_reads_less_at_a_time_but_never_slower() {
+        let p = Pressure::default();
+        assert_eq!(reading(&p, false), (256 << 10, None));
+        p.set_floor(Level::Elevated);
+        assert_eq!(reading(&p, false), (64 << 10, None));
+        p.set_now(Level::High, Level::Normal);
+        assert_eq!(reading(&p, false), (16 << 10, Some(1 << 20)));
+        p.set_now(Level::Normal, Level::Normal);
+        p.set_floor(Level::Normal);
+        assert_eq!(reading(&p, false), (256 << 10, None));
     }
 
     #[test]

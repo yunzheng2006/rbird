@@ -111,6 +111,8 @@ pub struct Pressure {
     now: AtomicU8,
     mem: AtomicU8,
     cpu: AtomicU8,
+    /// 批量至少按哪一级收小(保守模式)。和真实的级别分开放:限速、拒收、丢弃和给人看的级别都不看它。
+    floor: AtomicU8,
     /// 上次取走之后见过的最长排队时延,微秒。
     max_delay_us: AtomicU32,
     accounts: Mutex<Vec<(Arc<str>, Weak<MemAccount>)>>,
@@ -137,6 +139,14 @@ impl Pressure {
             PressureLevel::from_u8(v & 15),
             PressureLevel::from_u8(v >> 4),
         )
+    }
+    /// 定批量大小用的级别:真实的 `real`,但不低于保守模式要求的。只给批量用,别的动作直接看真实级别。
+    #[inline]
+    pub fn sizing(&self, real: PressureLevel) -> PressureLevel {
+        real.max(PressureLevel::from_u8(self.floor.load(Relaxed)))
+    }
+    pub fn set_floor(&self, l: PressureLevel) {
+        self.floor.store(l as u8, Relaxed);
     }
     /// 只由监视线程调用,每次采样都调。
     pub fn set_now(&self, mem: PressureLevel, cpu: PressureLevel) {
@@ -233,6 +243,24 @@ mod tests {
             }
         }
         assert_eq!(p.level(), Normal, "两套互不影响");
+    }
+
+    #[test]
+    fn the_floor_only_changes_sizing() {
+        use PressureLevel::*;
+        let p = Pressure::default();
+        for l in [Normal, Elevated, High, Critical] {
+            assert_eq!(p.sizing(l), l, "没设时就是真实级别");
+        }
+        p.set_floor(Elevated);
+        assert_eq!(p.sizing(Normal), Elevated);
+        assert_eq!(p.sizing(Critical), Critical, "真实的更高就按真实的");
+        assert_eq!(
+            (p.level(), p.parts(), p.now()),
+            (Normal, (Normal, Normal), (Normal, Normal))
+        );
+        p.set_floor(Normal);
+        assert_eq!(p.sizing(Normal), Normal);
     }
 
     #[test]

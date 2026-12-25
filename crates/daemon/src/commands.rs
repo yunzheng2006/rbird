@@ -379,6 +379,9 @@ impl Daemon {
                 self.apply_reply(id, new, how, timeout, "configure", None, o);
             }
             Command::ConfigurePlan { soft, file } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let Some(new) = self.load(file.as_deref(), o) else {
                     return;
@@ -394,6 +397,9 @@ impl Daemon {
                 }
             }
             Command::ConfigureCommit { plan, timeout } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let t = timeout.unwrap_or(crate::txn::DEFAULT_CONFIRM);
                 if t == 0 {
@@ -411,6 +417,9 @@ impl Daemon {
                 self.apply_reply(id, p.cfg, how, Some(t), &origin, Some(p.id), o);
             }
             Command::ConfigureRollback(want) => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 self.rollback(want.as_deref(), o);
             }
@@ -777,6 +786,13 @@ impl Daemon {
             ),
         );
         row("Route updates:", format!("{} waiting", self.rib.backlog()));
+        // 三样都问真正用到它们的地方,不在这里另算
+        row("Conservative:", self.conserve.text(BTime::now()));
+        let read = crate::overload::reading(self.limits_pressure(), false).0;
+        row("Read size:", format!("{} KB", read >> 10));
+        let (slow, batches) = self.rib.pacing();
+        row("Feed pace:", format!("1/{slow}"));
+        row("Feed batches:", batches.to_string());
         let mut acc = self.limits_pressure().accounts();
         acc.sort();
         for (n, v) in acc {

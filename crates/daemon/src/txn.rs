@@ -23,6 +23,10 @@ pub struct Plan {
 
 pub struct Txn {
     store: Result<Store, String>,
+    /// `config-archive = no`:存档目录完全不碰。
+    off: bool,
+    /// 存档用不了、而且应当让人知道的原因;等日志按配置打开之后再写。
+    problem: Option<String>,
     state: State,
     /// 正在运行的版本;存档写不进时没有。
     current: Option<u64>,
@@ -43,6 +47,19 @@ pub struct Boot {
     pub cfg: Config,
     /// 用的是存档的原因;读磁盘时没有。
     pub why: Option<String>,
+    /// 用的是磁盘上的文件,而存档与它不同。
+    pub note: Option<String>,
+    /// 存档本该用却用不了。
+    pub problem: Option<String>,
+}
+
+const OFF: &str = "turned off by config-archive = no";
+
+/// 哪个版本、什么时候存的、在哪。
+fn whence(m: &Meta, dir: &std::path::Path) -> String {
+    let t = i64::try_from(m.time).unwrap_or(0).saturating_mul(1_000_000);
+    let t = log::format_time("%Y-%m-%d %H:%M:%S", t);
+    format!("version {}, stored {t} in {}", m.id, dir.display())
 }
 
 fn now() -> u64 {
@@ -52,21 +69,11 @@ fn now() -> u64 {
 
 impl Txn {
     pub fn new(l: &Limits, socket: &str) -> Self {
-        // 同一台机器上可以跑几个实例,各用各的
-        let dir = l.state_dir.clone().unwrap_or_else(|| {
-            let name = socket.trim_start_matches('/').replace('/', "_");
-            format!("/var/lib/rbird/{name}")
-        });
-        let store = Store::open(&dir, l.history)
-            .and_then(|s| Ok((s.state()?, s)))
-            .map_err(|e| format!("{dir}: {}", process::strerror(&e)));
-        let (state, store) = match store {
-            Ok((st, s)) => (st, Ok(s)),
-            Err(e) => (State::default(), Err(e)),
-        };
-        Self {
-            store,
-            state,
+        let mut t = Self {
+            store: Err(OFF.into()),
+            off: !l.archive,
+            problem: None,
+            state: State::default(),
             current: None,
             applied: 0,
             plans: Vec::new(),
@@ -75,18 +82,70 @@ impl Txn {
             strict: l.strict,
             plan_time: l.plan_time,
             explain: false,
+        };
+        if t.off {
+            return t;
         }
+        // 同一台机器上可以跑几个实例,各用各的
+        let dir = l.state_dir.clone().unwrap_or_else(|| {
+            let name = socket.trim_start_matches('/').replace('/', "_");
+            format!("/var/lib/rbird/{name}")
+        });
+        match Store::open(&dir, l.history).and_then(|s| Ok((s.state()?, s))) {
+            Ok((st, s)) => (t.state, t.store) = (st, Ok(s)),
+            Err(e) => {
+                let m = format!("{dir}: {}", process::strerror(&e));
+                // 系统不让建、不让写的不在启动时报:只用原有命令的人可能根本没给这个目录。
+                // 其余(属主不对、是符号链接、状态文件坏了)说明那里有东西却不能用
+                if e.raw_os_error().is_none() {
+                    t.problem = Some(format!("Configuration versions are not used: {m}"));
+                }
+                t.store = Err(m);
+            }
+        }
+        t
+    }
+
+    /// 存档关着时,两段式命令一律用这句拒绝。
+    pub fn refused(&self) -> Option<String> {
+        self.off
+            .then(|| format!("Configuration versions are not available: {OFF}"))
     }
 
     /// 选启动用的配置。只有两种情况不读磁盘:上次有没确认的提交;当前版本是退回来的,
     /// 而磁盘上仍是被退掉的那份。
     pub fn boot(&mut self, path: &str) -> Result<Boot, String> {
-        let disk = || {
-            let cfg = rbird_conf::parse(path).map_err(|e| e.to_string())?;
-            Ok(Boot { cfg, why: None })
-        };
+        let problem = self.problem.take();
+        let read = || rbird_conf::parse(path).map_err(|e| e.to_string());
         let Ok(store) = &self.store else {
-            return disk();
+            return Ok(Boot {
+                cfg: read()?,
+                why: None,
+                note: None,
+                problem,
+            });
+        };
+        // 读磁盘;最后确认过的那份与它不同时说明白
+        let disk = |because: &str| -> Result<Boot, String> {
+            let cfg = read()?;
+            let note = self.state.confirmed.and_then(|c| match store.load(c) {
+                Ok((_, s)) if s == cfg.sources => None,
+                Ok((m, _)) => Some(format!(
+                    "Starting with {path}: {because}. The last confirmed configuration is different ({})",
+                    whence(&m, store.dir())
+                )),
+                Err(e) => Some(format!(
+                    "Starting with {path}: {because}. The last confirmed configuration, version {c} in {}, cannot be read: {}",
+                    store.dir().display(),
+                    process::strerror(&e)
+                )),
+            });
+            Ok(Boot {
+                cfg,
+                why: None,
+                note,
+                problem: None,
+            })
         };
         let (drop, why) = match (self.state.pending, self.state.rejected) {
             (Some(p), _) => (
@@ -101,43 +160,55 @@ impl Txn {
                     v.1.main.as_os_str() == path && v.1.changed_on_disk().is_empty()
                 });
                 if !same {
-                    return disk();
+                    return disk(&format!("it is not version {r}, which was rolled back"));
                 }
                 (
                     r,
                     format!("{path} still holds version {r}, which was rolled back"),
                 )
             }
-            _ => return disk(),
+            _ => return disk("no configuration was left unconfirmed"),
         };
-        let load = |id: u64| {
-            let (_, s) = store.load(id).map_err(|e| process::strerror(&e))?;
-            rbird_conf::parse_sources(&s, None).map_err(|e| e.to_string())
+        let load = |id: u64| -> Result<(String, Config), String> {
+            let (m, s) = store.load(id).map_err(|e| process::strerror(&e))?;
+            let cfg = rbird_conf::parse_sources(&s, None).map_err(|e| e.to_string())?;
+            Ok((whence(&m, store.dir()), cfg))
         };
         let r = match self.state.confirmed {
-            Some(c) => load(c).map(|cfg| (c, cfg)),
-            None => Err("no confirmed version".into()),
+            Some(c) => load(c).map(|(w, cfg)| (c, w, cfg)),
+            None => Err("no confirmed version".to_string()),
         };
         match r {
-            Ok((c, cfg)) => {
+            Ok((c, whence, cfg)) => {
                 self.current = Some(c);
                 self.explain = true;
                 self.state.pending = None;
                 self.state.rejected = Some(drop);
                 self.save();
+                // 磁盘上可能已经改回成了同一份
+                let rest = match cfg.sources.changed_on_disk().first() {
+                    Some(_) => format!(". Running configuration differs from {path}, use `configure` to load the file"),
+                    None => format!(", which is the same as {path}"),
+                };
                 Ok(Boot {
                     cfg,
-                    why: Some(format!(
-                        "{why}, starting with confirmed version {c}. Running configuration differs from {path}, use `configure` to load the file"
-                    )),
+                    why: Some(format!("{why}, starting with confirmed {whence}{rest}")),
+                    note: None,
+                    problem: None,
                 })
             }
             Err(e) => {
-                log!(
-                    Err,
-                    "{why}, but the confirmed version cannot be used: {e}. Reading {path}"
+                let m = format!(
+                    "{why}, but the confirmed version cannot be used: {e}. Starting with {path}"
                 );
-                disk()
+                // 磁盘上的也读不了就起不来,这时先说
+                let cfg = read().inspect_err(|_| log!(Err, "{m}"))?;
+                Ok(Boot {
+                    cfg,
+                    why: None,
+                    note: None,
+                    problem: Some(m),
+                })
             }
         }
     }
@@ -178,6 +249,9 @@ impl Txn {
         confirmed: bool,
         rejected: Option<u64>,
     ) -> Result<(), String> {
+        if self.off {
+            return Ok(());
+        }
         let store = self.store.as_ref().map_err(|e| e.clone())?;
         let text = |e: std::io::Error| process::strerror(&e);
         // 内容和当前确认过的一样,就不再占一份:上层可能定时重新 `configure`
@@ -536,6 +610,116 @@ mod tests {
         e.write(4);
         let (_, n, archive) = e.boot();
         assert_eq!((n, archive), (4, false));
+    }
+
+    fn tree(d: &std::path::Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut v: Vec<_> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                let t = fs::metadata(&p).unwrap().modified().unwrap();
+                (p.clone(), fs::read(&p).unwrap(), t)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 关掉以后:没有就不建;有旧的(还带着没确认的记录)也不读不写。开着作对照。
+    #[test]
+    fn a_disabled_archive_is_never_touched() {
+        let mut e = Env::new("off");
+        let state = e.dir.join("state");
+        e.l.archive = false;
+        e.write(1);
+        let (mut t, n, archive) = e.boot();
+        assert_eq!((n, archive), (1, false));
+        // 原有命令走的路都不报错
+        t.record(&e.cfg(2).sources, "configure", false).unwrap();
+        t.applied(None);
+        t.confirmed();
+        t.rolled_back(&e.cfg(1).sources, "undo");
+        assert!(t.refused().is_some());
+        assert!(t.history().is_err());
+        let p = t.add_plan(e.cfg(2), false).to_string();
+        assert!(t.take_plan(&p).is_err());
+        assert!(!state.exists());
+
+        e.l.archive = true;
+        e.write(1);
+        let (mut t, ..) = e.boot();
+        assert!(t.refused().is_none());
+        t.record(&e.cfg(2).sources, "commit", false).unwrap();
+        e.write(3);
+        fs::write(state.join(".9.new"), "x").unwrap();
+        let before = tree(&state);
+        e.l.archive = false;
+        let (mut t, n, archive) = e.boot();
+        assert_eq!((n, archive), (3, false), "必须用磁盘上的");
+        t.record(&e.cfg(4).sources, "configure", true).unwrap();
+        assert_eq!(tree(&state), before, "一个字节、一个时间都不许动");
+        e.l.archive = true;
+        e.write(3);
+        let (_, n, archive) = e.boot();
+        assert_eq!((n, archive), (1, true), "对照:开着就用确认过的旧版本");
+    }
+
+    /// 用了哪一份、另一份在哪,两种结果都要说;不带出配置内容。
+    #[test]
+    fn the_log_says_which_configuration_was_used() {
+        let e = Env::new("said");
+        let start = || {
+            let mut t = e.txn();
+            let b = t.boot(&e.path()).unwrap();
+            t.started(&b.cfg);
+            (t, b.why, b.note)
+        };
+        let state = e.dir.join("state").display().to_string();
+        e.write(1);
+        assert_eq!((start().1, start().2), (None, None));
+        // 磁盘改了,没有未确认的:用磁盘
+        e.write(2);
+        let (mut t, why, note) = start();
+        let note = note.unwrap();
+        assert!(why.is_none());
+        for w in [&*e.path(), &state, "stored 2", "is different"] {
+            assert!(note.contains(w), "{w}: {note}");
+        }
+        assert_eq!(start().2, None, "已经一致就不再说");
+        // 有没确认的:用存档
+        t.record(&e.cfg(3).sources, "commit", false).unwrap();
+        let (_, why, note) = start();
+        let why = why.unwrap();
+        assert!(note.is_none());
+        for w in ["stored 2", "unconfirmed", "differs from", &state] {
+            assert!(why.contains(w), "{w}: {why}");
+        }
+        assert!(!why.contains("192.0.2") && !why.contains("router id"));
+        // 磁盘已经改回成确认过的那份:不能说不同
+        t = e.txn();
+        t.record(&e.cfg(3).sources, "commit", false).unwrap();
+        e.write(2);
+        let why = start().1.unwrap();
+        assert!(!why.contains("differs"), "{why}");
+    }
+
+    /// 那里有东西却不能用:照样用磁盘启动,但要说。
+    #[test]
+    fn an_unusable_archive_is_reported() {
+        let e = Env::new("report");
+        e.write(1);
+        e.boot();
+        fs::write(e.dir.join("state/state"), "pending x\n").unwrap();
+        let b = e.txn().boot(&e.path()).unwrap();
+        assert!(b.problem.unwrap().contains("bad state file"));
+        let real = e.dir.join("real");
+        fs::rename(e.dir.join("state"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, e.dir.join("state")).unwrap();
+        let mut t = e.txn();
+        let b = t.boot(&e.path()).unwrap();
+        assert!(b.problem.unwrap().contains("symbolic link"));
+        assert!(t.record(&b.cfg.sources, "configure", true).is_err());
+        assert!(t.refused().is_none());
     }
 
     #[test]

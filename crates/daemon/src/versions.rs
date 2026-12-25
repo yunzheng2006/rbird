@@ -5,11 +5,12 @@
 //! 内容可能有会话密码:目录 0700、文件 0600,错误信息里只有编号和原因。
 
 use rbird_conf::Sources;
+use rbird_sys::process::euid;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Meta {
@@ -46,21 +47,77 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m)
 }
 
+/// 目录和里面的东西都得是 `uid` 自己的,而且不是符号链接。不对就报错,什么都不改:
+/// 可能是换用户之前留下的,也可能是别人放的,都不该由这里改属主或盖掉。
+fn check(dir: &Path, uid: u32) -> io::Result<()> {
+    let one = |p: &Path, m: &fs::Metadata| {
+        let why = if m.file_type().is_symlink() {
+            "is a symbolic link".into()
+        } else if m.uid() != uid {
+            format!("belongs to user {}, not to user {uid}", m.uid())
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!("{} {why}", p.display())))
+    };
+    one(dir, &fs::symlink_metadata(dir)?)?;
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        // 不跟随符号链接
+        match e.metadata() {
+            Ok(m) => one(&e.path(), &m)?,
+            Err(x) if x.kind() == io::ErrorKind::NotFound => {}
+            Err(x) => return Err(x),
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(dir: impl Into<PathBuf>, keep: usize) -> io::Result<Self> {
         let dir = dir.into();
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        match fs::symlink_metadata(&dir) {
+            // 先看清楚再动手:`create` 会跟着符号链接走
+            Ok(_) => check(&dir, euid())?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new().recursive(true).mode(0o700).create(&dir)?
+            }
+            Err(e) => return Err(e),
+        }
         let m = fs::metadata(&dir)?;
         if m.mode() & 0o077 != 0 {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
-        Ok(Self {
+        let s = Self {
             dir,
             keep: keep.max(2),
-        })
+        };
+        s.sweep()?;
+        Ok(s)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 清掉上次写到一半留下的临时文件:里面是配置原文,不清就要等到下次写同名的才盖掉。
+    fn sweep(&self) -> io::Result<()> {
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            let n = e.file_name();
+            let n = n.to_str().and_then(|n| n.strip_prefix('.'));
+            if n.and_then(|n| n.strip_suffix(".new"))
+                .is_some_and(|n| n == "state" || n.parse::<u64>().is_ok())
+            {
+                fs::remove_file(e.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn write(&self, name: &str, body: &[u8]) -> io::Result<()> {
+        // 每次都看:运行途中也可能有人往里放东西
+        check(&self.dir, euid())?;
         let tmp = self.dir.join(format!(".{name}.new"));
         let mut f = OpenOptions::new()
             .write(true)
@@ -299,6 +356,62 @@ mod tests {
         for f in [id.to_string(), "state".into()] {
             let m = fs::metadata(d.join(f)).unwrap();
             assert_eq!(m.mode() & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 属主不对、是符号链接的都拒绝,而且原样留着。
+    #[test]
+    fn what_is_not_ours_is_refused_and_left_alone() {
+        let d = dir("owner");
+        let s = Store::open(&d, 5).unwrap();
+        s.add(&src("a"), 7, "configure").unwrap();
+        assert!(check(&d, euid()).is_ok());
+        let e = check(&d, euid() + 1).unwrap_err().to_string();
+        assert!(e.contains("belongs to user"), "{e}");
+
+        // 里面有符号链接:不写,也不动它指向的文件
+        let out = dir("owner-out");
+        fs::write(&out, "keep").unwrap();
+        std::os::unix::fs::symlink(&out, d.join(".2.new")).unwrap();
+        assert!(s.add(&src("b"), 8, "configure").is_err());
+        assert!(Store::open(&d, 5).is_err());
+        assert_eq!(fs::read_to_string(&out).unwrap(), "keep");
+        assert!(d.join(".2.new").is_symlink());
+        assert_eq!(s.ids().unwrap(), [1]);
+
+        // 目录本身是符号链接,指向的目录权限也不许改
+        let (real, link) = (dir("owner-real"), dir("owner-link"));
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(Store::open(&link, 5).is_err());
+        assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o755);
+        for x in [&d, &real] {
+            let _ = fs::remove_dir_all(x);
+        }
+        for x in [&out, &link] {
+            let _ = fs::remove_file(x);
+        }
+    }
+
+    #[test]
+    fn half_written_files_are_swept_at_start() {
+        let d = dir("sweep");
+        let s = Store::open(&d, 5).unwrap();
+        s.add(&src("a"), 7, "configure").unwrap();
+        for f in [".3.new", ".state.new", ".other.new", "3.new"] {
+            fs::write(d.join(f), "secret").unwrap();
+        }
+        Store::open(&d, 5).unwrap();
+        for (f, there) in [
+            (".3.new", false),
+            (".state.new", false),
+            (".other.new", true),
+            ("3.new", true),
+            ("1", true),
+        ] {
+            assert_eq!(d.join(f).exists(), there, "{f}");
         }
         let _ = fs::remove_dir_all(&d);
     }

@@ -80,6 +80,12 @@ pub fn drop_gid(gid: u32) -> io::Result<()> {
     }
 }
 
+/// 现在以哪个用户的身份访问文件。
+pub fn euid() -> u32 {
+    // SAFETY: 没有参数,不会失败。
+    unsafe { libc::geteuid() }
+}
+
 /// 换到普通用户,留下收发报文和改路由要用的权限(`sysdep/linux/syspriv.h`)。
 /// 比 BIRD 多留 `SYS_NICE` 与 `IPC_LOCK`:提高关键线程优先级、锁内存用。
 pub fn drop_uid(uid: u32) -> io::Result<()> {

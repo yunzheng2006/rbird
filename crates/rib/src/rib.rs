@@ -468,6 +468,8 @@ impl Rib {
                 sub,
                 self.shards(),
                 self.inner.tuning.export_window,
+                // 起源校验用的,晚了会放过无效的路由
+                true,
             ));
             q.set_waker(Some(aux_waker(self.inner.aux.clone())));
             let mem = self.inner.pressure.account(format!("{} early", cfg.name));
@@ -850,6 +852,16 @@ impl Rib {
     /// 收件箱里排着多少条更新。
     pub fn backlog(&self) -> usize {
         self.inner.shards.iter().map(|s| s.load()).sum()
+    }
+
+    /// 此刻完整下发放慢几倍、每个导出队列最多压几批(内核通道不受保守模式影响,不在内):与分片用的是同一处算出来的。
+    pub fn pacing(&self) -> (u32, u32) {
+        let p = &self.inner.pressure;
+        let window = self.inner.tuning.export_window;
+        (
+            crate::shard::slowdown(p, false),
+            crate::export::in_flight(window, crate::shard::tight(p, false)),
+        )
     }
 
     /// 正在跟踪的递归下一跳个数。
