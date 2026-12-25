@@ -62,8 +62,10 @@ def records(path):
 
 def table(path):
     """表的记录:路由的时刻抹成 0;各条按内容排序,序号另查。"""
+    recs = records(path)
+    assert recs, f"MRT 文件为空:{path}"
     out, seq = [], []
-    for t, s, b in records(path):
+    for t, s, b in recs:
         assert t == 13, t
         if s == 1:
             out.append("对端表 " + b.hex())
@@ -85,8 +87,10 @@ def table(path):
 
 def live(path):
     """会话的记录:按会话(两头地址)分开,各自保持先后;端口、保活条数看时机。"""
+    recs = records(path)
+    assert recs, f"MRT 文件为空:{path}"
     by = collections.defaultdict(list)
-    for t, s, b in records(path):
+    for t, s, b in recs:
         assert t == 16, t
         if s == 5 and b[:4] == GONE:
             continue
@@ -134,6 +138,7 @@ def run(t):
         d(f"disable {x}")
     time.sleep(1)
     names = sorted(os.path.basename(f) for f in glob.glob(f"{d.dir}/*.mrt"))
+    assert names, "没有 .mrt 文件,定时写文件没有生效"
     t.rec("写了哪些文件", "\n".join(re.sub(r"\d{4}\.mrt", "<年>.mrt", n) for n in names))
     for n in names:
         if n != "live.mrt":

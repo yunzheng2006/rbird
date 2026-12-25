@@ -28,7 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 from memory import Boxed, Group  # noqa: E402
 from share import digest  # noqa: E402
 from swap import msg, nets, save  # noqa: E402
@@ -277,10 +277,10 @@ def main():
             continue
         ref = got.get(spec + "@free", [])
         rows = {
-            "1 没被杀、没碰到上限、没到危急": all(not i["被杀"] and i["碰到上限次数"] == 0 and "critical" not in i["到过的级别"] for i in v),
-            "2 会话、OSPF、BFD 不断,路由相同": all(not i["会话断过"] + i["OSPF 断过"] + i["BFD 断过"] and i["摘要相同"] for i in v),
+            "1 没被杀、没碰到上限、没到危急": every(v, lambda i: not i["被杀"] and i["碰到上限次数"] == 0 and "critical" not in i["到过的级别"], 1),
+            "2 会话、OSPF、BFD 不断,路由相同": every(v, lambda i: not (i["会话断过"] + i["OSPF 断过"] + i["BFD 断过"]) and i["摘要相同"], 1),
             "4 停手后 60 秒内退出高": bool(clean(v)) and all(i.get("停手后几秒退出高") is not None and i["停手后几秒退出高"] <= 60 for i in clean(v)),
-            "5 峰值离上限至少 10%": all(i["离上限"] >= 0.1 for i in v),
+            "5 峰值离上限至少 10%": every(v, lambda i: i["离上限"] >= 0.1, 1),
         }
         slow = []
         for what in ("换表", "重连"):

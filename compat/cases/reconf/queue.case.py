@@ -8,6 +8,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head  # noqa: E402
 
 COVERS = ["RCF-015", "RCF-016", "RCF-017", "CMD-021", "CMD-061"]
+EMPTY_OK = {
+    "表与内核都干净": "反复增删表之后 extra 表已被删除(show route 报错),内核表 3111 也应该空",
+    "日志没有异常": "没有 ERR/BUG/WARN 是正常的,空列表表示没有异常日志行",
+}
 MUTATE = ("route 198.18.200.0/24 unreachable;", "route 198.18.201.0/24 unreachable;")
 MANY = " ".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(400000))
 
