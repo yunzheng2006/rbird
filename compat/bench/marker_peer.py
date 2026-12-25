@@ -36,6 +36,7 @@ p.add_argument("--gen-base", required=True, help="起始前缀地址")
 p.add_argument("--gen-len", type=int, required=True, help="前缀长度")
 p.add_argument("--gen-count", type=int, required=True, help="前缀数量")
 p.add_argument("--gen-step", type=int, default=0, help="地址步进(字节)")
+p.add_argument("--next-hop", help="宣告里写的下一跳,默认是自己的地址")
 A = p.parse_args()
 
 if A.gen_step == 0:
@@ -65,7 +66,7 @@ for i in range(A.gen_count):
 # --- 属性 ---
 origin = b"\x40\x01\x01\x00"
 as_path = b"\x40\x02\x06\x02\x01" + struct.pack("!I", A.local_as)
-next_hop = b"\x40\x03\x04" + socket.inet_aton(A.local_addr)
+next_hop = b"\x40\x03\x04" + socket.inet_aton(A.next_hop or A.local_addr)
 ATTRS = origin + as_path + next_hop
 
 

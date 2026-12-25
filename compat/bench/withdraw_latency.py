@@ -1,36 +1,34 @@
 #!/usr/bin/env python3
-"""OVL-002 撤销延迟比对(修正版):对端发来真正的 BGP WITHDRAW UPDATE 报文。
+"""OVL-002 撤销与下一跳失效的延迟:灌表途中触发,量到内核里改完;与官方同场比,不慢于官方才算过。
 
   withdraw_latency.py <mrt_feed> <数据目录> <rbird> <bird> [选项]
     --peer 81          MRT 对端编号(默认 81)
     --rounds 5         每个情景的有效遍数(默认 5)
-    --fill-pct 40      触发撤销时的内核 FIB 填充百分比(默认 40)
+    --fill-pct 40      触发时的内核 FIB 填充百分比(默认 40)
     --out 目录          结果 JSON 输出
     --tiers single     只跑 single/bulk 其中一个(默认两个都跑)
+    --kinds a,b        只跑其中几种(默认三种都跑)
 
-做法:
-  1. DUT 有两个 eBGP 对端:flood(mrt_feed 灌全表)和 marker(自写 BGP 发端)
-  2. marker 先宣告路由,确认进 DUT 内核
-  3. 开始灌全表(或不灌——反证用),等内核 FIB 达到 fill-pct%
-  4. marker 发 BGP WITHDRAW UPDATE 报文,记录发出时刻 t0
-  5. 轮询 DUT 内核里的标记路由,记录消失时刻 t1
-  6. 延迟 = t1 - t0
+三种触发:
+  withdraw   对端发来真的撤销报文(marker_peer.py 自己拼,不用 birdc),量到路由从内核消失
+  nh-gone    下一跳所在接口断开,没有备用路由,量到内核里不再指向那个接口(删掉或改成 unreachable)
+  nh-backup  同上,但另一个对端有同样的前缀、下一跳在另一个接口上,量到换成备用
+两档:single 1 条;bulk 5000 条。每种都另跑一份不灌表的对照。
 
-marker 对端是 marker_peer.py(自写 BGP 发端,非 bird 实例),
-直接构造 WITHDRAW UPDATE 报文;量的是报文到达到内核改完,
-不含 birdc/Bird 自身的处理延迟。
-veth 传输延迟可忽略,故 send() 时刻 ≈ DUT 收到时刻。
+下一跳那两种的做法:
+  - 宣告路由的会话走 eth1,下一跳在 eth2(备用的在 eth3),按递归下一跳解析到直连路由;断的只是 eth2。
+    会话不断,才是下一跳失效;会话要是也断了就作废。
+  - 断的是对面那一头(掉载波),不是把本机的接口关掉:本机接口一关,内核自己就把路由删了,
+    量不到程序。开头先跑一次反证:被测停住时断开,5 秒后路由必须一条不少还指着 eth2。
+  - 备用路由用本地优先级压低,不能用 preference:官方先比 preference 再看下一跳可不可达,
+    用 preference 压低的话主路由失效了也不会换过去。
+  - 直连路由和灌的表同在 master4,与真实节点一样要排同一个队。
 
-两档:
-  single  — 1 条路由 (198.51.100.0/24)
-  bulk    — 5000 条路由 (100.64.0.0/24 起)
+时刻:t0 在发报文 / 关接口之前取;内核状态由 fibwatch.py 直接问(一次几十微秒)。
+批量档按均匀取的 64 条(含首尾)算 delay_s;all_s 是 5000 条逐条确认完的时刻,含查询本身的时间,只当上界。
+120 秒还没改完记"没改",算不过,不算作废。撤完时表已灌完、会话断过、触发前路由不齐才是作废。
 
-反证:无负载(不灌全表)的基线延迟,证明差异来自积压。
-
-前缀:
-  single: 198.51.100.0/24 (TEST-NET-2,不在 MRT 全表里)
-  bulk:   100.64.{0..19}.{0..255}/24 → 5000 条 (Shared Address Space)
-
+退出码:0 都不慢于官方;1 有慢的、没改的,或最终状态与官方不同;3 作废。
 环境:在 E5 实验虚拟机(root)里跑,需要独占锁。
 """
 import argparse
@@ -56,6 +54,8 @@ MARKER_SINGLE = "198.51.100.0/24"
 BULK_BASE = "100.64.0.0"
 BULK_BASE_INT = struct.unpack("!I", socket.inet_aton(BULK_BASE))[0]
 BULK_DEFAULT = 5000
+LIMIT = 120  # 秒;到这时还没改完就记"没改"
+KINDS = ["withdraw", "nh-gone", "nh-backup"]
 
 
 def die(why):
@@ -119,7 +119,8 @@ class Ns:
         self.pre = ["nsenter", "-t", str(self.p.pid), "-n"]
         self.sh("sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 "
                 "net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 "
-                "net.ipv6.route.max_size=10000000; ip link set lo up")
+                "net.ipv6.route.max_size=10000000 "
+                "net.ipv4.conf.all.ignore_routes_with_linkdown=0 net.ipv4.conf.default.ignore_routes_with_linkdown=0; ip link set lo up")
 
     def sh(self, c):
         r = subprocess.run([*self.pre, "sh", "-ec", c], capture_output=True, text=True, timeout=60)
@@ -180,210 +181,204 @@ def veth(a, b, an, bn, a_addrs, b_addrs, k=1):
     b.sh(f"ip link set {bn} up")
 
 
-def has_route(dut_ns, prefix):
-    """内核里有没有正好这一条。用 fibmatch 单条查:`ip route list exact` 要倒出整张表,全表时一次就要一秒多。"""
-    r = subprocess.run([*dut_ns.pre, "ip", "route", "get", "fibmatch", prefix.split("/")[0]],
-                       capture_output=True, text=True, timeout=5)
-    return r.stdout.startswith(prefix + " ")
+class Watch:
+    """fibwatch.py:在被测的命名空间里问内核。"""
+
+    def __init__(self, dut_ns, path, prefixes):
+        with open(path, "w") as f:
+            f.write("\n".join(prefixes) + "\n")
+        self.n = len(prefixes)
+        self.p = spawn_proc([*dut_ns.pre, sys.executable, "-I", os.path.join(HERE, "fibwatch.py"), path],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.read()
+
+    def read(self):
+        ln = self.p.stdout.readline()
+        if not ln:
+            die("fibwatch.py 退出了")
+        return json.loads(ln)
+
+    def look(self):
+        self.p.stdin.write("look\n")
+        return self.read()
+
+    def all_on(self, dev):
+        return self.look() == {dev: self.n}
+
+    def start(self, seconds, *states):
+        """先发命令让它盯着,再触发;结果用 read() 取。"""
+        self.p.stdin.write(f"until {seconds} 64 {' '.join(states)}\n")
+
+    def kill(self):
+        self.p.kill()
+        self.p.wait()
 
 
-def markers(tier, count):
-    """要看的标记前缀:单条一档就是那一条;几千条一档均匀取 64 条,含首尾。"""
+def prefixes(tier, count):
     if tier == "single":
         return [MARKER_SINGLE]
-    pick = sorted({i * (count - 1) // 63 for i in range(64)})
-    return [socket.inet_ntoa(struct.pack("!I", BULK_BASE_INT + (i << 8))) + "/24" for i in pick]
+    return [socket.inet_ntoa(struct.pack("!I", BULK_BASE_INT + (i << 8))) + "/24" for i in range(count)]
 
 
 def build():
     """每遍重建:上一遍的被测是强杀的,全表还留在内核里,接着用会一开始就"填够了"。"""
     dut_ns, flood_ns, marker_ns = Ns(), Ns(), Ns()
     veth(dut_ns, flood_ns, "eth0", "eth0", ["192.0.2.1/30", "2001:db8::1/64"], ["192.0.2.2/30", "2001:db8::2/64"], k=1)
-    veth(dut_ns, marker_ns, "eth1", "eth0", ["192.0.2.5/30"], ["192.0.2.6/30"], k=2)
+    veth(dut_ns, marker_ns, "eth1", "eth0", ["192.0.2.5/30", "192.0.2.17/30"], ["192.0.2.6/30", "192.0.2.18/30"], k=2)
+    veth(dut_ns, marker_ns, "eth2", "hop", ["192.0.2.9/30"], ["192.0.2.10/30"], k=3)
+    veth(dut_ns, marker_ns, "eth3", "bak", ["192.0.2.13/30"], ["192.0.2.14/30"], k=4)
     return dut_ns, flood_ns, marker_ns
 
 
-def run_one(tmp, dut_ns, flood_ns, marker_ns,
-            tier, under_load, program, is_rbird,
-            feed_bin, data_dir, peer_id, fill_pct, bulk_count):
-    """跑一遍。返回 dict(含 delay_s, valid, ...);失败返回 None。"""
-    # --- DUT 配置 ---
+def run_one(tmp, dut_ns, flood_ns, marker_ns, kind, tier, under_load, program, is_rbird,
+            feed_bin, data_dir, peer_id, fill_pct, bulk_count, frozen=False):
+    """跑一遍。frozen:触发前把被测停住,只看内核自己会不会动那些路由,返回 5 秒后的现状。"""
     T = "connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 90;"
-    dut_conf = f"""\
+    by_hop = kind != "withdraw"
+    main_dev = "eth2" if by_hop else "eth1"
+    gw = "gateway recursive; " if by_hop else ""
+    conf = f"""\
 log "{tmp}/dut.log" all;
 router id 192.0.2.1;
 timeformat base iso long;
 timeformat log iso long;
 protocol device {{ scan time 10; }}
-protocol kernel k {{ ipv4 {{ export all; }}; }}
+protocol kernel k {{ ipv4 {{ export where source = RTS_BGP; }}; }}
 protocol bgp flood {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T}
   ipv4 {{ import all; export none; }}; }}
 protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; passive; {T}
-  ipv4 {{ import all; export none; }}; }}
+  ipv4 {{ {gw}import all; export none; }}; }}
+"""
+    if by_hop:
+        conf += 'protocol direct { ipv4; interface "eth2", "eth3"; check link; }\n'
+    if kind == "nh-backup":
+        conf += f"""protocol bgp bak {{ local 192.0.2.17 as 64500; neighbor 192.0.2.18 as 64503; passive; {T}
+  ipv4 {{ {gw}import filter {{ bgp_local_pref = 90; accept; }}; export none; }}; }}
 """
     with open(f"{tmp}/bird.conf", "w") as f:
-        f.write(dut_conf)
-
-    sock = f"{tmp}/dut.ctl"
-    for s in [sock]:
-        try:
-            os.unlink(s)
-        except FileNotFoundError:
-            pass
-
-    # --- 启动 DUT ---
+        f.write(conf)
     extra = []
     if is_rbird:
-        lim = f"{tmp}/rbird.limits"
-        with open(lim, "w") as f:
+        with open(f"{tmp}/rbird.limits", "w") as f:
             f.write("memory-limit = 1G\n")
-        extra = ["--limits", lim]
+        extra = ["--limits", f"{tmp}/rbird.limits"]
 
-    dut = spawn_proc(
-        [*dut_ns.pre, program, "-f", "-c", f"{tmp}/bird.conf", "-s", sock,
-         "-P", f"{tmp}/dut.pid", *extra],
-        stdout=open(f"{tmp}/dut_out.log", "w"), stderr=subprocess.STDOUT)
-
+    sock = f"{tmp}/dut.ctl"
+    dut = spawn_proc([*dut_ns.pre, program, "-f", "-c", f"{tmp}/bird.conf", "-s", sock, "-P", f"{tmp}/dut.pid", *extra],
+                     stdout=open(f"{tmp}/dut_out.log", "w"), stderr=subprocess.STDOUT)
     until("DUT 控制口出现", lambda: os.path.exists(sock) or dut.poll() is not None, 60)
     if dut.poll() is not None:
-        return None
+        die("被测启动即退出:" + open(f"{tmp}/dut_out.log").read()[-500:])
 
-    # --- 启动 marker 对端(marker_peer.py,在 marker 命名空间) ---
-    state_file = f"{tmp}/marker_state"
-    for fn in [state_file, state_file + ".cmd", state_file + ".new"]:
+    pfx = prefixes(tier, bulk_count)
+    base = MARKER_SINGLE.split("/")[0] if tier == "single" else BULK_BASE
+    procs = []
+
+    def peer(name, addr, asn, remote, hop):
+        state = f"{tmp}/{name}_state"
+        x = spawn_proc([*marker_ns.pre, sys.executable, "-B", MARKER_PEER_PY, addr, asn, remote, state,
+                        "--gen-base", base, "--gen-len", "24", "--gen-count", str(len(pfx)), *(["--next-hop", hop] if hop else [])],
+                       stdout=open(f"{tmp}/{name}_out.log", "w"), stderr=subprocess.STDOUT)
+        procs.append(x)
+        until(f"{name} 宣告完成", lambda: x.poll() is not None or phase(state) == "announced", 120, 0.1)
+        if x.poll() is not None:
+            die(f"{name} 对端退出:" + open(f"{tmp}/{name}_out.log").read()[-500:])
+        return state
+
+    def phase(state):
         try:
-            os.unlink(fn)
-        except FileNotFoundError:
-            pass
+            return json.load(open(state)).get("phase")
+        except (FileNotFoundError, ValueError):
+            return None
 
-    if tier == "single":
-        gen_base, gen_len, gen_count = "198.51.100.0", 24, 1
-    else:
-        gen_base, gen_len, gen_count = BULK_BASE, 24, bulk_count
+    def session():
+        """会话那一行,带建立时刻:前后一样才说明中间没断过。"""
+        return [ln.split() for ln in ctl(sock, "show protocols").split("\n") if ln.startswith(("marker ", "bak "))]
 
-    marker_args = [
-        *marker_ns.pre, sys.executable, "-B", MARKER_PEER_PY,
-        "192.0.2.6", "64502", "192.0.2.5", state_file,
-        "--gen-base", gen_base, "--gen-len", str(gen_len), "--gen-count", str(gen_count),
-    ]
-    marker_proc = spawn_proc(marker_args,
-        stdout=open(f"{tmp}/marker_out.log", "w"), stderr=subprocess.STDOUT)
+    watch = Watch(dut_ns, f"{tmp}/prefixes", pfx)
+    procs.append(watch.p)
+    state = peer("marker", "192.0.2.6", "64502", "192.0.2.5", "192.0.2.10" if by_hop else None)
+    if kind == "nh-backup":
+        peer("bak", "192.0.2.18", "64503", "192.0.2.17", "192.0.2.14")
+        until("备用路由收齐", lambda: re.search(r"(\d+) of", ctl(sock, "show route count protocol bak table master4"))[1] == str(len(pfx)), 60, 0.2)
+    until(f"标记路由在内核里且走 {main_dev}", lambda: watch.all_on(main_dev), 60, 0.2)
 
-    # 等 marker 宣告完成
-    def marker_announced():
-        if marker_proc.poll() is not None:
-            return True  # 进程已退出,后面会检查
-        try:
-            with open(state_file) as f:
-                return json.load(f).get("phase") == "announced"
-        except (FileNotFoundError, json.JSONDecodeError, ValueError):
-            return False
+    cut = None
+    if by_hop:
+        cut = spawn_proc([*marker_ns.pre, sys.executable, "-I", os.path.join(HERE, "linkcut.py"), "hop"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        procs.append(cut)
+        if cut.stdout.readline().strip() != "ready":
+            die("linkcut.py 没起来")
 
-    until("marker 宣告完成", marker_announced, 120)
-    if marker_proc.poll() is not None:
-        print("  marker 对端进程异常退出", flush=True)
-        dut.kill(); dut.wait()
-        return None
+    def finish():
+        for x in procs:
+            x.kill()
+            x.wait()
+        dut.kill()
+        dut.wait()
 
-    # --- 等标记路由进 DUT 内核 ---
-    watch = markers(tier, bulk_count)
-    until("marker 路由进内核", lambda: all(has_route(dut_ns, c) for c in watch), 60, 0.1)
-    print(f"  marker 路由已进内核 ({tier},看 {len(watch)} 条)", flush=True)
+    if frozen:
+        os.kill(dut.pid, signal.SIGSTOP)
+        cut.stdin.write("go\n")
+        cut.stdout.readline()
+        time.sleep(5)
+        seen = (watch.look(), "NO-CARRIER" in dut_ns.sh("ip -o link show eth2"))
+        finish()
+        return seen
 
-    feed = None
-    total = 0
-
+    feed, total = None, 0
     if under_load:
-        # --- 启动 mrt_feed 灌全表 ---
         feed = Feed([*flood_ns.pre, feed_bin, "peer", "192.0.2.2:179", "64501", "46",
                      "192.0.2.2", "2001:db8::2", f"file={data_dir}/{peer_id}"])
-        total_line = feed.want("ready", 120)
-        total = int(total_line[1])
-        print(f"  mrt_feed 准备好,{total} 条路由", flush=True)
-
+        procs.append(feed.p)
+        total = int(feed.want("ready", 120)[1])
         until("灌表会话建立", lambda: "Established" in ctl(sock, "show protocols flood"), 60, 0.1)
+    before = session()
+    if feed:
         feed.cmd("announce")
-
-        # 等内核 FIB 填充到目标百分比
         target = int(total * fill_pct / 100)
-        print(f"  等内核 FIB 达到 {target} 条 ({fill_pct}% of {total})...", flush=True)
-        until(f"FIB 达到 {fill_pct}%", lambda: fib_v4(dut.pid) >= target, 600, 0.2)
-        fib_at_trigger = fib_v4(dut.pid)
-        print(f"  FIB 已达 {fib_at_trigger} 条,触发撤销", flush=True)
+        until(f"FIB 达到 {fill_pct}%", lambda: fib_v4(dut.pid) >= target, 600, 0.05)
+    at_trigger = fib_v4(dut.pid)
+    held = watch.all_on(main_dev)  # 触发前必须都还在原来的路上
+
+    # 触发
+    watch.start(LIMIT, *{"withdraw": ["none"], "nh-gone": ["none", "unreachable"], "nh-backup": ["eth3"]}[kind])
+    if by_hop:
+        cut.stdin.write("go\n")
+        t0 = float(cut.stdout.readline())
     else:
-        fib_at_trigger = fib_v4(dut.pid)
-        print(f"  无负载模式,FIB {fib_at_trigger} 条,立即触发撤销", flush=True)
-
-    held = all(has_route(dut_ns, c) for c in watch)  # 触发前标记必须都还在
-
-    # --- 触发:写 "withdraw" 到 marker 的 cmd 文件 ---
-    trigger_time = time.monotonic()
-    with open(state_file + ".cmd", "w") as f:
-        f.write("withdraw")
-
-    # 等 marker 写回 t0 时间戳
-    def marker_withdrew():
-        try:
-            with open(state_file) as f:
-                d = json.load(f)
-                return d.get("phase") == "withdrawn"
-        except (FileNotFoundError, json.JSONDecodeError, ValueError):
-            return False
-    until("marker 发出撤销", marker_withdrew, 30, 0.01)
-
-    with open(state_file) as f:
-        t0 = json.load(f)["t0"]
-
-    # --- 轮询标记路由消失 ---
-    left, deadline = list(watch), t0 + 120
-    while left and time.monotonic() < deadline:
-        left = left[1:] if not has_route(dut_ns, left[0]) else left
-    t1 = time.monotonic()
-    delay = t1 - t0
-    marker_gone = not left
-
-    # --- 有效性:撤完那一刻还在灌(之后内核条数还要涨),否则量的不是积压时的延迟 ---
-    fib_at_done = fib_v4(dut.pid)
-    fib_later = fib_at_done
+        with open(state + ".cmd", "w") as f:
+            f.write("withdraw")
+        until("marker 发出撤销", lambda: phase(state) == "withdrawn", 30, 0.01)
+        t0 = json.load(open(state))["t0"]
+    r = watch.read()
+    at_done = later = fib_v4(dut.pid)
     if under_load:
         time.sleep(3)
-        fib_later = fib_v4(dut.pid)
-    valid = held and marker_gone and (not under_load or fib_later > fib_at_done + 1000)
+        later = fib_v4(dut.pid)
+    ends, after = watch.look(), session()
 
+    why = []
+    if not held:
+        why.append("触发前标记路由不齐")
+    if not before or before != after or any("Established" not in x for x in after):
+        why.append(f"会话断过:{before} → {after}")
+    if under_load and r["ok"] and later <= at_done + 1000:
+        why.append("改完时已经灌完")
     result = {
-        "tier": tier,
-        "under_load": under_load,
-        "delay_s": round(delay, 6),
-        "marker_gone": marker_gone,
-        "fib_at_trigger": fib_at_trigger,
-        "fib_at_done": fib_at_done,
-        "fib_3s_later": fib_later,
-        "total": total,
-        "valid": valid,
-        "rss_mb": round(rss_mb(dut.pid), 1),
-        "trigger_to_t0_s": round(t0 - trigger_time, 6),
+        "kind": kind, "tier": tier, "under_load": under_load, "valid": not why, "why": why,
+        "stuck": not r["ok"], "left": r["left"],
+        "delay_s": round(r["t"] - t0, 6) if r["ok"] else LIMIT, "all_s": round(r["all_t"] - t0, 6) if r["ok"] else LIMIT,
+        "ends": ends, "fib_at_trigger": at_trigger, "fib_at_done": at_done, "fib_3s_later": later,
+        "total": total, "rss_mb": round(rss_mb(dut.pid), 1),
     }
-
-    if under_load:
-        result["fill_pct_actual_trigger"] = round(fib_at_trigger / total * 100, 1)
-        result["fill_pct_actual_done"] = round(fib_at_done / total * 100, 1)
-
-    # --- 清理 ---
-    with open(state_file + ".cmd", "w") as f:
-        f.write("quit")
-    time.sleep(0.5)
-    if marker_proc.poll() is None:
-        marker_proc.kill()
-    marker_proc.wait()
-    if feed:
-        feed.kill()
-    dut.kill(); dut.wait()
-
+    finish()
     return result
 
 
 def main():
-    p = argparse.ArgumentParser(description="OVL-002 撤销延迟比对(修正版)")
+    p = argparse.ArgumentParser(description="OVL-002 撤销与下一跳失效的延迟")
     p.add_argument("mrt_feed", help="mrt_feed 二进制路径")
     p.add_argument("data_dir", help="MRT 数据目录")
     p.add_argument("rbird", help="rbird 二进制路径")
@@ -393,133 +388,87 @@ def main():
     p.add_argument("--fill-pct", type=int, default=40, help="FIB 填充百分比")
     p.add_argument("--out", default="/root/lab/withdraw-latency")
     p.add_argument("--tiers", choices=["single", "bulk", "both"], default="both")
+    p.add_argument("--kinds", default=",".join(KINDS))
     p.add_argument("--bulk-count", type=int, default=BULK_DEFAULT)
     a = p.parse_args()
+    kinds = a.kinds.split(",")
+    if set(kinds) - set(KINDS) or a.rounds < 1 or not 64 <= a.bulk_count <= 16384:
+        p.error("--kinds / --rounds / --bulk-count 不对")
     import onelock
     onelock.need()
-
     os.makedirs(a.out, exist_ok=True)
-
-    # --- 情景组合 ---
     tiers = ["single", "bulk"] if a.tiers == "both" else [a.tiers]
-    conditions = [True, False]  # under_load, then no_load
     programs = [("rbird", a.rbird, True), ("bird", a.bird, False)]
 
-    all_results = {}
+    def once(kind, tier, load, prog, is_rbird, **kw):
+        tmp = tempfile.mkdtemp(prefix=f"wl-{kind}-{tier}-")
+        nss = build()
+        try:
+            return run_one(tmp, *nss, kind, tier, load, prog, is_rbird,
+                           a.mrt_feed, a.data_dir, a.peer, a.fill_pct, a.bulk_count, **kw)
+        finally:
+            for ns in nss:
+                ns.kill()
 
-    for tier in tiers:
-        for under_load in conditions:
-            cond_name = "load" if under_load else "baseline"
-            scenario = f"{tier}-{cond_name}"
-            print(f"\n{'='*60}", flush=True)
-            print(f"情景: {scenario}", flush=True)
-            print(f"{'='*60}", flush=True)
+    if set(kinds) - {"withdraw"}:
+        seen = once("nh-gone", "bulk", False, a.bird, False, frozen=True)
+        if seen != ({"eth2": a.bulk_count}, True):
+            die(f"反证不成立:被测停住时断开下一跳接口,5 秒后(路由现状, 载波已掉)= {seen}")
+        print("反证:被测停住时断开接口,载波没了,内核自己一条没动", flush=True)
 
-            results = {"rbird": [], "bird": []}
-            needed = {"rbird": a.rounds, "bird": a.rounds}
-            round_num = 0
+    bad, table = [], {}
+    for kind in kinds:
+        for tier in tiers:
+            for load in (True, False):
+                name = f"{kind}-{tier}-{'load' if load else 'baseline'}"
+                print(f"\n=== {name} ===", flush=True)
+                got = {"rbird": [], "bird": []}
+                n = 0
+                while min(len([r for r in x if r["valid"]]) for x in got.values()) < a.rounds:
+                    n += 1
+                    if n > 3 * a.rounds:
+                        die(f"{name}:作废太多")
+                    for who, prog, is_rbird in programs:
+                        if len([r for r in got[who] if r["valid"]]) >= a.rounds:
+                            continue
+                        r = once(kind, tier, load, prog, is_rbird)
+                        r.update(program=who, round=n)
+                        got[who].append(r)
+                        with open(f"{a.out}/{name}-{who}-{n}.json", "w") as f:
+                            json.dump(r, f, indent=1, ensure_ascii=False)
+                        print(f"  第 {n} 遍 {who}:{'有效' if r['valid'] else '作废 ' + str(r['why'])},"
+                              f"{'没改,剩 %d 条' % r['left'] if r['stuck'] else '%.4f 秒(全部 ≤ %.4f)' % (r['delay_s'], r['all_s'])},"
+                              f"最终 {r['ends']},FIB {r['fib_at_trigger']}→{r['fib_at_done']}→{r['fib_3s_later']}", flush=True)
+                        time.sleep(2)
+                row = {}
+                for who, x in got.items():
+                    ok = [r for r in x if r["valid"]]
+                    d = sorted(r["delay_s"] for r in ok)
+                    row[who] = {"valid": len(ok), "void": len(x) - len(ok), "delays": d, "median_s": d[len(d) // 2], "max_s": d[-1],
+                                "stuck": sum(r["stuck"] for r in ok), "ends": sorted({json.dumps(r["ends"], sort_keys=True) for r in ok})}
+                table[name] = row
+                r, b = row["rbird"], row["bird"]
+                print(f"  中位:rbird {r['median_s']:.4f},官方 {b['median_s']:.4f};最长 {r['max_s']:.4f} / {b['max_s']:.4f};"
+                      f"有效 {r['valid']}/{b['valid']},作废 {r['void']}/{b['void']}", flush=True)
+                if r["stuck"]:
+                    bad.append(f"{name}:rbird 有 {r['stuck']} 遍没改")
+                if b["stuck"]:
+                    die(f"{name}:官方也有 {b['stuck']} 遍没改,用例本身有问题")
+                if r["ends"] != b["ends"]:
+                    bad.append(f"{name}:最终状态不同,rbird {r['ends']},官方 {b['ends']}")
+                if load and r["median_s"] > b["median_s"]:
+                    bad.append(f"{name}:rbird 中位 {r['median_s']:.4f} 秒,慢于官方 {b['median_s']:.4f} 秒")
 
-            while any(n > 0 for n in needed.values()):
-                for name, prog, is_rbird in programs:
-                    if needed[name] <= 0:
-                        continue
-                    round_num += 1
-                    print(f"\n--- {scenario} 第 {round_num} 遍 ({name}) ---", flush=True)
-
-                    tmp = tempfile.mkdtemp(prefix=f"wl-{scenario}-{name}-{round_num}-")
-
-                    if round_num > 6 * a.rounds:
-                        die(f"{scenario}:作废太多")
-                    nss = build()
-                    r = run_one(tmp, *nss,
-                                tier, under_load, prog, is_rbird,
-                                a.mrt_feed, a.data_dir, a.peer, a.fill_pct, a.bulk_count)
-                    for ns in nss:
-                        ns.kill()
-
-                    if r is None:
-                        print(f"  启动失败,跳过", flush=True)
-                        continue
-
-                    r["round"] = round_num
-                    r["program"] = name
-
-                    if not r["marker_gone"]:
-                        r["valid"] = False
-
-                    if r["valid"]:
-                        needed[name] -= 1
-                        print(f"  有效: 延迟 {r['delay_s']:.6f}s, FIB {r['fib_at_trigger']}→{r['fib_at_done']}", flush=True)
-                    else:
-                        reason = []
-                        if not r["marker_gone"]:
-                            reason.append("标记未消失")
-                        if under_load and r["fib_3s_later"] <= r["fib_at_done"] + 1000:
-                            reason.append("撤完时已经灌完")
-                        print(f"  作废: {', '.join(reason) or '未知'}", flush=True)
-
-                    results[name].append(r)
-
-                    fn = f"{a.out}/{scenario}-{name}-{round_num}.json"
-                    with open(fn, "w") as f:
-                        json.dump(r, f, indent=2)
-                    print(f"  结果: {fn}", flush=True)
-
-                    time.sleep(2)
-
-            # 情景汇总
-            summary = {}
-            for name in ("rbird", "bird"):
-                valid = [r for r in results[name] if r["valid"]]
-                delays = sorted(r["delay_s"] for r in valid)
-                summary[name] = {
-                    "valid_rounds": len(valid),
-                    "invalid_rounds": len(results[name]) - len(valid),
-                    "delays": delays,
-                    "median_s": delays[len(delays) // 2] if delays else None,
-                    "min_s": min(delays) if delays else None,
-                    "max_s": max(delays) if delays else None,
-                }
-            all_results[scenario] = summary
-
-            print(f"\n{scenario} 汇总:", flush=True)
-            for name in ("rbird", "bird"):
-                s = summary[name]
-                if s["median_s"] is not None:
-                    print(f"  {name}: 中位 {s['median_s']:.6f}s, [{s['min_s']:.6f}, {s['max_s']:.6f}], {s['valid_rounds']} 有效遍", flush=True)
-                else:
-                    print(f"  {name}: 无有效遍", flush=True)
-
-    # --- 总汇总 ---
-    fn = f"{a.out}/summary.json"
-    with open(fn, "w") as f:
-        json.dump(all_results, f, indent=2)
-    print(f"\n总汇总: {fn}", flush=True)
-
-    # 对比分析
-    for tier in tiers:
-        load_key = f"{tier}-load"
-        base_key = f"{tier}-baseline"
-        if load_key in all_results and base_key in all_results:
-            print(f"\n{tier} 对比:", flush=True)
-            for name in ("rbird", "bird"):
-                lm = all_results[load_key][name]["median_s"]
-                bm = all_results[base_key][name]["median_s"]
-                if lm is not None and bm is not None:
-                    ratio = lm / bm if bm > 0 else float("inf")
-                    print(f"  {name}: 负载 {lm:.6f}s / 基线 {bm:.6f}s = {ratio:.1f}x", flush=True)
-
-            # 核心比较:负载下 rbird vs bird
-            rl = all_results[load_key]["rbird"]["median_s"]
-            bl = all_results[load_key]["bird"]["median_s"]
-            if rl is not None and bl is not None:
-                if rl < bl:
-                    print(f"  => rbird 负载下撤销更快 ({rl:.6f}s vs {bl:.6f}s)", flush=True)
-                elif rl > bl:
-                    print(f"  => rbird 负载下撤销更慢 ({rl:.6f}s vs {bl:.6f}s)", flush=True)
-                else:
-                    print(f"  => 相同", flush=True)
+    with open(f"{a.out}/summary.json", "w") as f:
+        json.dump(table, f, indent=1, ensure_ascii=False)
+    print("\n" + ("不过:\n  " + "\n  ".join(bad) if bad else "都不慢于官方,最终状态相同"), flush=True)
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:  # 不让它以 1 退出,免得和"不过"混
+        import traceback
+        traceback.print_exc()
+        die("脚本出错")

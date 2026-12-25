@@ -1,4 +1,4 @@
-"""撤销先于新增处理(OVL-002)。只跑 rbird。
+"""撤销先于新增处理。只跑 rbird,也不验下一跳失效,所以不算 OVL-002 的覆盖:那条看 bench/withdraw_latency.py。
 
 做法:两个 eBGP 对端,各有路由;一端正在猛灌新路由的同时,另一端发来 BGP
 WITHDRAW UPDATE 报文(由自写 BGP 发端 marker_peer.py 构造);量撤销路由
@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["OVL-002"]
+COVERS = []
 # 灌这么多条,足够让它积压
 N = int(os.environ.get("WD_ROUTES", 200000))
 EXISTING = 1000  # marker 端预装的 /16 路由数
