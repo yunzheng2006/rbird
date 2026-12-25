@@ -14,7 +14,8 @@
 用例放 compat/cases/(某个模块专用的可以放 crates/<模块>/tests/interop/),文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
 只用 rbird 跑,不符合就抛异常;--impl bird、--twice、--mutate 时跳过。顶部可以写:
   COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
-  MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动
+  MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动(只改启动时那份;中途重写的要自己跟上,见 t.mutate)
+  EMPTY_OK = {"记录项": "为什么空的是对的"}   记下来是空的、或里头有 0 条的记录项,不写在这里就判"待看",不算过;名字末尾可以用 *
 里面有 `run(t)`:
   t.lab        实验网(harness/lab.py 的 Lab)
   t.dut(node, conf, …)   起被测守护进程(官方 bird 或 rbird,由运行器决定)
@@ -23,9 +24,12 @@
   t.cmd(d, "show …")     执行并记录原始应答(编号 + 文字)
 """
 import argparse
+import ast
 import concurrent.futures
+import datetime
 import difflib
 import glob
+import hashlib
 import importlib.util
 import json
 import os
@@ -108,7 +112,13 @@ def one(path, impl, mutate=False):
 
 
 def compare(a, b, names):
-    """返回不一致的说明;空表示一致。"""
+    """返回不一致的说明;空表示一致。两边都空、或一边空另一边非空,都报错(不算一致)。"""
+    if not a and not b:
+        return ["两边都没有记录项:用例没有调 t.rec"]
+    if not a:
+        return [f"{names[0]} 没有记录项,{names[1]} 有 {len(b)} 项"]
+    if not b:
+        return [f"{names[1]} 没有记录项,{names[0]} 有 {len(a)} 项"]
     out = []
     if [n for n, _ in a] != [n for n, _ in b]:
         out.append(f"记录项不同:{[n for n, _ in a]} / {[n for n, _ in b]}")
@@ -139,6 +149,39 @@ def find(args):
     if miss:
         sys.exit("没有匹配的用例:" + " ".join(miss))
     return r
+
+
+def hollow(text):
+    """记录的值是空的,或是列表、元组、字典而里头(任意一层)有空的或 0:多半是没量到东西,两边一样也说明不了什么。"""
+    x = text.strip()
+    if x in ("", "0", "None"):
+        return True
+    if x[0] not in "([{":
+        return False
+    try:
+        v = ast.literal_eval(x)
+    except (ValueError, SyntaxError):
+        return False
+
+    def bad(v):
+        if isinstance(v, bool):
+            return False
+        if v is None or v == 0 or isinstance(v, (str, list, tuple, dict, set)) and not v:
+            return True
+        return any(map(bad, v.values() if isinstance(v, dict) else v)) if isinstance(v, (list, tuple, dict, set)) else False
+
+    return bad(v)
+
+
+def empties(p, items):
+    """用例没交代过为什么会空的那些记录项。"""
+    ok = {}
+    with open(p) as f:
+        for n in ast.parse(f.read()).body:
+            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "EMPTY_OK":
+                ok = ast.literal_eval(n.value)
+    fine = lambda n: any(n == k or k.endswith("*") and n.startswith(k[:-1]) for k in ok)
+    return [(n, x) for n, x in items if hollow(x) and not fine(n)]
 
 
 def title(p):
@@ -200,7 +243,8 @@ def judge(p, name, o):
                 got.append(one(p, i, o.mutate and k == 1))
     except Exception as e:
         # 原样能跑通、改坏之后等不到该有的状态:算比出了差异。环境错误不算
-        if o.mutate and len(got) == 1 and isinstance(e, lab.Timeout):
+        # 原样那遍一项都没记录的,坏了也证明不了什么
+        if o.mutate and len(got) == 1 and got[0] and isinstance(e, (lab.Timeout, lab.Short)):
             print(f"有效 {name}:{e}")
             return "pass"
         print(f"出错 {name}\n{traceback.format_exc()}")
@@ -208,6 +252,11 @@ def judge(p, name, o):
     if got[-1] is None:
         print(f"跳过 {name}:没有写 MUTATE")
         return None
+    who = ["原样", "改坏"] if o.mutate else ["rbird"] if only else impls
+    if none := [w for w, g in zip(who, got) if not g]:
+        # 不分跑几份:只跑一份时没有对照,更不能当跑完
+        print(f"出错 {name}:{'、'.join(none)} 一项都没有记录(共跑 {len(got)} 份),用例没有量到东西")
+        return "error"
     if o.v:
         for n, x in got[-1]:
             print(f"[{n}]\n{x}")
@@ -220,7 +269,15 @@ def judge(p, name, o):
     print(f"{what} {name}{took}")
     for d in diff:
         print(d)
-    return "fail" if diff else "pass"
+    empty = empties(p, got[0])
+    for n, x in empty:
+        print(f"空值待看 {name} [{n}]:{x.strip()[:120] or '(空)'}")
+    return "fail" if diff else "look" if empty else "pass"
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def main():
@@ -229,10 +286,15 @@ def main():
     ap.add_argument("--twice", action="store_true")
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--json")
+    ap.add_argument("--record", help="把结果连同程序 sha256、提交、日期、虚拟机写进这个文件,给 cases/coverage.py --take 收。要给 --commit、--vm")
+    ap.add_argument("--commit", help="被测程序是哪个提交编的")
+    ap.add_argument("--vm", help="在哪台虚拟机上跑的")
     ap.add_argument("-j", type=int, default=1)
     ap.add_argument("-v", action="store_true")
     ap.add_argument("cases", nargs="*")
     o = ap.parse_args()
+    if o.record and (o.mutate or o.impl != "both" or not o.commit or not o.vm):
+        ap.error("--record 只用于两边对照或 --twice,并且要写 --commit、--vm")
     try:
         guard.need_lab()
     except guard.Refused as e:
@@ -247,12 +309,15 @@ def main():
     if "rbird" in o.impl or o.impl == "both" and not (o.twice or o.mutate):
         lab.rbird_path()  # 找不到就在这里退出,不要等到子进程里
 
+    prog = lab.BIRD if o.twice else lab.rbird_path() if o.record else None
+    sha = digest(prog) if o.record else None
+
     def note(p, r):
         if r:
             # 同一个用例可以写多遍(查偶发);有一次不过就算不过
             name = title(p)
             times[r] = times.get(r, 0) + 1
-            if result.get(name, "pass") == "pass":
+            if result.get(name, "pass") in ("pass", "look") and r != "pass" or name not in result:
                 result[name] = r
 
     if os.environ.get("COMPAT_CHILD"):
@@ -274,15 +339,25 @@ def main():
             note(p, judge(p, title(p), o))
             sys.stdout.flush()
     bad = sum(v != "pass" for v in result.values())
+    look = sum(v == "look" for v in result.values())
+    bad -= look
+    if look:
+        print(f"待看 {look} 个:有记录项是空的,不算过。确实该空的在用例里写 EMPTY_OK 说明原因,否则是没量到东西")
     print(f"共 {len(cases)} 个,{bad} 个有问题" + (f";逐次:{times}" if len(set(cases)) < len(cases) else ""))
     if o.json:
         with open(o.json, "w") as f:
             json.dump(result, f, ensure_ascii=False, indent=1)
+    if o.record:
+        if digest(prog) != sha:
+            sys.exit(f"{prog} 在跑的途中被换过,这一场的结果不能登记")
+        day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        with open(o.record, "w") as f:
+            json.dump({"bird" if o.twice else "rbird": {k: {"result": v, "sha256": sha, "commit": o.commit, "date": day, "vm": o.vm} for k, v in result.items()}}, f, ensure_ascii=False, indent=1)
     if left:
         print("没跑(要独占,请用独占档另跑):", *map(title, left))
     if bad and os.environ.get("Q_LANE") == "shared" and not os.environ.get("COMPAT_CHILD"):
         print("共享档里没过的,先用独占档单独重跑再判:", *(k for k, v in result.items() if v != "pass"))
-    sys.exit(1 if bad else 4 if left else 0)
+    sys.exit(1 if bad else 5 if look else 4 if left else 0)
 
 
 if __name__ == "__main__":
