@@ -12,12 +12,8 @@
   一瞬    先把被测压到 5% 核 2 秒,逼它排起队来,放开以后马上连
 限内存按各自此刻的占用定,官方也一样:要比的是同样紧的时候,不是同样多的内存。
 
-判据:
-  1 停在偏高、高的:收齐、写齐都不超过同场官方在同一种压力下的 1.5 倍(各取中位);
-  2 停在危急的:做得完,会话不断。用时照报;
-  3 "一瞬":收齐比同一份程序"平常"时最多多 2 秒;
-  4 按日志里那一段实际停留最久(八成以上)的级别归档,不按想造成的归;哪一级一遍都没有就是没测到,不算过。
-反证:下发按固定间隔放慢的那版(每 2/10/50 毫秒 64 条)必须不过第 1 条。
+判据和退出码见 feed_judge.py:快慢不论停在哪一级都判,级别有没有测到另记。
+反证:下发按固定间隔放慢的那版(每 2/10/50 毫秒 64 条)必须判不达标。
 表太小时上限的余量只有几百 KB,会被杀:至少 20 万条。
 写内核,独占虚拟机。用时只在允许取性能数字的那台上算数。
 """
@@ -25,7 +21,6 @@ import argparse
 import json
 import os
 import re
-import statistics
 import sys
 import threading
 import time
@@ -33,6 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
+from feed_judge import finish, judge  # noqa: E402
 from swap import threads  # noqa: E402
 from common import head, link  # noqa: E402
 from memory import BFD, CPUHOG, Boxed, Group  # noqa: E402
@@ -307,42 +303,6 @@ def run(o, impl, prog, case, g):
     return r
 
 
-def main_level(stay):
-    """停留最久的级别,而且要占到八成;来回变的不归任何一档。"""
-    k = max(stay, key=stay.get)
-    return ORDER.index(k) if stay[k] >= 0.8 * sum(stay.values()) else None
-
-
-def judge(o, got):
-    """返回 [(过没过, 说明)];`None` 是没测到。按那一段实际停留的级别归档,不按想造成的级别。"""
-    out = []
-    mid = lambda v: round(statistics.median(v), 2) if v else None
-    for n, prog in o.progs:
-        if prog == "bird":
-            continue
-        rows = [(c, r) for c in o.cases for r in got.get((n, c), [])]
-        out.append((not any(r["会话断过"] for _, r in rows), f"{n} 会话没断"))
-        for k in ("收齐", "写齐"):
-            calm = mid([r[k] for r in got.get((n, "平常"), [])])
-            for lv, name in ((1, "偏高"), (2, "高"), (3, "危急")):
-                hit = [(c, r[k]) for c, r in rows if c not in ("平常", "一瞬") and main_level(r[k + "停留"]) == lv]
-                if not hit:
-                    out.append((None, f"{n} {name} {k}:没有哪一遍停在这一级"))
-                    continue
-                if lv == 3:
-                    out.append((True, f"{n} 危急 {k}:做完了,{mid([x for _, x in hit])} 秒,平常 {calm} 秒"))
-                    continue
-                # 与官方比同一种压力下的
-                for c in dict.fromkeys(c for c, _ in hit):
-                    x, y = mid([v for q, v in hit if q == c]), mid([r[k] for r in got.get(("bird", c), [])])
-                    out.append((None if y is None else x <= 1.5 * y, f"{n} {name}({c}){k}:{x} 秒,官方 {y} 秒"))
-        rs = got.get((n, "一瞬"), [])
-        if rs:
-            x, y = mid([r["收齐"] for r in rs if r["升过"]]), mid([r["收齐"] for r in got.get((n, "平常"), [])])
-            out.append((None if x is None or y is None else x <= y + 2, f"{n} 一瞬:{x} 秒,平常 {y} 秒"))
-    return out
-
-
 def main():
     if sys.argv[1:2] == ["take"]:
         x = sys.argv[2:]
@@ -373,6 +333,7 @@ def main():
                     dead.append(f"{n} {c}:{str(e).split(' {')[0]}")
                     print(f"第 {t + 1} 遍 {c} {n}:失败 {e}", json.dumps(o.last, ensure_ascii=False), flush=True)
                     continue
+                r["遍"] = t + 1
                 got.setdefault((n, c), []).append(r)
                 print(f"第 {t + 1} 遍 {c} {n}", json.dumps(r, ensure_ascii=False), flush=True)
     for x in dead:
@@ -380,10 +341,7 @@ def main():
     if o.fixed:
         # 只看谁被杀,用时不判
         sys.exit(1 if bad else 0)
-    res = judge(o, got)
-    for ok, what in res:
-        print({True: "达标", False: "不达标", None: "没测到"}[ok], what)
-    sys.exit(0 if not bad and all(ok for ok, _ in res) else 1)
+    sys.exit(finish(judge([n for n, _ in o.progs], o.cases, got), bad))
 
 
 if __name__ == "__main__":

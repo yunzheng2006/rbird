@@ -199,8 +199,16 @@ fn bytes(v: &str) -> Result<u64, String> {
 }
 /// 微秒。
 fn time(v: &str) -> Result<i64, String> {
-    unit(v, &[("ms", 1000), ("s", 1_000_000), ("min", 60_000_000)])
-        .map(|n| n.min(i64::MAX as u64) as i64)
+    unit(
+        v,
+        &[
+            ("us", 1),
+            ("ms", 1000),
+            ("s", 1_000_000),
+            ("min", 60_000_000),
+        ],
+    )
+    .map(|n| n.min(i64::MAX as u64) as i64)
 }
 
 #[cfg(test)]
@@ -215,6 +223,24 @@ mod tests {
             assert_eq!(l.kernel_gather, want, "{v}");
         }
         assert!(parse("kernel-gather-time = 5\n").is_err());
+    }
+
+    #[test]
+    fn batch_time_accepts_microseconds() {
+        for (v, want) in [
+            ("100us", 100),
+            ("500us", 500),
+            ("1ms", 1000),
+            ("1s", 1_000_000),
+        ] {
+            let l = parse(&format!("kernel-batch-time = {v}\n")).unwrap();
+            assert_eq!(l.kernel_batch, want, "{v}");
+        }
+        // 下限 100us
+        let l = parse("kernel-batch-time = 50us\n").unwrap();
+        assert_eq!(l.kernel_batch, 100, "clamp to 100");
+        // 无单位不行
+        assert!(parse("kernel-batch-time = 100\n").is_err());
     }
 
     #[test]
