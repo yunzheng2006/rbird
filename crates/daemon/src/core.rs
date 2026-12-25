@@ -517,6 +517,7 @@ impl Daemon {
             let us = |d: std::time::Duration| BTime(d.as_micros().min(i64::MAX as u128) as i64);
             let mut cfg = rbird_rib::TableConfig::new(&t.name, t.net_type);
             cfg.sorted = t.sorted;
+            cfg.trie = t.trie;
             cfg.min_settle = us(t.min_settle_time);
             cfg.max_settle = us(t.max_settle_time);
             if let Err(e) = self.rib.create_table(t.id, cfg) {
