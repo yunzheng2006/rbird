@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 230 | 215 | 5 | 0 | 204 | 3 |
+| 1 | 230 | 215 | 5 | 0 | 203 | 3 |
 | 2 | 111 | 91 | 2 | 0 | 79 | 5 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 106 | 8 | 51 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 452 | 314 (69%) | 62 | 0 | 337 | 16 |
-| 全部 | 878 | 431 (49%) | 63 | 0 | 454 | 16 |
+| **1–4 合计(替换前必须全绿)** | 452 | 314 (69%) | 62 | 0 | 336 | 16 |
+| 全部 | 878 | 431 (49%) | 63 | 0 | 453 | 16 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,15 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
+用例 98 个已在官方 bird 上跑通且两遍一致,16 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts、cases/static/metric。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -88,7 +88,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CFG-073 | 1 | `route P recursive IP;` + `igp table X;`:按最长匹配解析,取其下一跳;**解析不到时路由留在表里变 unreachable,不撤销** | 上层系统;B/nest/rt-table.c:2555-2690 | 用例:可解析 ↔ 不可解析来回切 | rib | static/nexthop | 旧版结果 |
 | CFG-074 | 1 | 每条路由带属性块 `{ krt_prefsrc = …; bgp_large_community.add(…); bgp_path.prepend(…); bgp_origin = …; bgp_local_pref = …; }` | 上层系统 | 用例 | conf, filter, rib | static/nexthop | 旧版结果 |
 | CFG-075 | 1 | `via` 网关:所在直连网段的接口 up 才生效,接口 down 撤掉,恢复后自动回来 | B/proto/static/static.c:286-310、443 | 用例 | rib, sys | static/nexthop | 旧版结果 |
-| CFG-076 | 1 | 同一 static 里同前缀写多条时的取舍(`static_rte_better` 只比 igp_metric 扩展属性,平手保旧) | 上层系统;B/proto/static/static.c:481 | 用例 | rib | static/nexthop | 旧版结果 |
+| CFG-076 | 1 | 同一 static 里同前缀写多条时的取舍(`static_rte_better` 只比 igp_metric 扩展属性,平手保旧) | 上层系统;B/proto/static/static.c:481 | 用例 | rib | static/nexthop<br>static/metric(官方未跑通) | 未测 |
 | CFG-077 | 2 | 下一跳是"经递归路由才能到"的地址时拒绝解析并告警 | B/nest/rt-table.c:3674 | 用例:日志与结果 | rib | static/tables | 旧版结果 |
 | CFG-078 | 1 | recursive 的解析结果随 IGP 表**立即**更新(锚点增删、下一跳变化),不需要重载 | 上层系统 | 用例:OSPF 路由变化带动 | rib | static/nexthop | 旧版结果 |
 | CFG-079 | 2 | recursive 解析到多下一跳时继承多下一跳 | 上层系统 | 用例 | rib | kernel/follow | 旧版结果 |
