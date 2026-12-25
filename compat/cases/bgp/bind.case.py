@@ -7,7 +7,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = ["BGP-011"]
+COVERS = ["BGP-010", "BGP-011"]
 MUTATE = ("strict bind;", "")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 ST = "protocol static s { ipv4; route %s unreachable; }\n"

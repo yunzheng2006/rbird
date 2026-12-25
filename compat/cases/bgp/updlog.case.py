@@ -8,10 +8,16 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link, wait_from  # noqa: E402
+from common import every, head, link, wait_from  # noqa: E402
 
 COVERS = ["CMD-073"]
 MUTATE = ("debug protocols { packets };", "debug protocols { states };")
+EMPTY_OK = {
+    "只发*": "只发不收时 Got UPDATE 为 0、单条不触发限流,含 0 是正确的",
+    "只收*": "只收不发时 Sending UPDATE 为 0、单条不触发限流,含 0 是正确的",
+    "一口气发*": "只发不收时 Got UPDATE 为 0 是正确的",
+    "一口气收*": "只收不发时 Sending UPDATE 为 0 是正确的",
+}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 
 
@@ -65,7 +71,7 @@ def run(t):
     sent = lambda k: lambda: all(f"10.1.{k}.0/24" in p("show route protocol p").text for p in (pb, pc))
     got = lambda k: lambda: all(f"10.{n}.{k}.0/24" in d(f"show route protocol x{n - 1}").text for n in (2, 3))
     count("只发一条", lambda: ours([0, 1]), sent(1))
-    count("一口气发八条", lambda: ours(range(10)), lambda: all(sent(k)() for k in range(2, 10)))
+    count("一口气发八条", lambda: ours(range(10)), lambda: every(range(2, 10), lambda k: sent(k)(), 8))
     count("只收一条", lambda: theirs([0, 1]), got(1))
-    count("一口气收八条", lambda: theirs(range(10)), lambda: all(got(k)() for k in range(2, 10)))
+    count("一口气收八条", lambda: theirs(range(10)), lambda: every(range(2, 10), lambda k: got(k)(), 8))
     t.rec("最后的表", len(d("show route where source = RTS_BGP").text.split("\n")) > 20)

@@ -8,7 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["BGP-051"]
 spec = importlib.util.spec_from_file_location("sethop", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sethop.case.py"))
@@ -66,7 +66,7 @@ def run(t):
                     bad.append(f"{w}:{where} 不该警告:{hit}")
                 continue
             at = head(1).count("\n") + line + 1
-            if not any(re.search(rf"bird\.conf:{at}:\d+", x) and all(re.search(rf"\b{y}\b", x) for y in names) and not any(re.search(rf"\b{y}\b", x) for y in absent) for x in hit):
+            if not any(re.search(rf"bird\.conf:{at}:\d+", x) and every(names, lambda y: re.search(rf"\b{y}\b", x), 1) and not any(re.search(rf"\b{y}\b", x) for y in absent) for x in hit):
                 bad.append(f"{w}:{where} 应点名第 {at} 行、{list(names)},不含 {list(absent)},实际 {hit}")
 
     for w, (c, line, flt) in SET.items():

@@ -8,9 +8,12 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cases"))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 MUTATE = ("limit 10", "limit 60")
+EMPTY_OK = {
+    "*:对端日志": "超限处理由被测侧完成,对端不产生 RMT/ERR 级日志",
+}
 KINDS, ACTS = ("import", "receive", "export"), ("warn", "block", "restart", "disable")
 T = "connect delay time 1; connect retry time 1; error wait time 30, 60;"
 CASES = [(k, a) for k in KINDS for a in ACTS]
@@ -48,7 +51,7 @@ def run(t):
         ps.append(t.peer(b, peer(i, k)))
     d = t.dut(a, dut())
     hits = lambda n: [x for x in d.log().split("\n") if f"{n}: " in x or f" {n} " in x or f"{n}.ipv4" in x]
-    wait_until("都碰到上限", lambda: all(any("hits route" in x for x in hits(f"{k[0]}{act}")) for k, act in CASES), 40)
+    wait_until("都碰到上限", lambda: every(CASES, lambda c: any("hits route" in x for x in hits(f"{c[0][0]}{c[1]}")), 2), 40)
     time.sleep(4)
     keep = re.compile(r"limit|hits|Received|Error|Automatic")
     clean = lambda x: re.sub(r"^\S+ \S+ ", "", x)

@@ -14,7 +14,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cases"))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 WHO, N = os.environ.get("WHO", "rbird"), int(os.environ.get("N", "300000"))
 PART, M, WANT = os.environ.get("PART", "1"), 60, 30
@@ -204,7 +204,10 @@ def run(t):
         out, firsts = {x: [] for x in three}, {x: [] for x in three}
         times = int(os.environ.get("TIMES", times))
         for _ in range(times):
-            have = lambda: all(x[:-3] in o for o in [a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])] for x in three)
+            def have():
+                o = a.sh(["ip", "-4", "route", "show", "table", "3100", "root", "192.0.2.0/24"])
+                return every(three, lambda x: x[:-3] in o, 3)
+
             lab.wait_until("都在", have, 70, 0.2)
             n = len(d.log())
             # 停住进程,断开和恢复的通知就一定一起到:机器忙、被抢走时也会这样
