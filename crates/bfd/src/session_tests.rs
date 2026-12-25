@@ -284,6 +284,44 @@ fn authentication() {
     }
 }
 
+/// 系统校时:口令到期、生效都按新时间,往回拨又能用。
+#[test]
+fn clock_steps_apply_to_passwords_at_once() {
+    const HOUR: i64 = 3_600_000 * MS;
+    let key = |id: u8, from: i64, to: i64| {
+        let mut p = Password::new(id, format!("key{id}"), None);
+        (p.accept_from, p.accept_to) = (from, to);
+        (p.generate_from, p.generate_to) = (from, to);
+        p
+    };
+    let start = |l: Vec<Password>| {
+        let mut o = opts();
+        (o.auth, o.passwords) = (AuthType::KeyedSha1, l.into());
+        let mut p = Pair::new(o);
+        step(&mut p, 0);
+        p.run(5_000 * MS);
+        assert_eq!(p.info(0).state, State::Up);
+        p
+    };
+    // 起点放在一天之后,往回拨不会拨成负数
+    fn step(p: &mut Pair, by: i64) {
+        p.n.iter_mut().for_each(|b| b.set_wall_base(24 * HOUR + by));
+    }
+    let mut p = start(vec![key(1, 0, 25 * HOUR)]);
+    step(&mut p, 2 * HOUR);
+    p.run(5_000 * MS);
+    assert_ne!(p.info(0).state, State::Up, "口令过期还通着");
+    step(&mut p, 0);
+    p.run(8_000 * MS);
+    assert_eq!(p.info(0).state, State::Up, "拨回来之后");
+    let mut p = start(vec![key(1, 0, 25 * HOUR), key(2, 25 * HOUR, i64::MAX)]);
+    for by in [2 * HOUR, -12 * HOUR] {
+        step(&mut p, by);
+        p.run(5_000 * MS);
+        assert_eq!((p.info(0).state, p.downs()), (State::Up, vec![]), "{by}");
+    }
+}
+
 #[test]
 fn passive_side_waits() {
     let mut o = opts();

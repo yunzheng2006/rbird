@@ -798,6 +798,52 @@ fn authentication() {
     assert_eq!(s.fulls(), [1, 1]);
 }
 
+/// 系统校时:口令到期、生效都按新时间;往回拨又能用;v2 的序号只在头一次取时间,之后只增。
+#[test]
+fn clock_steps_apply_to_passwords_at_once() {
+    const BASE: i64 = 1_000_000 * S;
+    const HOUR: i64 = 3600 * S;
+    let step = |s: &mut Sim, by: i64| s.n.iter_mut().for_each(|n| n.p.set_wall_base(BASE + by));
+    for v2 in [true, false] {
+        let key = |id: u8, from: i64, to: i64| {
+            let mut p = Password::new(id, format!("key{id}"), Some(Alg::HmacSha256));
+            (p.accept_from, p.accept_to) = (from, to);
+            (p.generate_from, p.generate_to) = (from, to);
+            p
+        };
+        let with = |l: Vec<Password>| {
+            let mut s = pair(v2, IfaceKind::Ptp, |c| {
+                c.areas[0].ifaces[0].auth = AuthType::Cryptographic;
+                c.areas[0].ifaces[0].passwords = l.clone().into();
+            });
+            s.run(30);
+            assert_eq!(s.fulls(), [1, 1], "v2={v2}");
+            s
+        };
+        let csn = |s: &Sim| s.n[0].p.ifaces.values().map(|i| i.csn).max().unwrap();
+        // 唯一的口令到期:断开;拨回来:又连上
+        let mut s = with(vec![key(1, 0, BASE + HOUR)]);
+        step(&mut s, 2 * HOUR);
+        s.run(20);
+        assert_eq!(s.fulls(), [0, 0], "v2={v2} 口令过期还连着");
+        let none = "No suitable password found";
+        assert!(s.n[0].logs.iter().any(|l| l.1.contains(none)));
+        step(&mut s, 0);
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1], "v2={v2} 拨回来之后");
+        // 一个到期、另一个同时生效:换过去,邻居不断
+        let mut s = with(vec![key(1, 0, BASE + HOUR), key(2, BASE + HOUR, i64::MAX)]);
+        step(&mut s, 2 * HOUR);
+        stays_full(&mut s, 30);
+        // 往回拨一天:序号接着增,对端照收
+        let was = csn(&s);
+        step(&mut s, -24 * HOUR);
+        stays_full(&mut s, 30);
+        let now = csn(&s);
+        assert!(!v2 || (was..=was + 31).contains(&now), "{was} → {now}");
+    }
+}
+
 #[test]
 fn broadcast_election() {
     for v2 in [true, false] {

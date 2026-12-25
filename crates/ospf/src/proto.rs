@@ -265,6 +265,9 @@ impl Ospf {
     pub fn set_wall_base(&mut self, base: i64) {
         self.wall_base = base;
     }
+    pub fn wall_base(&self) -> i64 {
+        self.wall_base
+    }
 
     pub(crate) fn log(&mut self, l: Level, m: String) {
         let m = format!("{}: {m}", self.cf.name);

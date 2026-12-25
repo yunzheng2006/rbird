@@ -273,7 +273,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同 | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 通过 |
 | OSPF-022 | 2 | v3 一个接口有两个链路本地地址:只启用先来的,别的停在 Down;在用的撤掉由排第一的接上,撤掉又加回的排到最后;加删没在用的不影响已 Full 的邻居 | B/proto/ospf/iface.c:664;彩排 | 用例:起动前就有、运行中加、删在用的、加回 | ospf | — | 未测 |
 | OSPF-023 | 2 | 两个 v3 协议写了同一个接口、同一个实例号(v2 还要网段地址相同):先起的启用,后来的停在 Down;先起的停掉或撤下接口后由后来的接上。没有用例,读代码得出:rbird 两个都启用(锁只在实例内,`ospf/src/iface.rs` 的 `lock_key`;`daemon/src/ospfd.rs` 的 `open` 不查别的实例) | B/proto/ospf/iface.c:664-673、B/nest/locks.c:41-53 | 用例:未写 | ospf, daemon | — | 未测 |
-| OSPF-024 | 2 | 校时(墙上时间跳变)之后,口令的有效期从下一个收发的报文起就按新时间判;v2 认证序号只在接口头一次发包时取墙上时间,之后只递增,校时不回头改。没有用例,读代码得出:rbird 要等下一次接口变化才跟上新时间(`daemon/src/ospfd.rs` 只在启动和 `OspfMsg::Ifaces` 里调 `set_wall_base`) | B/sysdep/unix/io.c:301-330、B/nest/password.c:20-72、B/proto/ospf/packet.c:88-99 | 用例:未写 | ospf, daemon | — | 未测 |
+| OSPF-024 | 2 | 校时(墙上时间跳变,往前往回都算)之后,口令的有效期从下一个收发的报文起就按新时间判;v2 认证序号只在接口头一次发包时取墙上时间,之后只递增,校时不回头改 | B/sysdep/unix/io.c:301-330、B/nest/password.c:20-72、B/proto/ospf/packet.c:88-99 | 单测:校时后不动接口,口令到期、生效、往回拨。不做对拍:虚拟机里改墙上时间会影响同机别人的场次 | ospf, daemon | — | 未测 |
 
 ## 6. BFD
 
@@ -286,6 +286,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BFD-005 | 2 | 改间隔不断会话(Poll / Final 序列) | B/proto/bfd/bfd.c:279-310、558 | 用例 | bfd | bfd/ospf | 通过 |
 | BFD-006 | 2 | 对端管理性关闭(AdminDown)与检测超时的区别 | B/proto/bfd/bfd.c:314-370 | 用例 | bfd | bfd/timing | 通过 |
 | BFD-007 | 2 | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | DESIGN 5.6 | 压力用例 | bfd, daemon | — | 通过 |
+| BFD-008 | 2 | 校时(往前往回都算)之后,BFD 口令的有效期从下一个收发的报文起就按新时间判 | B/sysdep/unix/io.c:301-330、B/nest/password.c:20-72 | 单测:校时后不动接口,口令到期、生效、往回拨。不做对拍:虚拟机里改墙上时间会影响同机别人的场次 | bfd, daemon | — | 未测 |
 
 ## 7. RPKI
 

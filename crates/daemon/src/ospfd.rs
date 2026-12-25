@@ -54,6 +54,9 @@ impl OspfShow {
 }
 
 pub enum OspfMsg {
+    /// 这个实例现在用的墙上时间差。
+    #[cfg(test)]
+    Wall(ProtoId, Sender<i64>),
     Start {
         rib: Arc<Rib>,
         proto: ProtoId,
@@ -307,6 +310,11 @@ impl Worker {
             if let Err(e) = self.r.poll(&mut ev) {
                 self.log(BLevel::Error, format!("OSPF: {e}"));
                 return;
+            }
+            // 每次醒来现取,系统校时之后口令的有效期当场按新时间算
+            let wall = wall_base();
+            for x in &mut self.insts {
+                x.p.set_wall_base(wall);
             }
             // 要在收积压、判失联之前
             let stall = self.r.stall();
@@ -703,12 +711,16 @@ impl Worker {
                     x.p.set_debug(rbird_bfd::from_conf::debug(d));
                 }
             }
+            #[cfg(test)]
+            OspfMsg::Wall(p, tx) => {
+                if let Some(x) = self.at(p).and_then(|i| self.insts.get(i)) {
+                    let _ = tx.send(x.p.wall_base());
+                }
+            }
             OspfMsg::Ifaces(s) => {
                 let l = iface_changes(&self.ifaces, &s);
                 self.ifaces = s;
                 for x in &mut self.insts {
-                    // 借这个机会跟上校时
-                    x.p.set_wall_base(wall_base());
                     for e in &l {
                         x.p.handle(now, Input::Iface(e.clone()));
                     }
@@ -1012,6 +1024,7 @@ mod tests {
             let (tx, rx) = channel();
             send(OspfMsg::Status(vec![p], tx));
             assert_eq!(rx.recv().unwrap(), [(p, "Alone".to_string())]);
+            crate::bfdd::wall_follows(&|tx| send(OspfMsg::Wall(p, tx)));
             send(OspfMsg::Stop { proto: p, hold });
             if hold {
                 // 答得了这句就是已经停了;路由要等放开才清

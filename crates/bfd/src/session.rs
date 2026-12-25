@@ -327,6 +327,9 @@ impl Bfd {
     pub fn set_wall_base(&mut self, base: i64) {
         self.wall_base = base;
     }
+    pub fn wall_base(&self) -> i64 {
+        self.wall_base
+    }
 
     pub fn config(&self) -> &Arc<BfdConfig> {
         &self.cf

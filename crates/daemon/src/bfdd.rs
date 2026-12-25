@@ -54,7 +54,29 @@ pub fn wall_base() -> i64 {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    d.as_micros() as i64 - BTime::now().0
+    let base = d.as_micros() as i64 - BTime::now().0;
+    #[cfg(test)]
+    let base = base + WALL_SHIFT.load(Ordering::Relaxed);
+    base
+}
+
+/// 单测里当作系统校时:墙上时间一下子跳这么多微秒。
+#[cfg(test)]
+static WALL_SHIFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// 校时(往前、往回)之后,线程下一次醒来就得用上新时间,不等接口变化。`ask` 让它报现在用的差。
+#[cfg(test)]
+pub fn wall_follows(ask: &dyn Fn(Sender<i64>)) {
+    // 两个线程的单测同时跑,跳变是全进程的
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = lock(&ONE);
+    for s in [0, 3600, -86_400, 0] {
+        WALL_SHIFT.store(s * 1_000_000, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        ask(tx);
+        let off = rx.recv().unwrap() - wall_base();
+        assert!(off.abs() < 60_000_000, "跳 {s} 秒后差 {off} 微秒");
+    }
 }
 
 pub fn family(a: IpAddr) -> AddrFamily {
@@ -340,6 +362,9 @@ enum BfdMsg {
         Vec<SessionInfo>,
         Sender<Option<Vec<SessionInfo>>>,
     ),
+    /// 这个实例现在用的墙上时间差。
+    #[cfg(test)]
+    Wall(ProtoId, Sender<i64>),
 }
 
 /// 全进程一份。`request` 任何线程都能调;其余方法只给主线程。
@@ -630,6 +655,11 @@ impl Worker {
                 self.log(BLevel::Error, format!("BFD: {e}"));
                 return;
             }
+            // 每次醒来现取,系统校时之后口令的有效期当场按新时间算
+            let wall = wall_base();
+            for x in &mut self.insts {
+                x.b.set_wall_base(wall);
+            }
             // 要在收积压、判超时之前
             let stall = self.r.stall();
             if stall > 0 {
@@ -823,11 +853,16 @@ impl Worker {
                     x.b.set_debug(d);
                 }
             }
+            #[cfg(test)]
+            BfdMsg::Wall(p, tx) => {
+                if let Some(x) = self.insts.iter().find(|x| x.proto == p) {
+                    let _ = tx.send(x.b.wall_base());
+                }
+            }
             BfdMsg::Ifaces(s) => {
                 let l = iface_changes(&self.ifaces, &s);
                 self.ifaces = s;
                 for x in &mut self.insts {
-                    x.b.set_wall_base(wall_base());
                     for e in &l {
                         x.b.command(now, Command::Iface(e.clone()));
                     }
@@ -1174,6 +1209,10 @@ mod tests {
             assert!(hub.reconfigure(p, c.clone()));
             assert_eq!(show().len(), 2);
             assert_eq!((early.take(), late.state()), (None, State::AdminDown));
+            wall_follows(&|tx| {
+                let mb = hub.mb.get().unwrap();
+                assert!(mb.send_wait(Lane::Control, BfdMsg::Wall(p, tx)).is_ok());
+            });
             hub.stop(p);
             assert_eq!(next(), IgpNotice::State(ProtoState::Down));
         }
