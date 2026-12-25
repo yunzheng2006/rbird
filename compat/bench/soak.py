@@ -32,6 +32,9 @@ import time
 
 import shape  # 导入时就换进独立的网络命名空间,不是专用实验机直接退出
 
+sys.path.append(os.path.join(shape.HERE, "../cases"))  # 放最后:不要盖掉本目录的同名模块
+from common import every  # noqa: E402
+
 
 def sample(r, live):
     pid = r.pid
@@ -170,12 +173,18 @@ def main():
                 first = c
             else:
                 x = subprocess.run([sys.executable, os.path.join(shape.HERE, "../bestdiff.py"), "diff", out + "/first", to], capture_output=True, text=True)
-                diff = [os.path.basename(f) for f in glob.glob(out + "/first/to-*") if open(f).read() != open(f"{to}/{os.path.basename(f)}").read()]
+                read = lambda f: open(f).read()
+                was = sorted(glob.glob(out + "/first/to-*"))
+                # 第一轮没存全、或存下的全是空的,逐份比也是"没有不同"
+                if len(was) != len(r.feeds) or not any([read(f) for f in was]):
+                    raise SystemExit(f"第一轮各对端手里的路由没存全:{len(was)} 份,该有 {len(r.feeds)} 份,或全是空的")
+                diff = [os.path.basename(f) for f in was if read(f) != read(f"{to}/{os.path.basename(f)}")]
                 same = {k: c[k] == first[k] for k in c}
                 say(h=hours(), cycle=cycle, back=x.stdout.strip().split("\n")[-1], peers_differ=diff, same=same)
-                if x.returncode or diff or not all(same.values()):
+                alike = every(same.values(), bool, 3)
+                if x.returncode or diff or not alike:
                     bad.append(f"第 {cycle} 轮复原后与第一轮不同:{x.stdout[:1500]} {diff} {same}")
-                    if not all(same.values()):
+                    if not alike:
                         say(first=first, now=c)
             cycle += 1
         rest = calm[2:]
