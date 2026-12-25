@@ -595,6 +595,21 @@ fn the_last_one_may_come_in_the_middle_of_an_early_one() {
     assert_eq!(unknown + invalid, r.lost[0], "{r:?}");
 }
 
+/// 对端正在刷新、一直不说结束时换过滤器(`configure soft` 不请它重发):旧的那些没重判,要报出来。
+#[test]
+fn a_new_filter_during_a_refresh_reports_the_old_ones() {
+    let mut f = few(500, 1 << 30);
+    f.up.op(ChannelOp::RefreshBegin);
+    f.up.flush_wait();
+    let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
+    c.in_filter = filter("none", |_, _| false);
+    f.rib.reconfigure_channel(c).unwrap();
+    f.up.flush_wait();
+    f.rib.settle();
+    let r = f.report();
+    assert_eq!((r.kept, r.dropped, r.missed()), ([0; 2], 550, 550), "{r:?}");
+}
+
 /// 内存危急:不等了,按现在的 ROA 判一次就全部释放。
 #[test]
 fn when_memory_is_critical_nothing_is_kept() {
@@ -814,6 +829,63 @@ fn the_receive_limit_caps_what_is_kept_but_is_not_used_up() {
     assert_eq!((r.kept, r.lost), ([0, MAX], [0, 90 - MAX]), "{r:?}");
     assert!(f.log.limits.lock().unwrap().is_empty());
     assert_eq!(f.rib.limit_state(UP), Some((false, false, false)));
+}
+
+/// 长期平滑重启:陈旧的已经标上 LLGR_STALE、排到最后选,重判判成放行的不能把标记弄丢;判拒绝的照样撤,
+/// 因为不许长期保留而删掉的不放回去。
+#[test]
+fn judging_again_keeps_the_long_lived_stale_mark() {
+    const NO_LLGR: u32 = 0xffff_0007;
+    const LLGR_STALE: u32 = 0xffff_0006;
+    let marks = |a: &RouteAttrs| match a.ext.get(AttrCode::BGP_COMMUNITY) {
+        Some(AttrRef::Clist(l)) => l.to_vec(),
+        _ => Vec::new(),
+    };
+    let mut f = start(1 << 30);
+    f.rib.add_proto(ProtoId(4), "out", ProtoClass::Bgp);
+    let mut c = ChannelConfig::new(ChannelId(4), ProtoId(4), "ipv4", T0);
+    c.out_filter = FilterSpec::Accept;
+    let mut out = f.rib.open_channel(c).unwrap().exporter(no_waker());
+    out.start();
+    let mut peer = Peer::default();
+    f.roas(0..500);
+    for k in 0..N {
+        let mut a = given(1 + u32::from(k % 10 == 0), 100);
+        let l = [if k % 10 == 1 { NO_LLGR } else { 0xfde8_0001 }];
+        let flags = AttrFlags::OPTIONAL.with(AttrFlags::TRANSITIVE);
+        a.ext
+            .set(AttrCode::BGP_COMMUNITY, flags, AttrRef::Clist(&l));
+        let (src, attrs) = (f.up.source(0), Some(Arc::new(a)));
+        f.up.update(RouteUpdate {
+            net: wide(k),
+            src,
+            attrs,
+        });
+    }
+    f.up.flush_wait();
+    f.rib.settle();
+    f.up.op(ChannelOp::RefreshBegin);
+    f.up.op(ChannelOp::ModifyStale);
+    f.up.flush_wait();
+    // 前 500 条里无效的已拒;NO_LLGR 的 100 条删了
+    f.rib.settle();
+    assert_eq!(f.table(), (400, 400, 50));
+    f.roas(500..N);
+    f.full();
+    f.judge();
+    assert_eq!(f.table(), (800, 0, 0));
+    peer.apply(collect(&f.rib, &mut out));
+    assert_eq!(peer.have.len(), 800);
+    let table = dump(&f.rib, T0);
+    let here = table.values().map(|v| &v[0]);
+    for r in here.chain(peer.have.values()) {
+        assert_eq!(marks(&r.attrs), [0xfde8_0001, LLGR_STALE], "{r:?}");
+    }
+    // 还是陈旧的:结束时都清掉
+    f.up.op(ChannelOp::RefreshEnd);
+    f.up.flush_wait();
+    f.rib.settle();
+    assert_eq!(f.table(), (0, 0, 0));
 }
 
 /// 刷新刚结束、主表和留的那份各清各的:重判不许把清掉的又放回去。
