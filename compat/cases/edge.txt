@@ -7,23 +7,20 @@ SW-015 不做路由服务器;首台:没有路由服务器协议实例
 SW-016 同机只有一个进程;首台:只运行一个 bird 实例
 BGP-006 不做路由服务器;首台:没有路由服务器协议实例
 BGP-012 不用链路本地邻居;首台:所有 BGP 邻居用全局地址
-FLT-090 官方过滤器自测含边缘不用的类型;用到的由 FLT-033 覆盖;首台:从配置过滤器静态列出用到的类型和运算,与 FLT-033 覆盖范围比对
 RIB-011 不同前缀的列出次序,没有调用方依赖;首台:上层系统不解析 show route 的列出次序
 LIFE-008 主进程以 root 运行;首台:systemd 单元不设 User=,即 root
-LIFE-009 单元里写明配置与控制口路径;首台:单元文件使用固定路径,不靠模板参数
 LIFE-011 前台式模板单元只给路由服务器用;首台:不运行路由服务器
 CMT-001..009 plan/commit/rollback 式两段提交,上层系统只用 bird 原有的 check/timeout/confirm/undo,不开 strict;首台:上层系统不调用 plan/commit/rollback/history API
 CMT-012..027 plan/commit/rollback 式两段提交与 strict 模式;首台:上层系统不经 plan/commit/rollback 也不开 strict
-CMT-030..035 版本存档与回退(CMT-036/037/041/043/044 移回必需);首台:上层系统不调用配置版本存档或回退 API
-CMT-038..040 版本存档与回退;首台:同 CMT-030
+CMT-030 版本存档与回退(CMT-036/037/041/043/044 移回必需);首台:上层系统不调用配置版本存档或回退 API
+CMT-033..034 版本存档与回退(CMT-036/037/041/043/044 移回必需);首台:上层系统不调用配置版本存档或回退 API
+CMT-039..040 版本存档与回退;首台:同 CMT-030
 CMT-042 版本存档与回退;首台:同 CMT-030
 CMT-045 版本存档与回退;首台:同 CMT-030
 CMT-050..051 版本存档与回退;首台:同 CMT-030
-CMT-053 plan/commit/rollback 式两段提交;首台:同 CMT-001
 CMT-055 plan/commit/rollback 式两段提交;首台:同 CMT-001
 OVL-005..006 过载分级的内部判断:只影响快慢,缺省不丢路由(OVL-009 必需);首台:分级判断仅影响内部优先级排序,不改变路由收发结果
-OVL-010 只在手工打开丢弃时才有;首台:配置里没有 import limit action discard
-OVL-013 慢启动:只影响快慢;首台:慢启动仅延缓启动后最初几秒的处理速度
+OVL-010 只在 rbird.limits 里手工打开 shed-received-routes 时才有,缺省关;程序里有实现,没有用例。打开它之前要先补用例
 BGP-048 现有配置都不设 bgp_med;首台:配置里没有 bgp_med 相关属性
 BGP-049 现有配置都不设 bgp_med;首台:同 BGP-048
 RIB-017 现网没有一处开 import table;首台:配置里没有 import table 语句

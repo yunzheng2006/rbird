@@ -5,14 +5,14 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 229 | 218 | 5 | 0 | 212 | 1 |
-| 2 | 107 | 91 | 1 | 0 | 88 | 2 |
+| 1 | 229 | 218 | 5 | 0 | 210 | 1 |
+| 2 | 107 | 91 | 1 | 0 | 84 | 2 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
-| 4 | 88 | 8 | 51 | 0 | 52 | 6 |
+| 4 | 88 | 8 | 51 | 0 | 50 | 7 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 429 | 317 (74%) | 61 | 0 | 356 | 9 |
-| 全部 | 855 | 434 (51%) | 62 | 0 | 473 | 9 |
+| **1–4 合计(替换前必须全绿)** | 429 | 317 (74%) | 61 | 0 | 348 | 10 |
+| 全部 | 855 | 434 (51%) | 62 | 0 | 465 | 10 |
 
 用例 98 个已在官方 bird 上跑通且两遍一致,8 个还没有:cases/interop/rosbulk、cases/interop/routeros、cases/kernel/ifdown、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts。
 <!-- 统计结束 -->
@@ -167,7 +167,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | FLT-031 | 1 | 类型不符的比较(如 `net.len = "x"`)加载时**不报错**。过滤器运行出错时:日志字样、路由按拒绝处理、进程不退 | B/filter/filter.c | 用例 | filter | conf/lang | 旧版结果 |
 | FLT-032 | 2 | 过滤器"是否改变"的判断:只改注释、空白、无关函数不触发重载;改了它**调用的函数或引用的 define** 要触发 | B/filter/filter.c filter_same;B/conf/conf.c | 用例(见 RCF-010) | filter, daemon | reconf/rules | 旧版结果 |
 | FLT-033 | 2 | 同一批路由过真实结构的全套策略(eBGP、iBGP、路由服务器,import 与 export),逐条结果与 bird 一致 | 上层系统 | 随机路由批量对拍 | filter | edge/policy | 旧版结果 |
-| FLT-090 | 2 | `filter/test.conf` 里全部 `bt_test_*` 通过(M6 才用到的类型可列例外) | B/filter/test.conf | 官方 `birdtest` 结果为准,rbird 提供等价入口 | filter | — | 未测 |
+| FLT-090 | 2 | `filter/test.conf` 里全部 `bt_test_*` 通过(M6 才用到的类型可列例外) | B/filter/test.conf | 官方 `birdtest` 结果为准,rbird 提供等价入口 | filter | — | 待核 |
 
 ## 3. 路由表
 
@@ -246,7 +246,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-042 | 1 | 恰好等于上限不触发,多一条才触发;被导入过滤器拒绝的不计入 import limit | B/nest/proto.c:1893 | 用例 | rib | bgp/limit | 旧版结果 |
 | BGP-043 | 2 | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost`。默认 `check link` = auto(config.Y:89,直连→yes,multihop→no),直连会话自动开,**默认那一档必测** | B/proto/bgp/bgp.c:1815-1870 | 用例 | bgp, sys | bgp/session | 旧版结果 |
 | BGP-044 | 1 | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | B/proto/bgp/bgp.c:1690 | 用例:杀对端 | bgp | bgp/session | 旧版结果 |
-| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | bgp/gobgp | 旧版结果 |
+| BGP-045 | 2 | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | 上层系统 | GoBGP 用例;RouterOS 另行安排 | bgp | bgp/gobgp | 待核 |
 | BGP-046 | 2 | `send hold time`(RFC 9687):对端不收时断开 | B/proto/bgp/bgp.c | 用例:对端停读 | bgp | bgp/session | 旧版结果 |
 
 ## 5. OSPF
@@ -254,7 +254,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
 | OSPF-001 | 2 | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | 上层系统 | 用例 | ospf | ospf/basic | 旧版结果 |
-| OSPF-002 | 2 | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | 上层系统 | 用例 | ospf | ospf/broadcast | 旧版结果 |
+| OSPF-002 | 2 | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | 上层系统 | 用例 | ospf | ospf/broadcast | 待核 |
 | OSPF-003 | 2 | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | 上层系统 | 用例:抓 hello 掩码 | ospf | ospf/basic | 待核 |
 | OSPF-004 | 2 | `stub; cost N;` 接口:宣告网段、不发 hello | 上层系统 | 用例 | ospf | ospf/basic | 待核 |
 | OSPF-005 | 2 | `stubnet P { cost N; };` | 上层系统 | 用例 | ospf | ospf/basic | 旧版结果 |
@@ -266,8 +266,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | OSPF-011 | 2 | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | B/proto/ospf/lsupd.c、topology.c | 用例:重启节点 | ospf | ospf/restart | 旧版结果 |
 | OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart<br>ospf/stopext | 旧版结果 |
 | OSPF-013 | 2 | 改 cost 只重发 LSA 不断邻居;加删接口不影响其余邻居 | 上层系统;B/proto/ospf/ospf.c:675 | 用例(RCF-*) | ospf | ospf/change | 旧版结果 |
-| OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic | 旧版结果 |
-| OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 旧版结果 |
+| OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic | 待核 |
+| OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 待核 |
 | OSPF-016 | 2 | v3 使用 link-local 下一跳;`show route` `via fe80::… on if` | 上层系统 | 用例 | ospf | ospf/basic | 旧版结果 |
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 旧版结果 |
 | OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同。OSPF GR 默认 aware(OSPF_GR_AWARE=1,config.Y:229),处理对端 Grace-LSA,**默认那一档必测** | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 旧版结果 |
@@ -347,7 +347,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-039 | 1 | `show route for 前缀\|地址 [all]`:最长匹配 | 上层系统 | 用例 | cli | cli/show | 旧版结果 |
 | CMD-040 | 1 | `show route 前缀 all`、`show route all for 前缀`、`show route table T all`、`show route export 协议`、`import/noexport/filtered` 等组合 | 上层系统 | 用例:常用组合 | cli | cli/detail | 旧版结果 |
 | CMD-041 | 2 | 遍历期间发生重配置:输出到此为止,末行 `8004 Stopped due to reconfiguration` | 上层系统 | 用例 | cli, rib | cli/states | 旧版结果 |
-| CMD-042 | 1 | `show interfaces`:`名 up\|down (index=N)`、标志行、`\t地址/长度 (Preferred, scope …)`;调用方据此判断地址去留,不得多报、错报 | 上层系统 | 用例:含 dummy、别名地址、peer 地址 | cli, sys | cli/show | 旧版结果 |
+| CMD-042 | 1 | `show interfaces`:`名 up\|down (index=N)`、标志行、`\t地址/长度 (Preferred, scope …)`;调用方据此判断地址去留,不得多报、错报 | 上层系统 | 用例:含 dummy、别名地址、peer 地址 | cli, sys | cli/show | 待核 |
 | CMD-043 | 1 | `show interfaces summary` | 上层系统 | 用例 | cli | cli/show | 旧版结果 |
 | CMD-044 | 1 | `show memory`(字样与列;数值不比) | 上层系统 | 用例 | cli | cli/detail | 旧版结果 |
 | CMD-045 | 2 | `show ospf neighbors`(全部实例,每个以 `名:` 开头)与 `show ospf neighbors 协议`:列 `Router ID Pri State DTime Interface Router IP` | 上层系统 | 用例 | cli, ospf | ospf/basic | 旧版结果 |
@@ -426,10 +426,10 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-004 | 1 | **只动自己的**:同表里 `proto boot/static` 的 throw、unreachable 默认(大 metric)、metric 100 的静态默认,任何时候都不删不改;同前缀不同 metric 并存 | 上层系统 | 用例:预先放好这些路由,跑完整个生命周期再比 | sys | kernel/foreign | 旧版结果 |
 | KRN-005 | 1 | 别的程序删了自己的路由:下一次扫描(按 `scan time`)补回;补回之前不告警不崩 | 上层系统 | 用例:scan time 2 | sys | kernel/foreign | 旧版结果 |
 | KRN-006 | 1 | 表里多出 `proto bird` 但自己没有的路由:扫描时删掉 | B/sysdep/unix/krt.c:633-720 | 用例 | sys | kernel/foreign | 旧版结果 |
-| KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 旧版结果 |
+| KRN-007 | 1 | **正常退出时清掉自己写的全部路由**(没有 persist);`persist` 时保留 | B/sysdep/unix/krt.c:1117-1140;实跑 | 用例 | sys, daemon | kernel/foreign | 待核 |
 | KRN-008 | 1 | 被 `kill -9` 或崩溃后路由留着;重启后对账:相同的不删不重写成空档,多余的删掉 | DESIGN 5.4;B/krt.c:660-700 | 用例:旁听内核通知,无空档 | sys, daemon | kernel/relearn<br>kernel/restart<br>load/oom | 旧版结果 |
 | KRN-009 | 1 | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的 | B/sysdep/unix/krt.c:975、640 | 用例 | sys | kernel/swap | 旧版结果 |
-| KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/trouble | 旧版结果 |
+| KRN-010 | 1 | netlink 写入失败(网关不可达、接口刚删):日志 `Netlink: …`、`show route` 里 `!` 标记、之后扫描重试 | B/sysdep/linux/netlink.c:276;B/nest/rt-show.c:70 | 用例 | sys, cli | kernel/restart<br>kernel/trouble | 旧版结果 |
 | KRN-011 | 2 | netlink 通知丢失(缓冲溢出):`Kernel dropped some netlink messages, will resync on next scan.`,之后状态正确 | B/sysdep/linux/netlink.c:2009 | 用例:大量外部改动 | sys | kernel/overrun | 旧版结果 |
 | KRN-012 | 1 | 按表扫描(不扫别的表);表里有别的程序的大量路由时不受影响 | 上层系统;B/netlink.c:127 | 用例 | sys | kernel/follow | 旧版结果 |
 | KRN-013 | 1 | 接口 down 时内核自己删了路由:bird 侧对应路由已失效;接口恢复后重新写入 | B/sysdep/unix/krt.c:980 | 用例 | sys | static/nexthop | 旧版结果 |
@@ -517,9 +517,9 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | OVL-010 | 4 | 手工打开丢弃后:只丢 eBGP 收到的,不断会话,不撤我方宣告;没有别的去路就不丢 | DESIGN 5.3、5.5 | 用例 | bgp, rib | — | 未测 |
 | OVL-011 | 4 | 有路由因保护动作没进表的,恢复后自动向对端请求重发,直到逐前缀补齐,与没有压力时一致;对端不支持刷新的要一直显示"表不完整" | DESIGN 5.3;协调方定 | 用例:逐条对照 | bgp, rib | load/refused.only(专有) | 旧版结果 |
 | OVL-012 | 4 | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | DESIGN 5.3 | 用例 | cli | load/refused.only(专有) | 不一致 |
-| OVL-013 | 4 | 慢启动次序:接口、OSPF、BFD → iBGP → eBGP 逐个 | DESIGN 5.4 | 用例:日志次序 | daemon | — | 未测 |
-| OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | daemon/conserve.only(专有) | 未测 |
-| OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 旧版结果 |
+| OVL-013 | 4 | 慢启动次序:接口、OSPF、BFD → iBGP → eBGP 逐个 | DESIGN 5.4 | 用例:日志次序 | daemon | — | 待核 |
+| OVL-014 | 4 | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | DESIGN 5.4 | 用例 | daemon | daemon/conserve.only(专有) | 不一致 |
+| OVL-015 | 4 | 所有队列有上限;对端长度字段先校验再分配 | DESIGN 5.5 | 代码审查 + 模糊测试 | 全部 | bgp/garbage | 待核 |
 | OVL-016 | 4 | 阈值只在 `rbird.limits` 或命令行;没有该文件时用默认值;bird 配置语法不扩展 | DESIGN 5.5 | 用例 | conf, daemon | daemon/limits.only(专有) | 旧版结果 |
 | OVL-017 | 4 | 全表 + 对端猛发 + 抢内存抢 CPU:不被杀、邻居不掉、会话不断、宣告不变、压力消失后补全 | DESIGN 5.6 | 综合压力用例 | 全部 | — | 待核 |
 | OVL-018 | 4 | **分两级(业主 12-24 同意):第一台换装,各档位、各核数的 CPU 时间(不挂 perf)和周期(挂 perf)都 ≤ 官方 1.0 倍,常驻内存 ≤ 1.0 倍(含限内存、很多会话同时猛灌);全网铺开之前,仍要达到下面的原线(CPU ≤ 0.9、内存 ≤ 0.4)。**原文:全表常驻内存低于 bird 2.17.5(目标少三成);空闲 CPU 接近 0;1–2 核机器不比 bird 慢;以下按 1、2、4 核各自判定(8 核只作参考);**CPU 低于官方:** 全表在位时同场景比,各档都要过:空闲,CPU 秒与周期都不高于官方;每秒 30、80、500 条零散更新三档,CPU 秒与周期都 ≤ 官方 0.9 倍,两样都判,另加用户态指令 ≤ 0.85 倍(附加条件,光过这一样不算过)。周期含用户态与内核态;2000 条只列出作参考。只认同一台独占机器上交替跑或同场跑出的数。**CPU 秒的量法(12-24 协调者定,在 PGO 正式数出来之前,之后不改):以不挂硬件计数工具(perf)那段每条变化的 CPU 时间为准**,门仍是 0.9 倍,因为真机上没有 perf;挂着量的照报,旧正式数保留并注明"挂 perf 量的",不换算。备注:小表试量里这个改法对攒批开的那份更不利(0.92 → 0.96 倍),不是为了过线。周期只能挂着量,照判:CPU 时间(不挂 perf)和周期(挂 perf)两样都要 ≤ 0.9 倍(协调者确认)。不因绝对值小而放宽(业主要求) | DESIGN 1 | `compat/bench` | 全部 | — | 不一致 |
@@ -594,7 +594,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-035 | 4 | 运行的配置与磁盘不一致时,日志总要说明;本次运行中用过新命令、或启动时用的是存档时,`configure status`、`show status` 也说明(最后一行不变),一致后不再提示;重启后"用过新命令"不保留。**只用 bird 原有命令时应答一字不变** | DESIGN 6.4 | 用例 | daemon, cli | commit/rollback.only(专有) | 旧版结果 |
 | CMT-036 | 4 | 程序不改写用户的配置文件 | DESIGN 6.4 | 用例:前后比对文件 | daemon | commit/rollback.only(专有) | 旧版结果 |
 | CMT-037 | 4 | 倒计时中进程崩溃、被强杀或重启:用**上一个确认过的版本**启动,哪怕磁盘上又成了第三份内容,并写日志。没有未确认的提交时一律读磁盘(例外见 CMT-053) | DESIGN 6.4 | 用例:`kill -9` 后再起 | daemon | commit/crash.only(专有) | 旧版结果 |
-| CMT-038 | 4 | 确认过的版本、`compat` 下脚本直接 `configure` 的版本,应用后很快崩溃**不算没确认**:仍用它启动,按 OVL-014 的保守模式处理 | DESIGN 6.4 | 用例:反复 `kill -9` | daemon | commit/crash.only(专有) | 旧版结果 |
+| CMT-038 | 4 | 确认过的版本、`compat` 下脚本直接 `configure` 的版本,应用后很快崩溃**不算没确认**:仍用它启动,按 OVL-014 的保守模式处理 | DESIGN 6.4 | 用例:反复 `kill -9` | daemon | commit/crash.only(专有) | 待核 |
 
 ### 14.5 硬性规则(DESIGN 6.5)
 
