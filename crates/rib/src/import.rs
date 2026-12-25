@@ -103,6 +103,17 @@ pub struct Importer {
     started: Option<Instant>,
 }
 
+/// [`Importer::flush_some`] 送到了哪一步。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sent {
+    /// 都送完了。
+    All,
+    /// 送了一段,还有排着的,分片也还收得下。没有人会来叫醒,要自己接着送。
+    Some,
+    /// 分片忙,没收完;腾出位置会叫醒。
+    Stuck,
+}
+
 /// 先收下、还没往分片送的有多少,见 [`Importer::behind`]。
 #[derive(Clone, Copy, Debug)]
 pub struct Behind {
@@ -754,19 +765,48 @@ impl Importer {
         self.refresh();
         self.take_effect();
         loop {
-            if !self.send_all(owed.as_deref_mut()) {
-                self.started.get_or_insert_with(Instant::now);
-                self.note_mem();
-                return false;
-            }
-            // 一段全送出去了才接下一段:标记不受收件箱上限约束,放早了会跑到还没送的前头
-            self.started = None;
-            self.handed = self.taken - self.ahead.len() as u64;
-            if !self.next_ahead() {
-                self.note_mem();
-                return true;
+            match self.step(owed.as_deref_mut()) {
+                Sent::All => return true,
+                Sent::Stuck => return false,
+                Sent::Some => {}
             }
         }
+    }
+
+    /// 同 [`flush`](Self::flush),但排着的 ROA 只送一段(最多 16384 条)就回来,让收方先看看又来了
+    /// 什么:单核上分片一边收、这里一边送,一直不堵,几十万条要送几百毫秒,这期间到的就都没读。
+    pub fn flush_some(&mut self) -> Sent {
+        self.refresh();
+        self.take_effect();
+        self.step(None)
+    }
+
+    fn step(&mut self, mut owed: Option<&mut Owed>) -> Sent {
+        // 一段全送出去了才接下一段:标记不受收件箱上限约束,放早了会跑到还没送的前头
+        let sent = if !self.push_out(owed.as_deref_mut()) {
+            Sent::Stuck
+        } else if !self.next_ahead() {
+            Sent::All
+        } else if !self.push_out(owed) {
+            Sent::Stuck
+        } else if self.ahead.is_empty() {
+            Sent::All
+        } else {
+            Sent::Some
+        };
+        self.note_mem();
+        sent
+    }
+
+    /// 整理好的都送出去,没送完返回假。
+    fn push_out(&mut self, owed: Option<&mut Owed>) -> bool {
+        if self.send_all(owed) {
+            self.started = None;
+            self.handed = self.taken - self.ahead.len() as u64;
+            return true;
+        }
+        self.started.get_or_insert_with(Instant::now);
+        false
     }
 
     /// 排着的取一段出来往分片送。返回假:没有了。

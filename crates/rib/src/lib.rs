@@ -31,7 +31,7 @@ pub use api::*;
 pub use drive::Owed;
 pub use env::RibEnv;
 pub use export::Exporter;
-pub use import::{Behind, Importer};
+pub use import::{Behind, Importer, Sent};
 pub use mailbox::Waker;
 pub use ops::{OspfOps, StaticOps};
 pub use query::{

@@ -4,7 +4,7 @@ use crate::bfdd::IgpNotice;
 use crate::dev::device;
 use crate::msg::Msg;
 use rbird_core::*;
-use rbird_rib::{ChannelConfig, Importer, Rib};
+use rbird_rib::{ChannelConfig, Importer, Rib, Sent};
 use rbird_rpki::{Chan as Which, LogClass, Output, Reconfigure, Rpki, RpkiConfig, SockId};
 use rbird_sys::iface::Snapshot;
 use rbird_sys::log::{write, Level};
@@ -113,6 +113,9 @@ impl Inst {
     ///
     /// 首次灌表时先读完最要紧:路由不等 ROA,收到就过滤,还在套接字里的 ROA 帮不上忙。
     /// `asked`:有人等着进表。
+    ///
+    /// 套接字空一瞬就会走到送这一步,所以一次只送一段,送完看一眼又来了没有,来了就先回去读。
+    /// 停读的时候不让:不读又不送,就两头都停了。
     fn hand_over(&mut self, asked: bool) {
         let (mut full, mut tight, mut calm) = (false, false, true);
         // 连接没了就不会再有可读的来叫醒,别压着
@@ -124,7 +127,22 @@ impl Inst {
             let b = c.behind();
             let late = b.since.is_some_and(|t| t.elapsed() >= HOLD);
             if !more || self.full || asked || late || b.direct || b.len >= b.max {
-                *waiting = !c.flush();
+                loop {
+                    match c.flush_some() {
+                        Sent::All => break,
+                        Sent::Stuck => {
+                            *waiting = true;
+                            break;
+                        }
+                        Sent::Some => {}
+                    }
+                    let unread = |c: &Conn| !c.connecting && c.stream.readable();
+                    if !(self.full && c.behind().full(true)) && self.conn.as_ref().is_some_and(unread) {
+                        // 没有登记叫醒:还有没读的,马上又会轮到;万一没有,也有 `deadline` 的定时
+                        self.more = true;
+                        break;
+                    }
+                }
             }
             let b = c.behind();
             calm &= b.calm;
@@ -632,9 +650,13 @@ mod tests {
     const T: TableId = TableId(1);
 
     fn table() -> (Reactor<Msg>, Mailbox<Msg>, Arc<Rib>) {
+        table_under(Arc::default())
+    }
+    fn table_under(pressure: Arc<Pressure>) -> (Reactor<Msg>, Mailbox<Msg>, Arc<Rib>) {
         let (r, main) = Reactor::<Msg>::new(ReactorSize::default()).unwrap();
         let mut c = RibConfig::new(Arc::new(Hooks(main.clone())));
         c.shards = 1;
+        c.pressure = pressure;
         let rib = Arc::new(Rib::new(c));
         rib.create_table(T, TableConfig::new("r4", NetType::Roa4))
             .unwrap();
@@ -659,10 +681,8 @@ mod tests {
         }
     }
 
-    /// 以为套接字里还有、其实再也不来了:压着的撤销靠定时器送出去,不等对端再说话。
-    #[test]
-    fn what_is_held_back_goes_out_on_time() {
-        let (_r, _main, rib) = table();
+    /// 连着一个真套接字的实例,和它的对端。
+    fn inst(rib: &Rib) -> (Inst, std::net::TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let o = ConnectOpts {
             remote: [127, 0, 0, 1].into(),
@@ -672,14 +692,15 @@ mod tests {
             md5: None,
             opts: SockOpts::default(),
         };
-        let mut x = Inst {
+        let stream = TcpStream::connect(&o).unwrap();
+        let x = Inst {
             proto: ProtoId(1),
             name: "rtr".into(),
             serial: 1,
             p: Rpki::new("rtr", Arc::default(), [100; 2], 0),
             conn: Some(Conn {
                 id: SockId(1),
-                stream: TcpStream::connect(&o).unwrap(),
+                stream,
                 token: 1,
                 connecting: false,
                 out: Vec::new(),
@@ -694,23 +715,38 @@ mod tests {
             waiting: [false; 2],
             warned: false,
         };
-        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
-        let put = |x: &mut Inst, on: bool| {
-            let c = x.chans[0].as_mut().unwrap();
-            let net = Net::Roa4 {
-                prefix: prefix(1),
-                max_len: 24,
-                asn: 64500,
-            };
-            let (src, attrs) = (c.source(0), on.then(|| a.clone()));
-            c.put_off(RouteUpdate { net, src, attrs });
+        (x, l.accept().unwrap().0)
+    }
+    /// 收下第 `k` 个前缀的 ROA。
+    fn put(x: &mut Inst, a: &Arc<RouteAttrs>, k: u32, on: bool) {
+        let c = x.chans[0].as_mut().unwrap();
+        let net = Net::Roa4 {
+            prefix: prefix(k),
+            max_len: 24,
+            asn: 64500,
         };
-        put(&mut x, true);
+        let (src, attrs) = (c.source(0), on.then(|| a.clone()));
+        c.put_off(RouteUpdate { net, src, attrs });
+    }
+    fn unread(x: &Inst) -> bool {
+        x.conn.as_ref().unwrap().stream.readable()
+    }
+    fn progress(x: &Inst) -> (u64, u64) {
+        x.chans[0].as_ref().unwrap().progress()
+    }
+
+    /// 以为套接字里还有、其实再也不来了:压着的撤销靠定时器送出去,不等对端再说话。
+    #[test]
+    fn what_is_held_back_goes_out_on_time() {
+        let (_r, _main, rib) = table();
+        let (mut x, _peer) = inst(&rib);
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        put(&mut x, &a, 1, true);
         x.hand_over(false);
         within("进表", Duration::from_secs(5), || valid(&rib, 1));
         assert!(x.deadline().is_none(), "没有压着的,不用定时");
         x.more = true;
-        put(&mut x, false);
+        put(&mut x, &a, 1, false);
         x.hand_over(false);
         assert!(valid(&rib, 1), "还压着");
         let left = x.deadline().unwrap().0 - BTime::now().0;
@@ -719,6 +755,61 @@ mod tests {
         x.hand_over(false);
         within("撤销", Duration::from_secs(1), || !valid(&rib, 1));
         assert!(x.deadline().is_none());
+    }
+
+    /// 套接字空了一瞬,开始往表里送,这时又来了数据:只送一段就回去读,不把攒着的全送完。
+    /// 回去之后万一没有数据了,也没有人叫醒,剩下的照样要送完。
+    #[test]
+    fn delivery_gives_way_to_new_data_and_still_finishes() {
+        const N: u32 = 65_536;
+        let (_r, _main, rib) = table();
+        let (mut x, mut peer) = inst(&rib);
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        (0..N).for_each(|k| put(&mut x, &a, k, true));
+        // 读空过了,又来了
+        x.more = false;
+        peer.write_all(&[0]).unwrap();
+        within("到了", Duration::from_secs(5), || unread(&x));
+        x.hand_over(false);
+        assert!(valid(&rib, N - 1), "都当场生效");
+        assert_eq!(progress(&x), (N.into(), 16_384), "只该送一段");
+        assert!(x.more && !x.full);
+        // 数据被取走,之后再也没有了
+        let c = x.conn.as_ref().unwrap();
+        assert_eq!(c.stream.read(&mut [0; 16]).unwrap(), 1);
+        assert!(!unread(&x));
+        let end = Instant::now() + Duration::from_secs(20);
+        while progress(&x).1 < N.into() {
+            // 要么定了时,要么分片会来叫醒;两样都没有就永远停在这里了
+            assert!(x.deadline().is_some() || x.waiting[0], "没有人会来叫醒");
+            assert!(Instant::now() < end, "送不完:{:?}", progress(&x));
+            std::thread::sleep(Duration::from_millis(2));
+            x.hand_over(false);
+        }
+    }
+
+    /// 攒满了停读,套接字里又一直有没读的:这时不能因为有数据就不送,不然两头都停。
+    #[test]
+    fn a_full_queue_drains_although_the_socket_has_data() {
+        const N: u32 = 65_536;
+        let p = Arc::new(Pressure::default());
+        p.set_now(PressureLevel::Elevated, PressureLevel::Normal);
+        let (_r, _main, rib) = table_under(p);
+        let (mut x, mut peer) = inst(&rib);
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        (0..N).for_each(|k| put(&mut x, &a, k, true));
+        peer.write_all(&[0]).unwrap();
+        within("到了", Duration::from_secs(5), || unread(&x));
+        x.more = true;
+        x.hand_over(false);
+        assert!(x.full, "攒的比内存紧张时的上限多,该停读");
+        let end = Instant::now() + Duration::from_secs(20);
+        while x.full {
+            assert!(Instant::now() < end, "停住了:{:?}", progress(&x));
+            std::thread::sleep(Duration::from_millis(2));
+            x.hand_over(false);
+        }
+        assert!(unread(&x), "一直有没读的,不然测不出东西");
     }
 
     /// 同一轮里先读了套接字、后处理"送完没有":刚读到的也要算在内。
