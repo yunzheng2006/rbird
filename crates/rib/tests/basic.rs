@@ -3031,6 +3031,7 @@ fn a_stuck_shard_stops_the_reading() {
             .map(|x| x.1)
             .sum();
         assert!(used >= b.len * 24, "{used} {b:?}");
+        println!("{filter} {level:?}: 上限 {}, 灌了 {k}, 攒着 {}, 记账 {used} 字节", b.max, b.len);
         r.flush();
         assert!(r.behind().full(true), "没腾出位置,不能又去读");
         drop(held);
