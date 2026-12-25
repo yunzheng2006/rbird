@@ -22,7 +22,7 @@ def run(t):
     d.wait_route("198.51.100.0/24")
 
     def need(what, r, code, text):
-        t.rec(what, r.raw.replace(d.dir, "<目录>"))
+        t.routes(what, r.raw.replace(d.dir, "<目录>"))
         if r.code != code or text not in r.text:
             raise AssertionError(f"{what}:应为 {code}、含 {text!r},实得\n{r.raw}")
 

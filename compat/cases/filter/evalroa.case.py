@@ -17,14 +17,22 @@ roa6 table r6;
 roa4 table r4empty;
 protocol static roas4 { roa4 { table r4; };
   route 198.51.100.0/24 max 24 as 64501; route 198.51.100.0/24 max 24 as 65000;
-  route 198.51.102.0/23 max %d as 64501; }
+%s  route 198.51.102.0/23 max %d as 64501; }
 protocol static roas6 { roa6 { table r6; }; route 2001:db8:100::/40 max 48 as 64501; }
 protocol static s4 { ipv4;
   route 198.51.100.0/24 unreachable { bgp_path.prepend(64501); };
   route 198.51.102.0/24 unreachable { bgp_path.prepend(64999); };
   route 203.0.113.0/24 unreachable { bgp_path.prepend(64501); }; }
 """
+# 陪着一起变的两千条:要看的那条排在它们后面,改动进表要花的时间才长得量得出来
+MANY = "".join(f"  route 10.{k >> 8}.{k & 255}.0/24 max %d as 64501;\n" for k in range(2000))
 NEXT = "roa_check(r4, 198.51.102.0/24, 64501)"
+
+
+def conf(m):
+    return CONF % (MANY.replace("%d", str(m + 1)), m)
+
+
 EXPR = [
     "roa_check(r4, 198.51.100.0/24, V)",
     "roa_check(r4, 198.51.100.0/24, 65000)",  # 同一前缀的另一条
@@ -46,7 +54,7 @@ EXPR = [
 
 
 def run(t):
-    d = t.dut(t.lab.node("a"), CONF % 24)
+    d = t.dut(t.lab.node("a"), conf(24))
     d.wait_route("table r6 2001:db8:100::/40")
     for e in EXPR:
         t.rec(e, d("eval " + e).raw)
@@ -62,9 +70,13 @@ def run(t):
     print(f"{t.impl}:抹掉 “, expecting …” {n} 处")
     t.rec("不存在的表", said)
 
-    # 盖住它的只有一条,最大长度在 23、24 之间来回:无效、有效。改完只问一次,不等、不重试
+    # 盖住它的只有一条,最大长度在 23、24 之间来回:无效、有效。改完只问一次,不等、不重试。
+    # 两条命令一次发出去:另开连接再问的话,等连上时表早就更新完了
     for k in range(20):
         m = 23 + k % 2
-        d.write(CONF % m)
-        d("configure")
-        t.rec(f"第 {k + 1} 次换 ROA(最大长度 {m})后马上 eval", d("eval " + NEXT).raw)
+        d.write(conf(m))
+        c = d.ctl()
+        c.send("configure\neval " + NEXT)
+        t.rec(f"第 {k + 1} 次 configure", c.read().raw.replace(d.dir, "<目录>"))
+        t.rec(f"第 {k + 1} 次换 ROA(最大长度 {m})后马上 eval", c.read().raw)
+        c.close()
