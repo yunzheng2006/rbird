@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from commitlib import BASE, MARK2, MARK3, V2, V3, C, need  # noqa: E402
 
-COVERS = ["CMT-037"]
+COVERS = ["CMT-056", "CMT-057", "CMT-058"]
 OFF = "config-archive = no\n"
 THIRD = BASE.replace("198.51.100.0/24 unreachable;", "198.51.100.0/24 unreachable; route 198.18.77.0/24 unreachable;")
 NEW = ("configure plan", "configure commit 1", "configure rollback", "configure history")
@@ -188,6 +188,69 @@ def foreign(t):
         t.rec(how, "通过")
 
 
+def other_user(t):
+    """带 `-u` 起:属主按换过之后的用户查。先查后换的话,自己建的目录会被当成别人的。"""
+    uid = 65534
+
+    def make(name, state=None):
+        d = t.dut(t.lab.node(name), BASE, args=["-u", str(uid)], start=False)
+        for p in (t.lab.dir, d.node.dir):
+            os.chmod(p, 0o755)
+        for p in (d.dir, d.conf_path):
+            os.chown(p, uid, -1)
+        state = state(d) if state else f"{d.dir}/state"
+        d.write(f"state-dir = {state}\n", "rbird.limits")
+        d.start()
+        need(os.stat(f"/proc/{d.pid()}").st_uid == uid, "没有换用户,后面都不算数")
+        return d, state
+
+    def plain(d, what):
+        """原有命令照常:与存档好用时的应答相同。"""
+        d.write(V2)
+        got = d("configure").raw.replace(d.conf_path, "CONF")
+        need(got == good, f"{what}:应答是 {got!r},应是 {good!r}")
+        need(d(f"show route {MARK2}").code != 8001, f"{what}:configure 没生效")
+
+    # 自己的目录:连着启动两次都能用
+    d, state = make("h1")
+    d.write(V2)
+    good = d("configure").raw.replace(d.conf_path, "CONF")
+    d.stop()
+    d.start()
+    need(d("configure history").code < 8000, "第二次启动用不了自己的存档")
+    need({os.lstat(p).st_uid for p in (state, f"{state}/state")} == {uid}, "存档不归运行用户")
+    need("belongs to user" not in d.log(), "把自己的目录当成了别人的")
+    t.rec("换用户,自己的目录", "通过")
+
+    # 先以 root 起过,后来才换用户
+    def root_made(d):
+        s = f"{d.dir}/state"
+        os.mkdir(s, 0o755)
+        for f, x in (("1", "old"), ("state", "confirmed 1\n")):
+            with open(f"{s}/{f}", "w") as fh:
+                fh.write(x)
+        return s
+
+    d, state = make("h2", root_made)
+    was, own = tree(state), os.stat(state)
+    need(d.log().count("belongs to user 0") == 1, f"启动时应报一次:{d.log()}")
+    plain(d, "目录归 root")
+    now = os.stat(state)
+    need(tree(state) == was and (now.st_uid, now.st_mode, now.st_mtime_ns) == (own.st_uid, own.st_mode, own.st_mtime_ns), "动了 root 的目录")
+    t.rec("换用户,目录归 root", "通过")
+
+    # 上一级归 root,里面没有自己的
+    def no_room(d):
+        os.mkdir(f"{d.dir}/up", 0o755)
+        return f"{d.dir}/up/mine"
+
+    d, state = make("h3", no_room)
+    need(d("show route 198.51.100.0/24").code != 8001, "没用磁盘上的配置")
+    plain(d, "上一级归 root")
+    need(not os.path.lexists(state), "不该建得出来")
+    t.rec("换用户,上一级归 root", "通过")
+
+
 def same_as_bird(t):
     """关着存档,原有命令的应答与官方逐字相同。"""
     got = {}
@@ -227,5 +290,5 @@ def strict(t):
 
 
 def run(t):
-    for f in (absent, default_place, leftover, said, foreign, same_as_bird, strict):
+    for f in (absent, default_place, leftover, said, foreign, other_user, same_as_bird, strict):
         f(t)
