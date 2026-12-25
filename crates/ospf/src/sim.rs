@@ -1755,11 +1755,62 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
 fn a_good_neighbor_syncs_while_bad_ones_fill_the_queue() {
     // 库 6.5 MB,每条 64 KB:比实际部署的大几百倍,一次补不完才看得出多花几回
     let alone = sync_beside(0, 100);
-    for bad in [4, 6] {
+    // 界的来历:按上限的算式逐个报文推,轮到正常邻居时,四个坏的给它剩得下 55 条,两次补完;
+    // 六个坏的先占去 100、100、100、100、56、28 条,只剩得下 14 条,八次补完。
+    // 每多一次等一个重传间隔(5 秒);报文每秒才到一批,另留一个间隔
+    for (bad, extra) in [(4, 1), (6, 7)] {
         let t = sync_beside(bad, 100);
         println!("没有坏邻居 {alone} 秒,{bad} 个坏邻居 {t} 秒,多 {} 秒", t - alone);
-        assert!(t - alone <= 75, "{bad} 个坏邻居:{t} 秒,没有时 {alone} 秒");
+        assert!(
+            t - alone <= (extra + 1) * 5,
+            "{bad} 个坏邻居:{t} 秒,没有时 {alone} 秒"
+        );
     }
+}
+
+/// 库大到碰得到上限,七个正常邻居同时来要:都到 Full,比独自同步多出的不超过
+/// 库字节 ÷ 单个邻居上限(向上取整)个重传间隔。
+#[test]
+fn a_database_beyond_the_limit_still_reaches_everyone() {
+    const LSAS: u32 = 300;
+    let time = |links: usize| {
+        let mut s = star(true, 7);
+        s.up[0] = true;
+        s.up[1..].fill(false);
+        s.run(30);
+        for i in 0..LSAS {
+            let big = foreign(true, FAR + i, SN, 65_400);
+            forge(&mut s, 4, &update(&[big]));
+            s.drain(0);
+            s.q.clear();
+        }
+        // 1 号只用来灌库,换它也从头同步
+        s.up.fill(false);
+        s.run(20);
+        assert_eq!(s.n[0].p.full_neighbors(), 0);
+        s.n[0].p.out_stats = OutStats::default();
+        s.batch = true;
+        s.up[..links].fill(true);
+        let start = s.now.0;
+        while s.n[0].p.full_neighbors() < links
+            || s.n[1..=links].iter().any(|n| n.p.full_neighbors() == 0)
+        {
+            s.run(1);
+            assert!(s.now.0 - start < 300 * S, "{links} 个邻居:到不了 Full");
+        }
+        for n in &s.n[1..=links] {
+            assert_eq!(n.p.db.len(), s.n[0].p.db.len());
+        }
+        let bytes = s.n[0].p.db.bytes;
+        ((s.now.0 - start) / S, bytes, s.n[0].p.out_stats)
+    };
+    let (alone, bytes, _) = time(1);
+    let (all, _, o) = time(7);
+    let n = bytes.div_ceil(REPLY_MAX) as i64;
+    println!("库 {bytes} 字节,一个邻居 {alone} 秒,七个 {all} 秒,界是多 {} 秒;{o:?}", n * 5);
+    assert!(o.dropped > 0, "没碰到上限,没测到");
+    assert!(o.peak <= PENDING_MAX, "{o:?}");
+    assert!(all - alone <= n * 5, "一个 {alone} 秒,七个 {all} 秒");
 }
 
 /// 本线程手上还没释放的堆字节数。
