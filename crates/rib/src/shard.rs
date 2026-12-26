@@ -2917,6 +2917,15 @@ impl Shard {
         } else {
             &st.exp_withdraws_accepted
         });
+        if fcfg.trace_routes {
+            // 送出这一侧的,写在对端表收下那一行之前
+            let (text, r) = match pass {
+                Some(_) if had => ("replaced", new),
+                Some(_) => ("added", new),
+                None => ("removed", if old != NONE { old } else { key }),
+            };
+            self.trace_pipe(from, text, &n, r);
+        }
         self.tab_mut(t).busy = true;
         match pass {
             Some((attr, filtered)) => {

@@ -218,7 +218,10 @@ fn run(seed: u64, shards: usize, tell: bool, steps: u32) -> (Vec<String>, u32) {
             31 => {
                 pipe.export = few(&mut r);
                 // 有时像 `configure soft`,不重灌
-                rib.reconfigure_pipe(pipe.clone(), r.below(3) > 0).unwrap();
+                let c = rib.reconfigure_pipe(pipe.clone()).unwrap();
+                if r.below(3) > 0 {
+                    rib.reload_pipe(pipe.proto, c.import, c.export);
+                }
             }
             32 => {
                 // 相当于 ROA 变了:用得着的都重新过一遍

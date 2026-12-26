@@ -689,18 +689,15 @@ impl Rib {
         Ok(())
     }
 
-    /// 换过滤器和上限;`feed` 时哪个方向的过滤器变了就重新过一遍。`configure soft` 不重过:已有的
-    /// 路由原样留着,等 `reload`。
-    pub fn reconfigure_pipe(&self, p: PipeConfig, feed: bool) -> Result<(), RibError> {
+    /// 换参数,返回两个方向的过滤器变没变。变了的要重灌:调 [`reload_pipe`](Self::reload_pipe),而且要等
+    /// 同一次换配置里别的改动都交出去以后。早了的话,同时要删的路由会先按新过滤器送过去再撤掉。
+    /// `configure soft` 不重灌:已有的路由原样留着,等 `reload`。
+    pub fn reconfigure_pipe(&self, p: PipeConfig) -> Result<Changed, RibError> {
         let [a, b] = Self::pipe_sides(&p);
-        for (c, to) in [(a, p.peer), (b, p.primary)] {
-            let from = c.id;
-            if self.reconfigure_channel(c)?.export && feed {
-                self.pipe_feed(from, to);
-            }
-        }
+        let export = self.reconfigure_channel(a)?.export;
+        let import = self.reconfigure_channel(b)?.export;
         write(&self.inner.pipes).insert(p.proto, p);
-        Ok(())
+        Ok(Changed { import, export })
     }
 
     /// 重新过一遍 pipe 的过滤器(`reload`)。`import` 是对端表 → 主表方向。

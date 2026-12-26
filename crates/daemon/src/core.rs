@@ -146,6 +146,8 @@ pub struct Daemon {
     todo: VecDeque<ProtoId>,
     /// 刚起来的 direct,等 `todo` 做完再报。
     late: Vec<ProtoId>,
+    /// 过滤器变了、要重灌的 pipe。等这次换配置里别的都交出去再灌,与官方一样。
+    refeed: Vec<(ProtoId, rbird_rib::Changed)>,
     /// 正在跑的查询线程;等着开始的记在各自的连接里。
     pub running: crate::route::Running,
     pub query: u64,
@@ -387,6 +389,7 @@ impl Daemon {
             hits: Hits::default(),
             todo: VecDeque::new(),
             late: Vec::new(),
+            refeed: Vec::new(),
             running: Default::default(),
             query: 0,
             stall: Default::default(),
@@ -454,23 +457,26 @@ impl Daemon {
         Ok(())
     }
 
-    /// 本地协议的第一批路由都交出去了:等它们和引出的后果都定下来,平局恢复先到先得。
+    /// 本地协议的第一批路由都交出去了:等它们和引出的后果都定下来,平局恢复先到先得,内核才开始对账:
+    /// 早了的话,下一跳还没算出来的会先写成不可达,上一个进程留下的好路由会先删后加。
     /// 在别的线程里等,主线程照常工作。
     fn end_starting(&self) {
-        let rib = self.rib.clone();
+        let (rib, krt) = (self.rib.clone(), self.krt.clone());
         let wait = move || {
             if !rib.fence().wait(std::time::Duration::from_secs(10)) {
                 log!(
                     Warn,
-                    "Initial routes are still being processed, equal static routes are now chosen by arrival"
+                    "Initial routes are still being processed, equal static routes are now chosen by arrival, and kernel routes are written now"
                 );
             }
             rib.set_starting(false);
+            let _ = krt.send_wait(Lane::Control, KrtMsg::Started);
         };
         let t = std::thread::Builder::new().name("starting".into());
         if let Err(e) = t.spawn(wait) {
             log!(Err, "Cannot start a thread: {e}");
             self.rib.set_starting(false);
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::Started);
         }
     }
 
@@ -666,6 +672,9 @@ impl Daemon {
         self.commit_mrtdump(&c);
         self.commit_protos(&c, how);
         self.drain();
+        for (id, c) in std::mem::take(&mut self.refeed) {
+            self.rib.reload_pipe(id, c.import, c.export);
+        }
         warn_ties(&c, false);
         self.maybe_done();
         if self.configuring {
@@ -831,13 +840,12 @@ impl Daemon {
                 self.debug_remote(id, debug);
             }
             (Driver::Pipe, ProtoKind::Pipe(k)) => {
-                if self
-                    .rib
-                    .reconfigure_pipe(pipe_config(new, k, rid), !soft)
-                    .is_err()
-                {
+                let Ok(changed) = self.rib.reconfigure_pipe(pipe_config(new, k, rid)) else {
                     p.conf = old;
                     return false;
+                };
+                if !soft {
+                    self.refeed.push((id, changed));
                 }
             }
             (d, k) => {
