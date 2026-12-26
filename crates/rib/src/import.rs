@@ -114,7 +114,7 @@ pub struct Importer {
 /// 重判走到了哪一遍。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pass {
-    /// 内存不够:放行的按现在的 ROA 重判,释放;被拒的接着留。
+    /// 内存不够:放行的按现在的 ROA 重判,仍放行的释放,该拒的不撤、接着留;被拒的接着留。
     Early,
     /// 最后一次,先放行的,再被拒的。
     Accepted,

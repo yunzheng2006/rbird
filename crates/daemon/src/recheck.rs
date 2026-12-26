@@ -13,10 +13,9 @@ use rbird_sys::{log, Lane};
 use std::time::Duration;
 
 const SECOND: i64 = 1_000_000;
-/// 有一个来源收齐了,别的最多再等这么久:冗余的来源多半给一样的,不为连不上的一直占着内存。
-const OTHERS: i64 = 10 * SECOND;
 /// 从起动算,这么久还有路由在等没收齐的表,就写告警;之后每隔 [`AGAIN`] 再提醒一次。照样留着等,一条也不先撤:
 /// 过滤器可以写成"甲表判无效、乙表又没判有效才拒",乙表没收齐时照它撤,该留的也撤了,之后还放不回来。
+/// 一张表有几个来源的也要全部收齐:后一个才放行的路由,先撤了同样放不回来。
 /// 内存不够时另有办法提前收掉。
 const LONG: i64 = 300 * SECOND;
 const AGAIN: i64 = 3600 * SECOND;
@@ -29,8 +28,6 @@ struct Filling {
     name: String,
     /// 往里灌的,和收齐了没有。
     sources: Vec<(ProtoId, bool)>,
-    /// 头一个收齐的时刻。
-    first: Option<BTime>,
     /// 不再等了,正等着已经收下的都生效。
     ending: bool,
 }
@@ -45,6 +42,27 @@ pub struct Recheck {
     warned: Option<i64>,
     /// 平滑重启恢复已经为它多等过一次。
     held: bool,
+}
+
+impl Recheck {
+    /// 哪几张表收齐了,该判了。`alive`:这个来源还在不在(配置里删掉、停用了的不用再等)。
+    fn ready(&mut self, alive: impl Fn(ProtoId) -> bool) -> Vec<TableId> {
+        let mut out = Vec::new();
+        for f in self.tables.iter_mut().filter(|f| !f.ending) {
+            f.sources.retain(|s| s.1 || alive(s.0));
+            if f.sources.iter().all(|s| s.1) {
+                f.ending = true;
+                out.push(f.table);
+            }
+        }
+        out
+    }
+
+    /// 平滑重启恢复只差重判了,还有 `left` 就到时:头一次问,给出最多再等多久;再问就是空。
+    /// 只管恢复几时结束,不会因此去判。
+    fn hold(&mut self, left: i64) -> Option<i64> {
+        (!std::mem::replace(&mut self.held, true)).then(|| left.min(RECOVERY))
+    }
 }
 
 /// BGP 通道的导入过滤器要等哪几张 ROA 表;会自动重判的(开了 `import table`)、不许重判的(`rpki reload off`)不算。
@@ -97,7 +115,6 @@ impl Daemon {
                 table: t.id,
                 name: t.name.to_string(),
                 sources,
-                first: None,
                 ending: false,
             });
         }
@@ -115,7 +132,6 @@ impl Daemon {
         for f in &mut self.recheck.tables {
             for s in f.sources.iter_mut().filter(|s| s.0 == id) {
                 s.1 = true;
-                f.first.get_or_insert_with(BTime::now);
             }
         }
         self.recheck_step();
@@ -124,31 +140,11 @@ impl Daemon {
     /// 等着的时候每秒看一次。
     pub fn recheck_step(&mut self) {
         let now = BTime::now().0;
-        let mut ready = Vec::new();
-        let mut tables = std::mem::take(&mut self.recheck.tables);
-        for f in tables.iter_mut().filter(|f| !f.ending) {
-            // 配置里删掉、停用了的不用再等
-            f.sources
-                .retain(|s| s.1 || self.protos.iter().any(|p| p.id == s.0 && !p.disabled));
-            let missing: Vec<&str> = (self.protos.iter())
-                .filter(|p| f.sources.contains(&(p.id, false)))
-                .map(|p| &*p.name)
-                .collect();
-            let missing = missing.join(", ");
-            let name = &f.name;
-            if missing.is_empty() {
-            } else if f.first.is_some_and(|t| now - t.0 >= OTHERS) {
-                log!(
-                    Info,
-                    "{name}: Not waiting for more ROAs from {missing} before checking routes again"
-                );
-            } else {
-                continue;
-            }
-            f.ending = true;
-            ready.push(f.table);
-        }
-        self.recheck.tables = tables;
+        let on: Vec<_> = (self.protos.iter())
+            .filter(|p| !p.disabled)
+            .map(|p| p.id)
+            .collect();
+        let ready = self.recheck.ready(|id| on.contains(&id));
         self.warn_waiting(now);
         for t in ready {
             self.roa_settle(t);
@@ -204,7 +200,7 @@ impl Daemon {
                 self.recheck.warned = Some(now);
                 log!(
                     Warn,
-                    "{}.{}: {kept} routes are still waiting to be checked again, no complete ROA set in {}. Fix that source, or run \"reload in {}\" to have the peer send them again",
+                    "{}.{}: {kept} routes are still waiting to be checked again, no complete ROA set in {}. Fix that source or disable it, or run \"reload in {}\" to have the peer send them again",
                     p.name,
                     c.name,
                     wait.join(", "),
@@ -341,9 +337,9 @@ impl Daemon {
         if !self.recheck_waiting() || !self.protos.iter().any(writes_later) {
             return false;
         }
-        if !std::mem::replace(&mut self.recheck.held, true) {
+        if let Some(left) = self.recheck.hold(left) {
             // 到时不管做没做完
-            self.after(crate::core::T_GR, left.min(RECOVERY));
+            self.after(crate::core::T_GR, left);
         }
         true
     }
@@ -352,6 +348,53 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting(t: u32, sources: &[u32]) -> Filling {
+        Filling {
+            table: TableId(t),
+            name: format!("t{t}"),
+            sources: sources.iter().map(|p| (ProtoId(*p), false)).collect(),
+            ending: false,
+        }
+    }
+
+    /// 一张表的来源都收齐才判;停用了的不等。判过的不再判。
+    #[test]
+    fn every_source_has_to_be_complete() {
+        let mut r = Recheck {
+            tables: vec![waiting(1, &[1, 2]), waiting(2, &[1])],
+            ..Default::default()
+        };
+        assert_eq!(r.ready(|_| true), []);
+        r.tables[0].sources[0].1 = true;
+        r.tables[1].sources[0].1 = true;
+        assert_eq!(r.ready(|_| true), [TableId(2)]);
+        assert_eq!(r.ready(|_| true), []);
+        // 第二个来源停用了
+        assert_eq!(r.ready(|p| p != ProtoId(2)), [TableId(1)]);
+        assert_eq!(r.ready(|_| true), []);
+        // 收齐过的停用了,不影响还在等的
+        r.tables = vec![waiting(3, &[1, 2])];
+        r.tables[0].sources[0].1 = true;
+        assert_eq!(r.ready(|p| p != ProtoId(1)), []);
+        r.tables[0].sources[1].1 = true;
+        assert_eq!(r.ready(|_| true), [TableId(3)]);
+    }
+
+    /// 平滑重启恢复最多为它多等 10 秒,只等一次;等到了时候也不会因此去判。
+    #[test]
+    fn ending_the_recovery_does_not_judge() {
+        let mut r = Recheck {
+            tables: vec![waiting(1, &[1])],
+            ..Default::default()
+        };
+        assert_eq!(r.hold(60 * SECOND), Some(RECOVERY));
+        assert_eq!(r.hold(60 * SECOND), None);
+        assert_eq!(r.ready(|_| true), []);
+        assert!(!r.tables[0].ending);
+        let mut r = Recheck::default();
+        assert_eq!(r.hold(3 * SECOND), Some(3 * SECOND));
+    }
 
     /// v4、v6 通道共用一个过滤器时各等各的;拿写死的前缀去查的、认不出来的照等。
     #[test]

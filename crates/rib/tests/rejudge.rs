@@ -677,6 +677,49 @@ fn judging_during_a_graceful_restart_only_takes_away() {
     assert_eq!(r.missed(), bad.len() as u32, "{r:?}");
 }
 
+/// ROA 还没收齐时内存紧了:一条也不撤。照现在的表该拒的接着留,收齐了再判;危急时放掉的只计数。
+#[test]
+fn nothing_is_withdrawn_before_the_roas_are_complete() {
+    for critical in [false, true] {
+        let mut f = few(0, 1 << 30);
+        // 先到的只有别的 AS 的:照它判,后五百条全该拒。其中有效的九成要等后到的 ROA 才放行
+        for k in 500..N {
+            let Net::Ip4(p) = wide(k) else { unreachable!() };
+            f.roa(p, 28, 9);
+        }
+        f.roas.flush_wait();
+        f.rib.settle();
+        assert_eq!(dump(&f.rib, T0).len(), N as usize);
+        let level = match critical {
+            true => PressureLevel::Critical,
+            false => PressureLevel::High,
+        };
+        f.pressure.set(level, PressureLevel::Normal);
+        f.judge();
+        assert_eq!(dump(&f.rib, T0).len(), N as usize, "{critical}");
+        let r = f.report();
+        let want = match critical {
+            true => (false, [0, 0], [N, 0]),
+            false => (true, [500, 0], [500, 0]),
+        };
+        assert_eq!(
+            (r.waiting, r.kept, r.lost, r.changed),
+            (want.0, want.1, want.2, [0, 0])
+        );
+        f.pressure.set(PressureLevel::Normal, PressureLevel::Normal);
+        f.roas(0..N);
+        f.full();
+        if critical {
+            assert_eq!(dump(&f.rib, T0).len(), N as usize);
+            continue;
+        }
+        // 留着的五百条判对;放掉的五百条里漏放的五十条还在,报了数
+        f.judge();
+        assert_eq!(f.table(), (450, 450, 50));
+        assert_eq!(f.report().missed(), 500);
+    }
+}
+
 /// 拿 v4 前缀去查 roa6 的表,永远是"未知":那张表没收齐也不用留、不用等。查同一族的另一张表照留。
 #[test]
 fn a_table_of_the_other_family_is_not_waited_for() {

@@ -94,9 +94,10 @@ pub(crate) enum RawPart {
 pub(crate) enum After {
     /// 有定论了,释放。
     Settled,
-    /// ROA 还没收齐就重判,答案以后还可能变:被拒的接着留,放行的释放,算没赶上。
+    /// ROA 还没收齐就重判,答案以后还可能变:现在判为该拒的接着留,放行的释放,算没赶上。
+    /// 拿不全的 ROA 判,一条也不撤:后到的 ROA 才放行的,撤了就回不来。
     Keep,
-    /// 同上,但是最后一次了:都释放,都算没赶上。
+    /// 同上,但是最后一次了:都释放,都算没赶上;也不撤。
     Lose,
 }
 
@@ -2170,12 +2171,17 @@ impl Shard {
                     rc.void.fetch_add(1, Relaxed);
                     return false;
                 }
+                // 拿不全的 ROA 判的,只许放回,不许撤
+                let hold = *after != After::Settled && !was && it.rejected;
+                if hold && *after == After::Keep {
+                    return false;
+                }
                 rc.done.fetch_add(1, Relaxed);
-                if was != it.rejected {
+                if was != it.rejected && !hold {
                     rc.changed[was as usize].fetch_add(1, Relaxed);
                 }
                 // 本来就被拒了的,主表里没有它
-                go = !(was && it.rejected) || l.cfg.keep_filtered;
+                go = !hold && (!(was && it.rejected) || l.cfg.keep_filtered);
                 let mine = self.rtes.get(old).epoch();
                 // 对端没有再发:结论没变的,统计和跟踪里不该又出现一次
                 self.quiet = Some(mine);
@@ -2188,14 +2194,8 @@ impl Shard {
                     };
                     go = false;
                 } else if lost {
-                    rc.lost[it.rejected as usize].fetch_add(1, Relaxed);
+                    rc.lost[(it.rejected && was) as usize].fetch_add(1, Relaxed);
                 } else if *after == After::Keep {
-                    if !was {
-                        self.rtes.get_mut(old).set_filtered();
-                        self.kept_raw(ch, |r| r.rejected += 1);
-                        rc.kept[0].fetch_sub(1, Relaxed);
-                        rc.kept[1].fetch_add(1, Relaxed);
-                    }
                     return go;
                 }
                 NONE
