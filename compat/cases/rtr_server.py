@@ -1,7 +1,9 @@
 """假的 RTR 缓存服务器(RFC 6810 / 8210),只为用例。
 
-python3 rtr_server.py 端口 库文件 最高版本 记录文件
+python3 rtr_server.py 端口 库文件 最高版本 记录文件 [遇到更高版本怎么办] [只听哪个地址]
 库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error|cut|half"}
+更高的版本:error(默认,回错误码 4,报文用最高版本)、error0(同,报文用版本 0)、close(一个字节不回就断)、
+reset(同,用 RST 断)、mute(不回也不断)。
 库文件变了就发 Serial Notify;每次查询重新读库。
 """
 import ipaddress
@@ -14,6 +16,7 @@ import threading
 import time
 
 PORT, DB, VMAX, LOG = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+HOW = sys.argv[5] if len(sys.argv) > 5 else "error"
 SESSION, history = 77, {}
 
 
@@ -90,8 +93,15 @@ def client(c):
             if t == 10:
                 continue
             if v > VMAX:
+                if HOW == "mute":
+                    continue
+                if HOW == "reset":
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                if HOW in ("close", "reset"):
+                    c.close()
+                    return
                 txt = b"unsupported version"
-                c.sendall(pdu(VMAX, 10, 4, struct.pack("!I", 0) + struct.pack("!I", len(txt)) + txt))
+                c.sendall(pdu(0 if HOW == "error0" else VMAX, 10, 4, struct.pack("!I", 0) + struct.pack("!I", len(txt)) + txt))
                 c.close()
                 return
             st["v"] = v
@@ -117,6 +127,6 @@ def client(c):
 
 
 load()
-s = socket.create_server(("", PORT), reuse_port=False)
+s = socket.create_server((sys.argv[6] if len(sys.argv) > 6 else "", PORT), reuse_port=False)
 while True:
     threading.Thread(target=client, args=(s.accept()[0],), daemon=True).start()
