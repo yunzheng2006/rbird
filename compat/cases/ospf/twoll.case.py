@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import link  # noqa: E402
 from ospfnet import KERN, LO6, full, head, ospf  # noqa: E402
 
-COVERS = ["OSPF-022"]
+COVERS = ["OSPF-025"]
 MUTATE = ('"to-c"', '"to-x"')
 NEW = "fe80::99"
 WATCH = 17
