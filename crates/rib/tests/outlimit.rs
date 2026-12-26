@@ -21,15 +21,22 @@ fn limit(max: u32, action: LimitAction) -> Option<Limit> {
 }
 
 fn start(was: Option<Limit>) -> Net3 {
+    start_in(was, ExportMode::Optimal)
+}
+
+fn start_in(was: Option<Limit>, mode: ExportMode) -> Net3 {
     let (rib, log) = rib(4, Tuning::default());
-    rib.create_table(T0, TableConfig::new("master4", NetType::Ip4))
-        .unwrap();
+    let mut tab = TableConfig::new("master4", NetType::Ip4);
+    // `secondary` 要按优劣排好的表
+    tab.sorted = mode == ExportMode::Accepted;
+    rib.create_table(T0, tab).unwrap();
     let open = |id: ChannelId| {
         let mut c = ChannelConfig::new(id, ProtoId(id.0), "ipv4", T0);
         rib.add_proto(c.proto, &format!("p{}", id.0), ProtoClass::Static);
         c.out_filter = FilterSpec::Accept;
         if id == OUT {
             c.limits.export = was;
+            c.mode = mode;
         }
         rib.open_channel(c).unwrap()
     };
@@ -40,7 +47,11 @@ fn start(was: Option<Limit>) -> Net3 {
 
 impl Net3 {
     fn give(&mut self, r: std::ops::Range<u32>, on: bool) {
-        let src = self.i.source(0);
+        self.give_path(0, r, on);
+    }
+    /// 第 `path` 条路径。
+    fn give_path(&mut self, path: u32, r: std::ops::Range<u32>, on: bool) {
+        let src = self.i.source(path);
         for k in r {
             self.i.update(RouteUpdate {
                 net: net(&format!("10.{}.{}.0/24", k >> 8, k & 255)),
@@ -240,5 +251,38 @@ fn nothing_is_lost_while_changing_it() {
         let (n, hit, times) = x.done();
         let have = x.rib.channel_stats(ChannelId(1)).unwrap().imp_routes;
         assert_eq!((n, hit, times), (have, false, 0), "第 {round} 遍");
+    }
+}
+
+/// 一个前缀有好几条路径:排着的一项,add-path 时可能撤掉好几条,别的方式最多一条。对端不收时全撤掉(或只剩几条)
+/// 再设上限,不许误报;add-path 真超了的,发完再报。
+#[test]
+fn one_queued_net_may_withdraw_many_paths() {
+    const PATHS: u32 = 4;
+    let modes = [
+        (ExportMode::Any, PATHS),
+        (ExportMode::Optimal, 1),
+        (ExportMode::Merged(4), 1),
+        (ExportMode::Accepted, 1),
+    ];
+    for (mode, each) in modes {
+        // 剩几个前缀;上限 50 时超不超
+        for (left, over) in [(0, false), (5, false), (100, true)] {
+            let what = format!("{mode:?} 剩 {left}");
+            let mut x = start_in(None, mode);
+            x.e.start();
+            (0..PATHS).for_each(|p| x.give_path(p, 0..N, true));
+            assert_eq!(x.done(), (N * each, false, 0), "{what}");
+            (0..PATHS).for_each(|p| x.give_path(p, left..N, false));
+            x.set(limit(50, LimitAction::Disable));
+            x.rib.settle();
+            // 一个前缀先后变几次,会在几条队里各排一次,多数了,提前判就更保守:超了的可以等,没超的一定不许先报
+            let early = x.now();
+            if mode == ExportMode::Any || !over {
+                assert_eq!(early, (N * each, false, 0), "{what}");
+                assert!(x.rib.export_unchecked(OUT), "{what}");
+            }
+            assert_eq!(x.done(), (left * each, over, over as usize), "{what}");
+        }
     }
 }

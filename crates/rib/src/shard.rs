@@ -1232,7 +1232,8 @@ impl Shard {
                 if last.done() {
                     self.rib.verify_limits(ch, &lim);
                     if let (Some(q), Some(c)) = (q, self.rib.channel(ch)) {
-                        // 排着的就算全是撤销也还超着,不用等。先数排着的:取走的那些,撤销已经记上了
+                        // 排着的就算全是撤销也还超着,不用等(排着的一项最多撤一条,见 `bar()`)。先数排着的:取走的那些,
+                        // 撤销已经记上了
                         let waiting = q.waiting() as u32;
                         let sure = c.stats().exp_routes.saturating_sub(waiting);
                         if lim.export.limit().is_some_and(|l| sure > l.max) {
@@ -1583,7 +1584,8 @@ impl Shard {
         self.pipe_want(ch);
     }
 
-    /// 放一道隔断,见 [`Mark::bar`]。没在导出的不用。
+    /// 放一道隔断,见 [`Mark::bar`]。没在导出的不用。返回这份订阅的队列:排着的一项最多撤一条,拿它算得出至少还剩几条;
+    /// 算不出的(`Any`)返回空。
     fn bar(&mut self, ch: ChannelId, lim: &Arc<LimitSet>) -> Option<Arc<SubQueue>> {
         let sub = self.chans.get(ch.index())?.as_ref()?.l.sh.sub;
         let s = self.subs.get_mut(sub as usize)?.as_mut()?;
@@ -1598,7 +1600,12 @@ impl Shard {
         });
         s.q.set_waiting(self.id, s.queued());
         Self::enqueue(&mut self.ready, s, sub);
-        Some(s.q.clone())
+        // 提前判的前提:排着的一项是一个前缀,最多撤掉一条。以后新加导出方式,要先想清楚一个前缀最多发几条
+        match s.mode {
+            ExportMode::Optimal | ExportMode::Merged(_) | ExportMode::Accepted => Some(s.q.clone()),
+            // add-path:一个前缀可能撤掉好几条,算不出至少还剩几条,只能等发完
+            ExportMode::Any => None,
+        }
     }
 
     // ---- 取用 ----

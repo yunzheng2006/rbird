@@ -1,5 +1,7 @@
 //! 分片核心的测速:`rib_bench <分片数,逗号隔开> [轮数] [v4 前缀数] [v6 前缀数]`。
 //!
+//! `EXPORTS=会话数`:改量很多会话一起导出,见 [`exports`]。
+//!
 //! 数据是造的,形状接近真实全表:三个来源各带 100% / 60% / 40% 的前缀,平均五个前缀共用
 //! 一份属性。属性事先建好,计时只含导入句柄和分片。内存是常驻内存的增量。
 use rbird_core::*;
@@ -7,6 +9,7 @@ use rbird_rib::*;
 mod gen;
 use gen::*;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -141,6 +144,71 @@ fn drain(rib: &Rib, e: &mut Exporter) -> usize {
     }
 }
 
+/// 几条线程轮着取,直到 `fed` 说灌完了、而且谁手上都没有排着的。
+fn drain_all(rib: &Rib, es: &mut [Exporter], fed: &AtomicBool) -> usize {
+    let part = es.len().div_ceil(4);
+    std::thread::scope(|s| {
+        let ts: Vec<_> = (es.chunks_mut(part))
+            .map(|es| {
+                s.spawn(move || {
+                    let (mut n, mut v) = (0, Vec::new());
+                    loop {
+                        let (over, had) = (fed.load(Acquire), n);
+                        for e in es.iter_mut() {
+                            v.clear();
+                            e.poll(4096, &mut v);
+                            n += v.len();
+                        }
+                        if n == had {
+                            rib.settle();
+                            if over && !es.iter().any(Exporter::has_pending) {
+                                return n;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        ts.into_iter().map(|t| t.join().unwrap()).sum()
+    })
+}
+
+/// 很多会话一起导出:`EXPORTS=会话数`,`OUTLIM=1` 时各设一个够不到的导出上限。量两样:全部会话的首次下发;
+/// 最优来源整个撤掉、最优大批切换时,从开始撤到全部会话都取完。
+fn exports(shards: usize, k: u32, set: &Set, round: u64) {
+    let (rib, ch) = open(shards);
+    feed(&rib, &ch, &set.jobs, false);
+    let limited = std::env::var_os("OUTLIM").is_some();
+    let mut es: Vec<_> = (0..k)
+        .map(|i| {
+            let (p, id) = (ProtoId(100 + i), ChannelId(100 + i));
+            rib.add_proto(p, &format!("out{i}"), ProtoClass::Bgp);
+            let mut c = ChannelConfig::new(id, p, "ip", TableId(0));
+            c.out_filter = FilterSpec::Accept;
+            c.limits.export = limited.then_some(Limit {
+                max: 100_000_000,
+                action: LimitAction::Warn,
+            });
+            rib.open_channel(c).unwrap().exporter(Arc::new(|| {}))
+        })
+        .collect();
+    let (fed, l) = (AtomicBool::new(true), load());
+    let t = Instant::now();
+    es.iter_mut().for_each(Exporter::start);
+    let n = drain_all(&rib, &mut es, &fed);
+    let first = t.elapsed().as_secs_f64();
+    fed.store(false, Release);
+    let t = Instant::now();
+    let m = std::thread::scope(|s| {
+        let d = s.spawn(|| drain_all(&rib, &mut es, &fed));
+        feed(&rib, &ch[2..], &set.jobs[2..], true);
+        fed.store(true, Release);
+        d.join().unwrap()
+    });
+    let turn = t.elapsed().as_secs_f64();
+    println!("{shards:4} {round:2} {l:>5} | {k} 个会话,上限 {limited} | 首次下发秒 {first:.3}({n} 件)| 切换秒 {turn:.3}({m} 件)");
+}
+
 /// 只量内存:属性边造边提交,量到的常驻内存含属性本体。
 fn memory(shards: usize, n4: u64, n6: u64) {
     let base = rss();
@@ -212,6 +280,12 @@ fn main() {
     }
     let set = make(n4, n6, None);
     println!("前缀 v4 {n4} v6 {n6},路由 {}", set.routes);
+    if let Some(k) = std::env::var("EXPORTS").ok().and_then(|x| x.parse().ok()) {
+        for &n in &shards {
+            (0..rounds).for_each(|r| exports(n, k, &set, r));
+        }
+        return;
+    }
     println!("分片 轮  负载 | 插入秒  万条/秒 | 撤主来源秒 万条/秒 | 首次下发秒 | 切换下一跳秒(全部 一千条) | 常驻MB 每条字节");
     for &n in &shards {
         for round in 0..rounds {

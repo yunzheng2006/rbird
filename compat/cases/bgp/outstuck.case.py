@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 
 COVERS = ["BGP-058"]
-MUTATE = ("export limit 50 action disable", "export limit 50 action warn")
+MUTATE = ("export limit 50 action disable", "export limit 3 action disable")
 N, LEFT = 8000, 5
 B = "error wait time 1, 2; connect retry time 1; connect delay time 1;"
 # 名字:(两种保持时间, 该在几秒内断)
@@ -70,9 +70,11 @@ def run(t):
         time.sleep(2)
         for x in ALL:
             s = show(x)
+            t.rec(f"{x}:卡住时会话还在", "Established" in s)
             if "Established" not in s:
-                why = [y for y in d.log()[n:].split("\n") if x in y and re.search("limit|Error", y)]
-                raise lab.Fail(f"{x} 这时不该断:{why}")
+                # 误报上限被停了:后面都等不到,就此停下,让结果去比
+                t.rec(f"{x}:为什么断", [re.sub(r"^.*?<", "<", y) for y in d.log()[n:].split("\n") if x in y and re.search("limit|Error", y)])
+                return
             line = re.findall(r"Export limit:.*", s)
             t.rec(f"{x}:卡住时的上限", [y.replace(YET, "") for y in line])
             if t.impl == "rbird":
