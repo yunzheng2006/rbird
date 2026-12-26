@@ -392,7 +392,8 @@ fn after_sync_counts_from_zero_once_heard() {
     assert_eq!(h.connects, n + 2);
     mute(&mut h, 1);
     assert_eq!(h.connects, n + 3, "又从头数");
-    assert_eq!(h.spent, 1);
+    // 收到一个字节又断的一次,哪一版都不行的一次
+    assert_eq!(h.spent, 2);
     assert_eq!(h.roas.len(), 3);
 }
 
@@ -450,6 +451,37 @@ fn other_failures_keep_the_version() {
     assert_eq!(h.connects, 2);
     h.run(21);
     assert_eq!(h.ask(), 2);
+}
+
+/// 这条连接上收齐过的断了还连它;回了几个字节却没收齐的,下次换地址,版本和记录都不动。
+#[test]
+fn only_a_full_sync_keeps_the_address() {
+    let mut h = synced(2);
+    h.drop_conn("");
+    assert_eq!(h.spent, 0);
+    h.run(21);
+    h.ask();
+    h.rx(2, &[RESP]);
+    h.drop_conn("");
+    assert_eq!((h.spent, h.roas.len()), (1, 3));
+    h.run(21);
+    assert_eq!(h.ask(), 2);
+    // 开了头就没了下文
+    h.rx(2, &[RESP]);
+    h.run(21);
+    assert_eq!((h.spent, h.sock.is_none()), (2, true));
+    // 降版重连不算
+    let mut h = H::new(|_| {});
+    h.ask();
+    h.drop_conn("");
+    h.connect();
+    let e = Pdu::Error {
+        code: 4,
+        pdu: &[],
+        text: b"",
+    };
+    h.rx(0, &[e]);
+    assert_eq!((h.spent, h.connects), (0, 3));
 }
 
 /// 服务器报错误码 4:直接用它报文里的版本,不逐版试。

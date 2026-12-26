@@ -78,9 +78,9 @@ fn why_unresolved(e: &io::Error) -> String {
 enum Turn {
     /// 按解析给的次序。
     First,
-    /// 还用这个:连上过。降一版重连、断线重连都不换,不然每次都从头来,坏的那个排在前面就永远轮不到好的。
+    /// 还用这个:上条连接上收齐过,或者正降一版重连。
     Stay(IpAddr),
-    /// 从它后面那个开始:连不通,或者哪一版都没有回音。
+    /// 从它后面那个开始:连不通、哪一版都没有回音,或者回了但一次也没收齐。
     After(IpAddr),
 }
 
@@ -832,6 +832,10 @@ mod tests {
         Shut,
         /// 收下不理。
         Mute,
+        /// 回一半就断。
+        Half,
+        /// 只认版本 0,别的回错误码 4,等对方来断。
+        Old,
         Good,
     }
     type Asked = Arc<Mutex<Vec<(usize, u8, Instant)>>>;
@@ -864,12 +868,30 @@ mod tests {
                         let mut s = s.unwrap();
                         let mut q = [0; 8];
                         s.read_exact(&mut q).unwrap();
+                        // 查询读完整:留着没读的就关,对方收到的是 RST,已发的数据会丢
+                        let rest = u32::from_be_bytes([q[4], q[5], q[6], q[7]]) as usize - 8;
+                        s.read_exact(&mut vec![0; rest]).unwrap();
                         asked.lock().unwrap().push((k, q[0], Instant::now()));
                         let how = *how.lock().unwrap();
                         if how == How::Shut {
                             continue;
                         }
-                        if how == How::Good {
+                        if how == How::Half {
+                            let p = Pdu::CacheResponse { session: 7 };
+                            s.write_all(&p.encode(q[0])).unwrap();
+                            continue;
+                        }
+                        if how == How::Old && q[0] > 0 {
+                            let p = Pdu::Error {
+                                code: 4,
+                                pdu: &[],
+                                text: b"",
+                            };
+                            s.write_all(&p.encode(0)).unwrap();
+                            held.lock().unwrap().push(s);
+                            continue;
+                        }
+                        if how != How::Mute {
                             let t = (q[0] > 0).then_some([3600, 600, 7200]);
                             for p in [
                                 Pdu::CacheResponse { session: 7 },
@@ -894,6 +916,13 @@ mod tests {
                 });
             }
             c
+        }
+        /// 等答完的那条连接留下来,再由服务器这头断开它。
+        fn cut(&self) {
+            within("答完", Duration::from_secs(5), || {
+                !self.held.lock().unwrap().is_empty()
+            });
+            self.held.lock().unwrap().clear();
         }
         fn asked(&self) -> Vec<(usize, u8)> {
             let v = self.asked.lock().unwrap();
@@ -957,6 +986,38 @@ mod tests {
         }
     }
 
+    /// 换到的那个总是回一半就断:不赖着它,第一个好了要能回去。版本不动。
+    #[test]
+    fn a_half_working_address_is_not_kept() {
+        let (_r, main, rib) = table();
+        let c = Caches::new(&[How::Shut, How::Half]);
+        let mb = against(&c, &rib, main, both);
+        within("换到第二个地址", Duration::from_secs(15), || {
+            c.asked().len() == 4
+        });
+        *c.how[0].lock().unwrap() = How::Good;
+        within("回到第一个地址", Duration::from_secs(15), || {
+            valid(&rib, 1)
+        });
+        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (0, 2)]);
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
+    /// 回错误码 4 的:降版重连还在同一个地址上。
+    #[test]
+    fn a_rejected_version_is_retried_on_the_same_address() {
+        let (_r, main, rib) = table();
+        let c = Caches::new(&[How::Shut, How::Old]);
+        let mb = against(&c, &rib, main, both);
+        within("收齐", Duration::from_secs(15), || valid(&rib, 1));
+        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (1, 0)]);
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
     /// 都没有回音:轮着来,每轮之间都等重试间隔。只有一个地址时还是它。
     #[test]
     fn all_mute_addresses_take_turns() {
@@ -983,7 +1044,7 @@ mod tests {
         let mb = against(&c, &rib, main, both);
         within("收齐", Duration::from_secs(5), || valid(&rib, 1));
         *c.how[0].lock().unwrap() = How::Shut;
-        c.held.lock().unwrap().clear();
+        c.cut();
         within("换到第二个地址", Duration::from_secs(15), || {
             assert!(valid(&rib, 1), "记录不能清");
             c.asked().last().is_some_and(|x| x.0 == 1)
@@ -991,7 +1052,7 @@ mod tests {
         let want = [(0, 2), (0, 2), (0, 2), (0, 2), (0, 1), (0, 0), (1, 2)];
         assert_eq!(c.asked(), want);
         // 在第二个地址上断一次:还用它,不跳回第一个
-        c.held.lock().unwrap().clear();
+        c.cut();
         within("重连", Duration::from_secs(5), || c.asked().len() > 7);
         assert_eq!(c.asked()[7], (1, 2));
         assert!(valid(&rib, 1));

@@ -173,7 +173,8 @@ pub enum Output {
     Connect(SockId),
     /// 先尽量把已给的字节写出去,再关。
     Close(SockId),
-    /// 刚关掉的那条连接:对方那个地址上哪一版都没有回音。主机名还有别的地址时,下次换一个。
+    /// 刚关掉的那条连接没用上:对方那个地址上哪一版都没有回音,或者回了但一次也没收齐。
+    /// 主机名还有别的地址时,下次换一个。
     Spent,
     Send(SockId, Vec<u8>),
     /// 加(有属性)或撤一条 ROA。来源编号用 0。
@@ -229,6 +230,8 @@ pub struct Rpki {
     peer: Option<IpAddr>,
     /// 这条连接上收到过东西。
     heard: bool,
+    /// 这条连接上收齐过。
+    fed: bool,
     /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
     mute: u8,
     /// 上次收齐用的版本。
@@ -270,6 +273,7 @@ impl Rpki {
             t_open: None,
             peer: None,
             heard: false,
+            fed: false,
             mute: 0,
             good: cf.max_version,
             failures: vec![],
@@ -391,6 +395,7 @@ impl Rpki {
         self.trace(D_EVENTS, "Opening a connection");
         self.next_sock += 1;
         self.heard = false;
+        self.fed = false;
         let s = SockId(self.next_sock);
         self.sock = Some(s);
         self.out.push_back(Output::Connect(s));
@@ -537,11 +542,20 @@ impl Rpki {
             self.failed(&format!("cannot connect: {why}"), &n);
             self.go(State::Transport);
         } else if self.heard {
-            let n = self.next_retry();
-            self.failed(&format!("connection lost: {why}"), &n);
-            self.go(State::Transport);
+            self.lost(&format!("connection lost: {why}"));
         } else {
             self.ignored(&format!("connection lost before any reply: {why}"));
+        }
+    }
+
+    /// 有过回音,后来断了或没了下文。这条连接上收齐过的,下次还连它;一次也没收齐的换一个,
+    /// 不然碰上总是回一半就断的,别的地址好了也轮不到。
+    fn lost(&mut self, why: &str) {
+        let (fed, n) = (self.fed, self.next_retry());
+        self.failed(why, &n);
+        self.go(State::Transport);
+        if !fed {
+            self.out.push_back(Output::Spent);
         }
     }
 
@@ -632,9 +646,7 @@ impl Rpki {
                             "Sync takes more time than refresh interval {r}s, resetting connection"
                         ),
                     );
-                    let n = self.next_retry();
-                    self.failed(&format!("no data for {r} s"), &n);
-                    self.go(State::Transport);
+                    self.lost(&format!("no data for {r} s"));
                 }
                 _ => {}
             }
@@ -654,9 +666,7 @@ impl Rpki {
                             self.failed(&format!("cannot connect: no answer for {r} s"), &n);
                             self.go(State::Transport);
                         } else if self.heard {
-                            let n = self.next_retry();
-                            self.failed(&format!("no data for {r} s"), &n);
-                            self.go(State::Transport);
+                            self.lost(&format!("no data for {r} s"));
                         } else {
                             self.ignored(&format!("no reply for {r} s"));
                         }
@@ -928,6 +938,7 @@ impl Rpki {
         }
         self.last_update = Some(self.now);
         self.good = self.version;
+        self.fed = true;
         self.serial = serial;
         self.go(State::Established);
     }
