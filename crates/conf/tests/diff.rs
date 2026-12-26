@@ -56,6 +56,31 @@ fn diff(from: &str, to: &str) -> String {
     s.join(" ")
 }
 
+/// 版本范围、`ignore max length`、周期交给协议自己定要不要重启;服务器换了一定重启。
+#[test]
+fn rpki_decisions() {
+    let cf = |s: &str| {
+        format!("roa4 table r4; protocol rpki r {{ roa4 {{ table r4; }}; remote 192.0.2.1 port 8282; {s} }}")
+    };
+    let old = parse(&cf(""), None);
+    let d = |text: &str| {
+        let new = parse(text, Some(&old));
+        proto_diff(&old, &old.protos[0], &new, &new.protos[0])
+    };
+    assert!(matches!(d(&cf("")), ProtoDiff::Same));
+    for s in [
+        "max version 1;",
+        "min version 1;",
+        "ignore max length;",
+        "retry 90;",
+        "refresh keep 900;",
+    ] {
+        assert!(matches!(d(&cf(s)), ProtoDiff::Reconfigure { .. }), "{s}");
+    }
+    let port = cf("").replace("8282", "8283");
+    assert!(matches!(d(&port), ProtoDiff::Restart));
+}
+
 #[test]
 fn reconfigure_decisions() {
     for (from, to, want) in [

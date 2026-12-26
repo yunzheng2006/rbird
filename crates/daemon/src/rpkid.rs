@@ -11,6 +11,7 @@ use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::thread::{spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::mpsc::Sender;
@@ -39,7 +40,7 @@ pub enum RpkiMsg {
     /// 此刻收下的都往表里送完了再答;过了这个时刻就不用答了。普通的查询不等。
     Sync(Sender<()>, BTime),
     /// 主机名解析完了。内部用。
-    Resolved(u32, SockId, Result<IpAddr, String>),
+    Resolved(u32, SockId, Result<Vec<IpAddr>, String>),
 }
 
 /// 换算配置。
@@ -72,8 +73,20 @@ fn why_unresolved(e: &io::Error) -> String {
     }
 }
 
+/// 主机名有几个地址时,下次从哪个开始。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Turn {
+    /// 按解析给的次序。
+    First,
+    /// 还用这个:上条连接上收齐过,或者正降一版重连。
+    Stay(IpAddr),
+    /// 从它后面那个开始:连不通、哪一版都没有回音,或者回了但一次也没收齐。
+    After(IpAddr),
+}
+
 struct Conn {
     id: SockId,
+    ip: IpAddr,
     stream: TcpStream,
     token: u64,
     connecting: bool,
@@ -124,6 +137,10 @@ struct Inst {
     serial: u32,
     p: Rpki,
     conn: Option<Conn>,
+    /// 这次解析出来还没试过的地址。
+    addrs: VecDeque<IpAddr>,
+    /// 下次解析完从哪个地址开始。
+    turn: Turn,
     chans: [Option<Importer>; 2],
     vrf: IfIndex,
     /// 主线程要它停,不再自己重来。
@@ -255,6 +272,7 @@ struct Worker {
     next: u64,
     serial: u32,
     syncs: Vec<Syncing>,
+    lookup: Lookup,
 }
 
 /// 等着手里的送完的人。
@@ -271,6 +289,15 @@ pub fn spawn(
     rib: Arc<Rib>,
     policy: SchedPolicy,
 ) -> io::Result<Mailbox<RpkiMsg>> {
+    spawn_with(main, rib, policy, lookup)
+}
+
+fn spawn_with(
+    main: Mailbox<Msg>,
+    rib: Arc<Rib>,
+    policy: SchedPolicy,
+    lookup: Lookup,
+) -> io::Result<Mailbox<RpkiMsg>> {
     let (r, mb) = Reactor::new(ReactorSize {
         queue: 1024,
         flags: 1,
@@ -285,10 +312,45 @@ pub fn spawn(
         next: 0,
         serial: 0,
         syncs: Vec::new(),
+        lookup,
     };
     let warn = |w: &str| log!(Warn, "{w}");
     spawn_thread("rpki", Class::Worker, policy, warn, move || w.run())?;
     Ok(mb)
+}
+
+/// 一次解析最多用几个地址。
+const MAX_ADDRS: usize = 16;
+
+/// 按解析给的次序,一样的只留一个,最多 `MAX_ADDRS` 个;再转到 `turn` 说的那个开头。
+fn in_turn(l: Vec<IpAddr>, turn: Turn) -> VecDeque<IpAddr> {
+    let mut q = VecDeque::with_capacity(l.len().min(MAX_ADDRS));
+    for ip in l {
+        if q.len() == MAX_ADDRS {
+            break;
+        }
+        if !q.contains(&ip) {
+            q.push_back(ip);
+        }
+    }
+    let (ip, skip) = match turn {
+        Turn::First => return q,
+        Turn::Stay(ip) => (ip, 0),
+        Turn::After(ip) => (ip, 1),
+    };
+    if let Some(k) = q.iter().position(|x| *x == ip) {
+        q.rotate_left(k + skip);
+    }
+    q
+}
+
+/// 解析主机名。单测里换成别的。
+type Lookup = fn(&RpkiConfig) -> Result<Vec<IpAddr>, String>;
+fn lookup(c: &RpkiConfig) -> Result<Vec<IpAddr>, String> {
+    match (c.host.as_str(), c.port).to_socket_addrs() {
+        Ok(l) => Ok(l.map(|a| a.ip()).collect()),
+        Err(e) => Err(why_unresolved(&e)),
+    }
 }
 
 fn index(w: Which) -> usize {
@@ -376,6 +438,7 @@ impl Worker {
                 Output::Log(c, m) => write(
                     match c {
                         LogClass::Trace => Level::Trace,
+                        LogClass::Info => Level::Info,
                         LogClass::Warn => Level::Warn,
                     },
                     format_args!("{m}"),
@@ -392,6 +455,9 @@ impl Worker {
                         ProtoState::Down if was && !x.stopping => Some(ChannelState::Down),
                         _ => None,
                     };
+                    if s == ProtoState::Down {
+                        x.turn = Turn::First;
+                    }
                     if s == ProtoState::Down && !x.stopping {
                         // 出错停下:清掉路由,马上再来
                         for c in x.chans.iter_mut().flatten() {
@@ -413,9 +479,18 @@ impl Worker {
                         // 说的是这条连接,不能留给下一条
                         x.more = false;
                         if let Some(mut c) = x.conn.take() {
+                            x.turn = match c.connecting {
+                                true => Turn::After(c.ip),
+                                false => Turn::Stay(c.ip),
+                            };
                             // 里面可能是 Error 报文,尽力写一次
                             c.send();
                         }
+                    }
+                }
+                Output::Spent => {
+                    if let Turn::Stay(ip) = x.turn {
+                        x.turn = Turn::After(ip);
                     }
                 }
                 Output::Send(id, d) => {
@@ -474,37 +549,56 @@ impl Worker {
             return;
         };
         let cfg = x.p.config().clone();
+        x.addrs.clear();
         if let Some(ip) = cfg.ip {
-            return self.connect_to(i, id, ip);
+            x.addrs.push_back(ip);
+            return self.advance(i, id, None);
         }
         // 解析可能卡很久,放到临时线程里
-        let (mb, serial) = (self.r.mailbox(), x.serial);
+        let (mb, serial, lookup) = (self.r.mailbox(), x.serial, self.lookup);
         let r = std::thread::Builder::new()
             .name("rpki-dns".into())
             .spawn(move || {
-                let r = match (cfg.host.as_str(), cfg.port).to_socket_addrs() {
-                    Ok(mut l) => l
-                        .next()
-                        .map(|a| a.ip())
-                        .ok_or_else(|| "Name or service not known".to_string()),
-                    Err(e) => Err(why_unresolved(&e)),
-                };
-                let _ = mb.send_wait(Lane::Control, RpkiMsg::Resolved(serial, id, r));
+                let _ = mb.send_wait(Lane::Control, RpkiMsg::Resolved(serial, id, lookup(&cfg)));
             });
         if let Err(e) = r {
             x.p.closed(BTime::now(), id, &e.to_string());
         }
     }
 
-    fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) {
+    /// 挨个试还没试过的地址,直到有一个在连;都试过了才算这一轮没成。`why`:刚才那个为什么没连上。
+    /// 地址有多少个由对方的 DNS 说了算,所以是循环,不能一层套一层地调。
+    fn advance(&mut self, i: usize, id: SockId, mut why: Option<String>) {
+        loop {
+            let Some(x) = self.insts.get_mut(i) else {
+                return;
+            };
+            let now = BTime::now();
+            let Some(ip) = x.addrs.pop_front() else {
+                let why = why.as_deref().unwrap_or("Name or service not known");
+                return x.p.closed(now, id, why);
+            };
+            if let Some(why) = why {
+                x.p.skipped(now, &why);
+            }
+            match self.connect_to(i, id, ip) {
+                Ok(()) => return,
+                Err(e) => why = Some(rbird_sys::process::strerror(&e)),
+            }
+        }
+    }
+
+    /// 开始连这一个地址。
+    fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) -> io::Result<()> {
         let Some(x) = self.insts.get_mut(i) else {
-            return;
+            return Ok(());
         };
         x.more = false;
+        x.p.trying(ip);
         let cfg = x.p.config().clone();
         self.next += 1;
         let token = self.next;
-        let r = device(x.vrf, &self.ifaces).and_then(|dev| {
+        let stream = device(x.vrf, &self.ifaces).and_then(|dev| {
             let stream = TcpStream::connect(&ConnectOpts {
                 remote: ip,
                 port: cfg.port,
@@ -519,25 +613,19 @@ impl Worker {
             })?;
             self.r.register(&stream, Token(token), Interest::WRITE)?;
             Ok(stream)
+        })?;
+        x.conn = Some(Conn {
+            id,
+            ip,
+            stream,
+            token,
+            connecting: true,
+            now: Vec::new(),
+            next: None,
+            deaf: false,
+            interest: Interest::WRITE,
         });
-        match r {
-            Ok(stream) => {
-                x.conn = Some(Conn {
-                    id,
-                    stream,
-                    token,
-                    connecting: true,
-                    now: Vec::new(),
-                    next: None,
-                    deaf: false,
-                    interest: Interest::WRITE,
-                });
-            }
-            Err(e) => {
-                let e = rbird_sys::process::strerror(&e);
-                x.p.closed(BTime::now(), id, &e);
-            }
-        }
+        Ok(())
     }
 
     fn io(&mut self, token: u64, readable: bool, writable: bool) {
@@ -565,7 +653,7 @@ impl Worker {
                 }
                 Some(e) => {
                     x.conn = None;
-                    x.p.closed(now, id, &e);
+                    self.advance(i, id, Some(e));
                 }
             }
             return;
@@ -581,6 +669,7 @@ impl Worker {
             };
             match c.stream.read(&mut buf) {
                 Ok(0) => {
+                    x.turn = Turn::Stay(c.ip);
                     x.conn = None;
                     return x.p.closed(now, id, "");
                 }
@@ -588,6 +677,7 @@ impl Worker {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) => {
+                    x.turn = Turn::Stay(c.ip);
                     x.conn = None;
                     return x.p.closed(now, id, &rbird_sys::process::strerror(&e));
                 }
@@ -630,6 +720,8 @@ impl Worker {
                     serial: self.serial,
                     p,
                     conn: None,
+                    addrs: VecDeque::new(),
+                    turn: Turn::First,
                     chans,
                     vrf,
                     stopping: false,
@@ -699,7 +791,13 @@ impl Worker {
                     return;
                 };
                 match r {
-                    Ok(ip) => self.connect_to(i, id, ip),
+                    Ok(l) => {
+                        if let Some(x) = self.insts.get_mut(i) {
+                            x.addrs = in_turn(l, x.turn);
+                            x.turn = Turn::First;
+                        }
+                        self.advance(i, id, None);
+                    }
                     Err(e) => {
                         if let Some(x) = self.insts.get_mut(i) {
                             let host = &x.p.config().host;
@@ -718,8 +816,10 @@ mod tests {
     use super::*;
     use crate::msg::Hooks;
     use rbird_rib::{Limit, LimitAction, RibConfig, TableConfig};
+    use rbird_rpki::pdu::Pdu;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     const T: TableId = TableId(1);
@@ -738,6 +838,325 @@ mod tests {
         rib.add_proto(ProtoId(1), "rtr", ProtoClass::Rpki);
         (r, main, rib)
     }
+    #[test]
+    fn addresses_take_turns() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let all = || {
+            vec![
+                ip("2001:db8::1"),
+                ip("192.0.2.1"),
+                ip("2001:db8::1"),
+                ip("192.0.2.2"),
+            ]
+        };
+        let got = |turn| Vec::from(in_turn(all(), turn));
+        let (a, b, c) = (ip("2001:db8::1"), ip("192.0.2.1"), ip("192.0.2.2"));
+        assert_eq!(got(Turn::First), [a, b, c]);
+        assert_eq!(got(Turn::After(a)), [b, c, a]);
+        assert_eq!(got(Turn::After(c)), [a, b, c]);
+        assert_eq!(got(Turn::Stay(b)), [b, c, a]);
+        // 这次解析没给出它
+        assert_eq!(got(Turn::Stay(ip("203.0.113.1"))), [a, b, c]);
+        assert_eq!(got(Turn::After(ip("203.0.113.1"))), [a, b, c]);
+        assert!(in_turn(vec![], Turn::After(b)).is_empty());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum How {
+        /// 收到查询就断开,什么也不回。
+        Shut,
+        /// 收下不理。
+        Mute,
+        /// 回一半就断,那一半里有一条别处没有的。
+        Half,
+        /// 只认版本 0,别的回错误码 4,等对方来断。
+        Old,
+        Good,
+    }
+    fn only(k: u8) -> Pdu<'static> {
+        Pdu::Prefix {
+            add: true,
+            ip: [10, 0, k, 0].into(),
+            len: 24,
+            max_len: 24,
+            asn: 64500,
+        }
+    }
+    type Asked = Arc<Mutex<Vec<(usize, u8, Instant)>>>;
+    /// 127.0.0.1、127.0.0.2 上同一个端口的假缓存服务器,记下谁几时收到哪一版的查询。
+    struct Caches {
+        port: u16,
+        how: Vec<Arc<Mutex<How>>>,
+        asked: Asked,
+        held: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    }
+    impl Caches {
+        fn new(how: &[How]) -> Caches {
+            let (first, port) = loop {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = l.local_addr().unwrap().port();
+                if let Ok(m) = TcpListener::bind(("127.0.0.2", port)) {
+                    break ([l, m], port);
+                }
+            };
+            let c = Caches {
+                port,
+                how: how.iter().map(|h| Arc::new(Mutex::new(*h))).collect(),
+                asked: Arc::default(),
+                held: Arc::default(),
+            };
+            for (k, (l, how)) in first.into_iter().zip(c.how.iter().cloned()).enumerate() {
+                let (asked, held) = (c.asked.clone(), c.held.clone());
+                std::thread::spawn(move || {
+                    for s in l.incoming() {
+                        let mut s = s.unwrap();
+                        let mut q = [0; 8];
+                        s.read_exact(&mut q).unwrap();
+                        // 查询读完整:留着没读的就关,对方收到的是 RST,已发的数据会丢
+                        let rest = u32::from_be_bytes([q[4], q[5], q[6], q[7]]) as usize - 8;
+                        s.read_exact(&mut vec![0; rest]).unwrap();
+                        asked.lock().unwrap().push((k, q[0], Instant::now()));
+                        let how = *how.lock().unwrap();
+                        if how == How::Shut {
+                            continue;
+                        }
+                        if how == How::Half {
+                            for p in [Pdu::CacheResponse { session: 7 }, only(2)] {
+                                s.write_all(&p.encode(q[0])).unwrap();
+                            }
+                            continue;
+                        }
+                        if how == How::Old && q[0] > 0 {
+                            let p = Pdu::Error {
+                                code: 4,
+                                pdu: &[],
+                                text: b"",
+                            };
+                            s.write_all(&p.encode(0)).unwrap();
+                            held.lock().unwrap().push(s);
+                            continue;
+                        }
+                        if how != How::Mute {
+                            let t = (q[0] > 0).then_some([3600, 600, 7200]);
+                            for p in [
+                                Pdu::CacheResponse { session: 7 },
+                                only(1),
+                                Pdu::EndOfData {
+                                    session: 7,
+                                    serial: 1,
+                                    timers: t,
+                                },
+                            ] {
+                                s.write_all(&p.encode(q[0])).unwrap();
+                            }
+                        }
+                        held.lock().unwrap().push(s);
+                    }
+                });
+            }
+            c
+        }
+        /// 等答完的那条连接留下来,再由服务器这头断开它。
+        fn cut(&self) {
+            within("答完", Duration::from_secs(5), || {
+                !self.held.lock().unwrap().is_empty()
+            });
+            self.held.lock().unwrap().clear();
+        }
+        fn asked(&self) -> Vec<(usize, u8)> {
+            let v = self.asked.lock().unwrap();
+            v.iter().map(|x| (x.0, x.1)).collect()
+        }
+        /// 每个地址试完一轮,到下一轮开头,隔了多少毫秒。
+        fn waits(&self) -> Vec<u128> {
+            let v = self.asked.lock().unwrap();
+            let next = v.windows(2).filter(|w| w[0].1 == 0);
+            next.map(|w| (w[1].2 - w[0].2).as_millis()).collect()
+        }
+    }
+    /// 连着这两台的线程,重试间隔 1 秒。
+    fn against(c: &Caches, rib: &Arc<Rib>, main: Mailbox<Msg>, lookup: Lookup) -> Mailbox<RpkiMsg> {
+        let policy = SchedPolicy {
+            realtime: false,
+            ..Default::default()
+        };
+        let mb = spawn_with(main, rib.clone(), policy, lookup).unwrap();
+        let cfg = RpkiConfig {
+            host: "cache.example.net".into(),
+            port: c.port,
+            retry: rbird_rpki::Interval {
+                secs: 1,
+                keep: true,
+            },
+            roa4: true,
+            ..Default::default()
+        };
+        let m = RpkiMsg::Start {
+            proto: ProtoId(1),
+            name: "rtr".into(),
+            cfg: Box::new(cfg),
+            channels: [Some(Box::new(channel())), None],
+            preference: [100; 2],
+            debug: 0,
+            vrf: IfIndex(0),
+        };
+        assert!(mb.send_wait(Lane::Control, m).is_ok());
+        mb
+    }
+    fn both(_: &RpkiConfig) -> Result<Vec<IpAddr>, String> {
+        Ok(vec![[127, 0, 0, 1].into(), [127, 0, 0, 2].into()])
+    }
+
+    /// 第一个地址连得上,但哪一版都没有回音:下一轮换第二个。
+    #[test]
+    fn a_mute_address_gives_way_to_the_next() {
+        for bad in [How::Shut, How::Mute] {
+            let (_r, main, rib) = table();
+            let c = Caches::new(&[bad, How::Good]);
+            let mb = against(&c, &rib, main, both);
+            within("换到第二个地址", Duration::from_secs(15), || {
+                valid(&rib, 1)
+            });
+            assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2)]);
+            assert!(c.waits()[0] >= 900, "{:?}", c.waits());
+            assert!(mb
+                .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+                .is_ok());
+        }
+    }
+
+    /// 换到的那个总是回一半就断:不赖着它,第一个好了要能回去。版本不动。
+    #[test]
+    fn a_half_working_address_is_not_kept() {
+        let (_r, main, rib) = table();
+        let c = Caches::new(&[How::Shut, How::Half]);
+        let mb = against(&c, &rib, main, both);
+        within("换到第二个地址", Duration::from_secs(15), || {
+            valid(&rib, 2)
+        });
+        *c.how[0].lock().unwrap() = How::Good;
+        within("回到第一个地址", Duration::from_secs(15), || {
+            valid(&rib, 1)
+        });
+        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (0, 2)]);
+        within("那半份清掉", Duration::from_secs(5), || {
+            !valid(&rib, 2)
+        });
+        assert!(valid(&rib, 1));
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
+    /// 回错误码 4 的:降版重连还在同一个地址上。
+    #[test]
+    fn a_rejected_version_is_retried_on_the_same_address() {
+        let (_r, main, rib) = table();
+        let c = Caches::new(&[How::Shut, How::Old]);
+        let mb = against(&c, &rib, main, both);
+        within("收齐", Duration::from_secs(15), || valid(&rib, 1));
+        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (1, 0)]);
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
+    /// 都没有回音:轮着来,每轮之间都等重试间隔。只有一个地址时还是它。
+    #[test]
+    fn all_mute_addresses_take_turns() {
+        let one: Lookup = |_| Ok(vec![[127, 0, 0, 1].into()]);
+        for (lookup, second) in [(both as Lookup, 1), (one, 0)] {
+            let (_r, main, rib) = table();
+            let c = Caches::new(&[How::Shut, How::Shut]);
+            let mb = against(&c, &rib, main, lookup);
+            within("三轮", Duration::from_secs(15), || c.asked().len() >= 9);
+            let want = [0, second, 0].map(|k| [(k, 2), (k, 1), (k, 0)]).concat();
+            assert_eq!(c.asked()[..9], want);
+            assert!(c.waits().iter().all(|t| *t >= 900), "{:?}", c.waits());
+            assert!(mb
+                .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+                .is_ok());
+        }
+    }
+
+    /// 收齐过的那台不出声了:接连三次才降,降到底才换地址,记录一直在,版本回到收齐过的。
+    #[test]
+    fn a_synced_address_is_left_only_after_three() {
+        let (_r, main, rib) = table();
+        let c = Caches::new(&[How::Good, How::Good]);
+        let mb = against(&c, &rib, main, both);
+        within("收齐", Duration::from_secs(5), || valid(&rib, 1));
+        *c.how[0].lock().unwrap() = How::Shut;
+        c.cut();
+        within("换到第二个地址", Duration::from_secs(15), || {
+            assert!(valid(&rib, 1), "记录不能清");
+            c.asked().last().is_some_and(|x| x.0 == 1)
+        });
+        let want = [(0, 2), (0, 2), (0, 2), (0, 2), (0, 1), (0, 0), (1, 2)];
+        assert_eq!(c.asked(), want);
+        // 在第二个地址上断一次:还用它,不跳回第一个
+        c.cut();
+        within("重连", Duration::from_secs(5), || c.asked().len() > 7);
+        assert_eq!(c.asked()[7], (1, 2));
+        assert!(valid(&rib, 1));
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
+    /// 组播地址不能用 TCP 连,内核当场拒绝,一个包也不发。
+    fn hopeless(n: u32) -> impl Iterator<Item = IpAddr> {
+        (0..n).map(|k| IpAddr::V4((0xef00_0000 + k).into()))
+    }
+
+    /// 解析出几千个地址,全都当场连不上:只走一轮,不会把栈用完,之后按重试间隔再来。
+    #[test]
+    fn thousands_of_hopeless_addresses() {
+        let (_r, main, rib) = table();
+        let (r, _mb) = Reactor::new(ReactorSize::default()).unwrap();
+        let run = move || {
+            let (mut x, _peer) = inst(&rib);
+            let cfg = RpkiConfig {
+                host: "cache.example.net".into(),
+                roa4: true,
+                ..Default::default()
+            };
+            x.conn = None;
+            x.p = Rpki::new("rtr", Arc::new(cfg), [100; 2], 0);
+            x.p.start(BTime::now());
+            let mut w = Worker {
+                r,
+                main,
+                rib,
+                insts: vec![x],
+                ifaces: Arc::default(),
+                next: 0,
+                serial: 1,
+                syncs: Vec::new(),
+                lookup,
+            };
+            let state = |w: &Worker| {
+                let x = &w.insts[0];
+                let left = x.p.next_timeout().map(|t| t.0 - BTime::now().0);
+                let left = left.map(|us| (us + 999_999) / 1_000_000);
+                (w.next, x.conn.is_none(), x.addrs.len(), left)
+            };
+            // 同样的地址先来许多遍,不能占掉名额
+            let l = (0..3000).flat_map(|_| hopeless(1));
+            let l = l.chain(hopeless(5000)).collect();
+            w.msg(RpkiMsg::Resolved(1, SockId(1), Ok(l)));
+            assert_eq!(state(&w), (MAX_ADDRS as u64, true, 0, Some(600)));
+            // 不靠上限:真有这么多个也不能一层套一层
+            w.insts[0].p.shutdown(BTime::now());
+            w.insts[0].p.start(BTime::now());
+            w.insts[0].addrs = hopeless(5000).collect();
+            w.advance(0, SockId(2), None);
+            assert_eq!(state(&w), (MAX_ADDRS as u64 + 5000, true, 0, Some(600)));
+        };
+        let t = std::thread::Builder::new().stack_size(256 << 10);
+        t.spawn(run).unwrap().join().unwrap();
+    }
+
     fn channel() -> ChannelConfig {
         ChannelConfig::new(ChannelId(1), ProtoId(1), "roa4", T)
     }
@@ -775,6 +1194,7 @@ mod tests {
             p: Rpki::new("rtr", Arc::default(), [100; 2], 0),
             conn: Some(Conn {
                 id: SockId(1),
+                ip: [127, 0, 0, 1].into(),
                 stream,
                 token: 1,
                 connecting: false,
@@ -783,6 +1203,8 @@ mod tests {
                 deaf: false,
                 interest: Interest::READ,
             }),
+            addrs: VecDeque::new(),
+            turn: Turn::First,
             chans: [Some(rib.open_channel(channel()).unwrap().importer()), None],
             vrf: IfIndex(0),
             stopping: false,
@@ -1044,6 +1466,7 @@ mod tests {
             next: 0,
             serial: 0,
             syncs: Vec::new(),
+            lookup,
         };
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         w.msg(RpkiMsg::Start {
@@ -1090,7 +1513,7 @@ mod tests {
         assert_eq!(asked, 1);
         // 换了连接,旧的那条"还有没读的"不能留着:新的还在握手,等不来可读
         w.insts[0].more = true;
-        w.connect_to(0, SockId(99), [127, 0, 0, 1].into());
+        w.connect_to(0, SockId(99), [127, 0, 0, 1].into()).unwrap();
         assert!(!w.insts[0].more);
     }
 
