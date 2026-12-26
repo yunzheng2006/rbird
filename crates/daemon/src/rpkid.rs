@@ -832,11 +832,20 @@ mod tests {
         Shut,
         /// 收下不理。
         Mute,
-        /// 回一半就断。
+        /// 回一半就断,那一半里有一条别处没有的。
         Half,
         /// 只认版本 0,别的回错误码 4,等对方来断。
         Old,
         Good,
+    }
+    fn only(k: u8) -> Pdu<'static> {
+        Pdu::Prefix {
+            add: true,
+            ip: [10, 0, k, 0].into(),
+            len: 24,
+            max_len: 24,
+            asn: 64500,
+        }
     }
     type Asked = Arc<Mutex<Vec<(usize, u8, Instant)>>>;
     /// 127.0.0.1、127.0.0.2 上同一个端口的假缓存服务器,记下谁几时收到哪一版的查询。
@@ -877,8 +886,9 @@ mod tests {
                             continue;
                         }
                         if how == How::Half {
-                            let p = Pdu::CacheResponse { session: 7 };
-                            s.write_all(&p.encode(q[0])).unwrap();
+                            for p in [Pdu::CacheResponse { session: 7 }, only(2)] {
+                                s.write_all(&p.encode(q[0])).unwrap();
+                            }
                             continue;
                         }
                         if how == How::Old && q[0] > 0 {
@@ -895,13 +905,7 @@ mod tests {
                             let t = (q[0] > 0).then_some([3600, 600, 7200]);
                             for p in [
                                 Pdu::CacheResponse { session: 7 },
-                                Pdu::Prefix {
-                                    add: true,
-                                    ip: [10, 0, 1, 0].into(),
-                                    len: 24,
-                                    max_len: 24,
-                                    asn: 64500,
-                                },
+                                only(1),
                                 Pdu::EndOfData {
                                     session: 7,
                                     serial: 1,
@@ -993,13 +997,17 @@ mod tests {
         let c = Caches::new(&[How::Shut, How::Half]);
         let mb = against(&c, &rib, main, both);
         within("换到第二个地址", Duration::from_secs(15), || {
-            c.asked().len() == 4
+            valid(&rib, 2)
         });
         *c.how[0].lock().unwrap() = How::Good;
         within("回到第一个地址", Duration::from_secs(15), || {
             valid(&rib, 1)
         });
         assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (0, 2)]);
+        within("那半份清掉", Duration::from_secs(5), || {
+            !valid(&rib, 2)
+        });
+        assert!(valid(&rib, 1));
         assert!(mb
             .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
             .is_ok());

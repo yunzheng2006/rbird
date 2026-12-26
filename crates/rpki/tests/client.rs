@@ -17,6 +17,8 @@ struct H {
     log: Vec<String>,
     connects: usize,
     spent: usize,
+    /// 标过几次旧。
+    marks: usize,
 }
 
 impl H {
@@ -40,6 +42,7 @@ impl H {
             log: vec![],
             connects: 0,
             spent: 0,
+            marks: 0,
         };
         h.c.start(h.now);
         h.drain();
@@ -77,6 +80,7 @@ impl H {
                     }
                 }
                 Output::Channel(Chan::Roa4, ChannelOp::RefreshBegin) => {
+                    self.marks += 1;
                     self.stale = Some(self.roas.clone())
                 }
                 Output::Channel(Chan::Roa4, ChannelOp::RefreshEnd) => {
@@ -451,6 +455,52 @@ fn other_failures_keep_the_version() {
     assert_eq!(h.connects, 2);
     h.run(21);
     assert_eq!(h.ask(), 2);
+}
+
+/// 从没收齐过,断在半路的那半份也不能赖着:收齐之前留着用,收齐之后只剩最后那台给的。
+#[test]
+fn leftovers_of_an_unfinished_sync_go_away() {
+    let r = |k: u8| roa(true, &format!("10.0.{k}.0"), 24, 24, 64496);
+    let have = |h: &H| -> Vec<String> { h.roas.iter().map(|s| s[..8].into()).collect() };
+    let t = Some([100, 20, 900]);
+    let new = || H::new(|c| c.retry.secs = 20);
+    // 第一次就完整收下:不用标旧
+    let mut h = new();
+    h.ask();
+    h.rx(2, &[RESP, r(1), eod(1, t)]);
+    assert_eq!((h.marks, have(&h)), (0, vec!["10.0.1.0".into()]));
+    // 第一台给了两条就断,第二台只有其中一条
+    let mut h = new();
+    h.ask();
+    h.rx(2, &[RESP, r(1), r(2)]);
+    h.drop_conn("");
+    h.run(21);
+    h.ask();
+    h.rx(2, &[RESP, r(2)]);
+    assert_eq!(have(&h), ["10.0.1.0", "10.0.2.0"], "收齐之前先留着");
+    h.rx(2, &[eod(1, t)]);
+    assert_eq!((h.marks, have(&h)), (1, vec!["10.0.2.0".into()]));
+    // 接连两台断在半路,第三台才收齐
+    let mut h = new();
+    for k in [1, 2] {
+        h.ask();
+        h.rx(2, &[RESP, r(k)]);
+        h.drop_conn("");
+        h.run(21);
+    }
+    assert_eq!(have(&h), ["10.0.1.0", "10.0.2.0"]);
+    h.ask();
+    h.rx(2, &[RESP, r(3), eod(1, t)]);
+    assert_eq!(have(&h), ["10.0.3.0"]);
+    // 协议重起时记录整个清掉了,又算第一次
+    let mut h = new();
+    h.ask();
+    h.rx(2, &[RESP, r(1), Pdu::CacheResponse { session: 8 }]);
+    assert!(h.roas.is_empty());
+    h.run(2);
+    h.ask();
+    h.rx(2, &[RESP, r(2), eod(1, t)]);
+    assert_eq!((h.marks, have(&h)), (0, vec!["10.0.2.0".into()]));
 }
 
 /// 这条连接上收齐过的断了还连它;回了几个字节却没收齐的,下次换地址,版本和记录都不动。

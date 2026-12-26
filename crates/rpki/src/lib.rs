@@ -802,8 +802,9 @@ impl Rpki {
 
     fn cache_response(&mut self, raw: &[u8], session: u16) {
         if self.need_reset {
-            if self.last_update.is_some() {
-                // 不是第一次全量:收完后要去掉没再出现的
+            // 手里已经有了,哪怕是没收齐就断的那半份:收完后要去掉没再出现的。
+            // BIRD 只在收齐过之后才这样,半份里多出来的会一直留着
+            if self.last_update.is_some() || self.last_rx_prefix.is_some() {
                 for c in self.channels() {
                     self.out
                         .push_back(Output::Channel(c, ChannelOp::RefreshBegin));
