@@ -1,7 +1,7 @@
 //! 导出:分片 → 通道的有限队列,以及通道一侧的过滤和"宣告过什么"的记录。
 
 use crate::api::*;
-use crate::channel::ChannelShared;
+use crate::channel::{ChannelShared, LimitSet};
 use crate::env::RibEnv;
 use crate::mailbox::Waker;
 use crate::query::{Found, NetView};
@@ -466,6 +466,7 @@ pub struct Exporter {
     rib: Arc<Inner>,
     ch: Arc<ChannelShared>,
     cfg: Arc<ChannelConfig>,
+    lim: Arc<LimitSet>,
     version: u32,
     q: Arc<SubQueue>,
     sent: Arc<Mutex<Exported>>,
@@ -503,6 +504,7 @@ impl Exporter {
             env: RibEnv::new(rib.clone()),
             version: ch.version.load(Acquire),
             cfg: ch.cfg(),
+            lim: ch.limits(),
             gen: rib.next_gen(),
             mark: 0,
             passed: vec![0; rib.shards.len()].into(),
@@ -546,8 +548,9 @@ impl Exporter {
             g.running = Some(self.gen);
             self.version = self.ch.version.load(Acquire);
             self.cfg = self.ch.cfg();
+            self.lim = self.ch.limits();
         }
-        self.ch.export.reset();
+        self.lim.export.reset();
         self.begin = Some(ExportEvent::FeedBegin {
             feed: self.feed,
             initial,
@@ -661,6 +664,7 @@ impl Exporter {
         if v != self.version {
             self.version = v;
             self.cfg = self.ch.cfg();
+            self.lim = self.ch.limits();
         }
         out.extend(self.begin.take());
         let base = out.len();
@@ -878,10 +882,10 @@ impl Exporter {
             return None;
         }
         let st = self.ch.exp();
-        if let (Some(l), Some(r), false) = (self.cfg.limits.export, &new, had) {
+        if let (Some(_), Some(r), false) = (self.cfg.limits.export, &new, had) {
             let n = st.exp_routes.load(Relaxed);
-            let hit = || self.rib.hooks.limit_hit(self.ch.id, LimitDir::Export, l);
-            if self.ch.export.check(l, n, hit) {
+            let hit = |l| self.rib.hooks.limit_hit(self.ch.id, LimitDir::Export, l);
+            if self.lim.export.check(n, hit) {
                 inc(&st.exp_updates_rejected);
                 if self.cfg.trace_filters {
                     self.trace("rejected [limit]", &net, r.src, r.attrs.dest.as_str());

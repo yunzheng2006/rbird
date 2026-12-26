@@ -1640,8 +1640,8 @@ impl Daemon {
             let mut n = (*old).clone();
             n.trace_routes = mask & rbird_conf::debug::ROUTES != 0;
             n.trace_filters = mask & rbird_conf::debug::FILTERS != 0;
-            // 只换跟踪标志,不会引起重载
-            let _ = self.rib.reconfigure_channel(n);
+            // 只换跟踪标志,不会引起重载,也不复位上限
+            let _ = self.rib.reconfigure_channel(n, false);
         }
     }
 

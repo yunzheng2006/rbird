@@ -846,7 +846,8 @@ impl Daemon {
                         .iter()
                         .any(|x| x.id == c.id && x.state == ChannelState::Up)
                     {
-                        if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid)) {
+                        if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid), true)
+                        {
                             log!(Info, "Cannot reconfigure channel {name}.{}: {e}", c.name);
                             p.conf = old;
                             return false;
@@ -894,6 +895,10 @@ impl Daemon {
                     _ => {}
                 }
             }
+        }
+        // 上限的状态已经从头算了,通道没开时显示用的记号也跟着清;现在还超着的,回调随后就到
+        for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+            (c.hit, c.early) = ([false; 3], [false; 3]);
         }
         let is_pipe = matches!(new.kind, ProtoKind::Pipe(_));
         let changed: Vec<_> = new
@@ -987,7 +992,7 @@ impl Daemon {
                 }
                 // 通道的过滤器、限额
                 for c in &new.channels {
-                    if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid)) {
+                    if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid), true) {
                         log!(
                             Info,
                             "Cannot reconfigure channel {}.{}: {e}",

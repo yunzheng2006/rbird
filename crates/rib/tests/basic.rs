@@ -3,7 +3,7 @@ use common::*;
 use rbird_core::*;
 use rbird_rib::*;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn table(rib: &Rib, id: TableId, name: &str, t: NetType) {
@@ -101,9 +101,12 @@ fn export_follows_filter_and_refeed() {
     assert_eq!(p.have.len(), 24);
     // 换过滤器后重发:原来的撤,新的加
     let mut c = (*rib.channel_config(ChannelId(2)).unwrap()).clone();
-    assert_eq!(rib.reconfigure_channel(c.clone()), Ok(Changed::default()));
+    assert_eq!(
+        rib.reconfigure_channel(c.clone(), true),
+        Ok(Changed::default())
+    );
     c.out_filter = filter("odd", |_, r| r.attrs.preference % 2 == 1);
-    assert!(rib.reconfigure_channel(c).unwrap().export);
+    assert!(rib.reconfigure_channel(c, true).unwrap().export);
     e.refeed();
     p.apply(collect(&rib, &mut e));
     assert_eq!(p.have.len(), 26);
@@ -959,7 +962,7 @@ fn replay_never_overwrites_newer() {
     assert_eq!(rib.query_count(q.clone()).shown, 3000);
     let mut cfg = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
     cfg.in_filter = FilterSpec::Accept;
-    assert!(rib.reconfigure_channel(cfg).unwrap().import);
+    assert!(rib.reconfigure_channel(cfg, true).unwrap().import);
     assert!(a.start_reload());
     let t = std::thread::spawn(move || {
         for round in 0..20u16 {
@@ -1908,11 +1911,11 @@ fn early_rejects_look_the_same() {
         // 换配置放开,重新下发
         let mut c = cfg.unwrap();
         c.policy = pol(true);
-        rib.reconfigure_channel(c.clone()).unwrap();
+        rib.reconfigure_channel(c.clone(), true).unwrap();
         e.refeed();
         look(&mut e, "放开之后重新下发");
         c.policy = p.clone();
-        rib.reconfigure_channel(c).unwrap();
+        rib.reconfigure_channel(c, true).unwrap();
         e.refeed();
         look(&mut e, "又收紧,要撤销");
         (log, asked)
@@ -2075,7 +2078,7 @@ fn export_mode_changes_only_while_stopped() {
     let set = |m| {
         let mut c = (*rib.channel_config(ChannelId(2)).unwrap()).clone();
         c.mode = m;
-        rib.reconfigure_channel(c)
+        rib.reconfigure_channel(c, true)
     };
     let routes = |e: &mut Exporter| {
         let mut p = Peer::default();
@@ -2097,6 +2100,264 @@ fn export_mode_changes_only_while_stopped() {
     e.start();
     assert_eq!(routes(&mut e), 20);
     assert_eq!(rib.channel_stats(ChannelId(2)).unwrap().exp_routes, 20);
+}
+
+/// 换配置时上限的状态从头算,配置一字没改也算;只换别的参数(`debug` 命令)的不算。
+#[test]
+fn reconfigure_restarts_limits() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let block = |max| {
+        let action = LimitAction::Block;
+        Some(Limit { max, action })
+    };
+    let mut i = chan(&rib, 1, T0, |c| c.limits.import = block(4)).importer();
+    let mut give = |k: u32, on: bool| {
+        let a = on.then(|| attrs(100, "198.51.100.1"));
+        send(&mut i, &format!("10.0.{k}.0/24"), a);
+        rib.settle();
+        rib.channel_stats(ChannelId(1)).unwrap().imp_routes
+    };
+    let set = |max, configure| {
+        let mut c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+        c.limits.import = block(max);
+        rib.reconfigure_channel(c, configure).unwrap();
+        rib.settle();
+        let hit = rib.limit_state(ChannelId(1)).unwrap().1;
+        (hit, log.limits.lock().unwrap().len())
+    };
+    for k in 0..6 {
+        give(k, true);
+    }
+    // 没进表的那两条再撤一次不影响条数
+    assert_eq!((give(5, false), give(0, false)), (4, 3));
+    assert_eq!(give(6, true), 3);
+    assert_eq!(set(4, false), (true, 1));
+    assert_eq!(give(6, true), 3);
+    // 原样再换一次就放开,再顶到又报
+    assert_eq!(set(4, true), (false, 1));
+    assert_eq!((give(6, true), give(7, true)), (4, 4));
+    assert_eq!(set(4, true), (false, 2));
+    // 降到现有条数以下:当场报、挡住;抬上去:放开
+    assert_eq!(set(3, true), (true, 3));
+    assert_eq!(give(7, true), 4);
+    assert_eq!(set(9, true), (false, 3));
+    assert_eq!(give(7, true), 5);
+}
+
+/// 同一次换配置里先删了一批路由,再核上限:删的还没轮到做,不能按删之前的条数报。
+#[test]
+fn limits_are_verified_after_earlier_withdrawals() {
+    let (rib, log) = rib(4, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let max = 3;
+    let warn = Some(Limit {
+        max,
+        action: LimitAction::Warn,
+    });
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    let src = i.source(0);
+    let mut all = |on: bool| {
+        for k in 0..20_000u32 {
+            i.update(RouteUpdate {
+                net: net(&format!("10.{}.{}.0/24", k >> 8, k & 255)),
+                src,
+                attrs: on.then(|| Arc::new(attrs(100, "198.51.100.1"))),
+            });
+        }
+        while !i.flush() {
+            std::thread::yield_now();
+        }
+    };
+    all(true);
+    rib.settle();
+    all(false);
+    let mut c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+    c.limits.import = warn;
+    rib.reconfigure_channel(c, true).unwrap();
+    rib.settle();
+    assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, 0);
+    assert!(log.limits.lock().unwrap().is_empty());
+}
+
+/// 同一次换配置里先加了一批路由,撞上了上限,随后才轮到通道:状态仍从头算。
+#[test]
+fn limits_restart_after_earlier_additions() {
+    for (action, want) in [
+        (LimitAction::Block, (false, 1)),
+        (LimitAction::Warn, (true, 2)),
+    ] {
+        let (rib, log) = rib(4, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        let limit = Some(Limit { max: 3, action });
+        let mut i = chan(&rib, 1, T0, |c| c.limits.import = limit).importer();
+        let src = i.source(0);
+        for k in 0..20_000u32 {
+            i.update(RouteUpdate {
+                net: net(&format!("10.{}.{}.0/24", k >> 8, k & 255)),
+                src,
+                attrs: Some(Arc::new(attrs(100, "198.51.100.1"))),
+            });
+        }
+        i.flush_wait();
+        let c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+        rib.reconfigure_channel(c, true).unwrap();
+        rib.settle();
+        let hit = rib.limit_state(ChannelId(1)).unwrap().1;
+        assert_eq!((hit, log.limits.lock().unwrap().len()), want);
+    }
+}
+
+/// 把一个分片停在回调里,等放行。`armed` 之前的回调不停。
+struct Stop {
+    armed: std::sync::atomic::AtomicBool,
+    at: std::sync::mpsc::SyncSender<()>,
+    go: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+impl Stop {
+    fn stop(&self) {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let go = self.go.lock().unwrap().take();
+        if let Some(go) = go {
+            self.at.send(()).unwrap();
+            go.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+    }
+}
+impl RibHooks for Stop {
+    fn warn(&self, _: &str) {}
+    fn limit_hit(&self, _: ChannelId, _: LimitDir, _: Limit) {
+        self.stop();
+    }
+    fn trace(&self, _: &Trace<'_>) {
+        self.stop();
+    }
+    fn flushed(&self, _: ChannelId) {}
+    fn roa_changed(&self, _: TableId) {}
+}
+type Stopped = (
+    Rib,
+    Arc<Stop>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+);
+fn stoppable(shards: usize, armed: bool) -> Stopped {
+    let (at, stopped) = std::sync::mpsc::sync_channel(1);
+    let (go, wait) = std::sync::mpsc::channel();
+    let hooks = Arc::new(Stop {
+        armed: armed.into(),
+        at,
+        go: Mutex::new(Some(wait)),
+    });
+    let rib = Rib::new(RibConfig {
+        shards,
+        ..RibConfig::new(hooks.clone())
+    });
+    (rib, hooks, stopped, go)
+}
+fn block_import(rib: &Rib, max: u32) {
+    let mut c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
+    let action = LimitAction::Block;
+    c.limits.import = Some(Limit { max, action });
+    rib.reconfigure_channel(c, true).unwrap();
+}
+/// 一批里给 `range` 这些前缀。
+fn give_many(i: &mut Importer, range: std::ops::Range<u32>, on: bool) {
+    let src = i.source(0);
+    for k in range {
+        i.update(RouteUpdate {
+            net: net(&format!("10.{}.{}.0/24", k >> 8, k & 255)),
+            src,
+            attrs: on.then(|| Arc::new(attrs(100, "198.51.100.1"))),
+        });
+    }
+    i.flush_wait();
+}
+fn imported(rib: &Rib) -> (u32, bool) {
+    let n = rib.channel_stats(ChannelId(1)).unwrap().imp_routes;
+    (n, rib.limit_state(ChannelId(1)).unwrap().1)
+}
+
+/// 换配置时分片正处理到一批的中间,手里还是旧上限:不能把刚从头算的状态又标成挡住,
+/// 新上限没到,后来的都要收。连着换两次也一样。
+#[test]
+fn raised_limit_is_not_undone_by_a_busy_shard() {
+    for then in [vec![100], vec![100, 4]] {
+        let (rib, _hooks, stopped, go) = stoppable(1, true);
+        table(&rib, T0, "master4", NetType::Ip4);
+        let mut i = chan(&rib, 1, T0, |c| {
+            let action = LimitAction::Block;
+            c.limits.import = Some(Limit { max: 2, action });
+        })
+        .importer();
+        // 十条在同一批里,第三条撞上限
+        give_many(&mut i, 0..10, true);
+        stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+        for max in &then {
+            block_import(&rib, *max);
+        }
+        go.send(()).unwrap();
+        rib.settle();
+        assert_eq!(imported(&rib), (2, false), "{then:?}");
+        give_many(&mut i, 20..22, true);
+        rib.settle();
+        assert_eq!(imported(&rib), (4, false), "{then:?}");
+    }
+}
+
+/// 通道刚开、分片还没轮到加它,配置又连着换了两次:已有的条数只能数一遍。
+#[test]
+fn routes_are_counted_once_when_reconfigured_right_after_opening() {
+    let (rib, _hooks, stopped, go) = stoppable(1, true);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut busy = chan(&rib, 2, T0, |c| {
+        let action = LimitAction::Block;
+        c.limits.import = Some(Limit { max: 1, action });
+    })
+    .importer();
+    give_many(&mut busy, 100..103, true);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    give_many(&mut i, 0..3, true);
+    block_import(&rib, 50);
+    block_import(&rib, 4);
+    go.send(()).unwrap();
+    rib.settle();
+    assert_eq!(imported(&rib), (3, false));
+    give_many(&mut i, 3..4, true);
+    rib.settle();
+    assert_eq!(imported(&rib), (4, false));
+}
+
+/// 同一次换配置里先删一大批、再设上限、又加几条,而有一个分片删得慢:别的分片不能拿还没删完的
+/// 条数去判新上限。
+#[test]
+fn a_slow_shard_does_not_count_against_the_new_limit() {
+    let (rib, hooks, stopped, go) = stoppable(4, false);
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |c| c.trace_routes = true).importer();
+    give_many(&mut i, 0..2000, true);
+    rib.settle();
+    assert_eq!(imported(&rib), (2000, false));
+    hooks.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    give_many(&mut i, 5..2000, false);
+    stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    // 另外三个删完了,停着的那个还剩一大半
+    let mut last = 0;
+    until("另外几个分片删完", || {
+        let n = imported(&rib).0;
+        std::thread::sleep(Duration::from_millis(20));
+        std::mem::replace(&mut last, n) == n && n < 1000
+    });
+    assert!(last > 100, "{last}");
+    block_import(&rib, 50);
+    give_many(&mut i, 3000..3040, true);
+    std::thread::sleep(Duration::from_millis(100));
+    go.send(()).unwrap();
+    rib.settle();
+    assert_eq!(imported(&rib), (45, false));
 }
 
 /// 开着 `import table` 时改接收上限:按过滤前的条数检查,不是主表的。
@@ -2123,7 +2384,7 @@ fn receive_limit_counts_import_table_on_reconfigure() {
         let mut c = (*rib.channel_config(ChannelId(1)).unwrap()).clone();
         let action = LimitAction::Disable;
         c.limits.receive = Some(Limit { max, action });
-        rib.reconfigure_channel(c).unwrap();
+        rib.reconfigure_channel(c, true).unwrap();
         rib.settle();
         log.limits.lock().unwrap().len()
     };

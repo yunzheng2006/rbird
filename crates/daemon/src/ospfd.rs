@@ -753,7 +753,7 @@ impl Worker {
         }
         ch.mode = ExportMode::Optimal;
         ch.policy = Preexport::new(x.proto, x.p.config());
-        if let Err(e) = x.rib.reconfigure_channel(ch) {
+        if let Err(e) = x.rib.reconfigure_channel(ch, true) {
             // 换表一类主线程比较配置时就已经判为重启,走不到这里
             let m = format!("{}: Cannot reconfigure channel: {e}", x.name);
             self.back.give(Back::Log(BLevel::Bug, m));
