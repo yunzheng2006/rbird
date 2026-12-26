@@ -144,12 +144,13 @@ pub(crate) fn check(cfg: &Config) -> Vec<Warning> {
                     groups.push(Group {
                         name,
                         sites: Vec::new(),
+                        seen: HashSet::new(),
                         peers: Vec::new(),
                     });
                     groups.len() - 1
                 });
                 let g = &mut groups[i];
-                if !g.sites.contains(s) {
+                if g.seen.insert(s.clone()) {
                     g.sites.push(s.clone());
                 }
                 for x in &hit {
@@ -200,5 +201,7 @@ fn place(cfg: &Config, p: &ProtoConfig, f: FilterId, s: &Site) -> String {
 struct Group {
     name: Arc<str>,
     sites: Vec<Site>,
+    /// `sites` 里已经有的。
+    seen: HashSet<Site>,
     peers: Vec<Arc<str>>,
 }

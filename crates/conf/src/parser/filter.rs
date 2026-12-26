@@ -1854,6 +1854,7 @@ impl Parser<'_> {
     }
     /// 把刚解析完的这段代码里记下的位置归到它名下。
     fn keep_sites(&mut self, unit: u32) {
+        debug_assert!(self.prog.sites.last().is_none_or(|s| s.0 <= unit));
         let name = self.prog.units[unit as usize].name.clone();
         for (code, p) in self.assigned.drain(..) {
             // 同一个文件的共用一份文件名

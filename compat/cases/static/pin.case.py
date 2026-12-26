@@ -8,6 +8,10 @@ from common import head, link, wait_from  # noqa: E402
 
 COVERS = ["SW-006", "CMD-050"]
 MUTATE = ("preference 245", "preference 90")
+EMPTY_OK = {
+    "n1 不再导出本机静态:n2 内核": "只剩网段那一条,整行被当成一个字典,里头的 flags 本来就是空的;这一步看的是该前缀从客户端消失",
+    "n2 日志里没有提示": "裸 via 不生效时官方什么也不写,记的就是没有",
+}
 
 EP = "198.51.100.7/32"
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
