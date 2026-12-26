@@ -44,6 +44,12 @@ pub fn usage(s: &Sample) -> String {
     }
 }
 
+/// 一共能用多少内存(字节):配置的、控制组的、物理内存的一部分,取最小。
+pub fn usable(l: &Limits) -> u64 {
+    let s = Sampler::new(l.memory, l.ram_share).sample(BTime::now(), 0);
+    s.limit
+}
+
 pub fn monitor(
     l: &Limits,
     p: Arc<Pressure>,

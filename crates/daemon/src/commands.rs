@@ -798,6 +798,13 @@ impl Daemon {
                 waiting.count()
             ),
         );
+        if self.recheck_waiting() {
+            let kept = size(self.rib.recheck_bytes() as u64);
+            row(
+                "ROA recheck:",
+                format!("waiting, about {} kept", kept.trim()),
+            );
+        }
         row("Route updates:", format!("{} waiting", self.rib.backlog()));
         // 三样都问真正用到它们的地方,不在这里另算
         row("Conservative:", self.conserve.text(BTime::now()));
@@ -1451,6 +1458,21 @@ impl Daemon {
             o.more(
                 1006,
                 format!("    Missing routes: {lost} (refused or dropped under memory pressure)"),
+            );
+        }
+        let recheck = self.rib.recheck_report(c.id).unwrap_or_default();
+        if !recheck.waiting && recheck.missed() > 0 {
+            // 一直留着:这些可能判错了,要等对端重发
+            o.more(
+                1006,
+                format!("    ROA recheck:    done, {} not checked", recheck.missed()),
+            );
+        }
+        if let Some(r) = Some(recheck).filter(|r| r.waiting) {
+            let (kept, lost) = (r.kept[0] + r.kept[1], r.lost[0] + r.lost[1]);
+            o.more(
+                1006,
+                format!("    ROA recheck:    waiting for the first full load, {kept} kept, {lost} not kept"),
             );
         }
         if self.unsure(c.id) {

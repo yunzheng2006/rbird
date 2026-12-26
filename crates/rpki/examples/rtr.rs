@@ -49,7 +49,8 @@ fn main() {
                     roas.clear();
                     c.start(now);
                 }
-                Output::State(_) => {}
+                // 只有一个地址,没有别的可换
+                Output::State(_) | Output::Spent => {}
                 Output::Connect(id) => {
                     match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
                         Ok(s) => {

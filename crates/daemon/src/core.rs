@@ -94,6 +94,8 @@ pub const T_KERNEL: TimerId = TimerId(9);
 pub const T_ACCEPT: TimerId = TimerId(10);
 /// 保守模式到时间了。
 pub const T_CONSERVE: TimerId = TimerId(11);
+/// 等首次 ROA 收齐,见 `recheck.rs`。
+pub const T_RECHECK: TimerId = TimerId(12);
 /// `protocol mrt` 各有一个,低 32 位是协议编号。
 const T_MRT: u64 = 1 << 32;
 pub fn mrt_timer(p: ProtoId) -> TimerId {
@@ -154,6 +156,7 @@ pub struct Daemon {
     /// 主线程最久的一次停顿(微秒)和当时在做什么;看过就清零。
     pub stall: (i64, &'static str),
     gr: Gr,
+    pub(crate) recheck: crate::recheck::Recheck,
     pressure: Arc<Pressure>,
     pub overload: Control,
     pub losses: crate::overload::Losses,
@@ -320,6 +323,7 @@ fn rib_channel(p: &Conf, c: &rbird_conf::ChannelConfig, rid: RouterId) -> rbird_
         o.import_table = b.import_table;
         o.export_table = b.export_table;
     }
+    o.recheck = !crate::recheck::tables(&p.all, c).is_empty();
     // 协议级和通道级的调试标志取并集
     let debug = c.debug | p.debug;
     o.trace_routes = debug & rbird_conf::debug::ROUTES != 0;
@@ -396,6 +400,7 @@ impl Daemon {
             query: 0,
             stall: Default::default(),
             gr,
+            recheck: Default::default(),
             conserve: Conserve::new(p.conservative, p.crashes, now, p.limits.crash_window),
             pressure: p.pressure,
         }
@@ -429,6 +434,7 @@ impl Daemon {
                 .choose_router_id(&cfg)
                 .ok_or("Cannot determine router ID, please configure it manually")?,
         };
+        self.recheck_boot(&cfg);
         for p in &self.protos {
             self.create_session(p);
         }
@@ -2360,6 +2366,7 @@ impl Daemon {
             TimerId(n) if n & T_MRT != 0 => self.mrt_timer(ProtoId(n as u32)),
             T_LOAD => self.overload_step(),
             T_CONSERVE => self.conserve_step(),
+            T_RECHECK => self.recheck_step(),
             T_SETTLE => self.settle_late(),
             T_QUERY => self.start_queries(),
             T_KERNEL => self.kernel_silent(),
@@ -2482,6 +2489,9 @@ impl Daemon {
             Msg::LimitHit(c, dir, l) => self.limit_hit(c, dir, l),
             Msg::RoaChanged(t) => self.roa_changed(t),
             Msg::GrSettled => self.gr_settled(),
+            Msg::RoaLoaded(p) => self.roa_loaded(p),
+            Msg::RoaSettled(t) => self.roa_settled(t),
+            Msg::Rechecked(c) => self.rechecked(c),
             Msg::Settled(n) => {
                 self.settled = self.settled.max(n);
                 let n = self.settled;
@@ -2787,10 +2797,14 @@ impl Daemon {
             .filter(|c| c.gr_lock)
             .count()
     }
-    /// 没有要等的了,恢复提前结束。先等已经送进路由表的都处理完、下一跳也重算完:
-    /// 内核协议放开时照当时的表整张下发,早了会把旧路由先写成别的下一跳再改回来。
-    fn gr_check(&mut self) {
+    /// 没有要等的了,恢复提前结束。先等首次 ROA 收齐后的重判(最多等 10 秒,见 `hold_recovery()`),再等已经送进
+    /// 路由表的都处理完、下一跳也重算完:内核协议放开时照当时的表整张下发,早了会把旧路由先写成别的下一跳再改回来。
+    /// 次序不能反:重判要撤的那些,也得处理完才放开。
+    pub fn gr_check(&mut self) {
         if !self.gr.active || self.gr.settling || self.gr_locks() > 0 {
+            return;
+        }
+        if self.hold_recovery() {
             return;
         }
         let (fence, mb) = (self.rib.fence(), self.r.mailbox());

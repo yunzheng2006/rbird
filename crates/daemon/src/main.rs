@@ -28,6 +28,7 @@ mod msg;
 mod ospfd;
 mod overload;
 mod proto;
+mod recheck;
 mod route;
 mod rpkid;
 mod settled;
@@ -338,6 +339,9 @@ fn assemble(
     let mut rc = RibConfig::new(Arc::new(msg::Hooks(mb.clone())));
     rc.shards = pick(limits.shards);
     rc.tuning.direct = limits.direct;
+    rc.tuning.max_recheck = limits
+        .recheck
+        .unwrap_or_else(|| overload::usable(&limits) / 10) as usize;
     let pressure: Arc<Pressure> = rc.pressure.clone();
     if conservative {
         // 起线程之前设好:第一批活就按小的来

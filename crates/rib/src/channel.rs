@@ -2,6 +2,7 @@
 
 use crate::api::*;
 use crate::export::Exported;
+use crate::recheck::Recheck;
 use crate::sync::Mutex;
 use rbird_core::*;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::*};
@@ -65,6 +66,9 @@ pub(crate) struct ChannelShared {
     pub receive: LimitCell,
     pub export: LimitCell,
     pub intake: IntakeCell,
+    pub recheck: Recheck,
+    /// 标旧以后没有再说起、清掉了的,一共几条。
+    pub swept: AtomicU32,
     /// 宣告过什么。归导出方写,`show route exported` 读。
     pub sent: Arc<Mutex<Exported>>,
     /// 这个通道的路由和属性大约占多少内存。
@@ -91,6 +95,8 @@ impl ChannelShared {
             receive: LimitCell::default(),
             export: LimitCell::default(),
             intake: IntakeCell::default(),
+            recheck: Recheck::default(),
+            swept: AtomicU32::new(0),
             sent: Arc::new(Mutex::new(Exported::default())),
             mem,
         }

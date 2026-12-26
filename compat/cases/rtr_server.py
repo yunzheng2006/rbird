@@ -1,7 +1,7 @@
 """假的 RTR 缓存服务器(RFC 6810 / 8210),只为用例。
 
 python3 rtr_server.py 端口 库文件 最高版本 记录文件
-库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error"}
+库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error|cut|half"}
 库文件变了就发 Serial Notify;每次查询重新读库。
 """
 import ipaddress
@@ -96,10 +96,17 @@ def client(c):
                 return
             st["v"] = v
             d = load()
+            if d.get("mode") == "cut":  # 连得上,一问就断
+                c.close()
+                return
             if d.get("mode") == "garbage":
                 c.sendall(b"\xff" * 64)
             elif d.get("mode") == "error":
                 c.sendall(pdu(v, 10, 2, struct.pack("!II", 0, 0)))  # 没有数据
+            elif d.get("mode") == "half":  # 数据没发完就断
+                c.sendall(answer(v, {**d, "mode": "short"}, set()))
+                c.close()
+                return
             elif t == 2:
                 c.sendall(answer(v, d, set()))
             elif t == 1:

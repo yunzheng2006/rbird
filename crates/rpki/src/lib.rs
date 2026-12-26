@@ -13,6 +13,12 @@ const SEC: i64 = 1_000_000;
 pub const MAX_PDU: usize = 65536;
 /// BIRD 的发送缓冲,决定 Error 报文里能附带多长的原报文。
 const TX_BUFFER: usize = 4096;
+/// 同样的失败隔这么久才再写一次日志。
+const REPEAT: i64 = 3600 * SEC;
+/// 收齐过之后,接连几次一个字节也没收到才怀疑是版本不对。
+const MUTE_LIMIT: u8 = 3;
+/// 记着多少种写过日志的失败。
+const MAX_FAILURES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Interval {
@@ -148,6 +154,7 @@ pub struct SockId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogClass {
     Trace,
+    Info,
     Warn,
 }
 
@@ -166,6 +173,9 @@ pub enum Output {
     Connect(SockId),
     /// 先尽量把已给的字节写出去,再关。
     Close(SockId),
+    /// 刚关掉的那条连接没用上:对方那个地址上哪一版都没有回音,或者回了但一次也没收齐。
+    /// 主机名还有别的地址时,下次换一个。
+    Spent,
     Send(SockId, Vec<u8>),
     /// 加(有属性)或撤一条 ROA。来源编号用 0。
     Route(Chan, Net, Option<Arc<RouteAttrs>>),
@@ -216,6 +226,18 @@ pub struct Rpki {
     /// 上次因致命错误停下的时刻,防止和坏服务器来回猛连。
     fatal_at: Option<BTime>,
     t_open: Option<BTime>,
+    /// 这条连接连的是哪个地址。
+    peer: Option<IpAddr>,
+    /// 这条连接上收到过东西。
+    heard: bool,
+    /// 这条连接上收齐过。
+    fed: bool,
+    /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
+    mute: u8,
+    /// 上次收齐用的版本。
+    good: u8,
+    /// 写过日志的失败(版本、地址、原因和怎么办)和写的时刻。收齐一次就清空。
+    failures: Vec<(u8, Option<IpAddr>, String, BTime)>,
 }
 
 impl Rpki {
@@ -249,6 +271,12 @@ impl Rpki {
             t_expire: None,
             fatal_at: None,
             t_open: None,
+            peer: None,
+            heard: false,
+            fed: false,
+            mute: 0,
+            good: cf.max_version,
+            failures: vec![],
             cf,
         }
     }
@@ -273,6 +301,41 @@ impl Rpki {
         let t = format!("{}: {s}", self.name);
         self.out.push_back(Output::Log(LogClass::Warn, t));
     }
+    fn info(&mut self, s: impl std::fmt::Display) {
+        let t = format!("{}: {s}", self.name);
+        self.out.push_back(Output::Log(LogClass::Info, t));
+    }
+    /// 日志里怎么称呼服务器。
+    fn server(&self) -> String {
+        let (h, p) = (&self.cf.host, self.cf.port);
+        match self.peer {
+            Some(ip) if self.cf.ip.is_none() => format!("{h} ({ip}) port {p}"),
+            _ => format!("{h} port {p}"),
+        }
+    }
+    /// 一次没成,`next` 是接下来怎么办。BIRD 这里只有调试日志;校验一直没起来必须看得见。
+    fn failed(&mut self, why: &str, next: &str) {
+        let (now, v, ip) = (self.now, self.version, self.peer);
+        let what = format!("{why}; {next}");
+        self.failures.retain(|f| now.0 - f.3 .0 < REPEAT);
+        if self
+            .failures
+            .iter()
+            .any(|f| (f.0, f.1, &f.2) == (v, ip, &what))
+        {
+            return;
+        }
+        if self.failures.len() >= MAX_FAILURES {
+            self.failures.remove(0);
+        }
+        let s = self.server();
+        self.warn(format_args!("RTR server {s}, protocol version {v}: {what}"));
+        self.failures.push((v, ip, what, now));
+    }
+    fn next_retry(&self) -> String {
+        format!("next attempt in {} s", self.retry)
+    }
+
     fn set_proto(&mut self, s: ProtoState) {
         if self.proto != s {
             self.proto = s;
@@ -296,6 +359,8 @@ impl Rpki {
         n.out = std::mem::take(&mut self.out);
         n.now = now;
         n.fatal_at = fatal;
+        n.peer = self.peer;
+        n.failures = std::mem::take(&mut self.failures);
         *self = n;
         self.set_proto(ProtoState::Start);
         self.go(State::Connecting);
@@ -329,6 +394,8 @@ impl Rpki {
     fn open(&mut self) {
         self.trace(D_EVENTS, "Opening a connection");
         self.next_sock += 1;
+        self.heard = false;
+        self.fed = false;
         let s = SockId(self.next_sock);
         self.sock = Some(s);
         self.out.push_back(Output::Connect(s));
@@ -367,6 +434,12 @@ impl Rpki {
                 self.t_refresh = self.after(self.refresh);
                 self.schedule_expire();
                 self.t_retry = None;
+                if !std::mem::take(&mut self.failures).is_empty() {
+                    let (s, v) = (self.server(), self.version);
+                    self.info(format_args!(
+                        "RTR server {s}: synchronized, protocol version {v}"
+                    ));
+                }
             }
             State::Reset => {
                 self.need_reset = true;
@@ -459,7 +532,75 @@ impl Rpki {
             self.trace(D_EVENTS, format_args!("Lost connection: {why}"));
         }
         self.sock = None;
+        let why = if why.is_empty() {
+            "closed by the server"
+        } else {
+            why
+        };
+        if !self.connected {
+            let n = self.next_retry();
+            self.failed(&format!("cannot connect: {why}"), &n);
+            self.go(State::Transport);
+        } else if self.heard {
+            self.lost(&format!("connection lost: {why}"));
+        } else {
+            self.ignored(&format!("connection lost before any reply: {why}"));
+        }
+    }
+
+    /// 有过回音,后来断了或没了下文。这条连接上收齐过的,下次还连它;一次也没收齐的换一个,
+    /// 不然碰上总是回一半就断的,别的地址好了也轮不到。
+    fn lost(&mut self, why: &str) {
+        let (fed, n) = (self.fed, self.next_retry());
+        self.failed(why, &n);
         self.go(State::Transport);
+        if !fed {
+            self.out.push_back(Output::Spent);
+        }
+    }
+
+    /// 查询发了,一个字节也没回来。有的服务器遇到不认识的版本不报错,直接断开或不理,
+    /// 所以降一版马上再试;BIRD 会一直用原来的版本等重试间隔。
+    /// 这次起动以来收齐过的,多半只是网络断了,接连几次都这样才降:同一个地址后面可能换了一台。
+    fn ignored(&mut self, why: &str) {
+        let first = self.last_update.is_none();
+        self.mute = self.mute.saturating_add(1);
+        let suspect = first || self.mute >= MUTE_LIMIT;
+        if suspect && self.version > self.cf.min_version {
+            let v = self.version - 1;
+            let kept = if first { "" } else { ", keeping the ROAs" };
+            self.failed(why, &format!("trying version {v} now{kept}"));
+            self.version = v;
+            self.need_reset = true;
+            self.serial = 0;
+            self.go(State::FastReconnect);
+        } else {
+            let n = self.next_retry();
+            self.failed(why, &n);
+            if suspect {
+                // 哪一版都不行,不是版本的事:下一轮从头来
+                self.version = if first {
+                    self.cf.max_version
+                } else {
+                    self.good.clamp(self.cf.min_version, self.cf.max_version)
+                };
+                self.mute = 0;
+            }
+            self.go(State::Transport);
+            if suspect {
+                self.out.push_back(Output::Spent);
+            }
+        }
+    }
+
+    /// 接下来连的是这个地址。
+    pub fn trying(&mut self, ip: IpAddr) {
+        self.peer = Some(ip);
+    }
+    /// 这个地址连不上,马上换同一个主机名的下一个。
+    pub fn skipped(&mut self, now: BTime, why: &str) {
+        self.now = now;
+        self.failed(&format!("cannot connect: {why}"), "trying the next address");
     }
 
     pub fn next_timeout(&self) -> Option<BTime> {
@@ -505,7 +646,7 @@ impl Rpki {
                             "Sync takes more time than refresh interval {r}s, resetting connection"
                         ),
                     );
-                    self.go(State::Transport);
+                    self.lost(&format!("no data for {r} s"));
                 }
                 _ => {}
             }
@@ -520,7 +661,15 @@ impl Rpki {
                     if stuck {
                         let r = self.retry;
                         self.trace(D_EVENTS, format_args!("Sync takes more time than retry interval {r}s, resetting connection."));
-                        self.go(State::Transport);
+                        if !self.connected {
+                            let n = self.next_retry();
+                            self.failed(&format!("cannot connect: no answer for {r} s"), &n);
+                            self.go(State::Transport);
+                        } else if self.heard {
+                            self.lost(&format!("no data for {r} s"));
+                        } else {
+                            self.ignored(&format!("no reply for {r} s"));
+                        }
                     }
                 }
                 State::NoIncrUpdate | State::NoData => self.go(State::Reset),
@@ -536,6 +685,10 @@ impl Rpki {
         self.now = now;
         if self.sock != Some(s) || !self.connected {
             return;
+        }
+        if !data.is_empty() {
+            self.heard = true;
+            self.mute = 0;
         }
         let mut buf = std::mem::take(&mut self.rx);
         buf.extend_from_slice(data);
@@ -561,6 +714,7 @@ impl Rpki {
 
     fn fatal(&mut self, code: ErrorCode, raw: &[u8], text: &str) {
         self.send_error(code, raw, text);
+        self.failed(&format!("bad data: {text}"), "starting over");
         self.go(State::Fatal);
     }
 
@@ -648,8 +802,9 @@ impl Rpki {
 
     fn cache_response(&mut self, raw: &[u8], session: u16) {
         if self.need_reset {
-            if self.last_update.is_some() {
-                // 不是第一次全量:收完后要去掉没再出现的
+            // 手里已经有了,哪怕是没收齐就断的那半份:收完后要去掉没再出现的。
+            // BIRD 只在收齐过之后才这样,半份里多出来的会一直留着
+            if self.last_update.is_some() || self.last_rx_prefix.is_some() {
                 for c in self.channels() {
                     self.out
                         .push_back(Output::Channel(c, ChannelOp::RefreshBegin));
@@ -745,6 +900,7 @@ impl Rpki {
                 take(cf.retry.keep, retry, check_retry, 0),
                 take(cf.expire.keep, expire, check_expire, 0),
             );
+            let old = (self.refresh, self.retry, self.expire);
             // 0 不是合法值,借它表示"沿用原来的"
             for (v, cur) in [
                 (a, &mut self.refresh),
@@ -754,6 +910,14 @@ impl Rpki {
                 if v != 0 {
                     *cur = v;
                 }
+            }
+            let new = (self.refresh, self.retry, self.expire);
+            if new != old {
+                let c = (cf.refresh.secs, cf.retry.secs, cf.expire.secs);
+                self.info(format_args!(
+                    "RTR server set refresh {} s, retry {} s, expire {} s (configured {} s, {} s, {} s)",
+                    new.0, new.1, new.2, c.0, c.1, c.2
+                ));
             }
             let k = |i: Interval| if i.keep { "keeps " } else { "" };
             let t = format!(
@@ -774,13 +938,19 @@ impl Rpki {
             }
         }
         self.last_update = Some(self.now);
+        self.good = self.version;
+        self.fed = true;
         self.serial = serial;
         self.go(State::Established);
     }
 
     fn rx_error(&mut self, ver: u8, code: u16) {
         match code {
-            2 => self.go(State::NoData),
+            2 => {
+                let n = self.next_retry();
+                self.failed("the server has no data yet", &n);
+                self.go(State::NoData);
+            }
             4 => {
                 self.trace(D_PACKETS, "Client uses unsupported protocol version");
                 let v = self.version;
@@ -789,18 +959,36 @@ impl Rpki {
                         D_EVENTS,
                         format_args!("Downgrading from protocol version {v} to version {ver}"),
                     );
+                    self.failed(
+                        "the server does not support this version",
+                        &format!("trying version {ver} now"),
+                    );
                     self.version = ver;
                     self.go(State::FastReconnect);
                 } else {
                     self.trace(D_PACKETS, format_args!("Got UNSUPPORTED_PROTOCOL_VER error PDU with invalid values, current version: {v}, PDU version: {ver}"));
+                    self.failed(
+                        &format!("the server rejected this version and answered in version {ver}"),
+                        "starting over",
+                    );
                     self.go(State::Fatal);
                 }
             }
-            0 | 1 | 3 | 5 => self.go(State::Fatal),
+            0 | 1 | 3 | 5 => {
+                self.failed(
+                    &format!("the server reported error {code}"),
+                    "starting over",
+                );
+                self.go(State::Fatal);
+            }
             _ => {
                 self.trace(
                     D_PACKETS,
                     format_args!("Error unknown, server sent unsupported error code {code}"),
+                );
+                self.failed(
+                    &format!("the server reported error {code}"),
+                    "starting over",
                 );
                 self.go(State::Fatal);
             }
@@ -850,6 +1038,13 @@ impl Rpki {
             self.go(State::Reset);
         }
         Reconfigure::Applied
+    }
+
+    /// 起动以来收到过 End of Data。之后断开重连、ROA 过期,仍然为真。
+    ///
+    /// 只说明收齐了:此前的 `Output` 可能还没取走,更不等于已经进了路由表。
+    pub fn loaded(&self) -> bool {
+        self.last_update.is_some()
     }
 
     /// `show protocols` 的 info 栏。

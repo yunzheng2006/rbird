@@ -11,7 +11,7 @@ use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
 use crate::roa::RoaTable;
-use crate::shard::{Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
+use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
@@ -91,6 +91,10 @@ pub struct Importer {
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
+    /// 重放的是等首次 ROA 收齐的那些(见 `recheck.rs`),走到了哪一遍。
+    recheck: Option<Pass>,
+    /// 等重判的占到上限了。
+    over: bool,
     /// 往 ROA 表里交的才有:表、它的订阅编号。
     roa: Option<(Arc<RoaTable>, u32)>,
     /// 收下了、还没提前生效的 ROA;提前生效过、还没全送进分片的那一轮。
@@ -105,6 +109,16 @@ pub struct Importer {
     handed: u64,
     /// 整理好了、分片还没全收下的,最晚什么时候该接着送。
     started: Option<Instant>,
+}
+
+/// 重判走到了哪一遍。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pass {
+    /// 内存不够:放行的按现在的 ROA 重判,仍放行的释放,该拒的不撤、接着留;被拒的接着留。
+    Early,
+    /// 最后一次,先放行的,再被拒的。
+    Accepted,
+    Rejected,
 }
 
 /// [`Importer::flush_some`] 送到了哪一步。
@@ -164,6 +178,7 @@ fn put(v: &mut Gifts, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host
 impl Importer {
     pub(crate) fn new(rib: Arc<Inner>, ch: Arc<ChannelShared>) -> Self {
         let n = rib.shards.len();
+        ch.recheck.users.fetch_add(1, SeqCst);
         Self {
             env: RibEnv::new(rib.clone()),
             version: ch.version.load(Acquire),
@@ -183,6 +198,8 @@ impl Importer {
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
             replay: None,
+            recheck: None,
+            over: false,
             roa: rib.roa_sub(ch.cfg().table),
             fresh: Vec::new(),
             round: None,
@@ -223,7 +240,11 @@ impl Importer {
         let v = self.ch.version.load(Acquire);
         if v != self.version {
             self.version = v;
-            self.cfg = self.ch.cfg();
+            let new = self.ch.cfg();
+            let old = std::mem::replace(&mut self.cfg, new);
+            if self.ch.recheck.unfinished() && !old.in_filter.same(&self.cfg.in_filter) {
+                self.forget_kept();
+            }
         }
     }
 
@@ -341,8 +362,10 @@ impl Importer {
                 ItemKind::Withdraw
             }
             Some(a) => {
-                self.counted[0] += 1;
+                // 重判不是又收到一次
+                self.counted[0] += (replay.is_none() || self.recheck.is_none()) as u32;
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
+                let unsure = self.env.take_unsure();
                 // 被过滤掉、只是留着看的不算
                 let taken = matches!(
                     k,
@@ -357,10 +380,19 @@ impl Importer {
                         self.show_early();
                     }
                 }
-                let last = self.recent.get(self.at).and_then(Option::as_ref);
+                let last = self.recent.get(self.at).is_some_and(Option::is_some);
                 raw = match (replay, last) {
-                    (Some(a), _) => RawPart::Replay(a),
-                    (None, Some(_)) if self.cfg.import_table => RawPart::New(self.as_given(s)),
+                    (Some(a), _) => {
+                        let after = match self.recheck {
+                            _ if !unsure => After::Settled,
+                            Some(Pass::Early) => After::Keep,
+                            _ => After::Lose,
+                        };
+                        RawPart::Replay(a, after)
+                    }
+                    (None, true) if self.cfg.import_table || unsure && self.keeps(rejected) => {
+                        RawPart::New(self.as_given(s))
+                    }
                     _ => RawPart::None,
                 };
                 k
@@ -407,15 +439,119 @@ impl Importer {
         true
     }
 
+    /// 这条的结论以后可能会变,留不留得下。
+    fn keeps(&mut self, rejected: bool) -> bool {
+        let rc = &self.ch.recheck;
+        if !rc.unfinished() {
+            // 提前收了场,ROA 还没收齐:留不下了,但要数出来
+            if rc.early.load(Relaxed) {
+                rc.lost[rejected as usize].fetch_add(1, Relaxed);
+            }
+            return false;
+        }
+        let (memory, _) = self.rib.pressure.parts();
+        let room = self.rib.kept.room(rc, rejected);
+        let calm = match rejected {
+            true => memory < PressureLevel::Critical,
+            false => memory == PressureLevel::Normal,
+        };
+        // 被拒的不算进接收上限(和官方一样),但留也不多留过它
+        let most = self.cfg.limits.receive.filter(|_| rejected);
+        let few = most.is_none_or(|l| rc.kept[1].load(Relaxed) < l.max);
+        self.over |= !room;
+        let ok = room && calm && few && rc.keeps(rejected);
+        if !ok {
+            rc.lost[rejected as usize].fetch_add(1, Relaxed);
+        }
+        ok
+    }
+
+    /// 等首次 ROA 收齐的那些,现在该不该重判。真的话反复调 [`step_reload`](Self::step_reload) 直到
+    /// 做完,和重放 `import table` 一样。[`Rib::recheck_now`](crate::Rib::recheck_now) 之后、收过一批
+    /// 路由之后都要问一次;很便宜。
+    pub fn recheck_due(&self) -> bool {
+        self.replay.is_none() && self.next_recheck().is_some()
+    }
+    fn next_recheck(&self) -> Option<Pass> {
+        let rc = &self.ch.recheck;
+        if !rc.unfinished() {
+            return None;
+        }
+        let (memory, _) = self.rib.pressure.parts();
+        // `open` 为假:上一个会话做到一半断了
+        if rc.due.load(Acquire) || memory == PressureLevel::Critical || !rc.open() {
+            return Some(Pass::Accepted);
+        }
+        let tight = self.over || memory >= PressureLevel::High;
+        (tight && rc.takes_accepted()).then_some(Pass::Early)
+    }
+
+    /// 换了过滤器:留着的是按旧的判的。平常的重配置会请对端重发,都会按新的再判;不重发的
+    /// (`configure soft`)本来就不该按新的判。
+    fn forget_kept(&mut self) {
+        let rc = &self.ch.recheck;
+        let ending = !rc.open();
+        if ending {
+            rc.freeing();
+        }
+        if self.recheck.take().is_some() {
+            self.replay = None;
+        }
+        let done = Arc::new(Countdown::new(self.batch.len()));
+        let ch = self.ch.id;
+        self.queue_all(|| {
+            let how = match ending {
+                true => DropKept::Done {
+                    all: true,
+                    done: done.clone(),
+                },
+                false => DropKept::Again,
+            };
+            Msg::DropKept(ch, how)
+        });
+    }
+
+    /// 走完一遍,接着哪一遍。
+    fn next_pass(&mut self) {
+        match self.recheck {
+            Some(Pass::Accepted) => {
+                self.recheck = Some(Pass::Rejected);
+                self.replay = Some((0, 0));
+            }
+            Some(Pass::Rejected) => {
+                self.recheck = None;
+                self.ch.recheck.freeing();
+                let done = Arc::new(Countdown::new(self.batch.len()));
+                let ch = self.ch.id;
+                self.queue_all(|| {
+                    let done = done.clone();
+                    Msg::DropKept(ch, DropKept::Done { all: false, done })
+                });
+            }
+            Some(Pass::Early) | None => self.recheck = None,
+        }
+    }
+
     /// 重放一小批(约 256 个前缀),之间可以照常处理对端的报文。返回真表示还没完。
     /// 分片忙时什么也不做,等 waker。
     pub fn step_reload(&mut self) -> bool {
-        let Some((shard, at)) = self.replay else {
-            return false;
-        };
+        if self.replay.is_none() {
+            self.recheck = self.next_recheck();
+            match self.recheck {
+                None => return false,
+                Some(Pass::Early) => self.ch.recheck.only_rejected(),
+                Some(_) => self.ch.recheck.end(),
+            }
+            self.over = false;
+            self.replay = Some((0, 0));
+        }
         if !self.flush() {
             return true;
         }
+        // 送的时候可能发现换了过滤器,不用做了
+        let Some((shard, at)) = self.replay else {
+            return false;
+        };
         let (to, rx) = std::sync::mpsc::channel();
         // 走主道:已经提交、还排着的更新用的是旧过滤器,要等它们进了表再取,否则会漏掉
         self.rib.shards[shard].push_control(Msg::Scan(Scan {
@@ -425,7 +561,7 @@ impl Importer {
             max: 256,
             proto: None,
             primary: false,
-            filtered: false,
+            filtered: self.recheck == Some(Pass::Rejected),
             count_only: false,
             store: Store::Import(self.ch.id),
             piped: None,
@@ -451,6 +587,9 @@ impl Importer {
             Some(at) => Some((shard, at)),
             None => (shard + 1 < self.rib.shards.len()).then_some((shard + 1, 0)),
         };
+        if self.replay.is_none() {
+            self.next_pass();
+        }
         self.flush();
         self.replay.is_some()
     }
@@ -688,17 +827,22 @@ impl Importer {
 
     fn queue_op(&mut self, op: ChannelOp) {
         let done = Arc::new(Countdown::new(self.batch.len()));
+        let ch = self.ch.id;
+        self.queue_all(|| match op {
+            ChannelOp::Flush => Msg::Flush(ch, done.clone()),
+            _ => Msg::Op { ch, op },
+        });
+    }
+
+    /// 每个分片一份,排在已经提交的后面。
+    fn queue_all(&mut self, f: impl Fn() -> Msg) {
         for s in 0..self.batch.len() {
             self.seal(s);
-            let ch = self.ch.id;
             // 按一条更新计:对端可以不停地触发刷新,不能绕过收件箱上限
             self.backlog[s].push_back((
                 1,
                 Tagged {
-                    m: match op {
-                        ChannelOp::Flush => Msg::Flush(ch, done.clone()),
-                        _ => Msg::Op { ch, op },
-                    },
+                    m: f(),
                     waves: self.rib.clock.now(),
                 },
             ));
@@ -902,6 +1046,11 @@ impl Drop for Importer {
             if !self.next_ahead() {
                 break;
             }
+        }
+        let rc = &self.ch.recheck;
+        // 会话断在重判途中,别的句柄会接着做;没有别的,就收掉
+        if rc.users.fetch_sub(1, SeqCst) == 1 && rc.due.load(SeqCst) {
+            self.rib.abandon_kept(&self.ch);
         }
     }
 }

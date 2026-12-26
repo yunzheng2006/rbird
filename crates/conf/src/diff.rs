@@ -159,14 +159,11 @@ fn kind_restart(old: &Config, o: &ProtoConfig, new: &Config, n: &ProtoConfig) ->
                 b.af_mc,
             ) || a.areas.len() == 1 && b.areas.len() == 1 && a.areas[0].kind != b.areas[0].kind
         }
-        // rpki_reconfigure 能原地改一部分,这里从严:服务器或版本变了才重启,周期可以原地改
+        // 版本范围、`ignore max length` 和周期要不要重启,得看连接当时的样子,由协议自己定
         (ProtoKind::Rpki(a), ProtoKind::Rpki(b)) => {
             let key = |c: &RpkiConfig| {
                 let c = c.clone();
-                (
-                    (c.hostname, c.ip, c.port, c.local_ip, c.password),
-                    (c.min_version, c.max_version, c.ignore_max_length),
-                )
+                (c.hostname, c.ip, c.port, c.local_ip, c.password)
             };
             key(a) != key(b)
         }

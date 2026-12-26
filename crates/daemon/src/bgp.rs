@@ -72,6 +72,8 @@ pub enum BgpMsg {
     Debug(ProtoId, u32),
     /// 旁听什么。
     Tap(ProtoId, u32),
+    /// 首次 ROA 收齐了,或者内存紧张:看看有没有等着重判的(`recheck.rs`)。
+    Recheck,
     /// 平滑重启恢复结束,放开推迟的导出。
     GrDone,
     /// 各会话手里攒着的都送进路由表之后答复。
@@ -391,6 +393,11 @@ impl Worker {
             let Some(c) = c else { continue };
             let sent = c.importer.flush_direct(&mut self.owed);
             blocked |= !sent;
+            if !c.replay && c.importer.recheck_due() {
+                // 和重放 `import table` 走同一条路
+                c.replay = true;
+                self.r.mailbox().set_flag(c.slot);
+            }
             if sent && !c.replay {
                 // 送空过一次,放标记之前攒着的就都送出去了
                 for w in &mut self.syncs {
@@ -1245,6 +1252,12 @@ impl Worker {
             BgpMsg::Tap(p, m) => {
                 if let Some(x) = self.sess.get_mut(&p) {
                     x.s.set_tap(m);
+                }
+            }
+            BgpMsg::Recheck => {
+                let all: Vec<_> = self.sess.keys().copied().collect();
+                for p in all {
+                    self.settle(p);
                 }
             }
             BgpMsg::GrDone => {

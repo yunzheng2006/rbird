@@ -1,5 +1,8 @@
 """启动时 ROA 与路由同时来,ROA 的来源发了一半就卡住:已经收到的照样管用,路由照样收完,会话不因此断,
-也不因此请对端重发。之后 ROA 整个换过也不发刷新请求(没有配 import table)。保持时间取最短的 3 秒。"""
+也不因此请对端重发。之后 ROA 整个换过也不发刷新请求(没有配 import table)。保持时间取最短的 3 秒。
+
+写了 `rpki reload off`:不写的话,ROA 首次收齐时 rbird 会在本机重判一次(RPKI-013,见 `recheck.only.py`),已经拒掉的会
+自己回来,与官方不同。官方加不加这句,结果一样。"""
 import json
 import os
 import re
@@ -25,7 +28,7 @@ DUT = head(1) + """
 roa4 table r4;
 protocol rpki rtr { roa4 { table r4; }; remote "192.0.2.2" port 8282; retry 600; refresh 900; expire 7200; }
 filter imp { if roa_check(r4, net, bgp_path.last) = ROA_INVALID then reject; accept; }
-protocol bgp up { local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; hold time 3; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 { import filter imp; export none; }; }
+protocol bgp up { local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; hold time 3; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 { import filter imp; export none; rpki reload off; }; }
 """
 PEER = head(2) + "protocol static s { ipv4;\n" + "".join(f"  route {nth(k)} unreachable;\n" for k in range(N)) + """}
 protocol bgp d { debug { packets, events, states }; local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; hold time 3; error wait time 1, 2; connect retry time 1; connect delay time 1; ipv4 { import none; export all; }; }
