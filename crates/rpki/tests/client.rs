@@ -320,10 +320,10 @@ fn silent_close_downgrades_at_once() {
         assert_eq!(h.roas.len(), 1);
         assert_eq!(h.warned("version 2: connection lost before any reply"), 1);
         assert_eq!(h.warned("synchronized, protocol version 1"), 1);
-        // 已经收齐过:断线不再往下降,按重试间隔来
+        // 已经收齐过:断一次线不再往下降,按重试间隔来
         h.drop_conn(why);
         assert_eq!(h.connects, 2);
-        for n in 3..6 {
+        for n in 3..5 {
             h.run(21);
             assert_eq!((h.connects, h.ask()), (n, 1));
             h.drop_conn(why);
@@ -331,6 +331,65 @@ fn silent_close_downgrades_at_once() {
         }
         assert_eq!(h.roas.len(), 1, "断线时先留着");
     }
+}
+
+/// 收齐过之后换了一台不认识这个版本的:接连三次不出声才降,记录一直留着。
+#[test]
+fn after_sync_downgrades_on_the_third() {
+    let mut h = synced(2);
+    h.drop_conn("");
+    for n in 2..4 {
+        h.run(21);
+        assert_eq!((h.connects, h.ask()), (n, 2));
+        h.drop_conn("");
+        assert_eq!(h.connects, n, "前两次照常等");
+        // 中间连不上的不算,也不清零
+        h.run(21);
+        h.drop_conn("Connection refused");
+        h.connects -= 1;
+    }
+    h.run(21);
+    assert_eq!((h.connects, h.ask()), (4, 2));
+    // 第三次是一直不回
+    h.run(21);
+    assert_eq!((h.connects, h.roas.len()), (5, 3), "{:?}", h.log);
+    assert_eq!(h.warned("trying version 1 now, keeping the ROAs"), 1);
+    assert_eq!(h.ask(), 1);
+    h.rx(1, &full(9));
+    assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
+    // 收齐了就留在这一版
+    h.drop_conn("");
+    h.run(21);
+    assert_eq!(h.ask(), 1);
+}
+
+/// 三次之间收到过东西就重新数;哪一版都不行时回到收齐过的那一版。
+#[test]
+fn after_sync_counts_from_zero_once_heard() {
+    let mut h = synced(1);
+    let mute = |h: &mut H, v| {
+        h.run(21);
+        assert_eq!(h.ask(), v);
+        h.drop_conn("");
+    };
+    h.drop_conn("");
+    mute(&mut h, 1);
+    mute(&mut h, 1);
+    h.run(21);
+    assert_eq!(h.ask(), 1);
+    let s = h.sock.unwrap();
+    h.c.recv(h.now, s, &[1]);
+    h.drop_conn("");
+    mute(&mut h, 1);
+    mute(&mut h, 1);
+    let n = h.connects;
+    mute(&mut h, 1);
+    assert_eq!((h.connects, h.ask()), (n + 2, 0), "第三次降");
+    h.drop_conn("");
+    assert_eq!(h.connects, n + 2);
+    mute(&mut h, 1);
+    assert_eq!(h.connects, n + 3, "又从头数");
+    assert_eq!(h.roas.len(), 3);
 }
 
 /// 哪一版都不理:一轮最多连三次,之后等重试间隔,从最高版重来。

@@ -15,6 +15,8 @@ pub const MAX_PDU: usize = 65536;
 const TX_BUFFER: usize = 4096;
 /// 同样的失败隔这么久才再写一次日志。
 const REPEAT: i64 = 3600 * SEC;
+/// 收齐过之后,接连几次一个字节也没收到才怀疑是版本不对。
+const MUTE_LIMIT: u8 = 3;
 /// 记着多少种写过日志的失败。
 const MAX_FAILURES: usize = 32;
 
@@ -225,7 +227,11 @@ pub struct Rpki {
     peer: Option<IpAddr>,
     /// 这条连接上收到过东西。
     heard: bool,
-    /// 写过日志的失败(版本、地址、原因)和写的时刻。收齐一次就清空。
+    /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
+    mute: u8,
+    /// 上次收齐用的版本。
+    good: u8,
+    /// 写过日志的失败(版本、地址、原因和怎么办)和写的时刻。收齐一次就清空。
     failures: Vec<(u8, Option<IpAddr>, String, BTime)>,
 }
 
@@ -262,6 +268,8 @@ impl Rpki {
             t_open: None,
             peer: None,
             heard: false,
+            mute: 0,
+            good: cf.max_version,
             failures: vec![],
             cf,
         }
@@ -302,22 +310,21 @@ impl Rpki {
     /// 一次没成,`next` 是接下来怎么办。BIRD 这里只有调试日志;校验一直没起来必须看得见。
     fn failed(&mut self, why: &str, next: &str) {
         let (now, v, ip) = (self.now, self.version, self.peer);
+        let what = format!("{why}; {next}");
         self.failures.retain(|f| now.0 - f.3 .0 < REPEAT);
         if self
             .failures
             .iter()
-            .any(|f| (f.0, f.1, f.2.as_str()) == (v, ip, why))
+            .any(|f| (f.0, f.1, &f.2) == (v, ip, &what))
         {
             return;
         }
         if self.failures.len() >= MAX_FAILURES {
             self.failures.remove(0);
         }
-        self.failures.push((v, ip, why.into(), now));
         let s = self.server();
-        self.warn(format_args!(
-            "RTR server {s}, protocol version {v}: {why}; {next}"
-        ));
+        self.warn(format_args!("RTR server {s}, protocol version {v}: {what}"));
+        self.failures.push((v, ip, what, now));
     }
     fn next_retry(&self) -> String {
         format!("next attempt in {} s", self.retry)
@@ -538,12 +545,15 @@ impl Rpki {
 
     /// 查询发了,一个字节也没回来。有的服务器遇到不认识的版本不报错,直接断开或不理,
     /// 所以降一版马上再试;BIRD 会一直用原来的版本等重试间隔。
-    /// 这次起动以来收齐过的不降:版本是对的,多半只是网络断了。
+    /// 这次起动以来收齐过的,多半只是网络断了,接连几次都这样才降:同一个地址后面可能换了一台。
     fn ignored(&mut self, why: &str) {
         let first = self.last_update.is_none();
-        if first && self.version > self.cf.min_version {
+        self.mute = self.mute.saturating_add(1);
+        let suspect = first || self.mute >= MUTE_LIMIT;
+        if suspect && self.version > self.cf.min_version {
             let v = self.version - 1;
-            self.failed(why, &format!("trying version {v} now"));
+            let kept = if first { "" } else { ", keeping the ROAs" };
+            self.failed(why, &format!("trying version {v} now{kept}"));
             self.version = v;
             self.need_reset = true;
             self.serial = 0;
@@ -551,9 +561,14 @@ impl Rpki {
         } else {
             let n = self.next_retry();
             self.failed(why, &n);
-            if first {
+            if suspect {
                 // 哪一版都不行,不是版本的事:下一轮从头来
-                self.version = self.cf.max_version;
+                self.version = if first {
+                    self.cf.max_version
+                } else {
+                    self.good.clamp(self.cf.min_version, self.cf.max_version)
+                };
+                self.mute = 0;
             }
             self.go(State::Transport);
         }
@@ -656,7 +671,10 @@ impl Rpki {
         if self.sock != Some(s) || !self.connected {
             return;
         }
-        self.heard |= !data.is_empty();
+        if !data.is_empty() {
+            self.heard = true;
+            self.mute = 0;
+        }
         let mut buf = std::mem::take(&mut self.rx);
         buf.extend_from_slice(data);
         let mut d = &buf[..];
@@ -904,6 +922,7 @@ impl Rpki {
             }
         }
         self.last_update = Some(self.now);
+        self.good = self.version;
         self.serial = serial;
         self.go(State::Established);
     }
