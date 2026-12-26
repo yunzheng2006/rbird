@@ -5,7 +5,7 @@ use crate::direct::Change;
 use rbird_conf::{StaticConfig, StaticDest, StaticNexthop, StaticRoute};
 use rbird_core::*;
 use rbird_sys::iface::find_neighbor;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -237,11 +237,13 @@ impl Static {
             }
         }
         let mut out = self.update(ifaces, bfd);
+        let sent: HashSet<_> = out
+            .iter()
+            .map(|a| (a.change.net, a.change.private))
+            .collect();
         let mut gone: Vec<_> = old
             .into_iter()
-            .filter(|(k, o)| {
-                o.announced.is_some() && !out.iter().any(|a| (a.change.net, a.change.private) == *k)
-            })
+            .filter(|(k, o)| o.announced.is_some() && !sent.contains(k))
             .map(|(k, _)| k)
             .collect();
         gone.sort();

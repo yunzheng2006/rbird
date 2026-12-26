@@ -164,7 +164,7 @@ pub struct Program {
 }
 
 /// 一条赋值语句的位置。
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Site {
     /// 写着它的函数或过滤器的名字;匿名过滤器、静态路由的附加语句为 `None`。
     pub unit: Option<Arc<str>>,
@@ -288,13 +288,18 @@ impl Program {
     /// `unset` 不算。每个位置只出现一次。不判断会不会真的执行到。
     /// 静态路由的附加语句([`crate::StaticRoute::cmds`])同样可以查。
     pub fn assigns(&self, id: FilterId, code: AttrCode) -> Vec<Site> {
-        // 绝大多数配置里没有,先看有没有再去找代码
-        if !self.sites.iter().any(|s| s.1 == code) {
-            return Vec::new();
-        }
-        let units = self.units_of(id);
-        let hit = |s: &&(u32, AttrCode, Site)| s.1 == code && units.contains(&s.0);
-        self.sites.iter().filter(hit).map(|s| s.2.clone()).collect()
+        // 位置按代码的编号排着,只看用到的那几段:几万条静态路由各带一段语句时,每段都从头找就是平方
+        let mut units = self.units_of(id);
+        units.sort_unstable();
+        units
+            .iter()
+            .flat_map(|u| {
+                let at = self.sites.partition_point(|s| s.0 < *u);
+                self.sites[at..].iter().take_while(|s| s.0 == *u)
+            })
+            .filter(|s| s.1 == code)
+            .map(|s| s.2.clone())
+            .collect()
     }
 
     /// 过滤器(含它调用的函数)里有没有给 `preference` 赋值的语句。
