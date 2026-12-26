@@ -409,10 +409,12 @@ pub(crate) struct RoaTable {
     pub closed: AtomicBool,
     /// 起动以来首次还没收齐,见 `recheck.rs`。
     pub filling: AtomicBool,
+    net_type: NetType,
 }
 
 impl RoaTable {
-    fn new(empty: RoaSnap, mem: Arc<MemAccount>) -> Self {
+    fn new(net_type: NetType, mem: Arc<MemAccount>) -> Self {
+        let empty = RoaSnap::new(net_type);
         let l = Layers {
             base: empty.clone(),
             now: Gen::new(empty.clone()),
@@ -429,7 +431,15 @@ impl RoaTable {
             layers: Mutex::new(l),
             closed: AtomicBool::new(false),
             filling: AtomicBool::new(false),
+            net_type,
         }
+    }
+    /// 拿 `net` 来查,答案会不会随表变。地址族对不上的永远是"未知"。
+    pub fn answers(&self, net: &Net) -> bool {
+        !matches!(
+            (net, self.net_type),
+            (Net::Ip4(_), NetType::Roa6) | (Net::Ip6(_), NetType::Roa4)
+        )
     }
     pub fn get(&self) -> Arc<RoaView> {
         self.cur
@@ -555,7 +565,7 @@ impl RoaBuild {
         mem: Arc<MemAccount>,
     ) -> (Self, Arc<RoaTable>) {
         let work = RoaSnap::new(cfg.net_type);
-        let out = Arc::new(RoaTable::new(work.clone(), mem));
+        let out = Arc::new(RoaTable::new(cfg.net_type, mem));
         let b = Self {
             id,
             cfg,
@@ -695,7 +705,7 @@ mod tests {
         use RoaResult::*;
         let r = |k: u8| roa(&format!("198.51.{k}.0"), 24, 24, 1);
         let n = |k: u8| net(&format!("198.51.{k}.0"), 24);
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
+        let t = RoaTable::new(NetType::Roa4, Arc::default());
         let at = |k: u8| t.get().check(&n(k), 1);
         let slow = t.early(None, &[r(1)]);
         assert_eq!((at(1), at(2)), (Valid, Unknown));
@@ -740,7 +750,7 @@ mod tests {
     fn a_round_across_two_generations_is_dropped_and_shown() {
         use RoaResult::*;
         let r = |k: u8| roa(&format!("198.51.{k}.0"), 24, 24, 1);
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
+        let t = RoaTable::new(NetType::Roa4, Arc::default());
         let at = |k: u8| t.get().check(&net(&format!("198.51.{k}.0"), 24), 1);
         let long = t.early(None, &[r(1)]);
         // 别人送完一轮,把攒着的这一代推成"等标记的"
@@ -765,7 +775,7 @@ mod tests {
     #[test]
     fn a_deleted_table_sends_no_marks() {
         let mb = [Arc::new(Mailbox::new(8))];
-        let t = RoaTable::new(RoaSnap::new(NetType::Roa4), Arc::default());
+        let t = RoaTable::new(NetType::Roa4, Arc::default());
         let x = t.early(None, &[roa("198.51.100.0", 24, 24, 1)]);
         t.close();
         t.hand_in(&mb, 7, x);

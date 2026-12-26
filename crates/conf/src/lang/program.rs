@@ -403,6 +403,15 @@ impl Program {
 
     /// 过滤器(含它调用的函数)用到的 ROA 表,供 `rpki reload` 订阅。
     pub fn roa_tables(&self, id: FilterId) -> Vec<TableId> {
+        self.roa_used(id, |_| true)
+    }
+
+    /// 其中有拿别的前缀去查的(不是只用这条路由自己的 `net`)。认不出来的都算。
+    pub fn roa_elsewhere(&self, id: FilterId) -> Vec<TableId> {
+        self.roa_used(id, |op| !matches!(op, Op::RoaImplicit(_) | Op::RoaNet(_)))
+    }
+
+    fn roa_used(&self, id: FilterId, want: impl Fn(&Op) -> bool) -> Vec<TableId> {
         let mut out = Vec::new();
         let Some((f, _)) = self.filter(id) else {
             return out;
@@ -417,7 +426,7 @@ impl Program {
                 match op {
                     Op::Call(g) => todo.push(*g),
                     Op::RoaImplicit(t) | Op::Roa(t) | Op::RoaNet(t) | Op::Aspa(t)
-                        if !out.contains(t) =>
+                        if want(op) && !out.contains(t) =>
                     {
                         out.push(*t)
                     }

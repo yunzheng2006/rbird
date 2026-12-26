@@ -55,7 +55,7 @@ impl FilterEnv for RibEnv {
         let i = c.iter().position(|x| x.id == table);
         if let Some(i) = i {
             let x = &mut c[i];
-            let filling = x.table.filling.load(Acquire);
+            let filling = x.table.filling.load(Acquire) && x.table.answers(net);
             let v = x.table.version.load(Acquire);
             if !x.table.closed.load(Relaxed) {
                 if v != x.version {
@@ -69,7 +69,7 @@ impl FilterEnv for RibEnv {
         let Some(t) = self.rib.roa_table(table) else {
             return RoaResult::Unknown;
         };
-        let filling = t.filling.load(Acquire);
+        let filling = t.filling.load(Acquire) && t.answers(net);
         let version = t.version.load(Acquire);
         let snap = t.get();
         let r = snap.check(net, asn);

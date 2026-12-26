@@ -677,6 +677,30 @@ fn judging_during_a_graceful_restart_only_takes_away() {
     assert_eq!(r.missed(), bad.len() as u32, "{r:?}");
 }
 
+/// 拿 v4 前缀去查 roa6 的表,永远是"未知":那张表没收齐也不用留、不用等。查同一族的另一张表照留。
+#[test]
+fn a_table_of_the_other_family_is_not_waited_for() {
+    const T2: TableId = TableId(2);
+    for (ty, kept) in [(NetType::Roa6, 0), (NetType::Roa4, N)] {
+        let mut f = start(1 << 30);
+        f.rib
+            .create_table(T2, TableConfig::new("second", ty))
+            .unwrap();
+        f.rib.set_roa_filling(T2, true);
+        f.rib.set_roa_filling(T1, false);
+        let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
+        c.in_filter = filter("two", |c, r| {
+            c.env.roa_check(T2, &r.net, 1) != RoaResult::Invalid
+        });
+        f.rib.reconfigure_channel(c).unwrap();
+        (0..N).for_each(|k| f.send(k, 100));
+        f.up.flush_wait();
+        f.rib.settle();
+        assert_eq!(f.report().kept, [kept, 0], "{ty:?}");
+        assert_eq!(dump(&f.rib, T0).len(), N as usize);
+    }
+}
+
 /// 一台服务器给了半份就断,换一台才收齐:先前独有的 ROA 在收齐时清掉,重判用的是清过的表。被它们错拒的回来;
 /// 靠它们放行的没有留,现在会留着,对端重发才拒掉(已知限制,主线程按清掉的条数写警告)。
 #[test]

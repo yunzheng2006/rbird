@@ -15,8 +15,9 @@ use std::time::Duration;
 const SECOND: i64 = 1_000_000;
 /// 有一个来源收齐了,别的最多再等这么久:冗余的来源多半给一样的,不为连不上的一直占着内存。
 const OTHERS: i64 = 10 * SECOND;
-/// 从起动算,这么久还没有一个来源收齐过,就写一条告警;之后每隔 [`AGAIN`] 再提醒一次。照样留着等:按空的、
-/// 半张的 ROA 判,漏放的还是漏放,有效的又会错拒,等于白判。内存不够时另有办法提前收掉。
+/// 从起动算,这么久还有路由在等没收齐的表,就写告警;之后每隔 [`AGAIN`] 再提醒一次。照样留着等,一条也不先撤:
+/// 过滤器可以写成"甲表判无效、乙表又没判有效才拒",乙表没收齐时照它撤,该留的也撤了,之后还放不回来。
+/// 内存不够时另有办法提前收掉。
 const LONG: i64 = 300 * SECOND;
 const AGAIN: i64 = 3600 * SECOND;
 /// 平滑重启恢复时,别的都好了,为重判最多再等这么久。
@@ -30,8 +31,6 @@ struct Filling {
     sources: Vec<(ProtoId, bool)>,
     /// 头一个收齐的时刻。
     first: Option<BTime>,
-    /// 上次告警说一直没收齐的时刻。
-    warned: Option<i64>,
     /// 不再等了,正等着已经收下的都生效。
     ending: bool,
 }
@@ -42,15 +41,34 @@ pub struct Recheck {
     tables: Vec<Filling>,
     /// 收齐了、还没看清掉过几条 ROA 的来源,见 [`Daemon::report_swept`]。
     loaded: Vec<ProtoId>,
+    /// 上次告警说还有路由在等的时刻。
+    warned: Option<i64>,
     /// 平滑重启恢复已经为它多等过一次。
     held: bool,
 }
 
-/// BGP 通道导入过滤器用到的 ROA 表;会自动重判的(开了 `import table`)、不许重判的(`rpki reload off`)不算。
+/// BGP 通道的导入过滤器要等哪几张 ROA 表;会自动重判的(开了 `import table`)、不许重判的(`rpki reload off`)不算。
+///
+/// 常见的写法是一个函数里按 v4、v6 分别查两张表,两边的通道都调它。拿路由自己的前缀去查另一族的表,永远是
+/// "未知",不用等;拿别的前缀去查的照等。
 pub fn tables(c: &Config, ch: &rbird_conf::ChannelConfig) -> Vec<TableId> {
     let on = ch.rpki_reload && ch.bgp.as_ref().is_some_and(|b| !b.import_table);
     match on {
-        true => filter(c, ch.in_filter).roa_tables().to_vec(),
+        true => {
+            let ty = |t: TableId| c.tables.iter().find(|x| x.id == t).map(|x| x.net_type);
+            let own = ty(ch.table);
+            let elsewhere = c.program.roa_elsewhere(ch.in_filter);
+            let other = |t: TableId| {
+                matches!(
+                    (own, ty(t)),
+                    (Some(NetType::Ip4), Some(NetType::Roa6))
+                        | (Some(NetType::Ip6), Some(NetType::Roa4))
+                )
+            };
+            let mut v = filter(c, ch.in_filter).roa_tables().to_vec();
+            v.retain(|t| elsewhere.contains(t) || !other(*t));
+            v
+        }
         false => Vec::new(),
     }
 }
@@ -80,7 +98,6 @@ impl Daemon {
                 name: t.name.to_string(),
                 sources,
                 first: None,
-                warned: None,
                 ending: false,
             });
         }
@@ -106,7 +123,7 @@ impl Daemon {
 
     /// 等着的时候每秒看一次。
     pub fn recheck_step(&mut self) {
-        let (now, since) = (BTime::now().0, self.recheck.since.0);
+        let now = BTime::now().0;
         let mut ready = Vec::new();
         let mut tables = std::mem::take(&mut self.recheck.tables);
         for f in tables.iter_mut().filter(|f| !f.ending) {
@@ -119,10 +136,6 @@ impl Daemon {
                 .collect();
             let missing = missing.join(", ");
             let name = &f.name;
-            let quiet = match f.warned {
-                Some(t) => now - t < AGAIN,
-                None => now - since < LONG,
-            };
             if missing.is_empty() {
             } else if f.first.is_some_and(|t| now - t.0 >= OTHERS) {
                 log!(
@@ -130,21 +143,13 @@ impl Daemon {
                     "{name}: Not waiting for more ROAs from {missing} before checking routes again"
                 );
             } else {
-                if f.first.is_none() && !quiet {
-                    f.warned = Some(now);
-                    log!(
-                        Warn,
-                        "{name}: No complete ROA set from {missing} after {} seconds, still keeping about {} KB of routes to check again",
-                        (now - since) / SECOND,
-                        self.rib.recheck_bytes() / 1024
-                    );
-                }
                 continue;
             }
             f.ending = true;
             ready.push(f.table);
         }
         self.recheck.tables = tables;
+        self.warn_waiting(now);
         for t in ready {
             self.roa_settle(t);
         }
@@ -157,6 +162,55 @@ impl Daemon {
             true => self.after(T_RECHECK, SECOND),
             // 可能一条都不用重判
             false => self.gr_check(),
+        }
+    }
+
+    /// 起动很久了还有路由在等:哪个通道、几条、等哪张表、那张表的来源怎么样。
+    fn warn_waiting(&mut self, now: i64) {
+        let quiet = match self.recheck.warned {
+            Some(t) => now - t < AGAIN,
+            None => now - self.recheck.since.0 < LONG,
+        };
+        if quiet {
+            return;
+        }
+        for p in &self.protos {
+            for c in &p.conf.channels {
+                let kept = self
+                    .rib
+                    .recheck_report(c.id)
+                    .map_or(0, |r| match r.waiting {
+                        true => r.kept[0] + r.kept[1],
+                        false => 0,
+                    });
+                if kept == 0 {
+                    continue;
+                }
+                let need = tables(&p.conf.all, c);
+                let wait: Vec<_> = (self.recheck.tables.iter())
+                    .filter(|f| need.contains(&f.table) && !f.ending)
+                    .map(|f| {
+                        let of = |s: &(ProtoId, bool)| {
+                            let p = self.protos.iter().find(|p| p.id == s.0 && !s.1)?;
+                            Some(format!("{} is {}", p.name, p.state.as_str()))
+                        };
+                        let from: Vec<_> = f.sources.iter().filter_map(of).collect();
+                        format!("{} ({})", f.name, from.join(", "))
+                    })
+                    .collect();
+                if wait.is_empty() {
+                    continue;
+                }
+                self.recheck.warned = Some(now);
+                log!(
+                    Warn,
+                    "{}.{}: {kept} routes are still waiting to be checked again, no complete ROA set in {}. Fix that source, or run \"reload in {}\" to have the peer send them again",
+                    p.name,
+                    c.name,
+                    wait.join(", "),
+                    p.name
+                );
+            }
         }
     }
 
@@ -292,5 +346,54 @@ impl Daemon {
             self.after(crate::core::T_GR, left.min(RECOVERY));
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v4、v6 通道共用一个过滤器时各等各的;拿写死的前缀去查的、认不出来的照等。
+    #[test]
+    fn only_tables_that_can_change_the_answer_are_waited_for() {
+        let one = |check: &str| {
+            let text = format!(
+                "router id 192.0.2.1;
+                roa4 table r4; roa6 table r6; roa4 table s4;
+                protocol device {{ }}
+                function deep() -> bool {{ {check} }}
+                filter f {{ if deep() then reject; accept; }}
+                protocol bgp b {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501;
+                    ipv4 {{ import filter f; export none; }}; ipv6 {{ import filter f; export none; }}; }}"
+            );
+            let c = rbird_conf::parse_text("t", text.as_str(), None).unwrap();
+            let name = |t: TableId| {
+                c.tables
+                    .iter()
+                    .find(|x| x.id == t)
+                    .unwrap()
+                    .name
+                    .to_string()
+            };
+            let b = c.protos.iter().find(|p| &*p.name == "b").unwrap();
+            let of = |k: usize| -> Vec<String> {
+                tables(&c, &b.channels[k]).into_iter().map(name).collect()
+            };
+            (of(0).join(" "), of(1).join(" "))
+        };
+        let want = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let own = "case net.type { NET_IP4: return roa_check(r4, net, bgp_path.last) = ROA_INVALID;
+            NET_IP6: return roa_check(r6, net, bgp_path.last) = ROA_INVALID; } return false;";
+        assert_eq!(one(own), want("r4", "r6"));
+        let two = "return roa_check(r4) = ROA_INVALID && roa_check(s4) != ROA_VALID;";
+        assert_eq!(one(two), want("r4 s4", ""));
+        let fixed = "return roa_check(r6, 2001:db8::/32, 64501) = ROA_VALID && roa_check(r4) = ROA_INVALID;";
+        assert_eq!(one(fixed), want("r6 r4", "r6"));
+        // 同一张表两种查法都有
+        let both =
+            "return roa_check(r6) = ROA_INVALID || roa_check(r6, 2001:db8::/32, 1) = ROA_VALID;";
+        assert_eq!(one(both), want("r6", "r6"));
+        let var = "prefix p; p = net; return roa_check(r6, p, 1) = ROA_INVALID;";
+        assert_eq!(one(var), want("r6", "r6"));
     }
 }

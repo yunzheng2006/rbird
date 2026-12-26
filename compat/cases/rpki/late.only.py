@@ -32,7 +32,7 @@ protocol bgp up {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ip
 PEER = head(2) + "protocol static s { ipv4;\n" + "".join(f"  route {nth(k)} unreachable {{ bgp_path.prepend({k + 1}); bgp_path.prepend(64501); }};\n" for k in range(N)) + f"""}}
 protocol bgp src {{ debug {{ packets }}; local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; {T} ipv4 {{ import none; export all; }}; }}
 """
-WARN = "r4: No complete ROA set from rtr after"
+WARN = "routes are still waiting to be checked again, no complete ROA set in r4 (rtr is "
 
 
 def run(t):
