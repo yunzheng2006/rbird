@@ -269,10 +269,16 @@ pub fn spawn(
     Ok(mb)
 }
 
-/// 按解析给的次序,一样的只留一个;`after` 在里面时从它后面那个开始,它排到最后。
+/// 一次解析最多用几个地址。
+const MAX_ADDRS: usize = 16;
+
+/// 按解析给的次序,一样的只留一个,最多 `MAX_ADDRS` 个;`after` 在里面时从它后面那个开始,它排到最后。
 fn in_turn(l: Vec<IpAddr>, after: Option<IpAddr>) -> VecDeque<IpAddr> {
-    let mut q = VecDeque::with_capacity(l.len());
+    let mut q = VecDeque::with_capacity(l.len().min(MAX_ADDRS));
     for ip in l {
+        if q.len() == MAX_ADDRS {
+            break;
+        }
         if !q.contains(&ip) {
             q.push_back(ip);
         }
@@ -466,7 +472,8 @@ impl Worker {
         let cfg = x.p.config().clone();
         x.addrs.clear();
         if let Some(ip) = cfg.ip {
-            return self.connect_to(i, id, ip);
+            x.addrs.push_back(ip);
+            return self.advance(i, id, None);
         }
         // 解析可能卡很久,放到临时线程里
         let (mb, serial) = (self.r.mailbox(), x.serial);
@@ -484,30 +491,39 @@ impl Worker {
         }
     }
 
-    /// 连不上:还有没试过的地址就马上换,都试过了才算这一轮没成。
-    fn unreachable(&mut self, i: usize, id: SockId, why: &str) {
-        let Some(x) = self.insts.get_mut(i) else {
-            return;
-        };
-        match x.addrs.pop_front() {
-            Some(ip) => {
-                x.p.skipped(BTime::now(), why);
-                self.connect_to(i, id, ip);
+    /// 挨个试还没试过的地址,直到有一个在连;都试过了才算这一轮没成。`why`:刚才那个为什么没连上。
+    /// 地址有多少个由对方的 DNS 说了算,所以是循环,不能一层套一层地调。
+    fn advance(&mut self, i: usize, id: SockId, mut why: Option<String>) {
+        loop {
+            let Some(x) = self.insts.get_mut(i) else {
+                return;
+            };
+            let now = BTime::now();
+            let Some(ip) = x.addrs.pop_front() else {
+                let why = why.as_deref().unwrap_or("Name or service not known");
+                return x.p.closed(now, id, why);
+            };
+            if let Some(why) = why {
+                x.p.skipped(now, &why);
             }
-            None => x.p.closed(BTime::now(), id, why),
+            match self.connect_to(i, id, ip) {
+                Ok(()) => return,
+                Err(e) => why = Some(rbird_sys::process::strerror(&e)),
+            }
         }
     }
 
-    fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) {
+    /// 开始连这一个地址。
+    fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) -> io::Result<()> {
         let Some(x) = self.insts.get_mut(i) else {
-            return;
+            return Ok(());
         };
         x.more = false;
         x.p.trying(ip);
         let cfg = x.p.config().clone();
         self.next += 1;
         let token = self.next;
-        let r = device(x.vrf, &self.ifaces).and_then(|dev| {
+        let stream = device(x.vrf, &self.ifaces).and_then(|dev| {
             let stream = TcpStream::connect(&ConnectOpts {
                 remote: ip,
                 port: cfg.port,
@@ -522,26 +538,19 @@ impl Worker {
             })?;
             self.r.register(&stream, Token(token), Interest::WRITE)?;
             Ok(stream)
+        })?;
+        x.conn = Some(Conn {
+            id,
+            ip,
+            stream,
+            token,
+            connecting: true,
+            now: Vec::new(),
+            next: None,
+            deaf: false,
+            interest: Interest::WRITE,
         });
-        match r {
-            Ok(stream) => {
-                x.conn = Some(Conn {
-                    id,
-                    ip,
-                    stream,
-                    token,
-                    connecting: true,
-                    now: Vec::new(),
-                    next: None,
-                    deaf: false,
-                    interest: Interest::WRITE,
-                });
-            }
-            Err(e) => {
-                let e = rbird_sys::process::strerror(&e);
-                self.unreachable(i, id, &e);
-            }
-        }
+        Ok(())
     }
 
     fn io(&mut self, token: u64, readable: bool, writable: bool) {
@@ -569,7 +578,7 @@ impl Worker {
                 }
                 Some(e) => {
                     x.conn = None;
-                    self.unreachable(i, id, &e);
+                    self.advance(i, id, Some(e));
                 }
             }
             return;
@@ -707,11 +716,8 @@ impl Worker {
                     Ok(l) => {
                         if let Some(x) = self.insts.get_mut(i) {
                             x.addrs = in_turn(l, x.silent.take());
-                            match x.addrs.pop_front() {
-                                Some(ip) => self.connect_to(i, id, ip),
-                                None => x.p.closed(now, id, "Name or service not known"),
-                            }
                         }
+                        self.advance(i, id, None);
                     }
                     Err(e) => {
                         if let Some(x) = self.insts.get_mut(i) {
@@ -771,6 +777,58 @@ mod tests {
         assert_eq!(got(Some(ip("192.0.2.2")))[0], ip("2001:db8::1"));
         assert_eq!(got(Some(ip("203.0.113.1")))[0], ip("2001:db8::1"));
         assert!(in_turn(vec![], Some(ip("192.0.2.1"))).is_empty());
+    }
+
+    /// 组播地址不能用 TCP 连,内核当场拒绝,一个包也不发。
+    fn hopeless(n: u32) -> impl Iterator<Item = IpAddr> {
+        (0..n).map(|k| IpAddr::V4((0xef00_0000 + k).into()))
+    }
+
+    /// 解析出几千个地址,全都当场连不上:只走一轮,不会把栈用完,之后按重试间隔再来。
+    #[test]
+    fn thousands_of_hopeless_addresses() {
+        let (_r, main, rib) = table();
+        let (r, _mb) = Reactor::new(ReactorSize::default()).unwrap();
+        let run = move || {
+            let (mut x, _peer) = inst(&rib);
+            let cfg = RpkiConfig {
+                host: "cache.example.net".into(),
+                roa4: true,
+                ..Default::default()
+            };
+            x.conn = None;
+            x.p = Rpki::new("rtr", Arc::new(cfg), [100; 2], 0);
+            x.p.start(BTime::now());
+            let mut w = Worker {
+                r,
+                main,
+                rib,
+                insts: vec![x],
+                ifaces: Arc::default(),
+                next: 0,
+                serial: 1,
+                syncs: Vec::new(),
+            };
+            let state = |w: &Worker| {
+                let x = &w.insts[0];
+                let left = x.p.next_timeout().map(|t| t.0 - BTime::now().0);
+                let left = left.map(|us| (us + 999_999) / 1_000_000);
+                (w.next, x.conn.is_none(), x.addrs.len(), left)
+            };
+            // 同样的地址先来许多遍,不能占掉名额
+            let l = (0..3000).flat_map(|_| hopeless(1));
+            let l = l.chain(hopeless(5000)).collect();
+            w.msg(RpkiMsg::Resolved(1, SockId(1), Ok(l)));
+            assert_eq!(state(&w), (MAX_ADDRS as u64, true, 0, Some(600)));
+            // 不靠上限:真有这么多个也不能一层套一层
+            w.insts[0].p.shutdown(BTime::now());
+            w.insts[0].p.start(BTime::now());
+            w.insts[0].addrs = hopeless(5000).collect();
+            w.advance(0, SockId(2), None);
+            assert_eq!(state(&w), (MAX_ADDRS as u64 + 5000, true, 0, Some(600)));
+        };
+        let t = std::thread::Builder::new().stack_size(256 << 10);
+        t.spawn(run).unwrap().join().unwrap();
     }
 
     fn channel() -> ChannelConfig {
@@ -1127,7 +1185,7 @@ mod tests {
         assert_eq!(asked, 1);
         // 换了连接,旧的那条"还有没读的"不能留着:新的还在握手,等不来可读
         w.insts[0].more = true;
-        w.connect_to(0, SockId(99), [127, 0, 0, 1].into());
+        w.connect_to(0, SockId(99), [127, 0, 0, 1].into()).unwrap();
         assert!(!w.insts[0].more);
     }
 
