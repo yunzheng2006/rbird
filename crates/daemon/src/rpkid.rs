@@ -1048,6 +1048,38 @@ mod tests {
             .is_ok());
     }
 
+    /// 头一台给半份就断,第二台才收齐:只报一次"首次收齐",报的时候先前独有的那条已经清掉、数过。
+    #[test]
+    fn the_first_full_load_is_told_once_after_a_broken_one() {
+        let (mut r, main, rib) = table();
+        let c = Caches::new(&[How::Half, How::Good]);
+        let mb = against(&c, &rib, main, both);
+        let (mut ev, mut told) = (Vec::new(), 0);
+        // 报过以后再断一次、再收齐,看两秒,不该又报
+        let mut end = BTime(BTime::now().0 + 15_000_000);
+        while BTime::now() < end {
+            r.timers.set(TimerId(9), end);
+            r.poll(&mut ev).unwrap();
+            for e in ev.drain(..) {
+                if !matches!(e, Event::Msg(Msg::RoaLoaded(ProtoId(1)))) {
+                    continue;
+                }
+                told += 1;
+                assert!(rib.fence().wait(Duration::from_secs(5)));
+                assert_eq!(c.asked(), [(0, 2), (1, 2)]);
+                assert_eq!((valid(&rib, 1), valid(&rib, 2)), (true, false));
+                assert_eq!(rib.swept(ChannelId(1)), 1);
+                c.cut();
+                end = BTime(BTime::now().0 + 2_000_000);
+            }
+        }
+        assert_eq!(told, 1);
+        assert!(c.asked().len() > 2, "断开以后没有重连");
+        assert!(mb
+            .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
+            .is_ok());
+    }
+
     /// 回错误码 4 的:降版重连还在同一个地址上。
     #[test]
     fn a_rejected_version_is_retried_on_the_same_address() {

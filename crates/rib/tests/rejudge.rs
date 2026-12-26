@@ -677,6 +677,50 @@ fn judging_during_a_graceful_restart_only_takes_away() {
     assert_eq!(r.missed(), bad.len() as u32, "{r:?}");
 }
 
+/// 一台服务器给了半份就断,换一台才收齐:先前独有的 ROA 在收齐时清掉,重判用的是清过的表。被它们错拒的回来;
+/// 靠它们放行的没有留,现在会留着,对端重发才拒掉(已知限制,主线程按清掉的条数写警告)。
+#[test]
+fn roas_from_a_broken_load_are_gone_before_judging() {
+    let p = |k: u32| match wide(k) {
+        Net::Ip4(p) => p,
+        _ => unreachable!(),
+    };
+    let mut f = start(1 << 30);
+    // 头一台:前 500 条之外,放行第 10 条(它来自 AS 2,本该无效),错拒第 701 条
+    f.roas(0..500);
+    f.roa(p(10), 28, 2);
+    f.roa(p(701), 28, 9);
+    f.roas.flush_wait();
+    f.rib.settle();
+    (0..N).for_each(|k| f.send(k, 100));
+    f.up.flush_wait();
+    f.rib.settle();
+    let has = |f: &Few, k: u32| dump(&f.rib, T0).contains_key(&wide(k));
+    assert_eq!((has(&f, 10), has(&f, 701)), (true, false));
+    // 光是标旧,不算收齐
+    f.roas.op(ChannelOp::RefreshBegin);
+    f.roas(0..300);
+    assert!(!f.up.recheck_due());
+    // 又断一次,再从头来
+    f.roas.op(ChannelOp::RefreshBegin);
+    f.roas(0..N);
+    assert_eq!(f.rib.swept(ChannelId(1)), 0);
+    f.roas.op(ChannelOp::RefreshEnd);
+    f.roas.flush_wait();
+    f.rib.settle();
+    assert_eq!(f.rib.swept(ChannelId(1)), 2);
+    f.full();
+    f.judge();
+    assert!(!f.up.recheck_due());
+    assert_eq!(f.log.rechecked.lock().unwrap().len(), 1);
+    assert_eq!((has(&f, 10), has(&f, 701)), (true, true));
+    assert_eq!(dump(&f.rib, T0).len(), 901);
+    f.send(10, 100);
+    f.up.flush_wait();
+    f.rib.settle();
+    assert!(!has(&f, 10));
+}
+
 /// 内存危急:不等了,按现在的 ROA 判一次就全部释放。
 #[test]
 fn when_memory_is_critical_nothing_is_kept() {

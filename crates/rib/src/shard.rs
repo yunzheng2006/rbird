@@ -4189,6 +4189,7 @@ impl Shard {
         if gone.is_empty() {
             return;
         }
+        c.l.sh.swept.fetch_add(gone.len() as u32, Relaxed);
         // 与逐条撤销一样,共用的链尾碰到了才拆,也不马上合:断开的对端多半很快又把整表送来
         for src in gone {
             self.recalc(ch, t, net, NONE, src);

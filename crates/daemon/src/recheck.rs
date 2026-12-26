@@ -15,8 +15,10 @@ use std::time::Duration;
 const SECOND: i64 = 1_000_000;
 /// 有一个来源收齐了,别的最多再等这么久:冗余的来源多半给一样的,不为连不上的一直占着内存。
 const OTHERS: i64 = 10 * SECOND;
-/// 从起动算,最多等这么久。
-const LONGEST: i64 = 300 * SECOND;
+/// 从起动算,这么久还没有一个来源收齐过,就写一条告警;之后每隔 [`AGAIN`] 再提醒一次。照样留着等:按空的、
+/// 半张的 ROA 判,漏放的还是漏放,有效的又会错拒,等于白判。内存不够时另有办法提前收掉。
+const LONG: i64 = 300 * SECOND;
+const AGAIN: i64 = 3600 * SECOND;
 /// 平滑重启恢复时,别的都好了,为重判最多再等这么久。
 const RECOVERY: i64 = 10 * SECOND;
 
@@ -28,6 +30,8 @@ struct Filling {
     sources: Vec<(ProtoId, bool)>,
     /// 头一个收齐的时刻。
     first: Option<BTime>,
+    /// 上次告警说一直没收齐的时刻。
+    warned: Option<i64>,
     /// 不再等了,正等着已经收下的都生效。
     ending: bool,
 }
@@ -36,6 +40,8 @@ struct Filling {
 pub struct Recheck {
     since: BTime,
     tables: Vec<Filling>,
+    /// 收齐了、还没看清掉过几条 ROA 的来源,见 [`Daemon::report_swept`]。
+    loaded: Vec<ProtoId>,
     /// 平滑重启恢复已经为它多等过一次。
     held: bool,
 }
@@ -74,6 +80,7 @@ impl Daemon {
                 name: t.name.to_string(),
                 sources,
                 first: None,
+                warned: None,
                 ending: false,
             });
         }
@@ -84,6 +91,10 @@ impl Daemon {
 
     /// 某个来源头一次收齐,而且都已经往路由表送完了。
     pub fn roa_loaded(&mut self, id: ProtoId) {
+        let mine = |f: &Filling| f.sources.iter().any(|s| s.0 == id);
+        if self.recheck.tables.iter().any(mine) {
+            self.recheck.loaded.push(id);
+        }
         for f in &mut self.recheck.tables {
             for s in f.sources.iter_mut().filter(|s| s.0 == id) {
                 s.1 = true;
@@ -108,19 +119,26 @@ impl Daemon {
                 .collect();
             let missing = missing.join(", ");
             let name = &f.name;
+            let quiet = match f.warned {
+                Some(t) => now - t < AGAIN,
+                None => now - since < LONG,
+            };
             if missing.is_empty() {
             } else if f.first.is_some_and(|t| now - t.0 >= OTHERS) {
                 log!(
                     Info,
                     "{name}: Not waiting for more ROAs from {missing} before checking routes again"
                 );
-            } else if now - since >= LONGEST {
-                log!(
-                    Warn,
-                    "{name}: ROAs from {missing} are still incomplete after {} seconds, checking routes again with those received so far",
-                    LONGEST / SECOND
-                );
             } else {
+                if f.first.is_none() && !quiet {
+                    f.warned = Some(now);
+                    log!(
+                        Warn,
+                        "{name}: No complete ROA set from {missing} after {} seconds, still keeping about {} KB of routes to check again",
+                        (now - since) / SECOND,
+                        self.rib.recheck_bytes() / 1024
+                    );
+                }
                 continue;
             }
             f.ending = true;
@@ -164,6 +182,7 @@ impl Daemon {
     pub fn roa_settled(&mut self, t: TableId) {
         self.recheck.tables.retain(|f| f.table != t);
         self.rib.set_roa_filling(t, false);
+        self.report_swept();
         let left = |t: &TableId| self.recheck.tables.iter().any(|f| f.table == *t);
         let mut ids = Vec::new();
         for p in &self.protos {
@@ -182,6 +201,37 @@ impl Daemon {
             self.report_recheck(c, true);
         }
         self.after(T_RECHECK, SECOND);
+    }
+
+    /// 头一次收齐之前换过服务器、或者断开重来过:先前那半份里有、后来没有再说起的 ROA,收齐时清掉了。
+    /// 靠它们判成有效的路由当时没有留(以为首次灌表只加不减),不会重判。说不出是哪几条,只能照实报,由人决定
+    /// 要不要请对端重发:全表重发在小机器上太重,不自动做。
+    fn report_swept(&mut self) {
+        let left = |id: &ProtoId| {
+            let mine = |f: &Filling| f.sources.iter().any(|s| s.0 == *id);
+            self.recheck.tables.iter().any(mine)
+        };
+        let (wait, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.recheck.loaded)
+            .into_iter()
+            .partition(left);
+        self.recheck.loaded = wait;
+        for p in self.protos.iter().filter(|p| done.contains(&p.id)) {
+            let count = |ty: NetType| -> u32 {
+                let of = |c: &&rbird_conf::ChannelConfig| {
+                    self.rib.table(c.table).is_some_and(|t| t.net_type == ty)
+                };
+                let c = p.conf.channels.iter().filter(of);
+                c.map(|c| self.rib.swept(c.id)).sum()
+            };
+            let (v4, v6) = (count(NetType::Roa4), count(NetType::Roa6));
+            if v4 + v6 > 0 {
+                log!(
+                    Warn,
+                    "{}: {v4} IPv4 and {v6} IPv6 ROAs received before the first complete load were dropped by it. Routes accepted as valid because of them were not checked again and may still be there; \"reload in\" on each upstream session removes them",
+                    p.name
+                );
+            }
+        }
     }
 
     /// 一个通道重判完了。

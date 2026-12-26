@@ -696,6 +696,10 @@ impl Rib {
     pub fn recheck_report(&self, id: ChannelId) -> Option<RecheckReport> {
         self.inner.channel(id).map(|c| c.recheck.report())
     }
+    /// 这个通道收来的,标旧以后没有再说起、清掉了的,开通道以来一共几条。
+    pub fn swept(&self, id: ChannelId) -> u32 {
+        self.inner.channel(id).map_or(0, |c| c.swept.load(Relaxed))
+    }
     /// 留着的一共大约多少字节。
     pub fn recheck_bytes(&self) -> usize {
         self.inner.kept.used.load(Relaxed)

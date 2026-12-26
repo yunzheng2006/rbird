@@ -67,6 +67,8 @@ pub(crate) struct ChannelShared {
     pub export: LimitCell,
     pub intake: IntakeCell,
     pub recheck: Recheck,
+    /// 标旧以后没有再说起、清掉了的,一共几条。
+    pub swept: AtomicU32,
     /// 宣告过什么。归导出方写,`show route exported` 读。
     pub sent: Arc<Mutex<Exported>>,
     /// 这个通道的路由和属性大约占多少内存。
@@ -94,6 +96,7 @@ impl ChannelShared {
             export: LimitCell::default(),
             intake: IntakeCell::default(),
             recheck: Recheck::default(),
+            swept: AtomicU32::new(0),
             sent: Arc::new(Mutex::new(Exported::default())),
             mem,
         }
