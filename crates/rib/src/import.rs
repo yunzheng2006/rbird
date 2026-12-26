@@ -501,7 +501,10 @@ impl Importer {
         let ch = self.ch.id;
         self.queue_all(|| {
             let how = match ending {
-                true => DropKept::Done(done.clone()),
+                true => DropKept::Done {
+                    all: true,
+                    done: done.clone(),
+                },
                 false => DropKept::Again,
             };
             Msg::DropKept(ch, how)
@@ -520,7 +523,10 @@ impl Importer {
                 self.ch.recheck.freeing();
                 let done = Arc::new(Countdown::new(self.batch.len()));
                 let ch = self.ch.id;
-                self.queue_all(|| Msg::DropKept(ch, DropKept::Done(done.clone())));
+                self.queue_all(|| {
+                    let done = done.clone();
+                    Msg::DropKept(ch, DropKept::Done { all: false, done })
+                });
             }
             Some(Pass::Early) | None => self.recheck = None,
         }

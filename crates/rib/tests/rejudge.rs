@@ -610,6 +610,73 @@ fn a_new_filter_during_a_refresh_reports_the_old_ones() {
     assert_eq!((r.kept, r.dropped, r.missed()), ([0; 2], 550, 550), "{r:?}");
 }
 
+/// 对端断着(平滑重启,留下的都是陈旧的)时没判完就收:一条不少地报出来。
+#[test]
+fn giving_up_during_a_graceful_restart_reports_the_old_ones() {
+    for no_handle in [false, true] {
+        let mut f = few(500, 1 << 30);
+        f.up.op(ChannelOp::RefreshBegin);
+        f.up.flush_wait();
+        if no_handle {
+            // 没有句柄来判:换成别的通道的
+            f.up = open(&f.rib, 9).importer();
+        }
+        f.roas(500..N);
+        f.full();
+        if !no_handle {
+            // 判到一半换了过滤器
+            assert!(f.up.step_reload());
+            let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
+            c.in_filter = filter("none", |_, _| false);
+            f.rib.reconfigure_channel(c).unwrap();
+            f.up.flush_wait();
+            while f.up.step_reload() {}
+            f.up.flush_wait();
+        }
+        f.rib.settle();
+        let r = f.report();
+        assert_eq!((r.kept, r.waiting), ([0; 2], false), "{r:?}");
+        assert_eq!(r.done + r.dropped, 550, "{r:?}");
+        assert!(r.missed() >= r.dropped && r.dropped > 0, "{r:?}");
+    }
+}
+
+/// 长期保留期间 ROA 才收齐:漏放的撤掉;错拒的等对端重发(刷新可能已经结束,不许又放回去),但要报数。
+#[test]
+fn judging_during_a_graceful_restart_only_takes_away() {
+    let mut f = few(500, 1 << 30);
+    // 有效的五十条让别的 AS 的 ROA 错拒掉
+    let bad: Vec<u32> = (0..50)
+        .map(|k| 501 + 2 * k)
+        .filter(|k| k % 10 != 0)
+        .collect();
+    for k in &bad {
+        let Net::Ip4(p) = wide(*k) else {
+            unreachable!()
+        };
+        f.roa(p, 28, 9);
+    }
+    f.roas.flush_wait();
+    f.rib.settle();
+    bad.iter().for_each(|k| f.send(*k, 100));
+    f.up.flush_wait();
+    f.rib.settle();
+    let was = f.table();
+    f.up.op(ChannelOp::RefreshBegin);
+    f.up.flush_wait();
+    f.roas(500..N);
+    f.full();
+    f.judge();
+    let (r, now) = (f.report(), f.table());
+    assert_eq!(was.0 + was.1 + bad.len() as u32, 900, "{was:?}");
+    assert_eq!(
+        (now.0 + now.1, now.2),
+        (was.0 + was.1, 0),
+        "{was:?} {now:?}"
+    );
+    assert_eq!(r.missed(), bad.len() as u32, "{r:?}");
+}
+
 /// 内存危急:不等了,按现在的 ROA 判一次就全部释放。
 #[test]
 fn when_memory_is_critical_nothing_is_kept() {

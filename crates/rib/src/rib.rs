@@ -257,7 +257,11 @@ impl Inner {
         }
         c.recheck.freeing();
         let done = Arc::new(Countdown::new(self.shards.len()));
-        self.control(|| Msg::DropKept(c.id, DropKept::Done(done.clone())));
+        // 平滑重启期间都是陈旧的,判错的会一直留到对端回来:也要报
+        self.control(|| {
+            let done = done.clone();
+            Msg::DropKept(c.id, DropKept::Done { all: true, done })
+        });
     }
     pub fn next_gen(&self) -> u32 {
         self.gen.fetch_add(1, Relaxed).wrapping_add(1)

@@ -102,8 +102,8 @@ pub(crate) enum After {
 
 #[derive(Clone)]
 pub(crate) enum DropKept {
-    /// 到此为止,做完报一声。
-    Done(Arc<Countdown>),
+    /// 到此为止,做完报一声。`all`:没判完就收的,陈旧的也算没重判;判完了的,剩下的陈旧的早就不算数了。
+    Done { all: bool, done: Arc<Countdown> },
     /// 换了过滤器,不重判了;之后收到的接着留。
     Again,
 }
@@ -2308,14 +2308,14 @@ impl Shard {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return;
         };
-        let epoch = matches!(how, DropKept::Done(_)).then_some(c.epoch);
+        let epoch = matches!(how, DropKept::Done { all: false, .. }).then_some(c.epoch);
         let old = c.raw.take_if(|r| r.temp);
         if let (DropKept::Again, Some(Some(t))) = (&how, self.tables.get(c.table.index())) {
             c.raw = old.is_some().then(|| Raw::new(t, &self.seeds, true));
         }
         let done = match how {
             DropKept::Again => None,
-            DropKept::Done(d) => Some(d),
+            DropKept::Done { done, .. } => Some(done),
         };
         let raw = match old {
             Some(r) if r.count > 0 => r,
