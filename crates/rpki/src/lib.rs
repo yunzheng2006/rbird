@@ -173,6 +173,8 @@ pub enum Output {
     Connect(SockId),
     /// 先尽量把已给的字节写出去,再关。
     Close(SockId),
+    /// 刚关掉的那条连接:对方那个地址上哪一版都没有回音。主机名还有别的地址时,下次换一个。
+    Spent,
     Send(SockId, Vec<u8>),
     /// 加(有属性)或撤一条 ROA。来源编号用 0。
     Route(Chan, Net, Option<Arc<RouteAttrs>>),
@@ -571,6 +573,9 @@ impl Rpki {
                 self.mute = 0;
             }
             self.go(State::Transport);
+            if suspect {
+                self.out.push_back(Output::Spent);
+            }
         }
     }
 

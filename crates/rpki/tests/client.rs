@@ -16,6 +16,7 @@ struct H {
     sent: Vec<Vec<u8>>,
     log: Vec<String>,
     connects: usize,
+    spent: usize,
 }
 
 impl H {
@@ -38,6 +39,7 @@ impl H {
             sent: vec![],
             log: vec![],
             connects: 0,
+            spent: 0,
         };
         h.c.start(h.now);
         h.drain();
@@ -83,6 +85,7 @@ impl H {
                     }
                 }
                 Output::Channel(..) => {}
+                Output::Spent => self.spent += 1,
                 Output::Log(_, l) => self.log.push(l),
             }
         }
@@ -389,6 +392,7 @@ fn after_sync_counts_from_zero_once_heard() {
     assert_eq!(h.connects, n + 2);
     mute(&mut h, 1);
     assert_eq!(h.connects, n + 3, "又从头数");
+    assert_eq!(h.spent, 1);
     assert_eq!(h.roas.len(), 3);
 }
 
@@ -402,6 +406,7 @@ fn silent_close_on_every_version() {
             h.drop_conn("");
         }
         assert_eq!(h.connects, 3 + 3 * round, "降到底就不再马上连");
+        assert_eq!(h.spent, 1 + round);
         h.run(599);
         assert_eq!(h.connects, 3 + 3 * round);
         h.run(2);
