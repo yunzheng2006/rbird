@@ -209,7 +209,7 @@ fn run(seed: u64, shards: usize, tell: bool, steps: u32) -> (Vec<String>, u32) {
                 let again = r.below(3) > 0;
                 let s = &mut subs[r.below(SUBS as u64) as usize];
                 s.2.out_filter = f;
-                rib.reconfigure_channel(s.2.clone()).unwrap();
+                rib.reconfigure_channel(s.2.clone(), true).unwrap();
                 rib.settle();
                 if again {
                     s.1.refeed();

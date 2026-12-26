@@ -1483,7 +1483,11 @@ impl Daemon {
         }
         limit(o, "Receive limit:", &c.rx_limit, hit.0);
         limit(o, "Import limit:", &c.in_limit, hit.1);
-        limit(o, "Export limit:", &c.out_limit, hit.2);
+        if self.rib.export_unchecked(c.id) {
+            limit_as(o, "Export limit:", &c.out_limit, " [NOT CHECKED YET]");
+        } else {
+            limit(o, "Export limit:", &c.out_limit, hit.2);
+        }
         if state != ChannelState::Down {
             stats(
                 o,
@@ -1523,7 +1527,12 @@ impl Daemon {
         let of = |i: usize| {
             p.chans
                 .get(i)
-                .and_then(|c| self.rib.limit_state(c.id))
+                // 停了之后路由表里没有这个通道了,官方还显示停之前到没到过
+                .map(|c| {
+                    let (hit, id) = (c.hit, c.id);
+                    let down = (hit[0], hit[1], hit[2]);
+                    self.rib.limit_state(id).unwrap_or(down)
+                })
                 .unwrap_or_default()
         };
         limit(o, "Import limit:", &c.in_limit, of(0).1);
@@ -1670,8 +1679,8 @@ impl Daemon {
             let mut n = (*old).clone();
             n.trace_routes = mask & rbird_conf::debug::ROUTES != 0;
             n.trace_filters = mask & rbird_conf::debug::FILTERS != 0;
-            // 只换跟踪标志,不会引起重载
-            let _ = self.rib.reconfigure_channel(n);
+            // 只换跟踪标志,不会引起重载,也不复位上限
+            let _ = self.rib.reconfigure_channel(n, false);
         }
     }
 
@@ -2183,6 +2192,10 @@ fn single(a: &ShowRoute) -> bool {
 }
 
 fn limit(o: &mut Out, name: &str, l: &rbird_conf::Limit, hit: bool) {
+    limit_as(o, name, l, if hit { " [HIT]" } else { "" });
+}
+
+fn limit_as(o: &mut Out, name: &str, l: &rbird_conf::Limit, h: &str) {
     use rbird_conf::LimitAction as A;
     let act = match l.action {
         A::None => return,
@@ -2191,7 +2204,6 @@ fn limit(o: &mut Out, name: &str, l: &rbird_conf::Limit, hit: bool) {
         A::Restart => "restart",
         A::Disable => "disable",
     };
-    let h = if hit { " [HIT]" } else { "" };
     o.more(1006, format!("    {name:<16}{}{h}", l.limit as i32));
     o.more(1006, format!("      Action:       {act}"));
 }

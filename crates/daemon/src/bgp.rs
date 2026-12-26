@@ -934,7 +934,7 @@ impl Worker {
             let mut n = (*old).clone();
             n.mode = inf.export_mode;
             n.policy = Arc::new(Rules(rules));
-            if let Err(e) = self.rib.reconfigure_channel(n) {
+            if let Err(e) = self.rib.reconfigure_channel(n, false) {
                 log!(Bug, "Cannot reconfigure BGP channel: {e}");
             }
         }
@@ -1182,7 +1182,7 @@ impl Worker {
                                 Some(r) => Arc::new(Rules(r)),
                                 None => old.policy.clone(),
                             };
-                            if let Err(e) = self.rib.reconfigure_channel(n) {
+                            if let Err(e) = self.rib.reconfigure_channel(n, true) {
                                 log!(Bug, "Cannot reconfigure BGP channel: {e}");
                             }
                         }

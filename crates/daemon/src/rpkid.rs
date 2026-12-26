@@ -1368,7 +1368,7 @@ mod tests {
             max: 10,
             action: LimitAction::Block,
         });
-        rib.reconfigure_channel(c).unwrap();
+        rib.reconfigure_channel(c, true).unwrap();
         let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
         put(&mut x, &a, 1, true);
         x.more = true;

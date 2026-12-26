@@ -6,7 +6,7 @@
 //! 这里不碰线程:输入是消息,`step()` 走一步。测试直接单线程驱动它。
 
 use crate::api::*;
-use crate::channel::ChannelShared;
+use crate::channel::{ChannelShared, LimitSet};
 use crate::clue::{Clues, Seen, Want};
 use crate::export::{Batch, NetState, Pass, RouteOut, SentAttrs, SubQueue};
 use crate::hash::Seeds;
@@ -40,6 +40,8 @@ pub(crate) enum Urgent {
         ips: Vec<IpAddr>,
     },
     Hosts(Arc<[(u32, Arc<HostState>)]>),
+    /// 各分片都到了隔断,接着发:订阅、第几代。
+    Unbar(u32, u32),
     /// 导出方腾出了位置。
     Ready(u32),
     Scan(Scan),
@@ -138,9 +140,12 @@ pub(crate) enum Msg {
     Mark(u32, u64),
     AddTable(TableId, Arc<TableConfig>),
     DelTable(TableId),
-    AddChannel(Arc<ChannelShared>),
+    /// 带着开通道时的那份上限:分片做到这里时现行的可能已经是后来换的,那份等它自己的 `Refresh`。
+    AddChannel(Arc<ChannelShared>, Arc<LimitSet>),
     /// 参数变了。
-    Refresh(ChannelId),
+    /// 换了参数。换配置引起的带着新上限和计数,最后一个换完的分片核一遍(`channel_verify_limits()`)。
+    /// 末一项:导出上限要等此刻排着的都发完再核,见 [`Mark::bar`]。
+    Refresh(ChannelId, Option<(Arc<LimitSet>, Arc<Countdown>)>, bool),
     DelChannel(ChannelId),
     /// 两个通道都已加好。各带一个,从那一侧灌完时报。
     AddPipe([(ChannelId, Arc<Countdown>); 2]),
@@ -442,6 +447,8 @@ struct Table {
 struct Local {
     sh: Arc<ChannelShared>,
     cfg: ChannelConfig,
+    /// 照哪一份上限数、判。
+    lim: Arc<LimitSet>,
 }
 
 struct Chan {
@@ -597,6 +604,8 @@ struct Sub {
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
+    /// 到了隔断,等别的分片也到:这之后的变化先不发,免得算进换上限之前的条数里。
+    barred: bool,
     queued: bool,
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
@@ -615,11 +624,14 @@ impl Sub {
     fn queued(&self) -> usize {
         self.lines.iter().map(|l| l.q.len()).sum()
     }
-    /// 取下一个要发的。
-    fn next(&mut self) -> Option<(u32, Lane)> {
+    /// 取下一个要发的。`bar`:各条队最多取到第几个。
+    fn next(&mut self, bar: Option<[u64; 3]>) -> Option<(u32, Lane)> {
         self.turn = self.turn.wrapping_add(1);
         for lane in Lane::order(self.turn) {
             let l = &mut self.lines[lane as usize];
+            if bar.is_some_and(|due| l.popped >= due[lane as usize]) {
+                continue;
+            }
             if let Some(n) = l.q.pop_front() {
                 l.popped += 1;
                 l.has.clear(n);
@@ -809,6 +821,9 @@ impl BulkPace {
 /// 放标记时排着的到哪里为止:几条队各要取到第几个,完整下发要走到哪。
 struct Mark {
     id: u64,
+    /// 是隔断:之前的发完就停下,各分片都到了,导出方换上这份上限、核过,再接着发。这样核的时候,
+    /// 换之前排着的都算,之后的一条不算,与官方一件一件做的次序相同。
+    bar: Option<Arc<LimitSet>>,
     due: [u64; 3],
     feed: Option<u32>,
 }
@@ -1260,7 +1275,7 @@ impl Shard {
                         .extend(t.watched.into_iter().map(|ip| (id, ip)));
                 }
             }
-            Msg::AddChannel(sh) => {
+            Msg::AddChannel(sh, lim) => {
                 let cfg = sh.cfg();
                 let id = sh.id;
                 let raw = match self.tables.get(cfg.table.index()) {
@@ -1272,10 +1287,11 @@ impl Shard {
                 self.live.push(id);
                 *slot(&mut self.chans, id.index()) = Some(Box::new(Chan {
                     table: cfg.table,
-                    count_imp: cfg.limits.import.is_some(),
-                    count_rx: cfg.limits.receive.is_some(),
+                    count_imp: lim.import.limit().is_some(),
+                    count_rx: lim.receive.limit().is_some(),
                     l: Arc::new(Local {
                         cfg: (*cfg).clone(),
+                        lim,
                         sh,
                     }),
                     epoch: 0,
@@ -1288,7 +1304,23 @@ impl Shard {
                     want: None,
                 }));
             }
-            Msg::Refresh(ch) => self.refresh_cfg(ch),
+            Msg::Refresh(ch, None, _) => self.refresh_cfg(ch, None),
+            Msg::Refresh(ch, Some((lim, last)), bar) => {
+                self.refresh_cfg(ch, Some(lim.clone()));
+                let q = bar.then(|| self.bar(ch, &lim)).flatten();
+                if last.done() {
+                    self.rib.verify_limits(ch, &lim);
+                    if let (Some(q), Some(c)) = (q, self.rib.channel(ch)) {
+                        // 排着的就算全是撤销也还超着,不用等(排着的一项最多撤一条,见 `bar()`)。先数排着的:取走的那些,
+                        // 撤销已经记上了
+                        let waiting = q.waiting() as u32;
+                        let sure = c.stats().exp_routes.saturating_sub(waiting);
+                        if lim.export.limit().is_some_and(|l| sure > l.max) {
+                            self.rib.verify_export(ch, &lim, sure);
+                        }
+                    }
+                }
+            }
             Msg::DelChannel(ch) => {
                 let top = self.raw(ch).map_or(0, |r| r.nets.top());
                 for n in 0..top {
@@ -1331,6 +1363,7 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
                     s.marks.push_back(Mark {
                         id,
+                        bar: None,
                         due: Lane::ALL.map(|l| {
                             let l = &s.lines[l as usize];
                             l.popped + l.q.len() as u64
@@ -1460,6 +1493,14 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(id as usize) {
                     s.stalled = false;
                     Self::enqueue(&mut self.ready, s, id);
+                }
+            }
+            Urgent::Unbar(id, gen) => {
+                if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+                    if s.gen == gen {
+                        s.barred = false;
+                        Self::enqueue(&mut self.ready, s, id);
+                    }
                 }
             }
             Urgent::Scan(s) => self.scan(s),
@@ -1604,40 +1645,63 @@ impl Shard {
         });
     }
 
-    fn refresh_cfg(&mut self, ch: ChannelId) {
+    /// 换参数;`lim` 是这次换配置的上限,没有就接着用原来那份。
+    fn refresh_cfg(&mut self, ch: ChannelId, lim: Option<Arc<LimitSet>>) {
         let id = self.id;
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return;
         };
+        if let Some(lim) = &lim {
+            let st = &c.l.sh.stats[id];
+            let imp = st.imp_routes.load(Relaxed);
+            // 等重判的那份只是一部分,不能当 `import table` 数
+            let all = match &c.raw {
+                Some(r) if !r.temp => r.count,
+                _ => imp + st.filt_routes.load(Relaxed),
+            };
+            c.count_imp = lim.import.limit().is_some();
+            c.count_rx = lim.receive.limit().is_some();
+            if c.count_imp {
+                lim.import.count.fetch_add(imp, Relaxed);
+            }
+            if c.count_rx {
+                let n = all + c.missing.counted();
+                lim.receive.count.fetch_add(n, Relaxed);
+            }
+        }
+        let lim = lim.unwrap_or_else(|| c.l.lim.clone());
         c.l = Arc::new(Local {
             cfg: (*c.l.sh.cfg()).clone(),
             sh: c.l.sh.clone(),
+            lim,
         });
         let sub = c.l.sh.sub;
-        let (l, st) = (&c.l.cfg.limits, &c.l.sh.stats[id]);
-        let imp = st.imp_routes.load(Relaxed);
-        let all = match &c.raw {
-            Some(r) if !r.temp => r.count,
-            _ => imp + st.filt_routes.load(Relaxed),
-        };
-        for (on, was, cell, n) in [
-            (l.import.is_some(), &mut c.count_imp, &c.l.sh.import, imp),
-            (
-                l.receive.is_some(),
-                &mut c.count_rx,
-                &c.l.sh.receive,
-                all + c.missing.counted(),
-            ),
-        ] {
-            if on && !*was {
-                cell.count.fetch_add(n, Relaxed);
-            } else if !on && *was {
-                cell.count.fetch_sub(n, Relaxed);
-            }
-            *was = on;
-        }
         self.set_gate(sub);
         self.pipe_want(ch);
+    }
+
+    /// 放一道隔断,见 [`Mark::bar`]。没在导出的不用。返回这份订阅的队列:排着的一项最多撤一条,拿它算得出至少还剩几条;
+    /// 算不出的(`Any`)返回空。
+    fn bar(&mut self, ch: ChannelId, lim: &Arc<LimitSet>) -> Option<Arc<SubQueue>> {
+        let sub = self.chans.get(ch.index())?.as_ref()?.l.sh.sub;
+        let s = self.subs.get_mut(sub as usize)?.as_mut()?;
+        s.marks.push_back(Mark {
+            id: 0,
+            bar: Some(lim.clone()),
+            due: Lane::ALL.map(|l| {
+                let l = &s.lines[l as usize];
+                l.popped + l.q.len() as u64
+            }),
+            feed: None,
+        });
+        s.q.set_waiting(self.id, s.queued());
+        Self::enqueue(&mut self.ready, s, sub);
+        // 提前判的前提:排着的一项是一个前缀,最多撤掉一条。以后新加导出方式,要先想清楚一个前缀最多发几条
+        match s.mode {
+            ExportMode::Optimal | ExportMode::Merged(_) | ExportMode::Accepted => Some(s.q.clone()),
+            // add-path:一个前缀可能撤掉好几条,算不出至少还剩几条,只能等发完
+            ExportMode::Any => None,
+        }
     }
 
     // ---- 取用 ----
@@ -2064,18 +2128,17 @@ impl Shard {
         }
         if count_rx {
             if new != NONE && old == NONE {
-                let n = l.sh.receive.count.fetch_add(1, Relaxed);
-                let lim = l.cfg.limits.receive;
+                let n = l.lim.receive.count.fetch_add(1, Relaxed);
                 let hit = |x| self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
                 // 原来缺着的已经数过了,不算新的
-                if !self.again && lim.is_some_and(|x| l.sh.receive.check(x, n, || hit(x))) {
-                    l.sh.receive.count.fetch_sub(1, Relaxed);
+                if !self.again && l.lim.receive.check(n, hit) {
+                    l.lim.receive.count.fetch_sub(1, Relaxed);
                     inc(&st.imp_updates_ignored);
                     self.free_rte(new);
                     return false;
                 }
             } else if new == NONE {
-                l.sh.receive.count.fetch_sub(1, Relaxed);
+                l.lim.receive.count.fetch_sub(1, Relaxed);
             }
         }
         let Some(raw) = self
@@ -2410,7 +2473,7 @@ impl Shard {
         } else {
             l.sh.stats[self.id].raw_routes.store(raw.count, Relaxed);
             if count_rx {
-                l.sh.receive.count.fetch_sub(k, Relaxed);
+                l.lim.receive.count.fetch_sub(k, Relaxed);
             }
         }
         for r in gone {
@@ -2434,10 +2497,10 @@ impl Shard {
         };
         let (l, epoch) = (c.l.clone(), c.epoch);
         let st = &l.sh.stats[self.id];
-        if let Some(x) = l.cfg.limits.receive.filter(|_| c.count_rx && !self.again) {
-            let n = l.sh.receive.count.load(Relaxed);
-            let hit = || self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
-            if l.sh.receive.check(x, n, hit) {
+        if c.count_rx && !self.again {
+            let n = l.lim.receive.count.load(Relaxed);
+            let hit = |x| self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
+            if l.lim.receive.check(n, hit) {
                 inc(&st.imp_updates_ignored);
                 return;
             }
@@ -2485,7 +2548,10 @@ impl Shard {
         let now = c.missing.counted();
         let sh = &c.l.sh;
         if was != now && c.count_rx {
-            sh.receive.count.fetch_add(now.wrapping_sub(was), Relaxed);
+            c.l.lim
+                .receive
+                .count
+                .fetch_add(now.wrapping_sub(was), Relaxed);
         }
         let st = &sh.stats[self.id];
         st.missing_routes.store(c.missing.count(), Relaxed);
@@ -2795,6 +2861,7 @@ impl Shard {
         let (sh, cfg) = (&l.sh, &l.cfg);
         // 开了 `import table` 时,接收上限在那边数
         let (count_imp, count_rx) = (c.count_imp, c.count_rx && !c.import_table());
+        let lim = &l.lim;
         let st = &sh.stats[self.id];
         let mut old_best = self.tab(t).nets.head(net);
         let mut new = new;
@@ -2854,53 +2921,49 @@ impl Shard {
 
         if count_rx {
             if old == NONE {
-                let n = sh.receive.count.fetch_add(1, Relaxed);
+                let n = lim.receive.count.fetch_add(1, Relaxed);
                 // 原来缺着的已经数过了,不算新的
-                if let Some(l) = cfg.limits.receive.filter(|_| !self.again) {
-                    if sh.receive.check(l, n, || warn(LimitDir::Receive, l)) {
-                        sh.receive.count.fetch_sub(1, Relaxed);
-                        inc(&st.imp_updates_ignored);
-                        if cfg.trace_filters {
-                            self.trace_always(cfg, new, net, t, "ignored [limit]");
-                        }
-                        self.free_rte(new);
-                        return Done::Same;
+                if !self.again && lim.receive.check(n, |l| warn(LimitDir::Receive, l)) {
+                    lim.receive.count.fetch_sub(1, Relaxed);
+                    inc(&st.imp_updates_ignored);
+                    if cfg.trace_filters {
+                        self.trace_always(cfg, new, net, t, "ignored [limit]");
                     }
+                    self.free_rte(new);
+                    return Done::Same;
                 }
             } else if new == NONE {
-                sh.receive.count.fetch_sub(1, Relaxed);
+                lim.receive.count.fetch_sub(1, Relaxed);
             }
         }
         let mut limited = false;
         if count_imp {
             if !old_ok && new_ok {
-                let n = sh.import.count.fetch_add(1, Relaxed);
-                if let Some(l) = cfg.limits.import {
-                    if sh.import.check(l, n, || warn(LimitDir::Import, l)) {
-                        sh.import.count.fetch_sub(1, Relaxed);
-                        inc(&st.imp_updates_ignored);
-                        if cfg.trace_filters {
-                            self.trace_always(cfg, new, net, t, "ignored [limit]");
-                        }
-                        // 当作被过滤的处理
-                        if cfg.keep_filtered {
-                            self.rtes.get_mut(new).set_filtered();
-                        } else {
-                            if count_rx {
-                                sh.receive.count.fetch_sub(1, Relaxed);
-                            }
-                            self.free_rte(new);
-                            new = NONE;
-                        }
-                        if old == NONE && new == NONE {
-                            return Done::Same;
-                        }
-                        new_ok = false;
-                        limited = true;
+                let n = lim.import.count.fetch_add(1, Relaxed);
+                if lim.import.check(n, |l| warn(LimitDir::Import, l)) {
+                    lim.import.count.fetch_sub(1, Relaxed);
+                    inc(&st.imp_updates_ignored);
+                    if cfg.trace_filters {
+                        self.trace_always(cfg, new, net, t, "ignored [limit]");
                     }
+                    // 当作被过滤的处理
+                    if cfg.keep_filtered {
+                        self.rtes.get_mut(new).set_filtered();
+                    } else {
+                        if count_rx {
+                            lim.receive.count.fetch_sub(1, Relaxed);
+                        }
+                        self.free_rte(new);
+                        new = NONE;
+                    }
+                    if old == NONE && new == NONE {
+                        return Done::Same;
+                    }
+                    new_ok = false;
+                    limited = true;
                 }
             } else if old_ok && !new_ok {
-                sh.import.count.fetch_sub(1, Relaxed);
+                lim.import.count.fetch_sub(1, Relaxed);
             }
         }
         if !limited {
@@ -3458,6 +3521,7 @@ impl Shard {
             gone: 0,
             feed: Some((feed, 0)),
             stalled: false,
+            barred: false,
             queued: true,
             ch: None,
             sent: PagedBits::default(),
@@ -3489,7 +3553,7 @@ impl Shard {
     }
 
     fn enqueue(ready: &mut VecDeque<u32>, s: &mut Sub, id: u32) {
-        if !s.queued && !s.stalled {
+        if !s.queued && !s.stalled && !s.barred {
             s.queued = true;
             ready.push_back(id);
         }
@@ -3652,7 +3716,7 @@ impl Shard {
             if more {
                 s.queued = true;
                 self.ready.push_back(id);
-            } else if s.feed.is_some() {
+            } else if s.feed.is_some() && !s.barred {
                 // 只剩完整下发,而且现在不许做
                 lazy = true;
                 s.queued = true;
@@ -3674,12 +3738,16 @@ impl Shard {
         // 只在这里取出,所以取之前就是最长的时候
         s.peak = s.peak.max(s.queued());
         let max = self.rib.tuning.export_batch;
+        // 隔断之前只发那时候排着的,完整下发也等着
+        let bar = s.marks.iter().find(|m| m.bar.is_some()).map(|m| m.due);
+        let bulk = bulk && bar.is_none();
         let mut b = Batch {
             gen: s.gen,
             items: SmallVec::new(),
             attrs: SmallVec::new(),
             feed_end: None,
             mark: None,
+            bar: None,
             gone: std::mem::take(&mut s.gone),
         };
         // 有几条就一次要够,不逐次翻倍
@@ -3700,12 +3768,13 @@ impl Shard {
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            let Some((n, lane)) = s.next() else {
+            let Some((n, lane)) = s.next(bar) else {
                 break;
             };
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
-                if !s.skip(self.id, n, |_| blocked, false) {
+                // 有隔断时完整下发停着,不能指望它带上:撤了又加的会晚到隔断后面,数少了,还可能被新上限挡掉
+                if !s.skip(self.id, n, |_| blocked, bar.is_some()) {
                     if s.mode != ExportMode::Optimal || s.sent.test(n) {
                         over.push(n);
                     }
@@ -3769,7 +3838,14 @@ impl Shard {
                 s.feed = None;
             }
         }
-        while let Some(m) = s.marks.front() {
+        if let Some(at) = s.marks.iter().position(|m| m.bar.is_some()) {
+            let due = s.marks[at].due;
+            if !s.lines.iter().zip(due).any(|(l, d)| l.popped < d) {
+                b.bar = s.marks.remove(at).and_then(|m| m.bar);
+                s.barred = true;
+            }
+        }
+        while let Some(m) = s.marks.front().filter(|m| m.bar.is_none()) {
             let fed = m.feed.is_none_or(|top| s.feed.is_none_or(|f| f.1 >= top));
             if !fed || s.lines.iter().zip(m.due).any(|(l, d)| l.popped < d) {
                 break;
@@ -3778,10 +3854,12 @@ impl Shard {
             s.marks.pop_front();
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
+        // 先记送出的再减排着的:别的线程随时在数,宁可多数,不可漏数
+        s.q.sent(b.items.len());
         s.q.set_waiting(self.id, s.queued() + feed);
-        if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
-            s.q.sent(b.items.len());
-            urgent |= b.feed_end.is_some() || b.mark.is_some();
+        let asked = b.feed_end.is_some() || b.mark.is_some() || b.bar.is_some();
+        if !b.items.is_empty() || asked || b.gone > 0 {
+            urgent |= asked;
             let n = b.items.len();
             let (first, resting) = s.q.push(self.id, b, n, urgent);
             if first {
@@ -3791,7 +3869,7 @@ impl Shard {
                 s.held.extend(over);
             }
         }
-        s.queued() > 0 || (bulk && s.feed.is_some())
+        !s.barred && (s.queued() > 0 || (bulk && s.feed.is_some()))
     }
 
     fn snapshot(
@@ -4728,13 +4806,15 @@ mod tests {
             T,
             Arc::new(TableConfig::new("t", NetType::Ip4)),
         ));
-        s.message(Msg::AddChannel(Arc::new(ChannelShared::new(
+        let sh = Arc::new(ChannelShared::new(
             ChannelConfig::new(CH, ProtoId(0), "ipv4", T),
             ProtoClass::Static,
             0,
             1,
             Arc::default(),
-        ))));
+        ));
+        let lim = sh.limits();
+        s.message(Msg::AddChannel(sh, lim));
         s
     }
     /// 有属性就是宣告第一份,没有就是撤销。
@@ -5186,13 +5266,15 @@ mod tests {
         const N: u32 = 500;
         let back = ChannelId(1);
         let mut s = bgp_shard(64);
-        s.message(Msg::AddChannel(Arc::new(ChannelShared::new(
+        let sh = Arc::new(ChannelShared::new(
             ChannelConfig::new(back, ProtoId(1), "ipv4", T),
             ProtoClass::Bgp,
             1,
             1,
             Arc::default(),
-        ))));
+        ));
+        let lim = sh.limits();
+        s.message(Msg::AddChannel(sh, lim));
         let (a, b) = (track(&s, 1, 1), track(&s, 2, 1));
         let (p1, p2) = (peer(1, false), peer(2, false));
         let (id, q) = follow(&mut s, 10_000);

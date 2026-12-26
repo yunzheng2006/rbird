@@ -610,7 +610,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
                 variant[k] += 1;
                 let mut c = (*rib.channel_config(ch).unwrap()).clone();
                 c.in_filter = in_filter(variant[k]);
-                assert!(rib.reconfigure_channel(c).unwrap().import);
+                assert!(rib.reconfigure_channel(c, true).unwrap().import);
                 assert!(im[k].start_reload());
                 while im[k].step_reload() {}
                 send(&mut im[k], &mut owed, g);

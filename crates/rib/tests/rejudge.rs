@@ -559,7 +559,7 @@ fn a_new_filter_drops_what_the_old_one_judged() {
         let before = f.table();
         let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
         c.in_filter = filter("none", |_, _| false);
-        f.rib.reconfigure_channel(c).unwrap();
+        f.rib.reconfigure_channel(c, true).unwrap();
         f.up.flush_wait();
         while f.up.step_reload() {}
         f.up.flush_wait();
@@ -603,7 +603,7 @@ fn a_new_filter_during_a_refresh_reports_the_old_ones() {
     f.up.flush_wait();
     let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
     c.in_filter = filter("none", |_, _| false);
-    f.rib.reconfigure_channel(c).unwrap();
+    f.rib.reconfigure_channel(c, true).unwrap();
     f.up.flush_wait();
     f.rib.settle();
     let r = f.report();
@@ -628,7 +628,7 @@ fn giving_up_during_a_graceful_restart_reports_the_old_ones() {
             assert!(f.up.step_reload());
             let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
             c.in_filter = filter("none", |_, _| false);
-            f.rib.reconfigure_channel(c).unwrap();
+            f.rib.reconfigure_channel(c, true).unwrap();
             f.up.flush_wait();
             while f.up.step_reload() {}
             f.up.flush_wait();
@@ -735,7 +735,7 @@ fn a_table_of_the_other_family_is_not_waited_for() {
         c.in_filter = filter("two", |c, r| {
             c.env.roa_check(T2, &r.net, 1) != RoaResult::Invalid
         });
-        f.rib.reconfigure_channel(c).unwrap();
+        f.rib.reconfigure_channel(c, true).unwrap();
         (0..N).for_each(|k| f.send(k, 100));
         f.up.flush_wait();
         f.rib.settle();
@@ -990,7 +990,7 @@ fn the_receive_limit_caps_what_is_kept_but_is_not_used_up() {
     let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
     let action = LimitAction::Disable;
     c.limits.receive = Some(Limit { max: MAX, action });
-    f.rib.reconfigure_channel(c).unwrap();
+    f.rib.reconfigure_channel(c, true).unwrap();
     // 只有别的 AS 的 ROA:全被拒
     for k in 1..100 {
         let Net::Ip4(p) = wide(k) else { unreachable!() };
@@ -1092,4 +1092,28 @@ fn what_a_refresh_removed_does_not_come_back() {
         assert_eq!(f.table(), (0, 0, 0));
         assert_eq!((f.report().waiting, f.rib.recheck_bytes()), (false, 0));
     }
+}
+
+/// 等着重判的时候换上接收上限:留的那份只是一部分,现有几条要照主表数,不能当 `import table` 数。
+#[test]
+fn a_receive_limit_set_while_waiting_counts_the_whole_table() {
+    let mut f = few(500, 1 << 30);
+    // 放行 950 条,留着的只有 550 条
+    let now = f.rib.channel_stats(UP).unwrap().imp_routes;
+    assert_eq!((now, f.report().kept), (950, [500, 50]));
+    let mut c = (*f.rib.channel_config(UP).unwrap()).clone();
+    c.limits.receive = Some(Limit {
+        max: 960,
+        action: LimitAction::Block,
+    });
+    f.rib.reconfigure_channel(c, true).unwrap();
+    f.rib.settle();
+    assert!(!f.rib.limit_state(UP).unwrap().0);
+    for k in N..N + 30 {
+        f.send(k, 100);
+    }
+    f.up.flush_wait();
+    f.rib.settle();
+    assert_eq!(f.rib.channel_stats(UP).unwrap().imp_routes, 960);
+    assert!(f.rib.limit_state(UP).unwrap().0);
 }

@@ -1,7 +1,7 @@
 //! 对外的总句柄:线程、表、通道、pipe 的登记。
 
 use crate::api::*;
-use crate::channel::ChannelShared;
+use crate::channel::{ChannelShared, LimitSet};
 use crate::drive::ShardDriver;
 use crate::env::RibEnv;
 use crate::export::{Exporter, SubQueue};
@@ -296,6 +296,33 @@ impl Inner {
             });
         }
     }
+    /// 现有条数已经比上限多的,马上报(`channel_verify_limits()`)。
+    pub(crate) fn verify_limits(&self, id: ChannelId, lim: &LimitSet) {
+        let Some(c) = self.channel(id) else {
+            return;
+        };
+        let s = c.stats();
+        let all = match c.cfg().import_table {
+            true => s.raw_routes,
+            false => s.imp_routes + s.filt_routes,
+        };
+        for (cell, n, d) in [
+            (&lim.receive, all, LimitDir::Receive),
+            (&lim.import, s.imp_routes, LimitDir::Import),
+        ] {
+            if cell.limit().is_some_and(|l| n > l.max) {
+                cell.check(n, |l| self.hooks.limit_hit(id, d, l));
+            }
+        }
+    }
+    /// 发着 `n` 条,核 `lim` 里的导出上限。核过还能再核,超了只报一次。
+    pub(crate) fn verify_export(&self, id: ChannelId, lim: &LimitSet, n: u32) {
+        lim.checked.store(true, Relaxed);
+        if lim.export.limit().is_some_and(|l| n > l.max) {
+            lim.export
+                .check(n, |l| self.hooks.limit_hit(id, LimitDir::Export, l));
+        }
+    }
     fn new_sub(&self) -> u32 {
         let mut g = lock(&self.subs);
         g.0.pop().unwrap_or_else(|| {
@@ -567,7 +594,8 @@ impl Rib {
             i.kept.users.fetch_add(1, Relaxed);
         }
         put(&mut g, id.index(), Some(sh.clone()));
-        i.control(|| Msg::AddChannel(sh.clone()));
+        let lim = sh.limits();
+        i.control(|| Msg::AddChannel(sh.clone(), lim.clone()));
         Ok(sh)
     }
 
@@ -593,7 +621,14 @@ impl Rib {
     /// 换参数:过滤器、上限、`keep_filtered` 等当场生效。换导出模式要先停掉导出
     /// (合并下一跳的个数除外);换表、开关 `import table` / `export table` 要关了重开。
     /// `channel_reconfigure()`
-    pub fn reconfigure_channel(&self, cfg: ChannelConfig) -> Result<Changed, RibError> {
+    ///
+    /// `configure`:是换配置引起的,上限的状态从头算。`debug` 命令、会话重新协商只是借这里换别的
+    /// 参数,官方不走这条路,给假:上限不动,已经挡住的接着挡。
+    pub fn reconfigure_channel(
+        &self,
+        cfg: ChannelConfig,
+        configure: bool,
+    ) -> Result<Changed, RibError> {
         let c = self.inner.channel(cfg.id).ok_or(RibError::NoChannel)?;
         let t = self.table(cfg.table).ok_or(RibError::NoTable)?;
         if cfg.mode == ExportMode::Accepted && !t.sorted {
@@ -618,34 +653,23 @@ impl Rib {
             import: !old.in_filter.same(&cfg.in_filter),
             export: !old.out_filter.same(&cfg.out_filter) || old.mode != cfg.mode,
         };
-        let (id, l, raw) = (cfg.id, cfg.limits, cfg.import_table);
-        c.set_cfg(cfg);
-        drop(sent);
-        self.inner.control(|| Msg::Refresh(id));
-        // `channel_verify_limits()`:新上限比现有条数还小,马上报
-        let s = c.stats();
-        for (l, cell, n, d) in [
-            (
-                l.receive,
-                &c.receive,
-                if raw {
-                    s.raw_routes
-                } else {
-                    s.imp_routes + s.filt_routes
-                },
-                LimitDir::Receive,
-            ),
-            (l.import, &c.import, s.imp_routes, LimitDir::Import),
-            (l.export, &c.export, s.exp_routes, LimitDir::Export),
-        ] {
-            match l {
-                None => cell.reset(),
-                Some(l) if n > l.max => {
-                    cell.check(l, n, || self.inner.hooks.limit_hit(id, d, l));
-                }
-                _ => {}
-            }
+        let (id, l) = (cfg.id, cfg.limits);
+        // 上限连同状态一起换新的,配置没变也一样。放在换参数之前:导出方看见参数变了就来取
+        let new = configure.then(|| c.set_limits(&l));
+        // 判的时候看的是 `LimitSet` 里那份,不是换配置却改了上限的话不会生效
+        debug_assert!(configure || old.limits == l);
+        // 导出的等排着的发完再核;停着时一条都没发过,开始时直接用新的
+        let limited = old.limits.export.is_some() || l.export.is_some();
+        let bar = sent.is_running() && limited;
+        if let Some(n) = new.as_ref().filter(|_| bar) {
+            n.checked.store(false, Relaxed);
         }
+        c.set_cfg(cfg);
+        let last = self.countdown();
+        let new = new.map(|l| (l, last));
+        self.inner.control(|| Msg::Refresh(id, new.clone(), bar));
+        // 各分片要么都在开始导出之后收到它,要么都在之前
+        drop(sent);
         Ok(ch)
     }
 
@@ -707,9 +731,14 @@ impl Rib {
 
     /// 上限到了没有(`[HIT]`):接收、导入、导出。
     pub fn limit_state(&self, id: ChannelId) -> Option<(bool, bool, bool)> {
-        self.inner
-            .channel(id)
-            .map(|c| (c.receive.hit(), c.import.hit(), c.export.hit()))
+        let l = self.inner.channel(id)?.limits();
+        Some((l.receive.hit(), l.import.hit(), l.export.hit()))
+    }
+
+    /// 换了导出上限,还没核过超没超。
+    pub fn export_unchecked(&self, id: ChannelId) -> bool {
+        let c = self.inner.channel(id);
+        c.is_some_and(|c| !c.limits().checked.load(Relaxed))
     }
 
     // ---- pipe ----
@@ -770,8 +799,8 @@ impl Rib {
     /// `configure soft` 不重灌:已有的路由原样留着,等 `reload`。
     pub fn reconfigure_pipe(&self, p: PipeConfig) -> Result<Changed, RibError> {
         let [a, b] = Self::pipe_sides(&p);
-        let export = self.reconfigure_channel(a)?.export;
-        let import = self.reconfigure_channel(b)?.export;
+        let export = self.reconfigure_channel(a, true)?.export;
+        let import = self.reconfigure_channel(b, true)?.export;
         write(&self.inner.pipes).insert(p.proto, p);
         Ok(Changed { import, export })
     }
