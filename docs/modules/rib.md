@@ -114,6 +114,7 @@ owed.settle();                        // 一轮事件处理完、手上不拿锁
 - `rib.query_count(q) -> Totals { shown, routes, networks }`:没有过滤条件时在分片里数,不搬路由。
 - `rib.lookup(table, ip)`:最长匹配的最优路由。`rib.filter_env()`:表外跑过滤器用。
 - `rib.channel_stats(id)`:字段与 `show protocols all` 一一对应,读原子量;`rib.limit_state(id)`:`[HIT]`。
+- 换配置改导出上限:等换之前排着的都发完再换上新的、再核,否则同一次 `configure` 里删掉的还算在内,会误报(BIRD 是同步的,没有这个问题)。排着的全当撤销也还超的,当场报。这期间旧上限照旧管着,`rib.export_unchecked(id)` 为真,`show protocols all` 的 `Export limit:` 后面写 `[NOT CHECKED YET]`(BIRD 没有)。平常一闪而过;对端一直不收时会挂到它恢复,或会话按保持时间断开。
 
 上限触发由 `RibHooks::limit_hit` 通知,动作是 `Restart` / `Disable` 时由总装停协议。
 

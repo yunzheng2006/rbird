@@ -1448,7 +1448,11 @@ impl Daemon {
         }
         limit(o, "Receive limit:", &c.rx_limit, hit.0);
         limit(o, "Import limit:", &c.in_limit, hit.1);
-        limit(o, "Export limit:", &c.out_limit, hit.2);
+        if self.rib.export_unchecked(c.id) {
+            limit_as(o, "Export limit:", &c.out_limit, " [NOT CHECKED YET]");
+        } else {
+            limit(o, "Export limit:", &c.out_limit, hit.2);
+        }
         if state != ChannelState::Down {
             stats(
                 o,
@@ -2153,6 +2157,10 @@ fn single(a: &ShowRoute) -> bool {
 }
 
 fn limit(o: &mut Out, name: &str, l: &rbird_conf::Limit, hit: bool) {
+    limit_as(o, name, l, if hit { " [HIT]" } else { "" });
+}
+
+fn limit_as(o: &mut Out, name: &str, l: &rbird_conf::Limit, h: &str) {
     use rbird_conf::LimitAction as A;
     let act = match l.action {
         A::None => return,
@@ -2161,7 +2169,6 @@ fn limit(o: &mut Out, name: &str, l: &rbird_conf::Limit, hit: bool) {
         A::Restart => "restart",
         A::Disable => "disable",
     };
-    let h = if hit { " [HIT]" } else { "" };
     o.more(1006, format!("    {name:<16}{}{h}", l.limit as i32));
     o.more(1006, format!("      Action:       {act}"));
 }

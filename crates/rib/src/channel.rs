@@ -4,7 +4,7 @@ use crate::api::*;
 use crate::export::Exported;
 use crate::sync::Mutex;
 use rbird_core::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, PoisonError, RwLock};
 
 // `LimitCell::word`:高 32 位是上限,往下是动作(0 表示没设)和状态
@@ -105,6 +105,9 @@ pub(crate) struct LimitSet {
     pub receive: LimitCell,
     pub import: LimitCell,
     pub export: LimitCell,
+    /// 导出上限核过了没有:换的时候撤销可能还排着没发,要等排着的发完才数得准(`shard::Mark::bar`)。
+    /// 在那之前导出方照旧的那份挡。
+    pub checked: AtomicBool,
 }
 
 impl LimitSet {
@@ -113,6 +116,7 @@ impl LimitSet {
             receive: LimitCell::new(l.receive),
             import: LimitCell::new(l.import),
             export: LimitCell::new(l.export),
+            checked: AtomicBool::new(true),
         })
     }
 }

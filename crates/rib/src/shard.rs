@@ -39,6 +39,8 @@ pub(crate) enum Urgent {
         ips: Vec<IpAddr>,
     },
     Hosts(Arc<[(u32, Arc<HostState>)]>),
+    /// 各分片都到了隔断,接着发:订阅、第几代。
+    Unbar(u32, u32),
     /// 导出方腾出了位置。
     Ready(u32),
     Scan(Scan),
@@ -119,7 +121,8 @@ pub(crate) enum Msg {
     AddChannel(Arc<ChannelShared>, Arc<LimitSet>),
     /// 参数变了。
     /// 换了参数。换配置引起的带着新上限和计数,最后一个换完的分片核一遍(`channel_verify_limits()`)。
-    Refresh(ChannelId, Option<(Arc<LimitSet>, Arc<Countdown>)>),
+    /// 末一项:导出上限要等此刻排着的都发完再核,见 [`Mark::bar`]。
+    Refresh(ChannelId, Option<(Arc<LimitSet>, Arc<Countdown>)>, bool),
     DelChannel(ChannelId),
     /// 两个通道都已加好。各带一个,从那一侧灌完时报。
     AddPipe([(ChannelId, Arc<Countdown>); 2]),
@@ -532,6 +535,8 @@ struct Sub {
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
     stalled: bool,
+    /// 到了隔断,等别的分片也到:这之后的变化先不发,免得算进换上限之前的条数里。
+    barred: bool,
     queued: bool,
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
@@ -550,11 +555,14 @@ impl Sub {
     fn queued(&self) -> usize {
         self.lines.iter().map(|l| l.q.len()).sum()
     }
-    /// 取下一个要发的。
-    fn next(&mut self) -> Option<(u32, Lane)> {
+    /// 取下一个要发的。`bar`:各条队最多取到第几个。
+    fn next(&mut self, bar: Option<[u64; 3]>) -> Option<(u32, Lane)> {
         self.turn = self.turn.wrapping_add(1);
         for lane in Lane::order(self.turn) {
             let l = &mut self.lines[lane as usize];
+            if bar.is_some_and(|due| l.popped >= due[lane as usize]) {
+                continue;
+            }
             if let Some(n) = l.q.pop_front() {
                 l.popped += 1;
                 l.has.clear(n);
@@ -744,6 +752,9 @@ impl BulkPace {
 /// 放标记时排着的到哪里为止:几条队各要取到第几个,完整下发要走到哪。
 struct Mark {
     id: u64,
+    /// 是隔断:之前的发完就停下,各分片都到了,导出方换上这份上限、核过,再接着发。这样核的时候,
+    /// 换之前排着的都算,之后的一条不算,与官方一件一件做的次序相同。
+    bar: Option<Arc<LimitSet>>,
     due: [u64; 3],
     feed: Option<u32>,
 }
@@ -1214,11 +1225,20 @@ impl Shard {
                     want: None,
                 }));
             }
-            Msg::Refresh(ch, None) => self.refresh_cfg(ch, None),
-            Msg::Refresh(ch, Some((lim, last))) => {
+            Msg::Refresh(ch, None, _) => self.refresh_cfg(ch, None),
+            Msg::Refresh(ch, Some((lim, last)), bar) => {
                 self.refresh_cfg(ch, Some(lim.clone()));
+                let q = bar.then(|| self.bar(ch, &lim)).flatten();
                 if last.done() {
                     self.rib.verify_limits(ch, &lim);
+                    if let (Some(q), Some(c)) = (q, self.rib.channel(ch)) {
+                        // 排着的就算全是撤销也还超着,不用等。先数排着的:取走的那些,撤销已经记上了
+                        let waiting = q.waiting() as u32;
+                        let sure = c.stats().exp_routes.saturating_sub(waiting);
+                        if lim.export.limit().is_some_and(|l| sure > l.max) {
+                            self.rib.verify_export(ch, &lim, sure);
+                        }
+                    }
                 }
             }
             Msg::DelChannel(ch) => {
@@ -1251,6 +1271,7 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(sub as usize) {
                     s.marks.push_back(Mark {
                         id,
+                        bar: None,
                         due: Lane::ALL.map(|l| {
                             let l = &s.lines[l as usize];
                             l.popped + l.q.len() as u64
@@ -1380,6 +1401,14 @@ impl Shard {
                 if let Some(Some(s)) = self.subs.get_mut(id as usize) {
                     s.stalled = false;
                     Self::enqueue(&mut self.ready, s, id);
+                }
+            }
+            Urgent::Unbar(id, gen) => {
+                if let Some(Some(s)) = self.subs.get_mut(id as usize) {
+                    if s.gen == gen {
+                        s.barred = false;
+                        Self::enqueue(&mut self.ready, s, id);
+                    }
                 }
             }
             Urgent::Scan(s) => self.scan(s),
@@ -1552,6 +1581,24 @@ impl Shard {
         let sub = c.l.sh.sub;
         self.set_gate(sub);
         self.pipe_want(ch);
+    }
+
+    /// 放一道隔断,见 [`Mark::bar`]。没在导出的不用。
+    fn bar(&mut self, ch: ChannelId, lim: &Arc<LimitSet>) -> Option<Arc<SubQueue>> {
+        let sub = self.chans.get(ch.index())?.as_ref()?.l.sh.sub;
+        let s = self.subs.get_mut(sub as usize)?.as_mut()?;
+        s.marks.push_back(Mark {
+            id: 0,
+            bar: Some(lim.clone()),
+            due: Lane::ALL.map(|l| {
+                let l = &s.lines[l as usize];
+                l.popped + l.q.len() as u64
+            }),
+            feed: None,
+        });
+        s.q.set_waiting(self.id, s.queued());
+        Self::enqueue(&mut self.ready, s, sub);
+        Some(s.q.clone())
     }
 
     // ---- 取用 ----
@@ -3094,6 +3141,7 @@ impl Shard {
             gone: 0,
             feed: Some((feed, 0)),
             stalled: false,
+            barred: false,
             queued: true,
             ch: None,
             sent: PagedBits::default(),
@@ -3125,7 +3173,7 @@ impl Shard {
     }
 
     fn enqueue(ready: &mut VecDeque<u32>, s: &mut Sub, id: u32) {
-        if !s.queued && !s.stalled {
+        if !s.queued && !s.stalled && !s.barred {
             s.queued = true;
             ready.push_back(id);
         }
@@ -3288,7 +3336,7 @@ impl Shard {
             if more {
                 s.queued = true;
                 self.ready.push_back(id);
-            } else if s.feed.is_some() {
+            } else if s.feed.is_some() && !s.barred {
                 // 只剩完整下发,而且现在不许做
                 lazy = true;
                 s.queued = true;
@@ -3310,12 +3358,16 @@ impl Shard {
         // 只在这里取出,所以取之前就是最长的时候
         s.peak = s.peak.max(s.queued());
         let max = self.rib.tuning.export_batch;
+        // 隔断之前只发那时候排着的,完整下发也等着
+        let bar = s.marks.iter().find(|m| m.bar.is_some()).map(|m| m.due);
+        let bulk = bulk && bar.is_none();
         let mut b = Batch {
             gen: s.gen,
             items: SmallVec::new(),
             attrs: SmallVec::new(),
             feed_end: None,
             mark: None,
+            bar: None,
             gone: std::mem::take(&mut s.gone),
         };
         // 有几条就一次要够,不逐次翻倍
@@ -3336,12 +3388,13 @@ impl Shard {
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            let Some((n, lane)) = s.next() else {
+            let Some((n, lane)) = s.next(bar) else {
                 break;
             };
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
-                if !s.skip(self.id, n, |_| blocked, false) {
+                // 有隔断时完整下发停着,不能指望它带上:撤了又加的会晚到隔断后面,数少了,还可能被新上限挡掉
+                if !s.skip(self.id, n, |_| blocked, bar.is_some()) {
                     if s.mode != ExportMode::Optimal || s.sent.test(n) {
                         over.push(n);
                     }
@@ -3405,7 +3458,14 @@ impl Shard {
                 s.feed = None;
             }
         }
-        while let Some(m) = s.marks.front() {
+        if let Some(at) = s.marks.iter().position(|m| m.bar.is_some()) {
+            let due = s.marks[at].due;
+            if !s.lines.iter().zip(due).any(|(l, d)| l.popped < d) {
+                b.bar = s.marks.remove(at).and_then(|m| m.bar);
+                s.barred = true;
+            }
+        }
+        while let Some(m) = s.marks.front().filter(|m| m.bar.is_none()) {
             let fed = m.feed.is_none_or(|top| s.feed.is_none_or(|f| f.1 >= top));
             if !fed || s.lines.iter().zip(m.due).any(|(l, d)| l.popped < d) {
                 break;
@@ -3414,10 +3474,12 @@ impl Shard {
             s.marks.pop_front();
         }
         let feed = s.feed.map_or(0, |f| self.tab(s.table).nets.top() - f.1) as usize;
+        // 先记送出的再减排着的:别的线程随时在数,宁可多数,不可漏数
+        s.q.sent(b.items.len());
         s.q.set_waiting(self.id, s.queued() + feed);
-        if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
-            s.q.sent(b.items.len());
-            urgent |= b.feed_end.is_some() || b.mark.is_some();
+        let asked = b.feed_end.is_some() || b.mark.is_some() || b.bar.is_some();
+        if !b.items.is_empty() || asked || b.gone > 0 {
+            urgent |= asked;
             let n = b.items.len();
             let (first, resting) = s.q.push(self.id, b, n, urgent);
             if first {
@@ -3427,7 +3489,7 @@ impl Shard {
                 s.held.extend(over);
             }
         }
-        s.queued() > 0 || (bulk && s.feed.is_some())
+        !s.barred && (s.queued() > 0 || (bulk && s.feed.is_some()))
     }
 
     fn snapshot(

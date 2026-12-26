@@ -51,6 +51,8 @@ pub(crate) struct Batch {
     pub feed_end: Option<u32>,
     /// 放这个编号的标记时已经在排队的,到这一批为止都发完了。
     pub mark: Option<u64>,
+    /// 到了隔断(`shard::Mark::bar`),这个分片先不发了;各分片都到了就换上这份上限。
+    pub bar: Option<Arc<LimitSet>>,
     /// 这期间有几条路由被撤销(`Any` 模式,含从没宣告过的),计数用。
     pub gone: u32,
 }
@@ -207,16 +209,16 @@ impl SubQueue {
         }
     }
     pub fn set_waiting(&self, shard: usize, n: usize) {
-        self.waiting[shard].0.store(n, Relaxed);
+        self.waiting[shard].0.store(n, Release);
     }
     pub fn sent(&self, n: usize) {
         self.waiting[self.waiting.len() - 1].0.fetch_add(n, Relaxed);
     }
     pub fn taken(&self, n: usize) {
-        self.waiting[self.waiting.len() - 1].0.fetch_sub(n, Relaxed);
+        self.waiting[self.waiting.len() - 1].0.fetch_sub(n, Release);
     }
     pub fn waiting(&self) -> usize {
-        self.waiting.iter().map(|x| x.0.load(Relaxed)).sum()
+        self.waiting.iter().map(|x| x.0.load(Acquire)).sum()
     }
 }
 
@@ -466,6 +468,7 @@ pub struct Exporter {
     rib: Arc<Inner>,
     ch: Arc<ChannelShared>,
     cfg: Arc<ChannelConfig>,
+    /// 照哪一份上限挡。换配置时等排着的发完才换,见 `shard::Mark::bar`。
     lim: Arc<LimitSet>,
     version: u32,
     q: Arc<SubQueue>,
@@ -481,6 +484,8 @@ pub struct Exporter {
     /// 最近放的标记;各分片过了哪个标记;停过,之前的都不算数了。
     mark: u64,
     passed: Box<[u64]>,
+    /// 几个分片到了隔断。
+    barred: usize,
     void: u64,
 }
 
@@ -508,6 +513,7 @@ impl Exporter {
             gen: rib.next_gen(),
             mark: 0,
             passed: vec![0; rib.shards.len()].into(),
+            barred: 0,
             void: 0,
             rib,
             ch,
@@ -542,13 +548,16 @@ impl Exporter {
         self.feed += 1;
         self.feed_left = self.rib.shards.len();
         self.running = true;
-        {
-            // 停着的时候参数可能换过,连导出方式都可能变了
-            let mut g = lock(&self.sent);
-            g.running = Some(self.gen);
-            self.version = self.ch.version.load(Acquire);
-            self.cfg = self.ch.cfg();
+        // 拿到都通知完为止:换参数的也拿着它通知,各分片看到的先后才一样
+        let sent = self.sent.clone();
+        let mut g = lock(&sent);
+        // 停着的时候参数可能换过,连导出方式都可能变了
+        g.running = Some(self.gen);
+        self.version = self.ch.version.load(Acquire);
+        self.cfg = self.ch.cfg();
+        if initial {
             self.lim = self.ch.limits();
+            self.lim.checked.store(true, Relaxed);
         }
         self.lim.export.reset();
         self.begin = Some(ExportEvent::FeedBegin {
@@ -598,6 +607,7 @@ impl Exporter {
         let old = self.gen;
         self.gen = self.rib.next_gen();
         self.begin = None;
+        self.barred = 0;
         self.feed_left = 0;
         for s in &self.rib.shards {
             s.push_control(Msg::SubStop(self.ch.sub, Some(old)));
@@ -610,6 +620,8 @@ impl Exporter {
         if g.running == Some(old) {
             g.running = None;
         }
+        // 还没到的隔断不会来了;一条都没发着,没有什么要核的
+        self.ch.limits().checked.store(true, Relaxed);
         g.many.clear();
         g.table.nets.clear();
         for b in &mut g.bits {
@@ -664,7 +676,6 @@ impl Exporter {
         if v != self.version {
             self.version = v;
             self.cfg = self.ch.cfg();
-            self.lim = self.ch.limits();
         }
         out.extend(self.begin.take());
         let base = out.len();
@@ -679,8 +690,8 @@ impl Exporter {
             if wake {
                 self.rib.shards[shard].push_urgent(Urgent::Ready(self.ch.sub));
             }
-            self.q.taken(b.items.len());
             if b.gen != self.gen {
+                self.q.taken(b.items.len());
                 continue;
             }
             if let Some(m) = b.mark {
@@ -696,6 +707,11 @@ impl Exporter {
                     self.net(&mut g, shard, n, &b.attrs, out);
                 }
             }
+            // 条数改完了才算取走,见 `Msg::Refresh`
+            self.q.taken(b.items.len());
+            if let Some(lim) = b.bar {
+                self.unbar(lim);
+            }
             if b.feed_end == Some(self.feed) && self.feed_left > 0 {
                 self.feed_left -= 1;
                 if self.feed_left == 0 {
@@ -704,6 +720,21 @@ impl Exporter {
             }
         }
         more
+    }
+
+    /// 又一个分片到了隔断。都到了:换之前排着的都发完了,之后的一条都还没发,现在的条数正好用来核。
+    fn unbar(&mut self, lim: Arc<LimitSet>) {
+        self.barred += 1;
+        if self.barred < self.rib.shards.len() {
+            return;
+        }
+        self.barred = 0;
+        let n = self.ch.exp().exp_routes.load(Relaxed);
+        self.rib.verify_export(self.ch.id, &lim, n);
+        self.lim = lim;
+        for s in &self.rib.shards {
+            s.push_urgent(Urgent::Unbar(self.ch.sub, self.gen));
+        }
     }
 
     fn net(
@@ -882,7 +913,7 @@ impl Exporter {
             return None;
         }
         let st = self.ch.exp();
-        if let (Some(_), Some(r), false) = (self.cfg.limits.export, &new, had) {
+        if let (Some(r), false) = (&new, had) {
             let n = st.exp_routes.load(Relaxed);
             let hit = |l| self.rib.hooks.limit_hit(self.ch.id, LimitDir::Export, l);
             if self.lim.export.check(n, hit) {

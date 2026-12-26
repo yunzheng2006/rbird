@@ -289,11 +289,18 @@ impl Inner {
         for (cell, n, d) in [
             (&lim.receive, all, LimitDir::Receive),
             (&lim.import, s.imp_routes, LimitDir::Import),
-            (&lim.export, s.exp_routes, LimitDir::Export),
         ] {
             if cell.limit().is_some_and(|l| n > l.max) {
                 cell.check(n, |l| self.hooks.limit_hit(id, d, l));
             }
+        }
+    }
+    /// 发着 `n` 条,核 `lim` 里的导出上限。核过还能再核,超了只报一次。
+    pub(crate) fn verify_export(&self, id: ChannelId, lim: &LimitSet, n: u32) {
+        lim.checked.store(true, Relaxed);
+        if lim.export.limit().is_some_and(|l| n > l.max) {
+            lim.export
+                .check(n, |l| self.hooks.limit_hit(id, LimitDir::Export, l));
         }
     }
     fn new_sub(&self) -> u32 {
@@ -622,11 +629,18 @@ impl Rib {
         let new = configure.then(|| c.set_limits(&l));
         // 判的时候看的是 `LimitSet` 里那份,不是换配置却改了上限的话不会生效
         debug_assert!(configure || old.limits == l);
+        // 导出的等排着的发完再核;停着时一条都没发过,开始时直接用新的
+        let limited = old.limits.export.is_some() || l.export.is_some();
+        let bar = sent.is_running() && limited;
+        if let Some(n) = new.as_ref().filter(|_| bar) {
+            n.checked.store(false, Relaxed);
+        }
         c.set_cfg(cfg);
-        drop(sent);
         let last = self.countdown();
         let new = new.map(|l| (l, last));
-        self.inner.control(|| Msg::Refresh(id, new.clone()));
+        self.inner.control(|| Msg::Refresh(id, new.clone(), bar));
+        // 各分片要么都在开始导出之后收到它,要么都在之前
+        drop(sent);
         Ok(ch)
     }
 
@@ -643,6 +657,12 @@ impl Rib {
     pub fn limit_state(&self, id: ChannelId) -> Option<(bool, bool, bool)> {
         let l = self.inner.channel(id)?.limits();
         Some((l.receive.hit(), l.import.hit(), l.export.hit()))
+    }
+
+    /// 换了导出上限,还没核过超没超。
+    pub fn export_unchecked(&self, id: ChannelId) -> bool {
+        let c = self.inner.channel(id);
+        c.is_some_and(|c| !c.limits().checked.load(Relaxed))
     }
 
     // ---- pipe ----
