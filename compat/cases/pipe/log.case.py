@@ -9,6 +9,8 @@ from common import head  # noqa: E402
 
 COVERS = ["CMD-073"]
 MUTATE = ("debug { states };", "debug { events };")
+# 只开了 states。静态协议重启,pipe 自己的两头状态不变,也不重灌;路由过没过新过滤器看紧接着的表
+EMPTY_OK = {"软之后重来的": "重启的是 s1,pp 的状态没有变,states 这一档本来就没有行"}
 CONF = head() + """ipv4 table side;
 protocol static s1 { ipv4; route 198.51.100.0/24 unreachable; route 203.0.113.0/24 unreachable; }
 protocol static s2 { ipv4 { table side; }; route 192.0.2.0/24 unreachable; }

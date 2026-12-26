@@ -15,6 +15,7 @@ from wirelib import attr, upd  # noqa: E402
 
 COVERS = ["BGP-053"]
 MUTATE = ("limit 10 action disable", "limit 600 action disable")
+EMPTY_OK = {"超限后又断开、却没停用的会话": "记的是该停没停的,应是一个也没有;超限的次数不够时用例自己报错"}
 N = 12
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1; error forget time 1;"
 
