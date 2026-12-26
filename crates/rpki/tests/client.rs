@@ -282,6 +282,249 @@ fn version_errors() {
     assert_eq!(h.connects, 2);
 }
 
+impl H {
+    fn drop_conn(&mut self, why: &str) {
+        let s = self.sock.take().unwrap();
+        self.c.closed(self.now, s, why);
+        self.drain();
+    }
+    /// 连上,返回这次查询用的版本。
+    fn ask(&mut self) -> u8 {
+        self.connect();
+        assert_eq!(self.last(), Pdu::ResetQuery);
+        self.sent.last().unwrap()[0]
+    }
+    fn warned(&self, s: &str) -> usize {
+        self.log
+            .iter()
+            .filter(|l| l.contains("RTR server") && l.contains(s))
+            .count()
+    }
+}
+fn full(serial: u32) -> [Pdu<'static>; 3] {
+    let t = Some([100, 20, 900]);
+    [RESP, roa(true, "192.0.2.0", 24, 24, 64496), eod(serial, t)]
+}
+
+/// 遇到不认识的版本一声不吭就断开的服务器:马上降一版再连,不等重试间隔。
+#[test]
+fn silent_close_downgrades_at_once() {
+    for why in ["", "Connection reset by peer"] {
+        let mut h = H::new(|_| {});
+        assert_eq!(h.ask(), 2);
+        h.drop_conn(why);
+        assert_eq!(h.connects, 2, "没有等:{:?}", h.log);
+        assert_eq!(h.ask(), 1);
+        h.rx(1, &full(1));
+        assert_eq!(h.c.status(), "Established");
+        assert_eq!(h.roas.len(), 1);
+        assert_eq!(h.warned("version 2: connection lost before any reply"), 1);
+        assert_eq!(h.warned("synchronized, protocol version 1"), 1);
+        // 已经收齐过:断线不再往下降,按重试间隔来
+        h.drop_conn(why);
+        assert_eq!(h.connects, 2);
+        for n in 3..6 {
+            h.run(21);
+            assert_eq!((h.connects, h.ask()), (n, 1));
+            h.drop_conn(why);
+            assert_eq!(h.connects, n);
+        }
+        assert_eq!(h.roas.len(), 1, "断线时先留着");
+    }
+}
+
+/// 哪一版都不理:一轮最多连三次,之后等重试间隔,从最高版重来。
+#[test]
+fn silent_close_on_every_version() {
+    let mut h = H::new(|_| {});
+    for round in 0..3 {
+        for v in [2, 1, 0] {
+            assert_eq!(h.ask(), v);
+            h.drop_conn("");
+        }
+        assert_eq!(h.connects, 3 + 3 * round, "降到底就不再马上连");
+        h.run(599);
+        assert_eq!(h.connects, 3 + 3 * round);
+        h.run(2);
+        assert_eq!(h.connects, 4 + 3 * round);
+    }
+    // 不低于配置的最低版
+    let mut h = H::new(|c| c.min_version = 1);
+    for v in [2, 1] {
+        assert_eq!(h.ask(), v);
+        h.drop_conn("");
+    }
+    assert_eq!(h.connects, 2);
+}
+
+/// 连得上但一直不回:等满重试间隔,降一版马上再试。
+#[test]
+fn no_reply_downgrades_after_retry() {
+    let mut h = H::new(|c| c.retry.secs = 90);
+    assert_eq!(h.ask(), 2);
+    h.run(89);
+    assert_eq!(h.connects, 1);
+    h.run(2);
+    assert_eq!((h.connects, h.ask()), (2, 1));
+    h.rx(1, &full(1));
+    assert_eq!(h.c.status(), "Established");
+    assert_eq!(h.warned("version 2: no reply for 90 s"), 1);
+}
+
+/// 不是版本的事就不降:连不上,或已经开始回了才断。
+#[test]
+fn other_failures_keep_the_version() {
+    let mut h = H::new(|c| c.retry.secs = 20);
+    h.drop_conn("Connection refused");
+    assert_eq!(h.connects, 1);
+    h.run(21);
+    assert_eq!(h.ask(), 2);
+    let s = h.sock.unwrap();
+    h.c.recv(h.now, s, &[2, 3]);
+    h.drain();
+    h.drop_conn("");
+    assert_eq!(h.connects, 2);
+    h.run(21);
+    assert_eq!(h.ask(), 2);
+}
+
+/// 服务器报错误码 4:直接用它报文里的版本,不逐版试。
+#[test]
+fn unsupported_version_takes_the_servers() {
+    let e = |code| Pdu::Error {
+        code,
+        pdu: &[],
+        text: b"",
+    };
+    for ver in [0, 1] {
+        let mut h = H::new(|_| {});
+        assert_eq!(h.ask(), 2);
+        h.rx(ver, &[e(4)]);
+        assert_eq!(h.connects, 2, "没有等");
+        assert_eq!(h.ask(), ver);
+        assert_eq!(h.warned("version 2: the server does not support"), 1);
+        assert_eq!(h.warned(&format!("trying version {ver} now")), 1);
+    }
+}
+
+#[test]
+fn failures_are_logged_without_flooding() {
+    let ip = |s: &str| s.parse().unwrap();
+    let mut h = H::new(|c| {
+        c.host = "rtr.example.net".into();
+        c.retry.secs = 60;
+    });
+    let refused = "cannot connect: Connection refused";
+    for _ in 0..59 {
+        h.c.trying(ip("2001:db8::1"));
+        h.c.skipped(h.now, "Connection refused");
+        h.c.trying(ip("192.0.2.1"));
+        h.drop_conn("Connection refused");
+        h.run(60);
+    }
+    // 两个地址各一行
+    assert_eq!(h.warned(refused), 2, "{:?}", h.log);
+    assert_eq!(h.warned("rtr.example.net (2001:db8::1) port 323"), 1);
+    assert_eq!(h.warned("trying the next address"), 1);
+    assert_eq!(h.warned("next attempt in 60 s"), 1);
+    // 一小时后再写一次;原因变了马上写
+    h.run(120);
+    h.drop_conn("Connection refused");
+    assert_eq!(h.warned(refused), 3);
+    h.run(61);
+    h.drop_conn("No route to host");
+    assert_eq!(h.warned("No route to host"), 1);
+    // 好了写一行,之后重新算
+    h.run(61);
+    h.ask();
+    h.rx(1, &full(1));
+    assert_eq!(
+        h.warned("(192.0.2.1) port 323: synchronized, protocol version 1"),
+        1
+    );
+    h.drop_conn("");
+    h.run(21);
+    h.ask();
+    h.rx(1, &full(2));
+    assert_eq!(h.warned("connection lost: closed by the server"), 1);
+    assert_eq!(h.warned("synchronized"), 2);
+}
+
+/// 坏服务器每秒让它重来一次:日志不能跟着刷。
+#[test]
+fn restarts_do_not_flood_the_log() {
+    let mut h = H::new(|c| c.min_version = 1);
+    for _ in 0..30 {
+        h.ask();
+        h.rx(0, &[RESP]);
+        h.run(2);
+    }
+    assert!(h.connects > 20);
+    assert_eq!(h.warned("bad data"), 1);
+}
+
+#[test]
+fn server_timers_are_logged() {
+    let mut h = synced(1);
+    let line = "set refresh 100 s, retry 20 s, expire 900 s (configured 3600 s, 600 s, 7200 s)";
+    assert_eq!(h.warned(line), 1, "{:?}", h.log);
+    h.rx(
+        1,
+        &[Pdu::SerialNotify {
+            session: 7,
+            serial: 2,
+        }],
+    );
+    h.rx(1, &[RESP, eod(2, Some([100, 20, 900]))]);
+    assert_eq!(h.warned(line), 1, "没变就不再写");
+    assert_eq!(synced(0).warned("set refresh"), 0, "版本 0 不带时间");
+}
+
+/// 版本 1 的服务器会带三个时间来:写了 `keep` 的用配置的,没写的听服务器的(与 BIRD 相同)。
+#[test]
+fn keep_decides_whose_timers() {
+    for keep in [true, false] {
+        let mut h = H::new(|c| {
+            let i = |secs| Interval { secs, keep };
+            (c.refresh, c.retry, c.expire) = (i(900), i(90), i(172800));
+            c.max_version = 1;
+        });
+        assert_eq!(h.ask(), 1);
+        let t = Some([3600, 600, 7200]);
+        h.rx(1, &[RESP, roa(true, "192.0.2.0", 24, 24, 64496), eod(1, t)]);
+        assert_eq!(h.c.status(), "Established");
+        let (refresh, retry, expire) = if keep {
+            (900, 90, 172800)
+        } else {
+            (3600, 600, 7200)
+        };
+        let mut out = vec![];
+        h.c.show(h.now, &mut |_, l| out.push(l.to_string()));
+        for s in [
+            format!("  Refresh timer   : {refresh}.000/{refresh}"),
+            format!("  Expire timer    : {expire}.000/{expire}"),
+        ] {
+            assert!(out.contains(&s), "{out:#?}");
+        }
+        assert_eq!(h.warned("server set refresh"), usize::from(!keep));
+        // 到点真的按它来:先刷新,断线后按重试间隔再连,过期才清空
+        let n = h.sent.len();
+        h.run(refresh - 1);
+        assert_eq!(h.sent.len(), n);
+        h.run(2);
+        assert_eq!(h.sent.len(), n + 1);
+        h.drop_conn("");
+        h.run(retry - 1);
+        assert_eq!(h.connects, 1);
+        h.run(2);
+        assert_eq!(h.connects, 2);
+        h.run(expire - refresh - retry - 10);
+        assert_eq!(h.roas.len(), 1);
+        h.run(20);
+        assert!(h.roas.is_empty());
+    }
+}
+
 #[test]
 fn corrupt_data_is_refused() {
     for bad in [

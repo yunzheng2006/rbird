@@ -11,6 +11,7 @@ use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
 use rbird_sys::thread::{spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::mpsc::Sender;
@@ -39,7 +40,7 @@ pub enum RpkiMsg {
     /// 此刻收下的都往表里送完了再答;过了这个时刻就不用答了。普通的查询不等。
     Sync(Sender<()>, BTime),
     /// 主机名解析完了。内部用。
-    Resolved(u32, SockId, Result<IpAddr, String>),
+    Resolved(u32, SockId, Result<Vec<IpAddr>, String>),
 }
 
 /// 换算配置。
@@ -74,6 +75,7 @@ fn why_unresolved(e: &io::Error) -> String {
 
 struct Conn {
     id: SockId,
+    ip: IpAddr,
     stream: TcpStream,
     token: u64,
     connecting: bool,
@@ -124,6 +126,10 @@ struct Inst {
     serial: u32,
     p: Rpki,
     conn: Option<Conn>,
+    /// 这次解析出来还没试过的地址。
+    addrs: VecDeque<IpAddr>,
+    /// 上一轮连到时间用完也没有回音的地址:这一轮从它后面开始,不然永远轮不到别的。
+    silent: Option<IpAddr>,
     chans: [Option<Importer>; 2],
     vrf: IfIndex,
     /// 主线程要它停,不再自己重来。
@@ -263,6 +269,20 @@ pub fn spawn(
     Ok(mb)
 }
 
+/// 按解析给的次序,一样的只留一个;`after` 在里面时从它后面那个开始,它排到最后。
+fn in_turn(l: Vec<IpAddr>, after: Option<IpAddr>) -> VecDeque<IpAddr> {
+    let mut q = VecDeque::with_capacity(l.len());
+    for ip in l {
+        if !q.contains(&ip) {
+            q.push_back(ip);
+        }
+    }
+    if let Some(k) = q.iter().position(|ip| Some(*ip) == after) {
+        q.rotate_left(k + 1);
+    }
+    q
+}
+
 fn index(w: Which) -> usize {
     match w {
         Which::Roa4 => 0,
@@ -348,6 +368,7 @@ impl Worker {
                 Output::Log(c, m) => write(
                     match c {
                         LogClass::Trace => Level::Trace,
+                        LogClass::Info => Level::Info,
                         LogClass::Warn => Level::Warn,
                     },
                     format_args!("{m}"),
@@ -385,6 +406,9 @@ impl Worker {
                         // 说的是这条连接,不能留给下一条
                         x.more = false;
                         if let Some(mut c) = x.conn.take() {
+                            if c.connecting {
+                                x.silent = Some(c.ip);
+                            }
                             // 里面可能是 Error 报文,尽力写一次
                             c.send();
                         }
@@ -440,6 +464,7 @@ impl Worker {
             return;
         };
         let cfg = x.p.config().clone();
+        x.addrs.clear();
         if let Some(ip) = cfg.ip {
             return self.connect_to(i, id, ip);
         }
@@ -449,10 +474,7 @@ impl Worker {
             .name("rpki-dns".into())
             .spawn(move || {
                 let r = match (cfg.host.as_str(), cfg.port).to_socket_addrs() {
-                    Ok(mut l) => l
-                        .next()
-                        .map(|a| a.ip())
-                        .ok_or_else(|| "Name or service not known".to_string()),
+                    Ok(l) => Ok(l.map(|a| a.ip()).collect()),
                     Err(e) => Err(why_unresolved(&e)),
                 };
                 let _ = mb.send_wait(Lane::Control, RpkiMsg::Resolved(serial, id, r));
@@ -462,11 +484,26 @@ impl Worker {
         }
     }
 
+    /// 连不上:还有没试过的地址就马上换,都试过了才算这一轮没成。
+    fn unreachable(&mut self, i: usize, id: SockId, why: &str) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        match x.addrs.pop_front() {
+            Some(ip) => {
+                x.p.skipped(BTime::now(), why);
+                self.connect_to(i, id, ip);
+            }
+            None => x.p.closed(BTime::now(), id, why),
+        }
+    }
+
     fn connect_to(&mut self, i: usize, id: SockId, ip: IpAddr) {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
         x.more = false;
+        x.p.trying(ip);
         let cfg = x.p.config().clone();
         self.next += 1;
         let token = self.next;
@@ -490,6 +527,7 @@ impl Worker {
             Ok(stream) => {
                 x.conn = Some(Conn {
                     id,
+                    ip,
                     stream,
                     token,
                     connecting: true,
@@ -501,7 +539,7 @@ impl Worker {
             }
             Err(e) => {
                 let e = rbird_sys::process::strerror(&e);
-                x.p.closed(BTime::now(), id, &e);
+                self.unreachable(i, id, &e);
             }
         }
     }
@@ -531,7 +569,7 @@ impl Worker {
                 }
                 Some(e) => {
                     x.conn = None;
-                    x.p.closed(now, id, &e);
+                    self.unreachable(i, id, &e);
                 }
             }
             return;
@@ -596,6 +634,8 @@ impl Worker {
                     serial: self.serial,
                     p,
                     conn: None,
+                    addrs: VecDeque::new(),
+                    silent: None,
                     chans,
                     vrf,
                     stopping: false,
@@ -664,7 +704,15 @@ impl Worker {
                     return;
                 };
                 match r {
-                    Ok(ip) => self.connect_to(i, id, ip),
+                    Ok(l) => {
+                        if let Some(x) = self.insts.get_mut(i) {
+                            x.addrs = in_turn(l, x.silent.take());
+                            match x.addrs.pop_front() {
+                                Some(ip) => self.connect_to(i, id, ip),
+                                None => x.p.closed(now, id, "Name or service not known"),
+                            }
+                        }
+                    }
                     Err(e) => {
                         if let Some(x) = self.insts.get_mut(i) {
                             let host = &x.p.config().host;
@@ -703,6 +751,28 @@ mod tests {
         rib.add_proto(ProtoId(1), "rtr", ProtoClass::Rpki);
         (r, main, rib)
     }
+    #[test]
+    fn addresses_take_turns() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let all = || {
+            vec![
+                ip("2001:db8::1"),
+                ip("192.0.2.1"),
+                ip("2001:db8::1"),
+                ip("192.0.2.2"),
+            ]
+        };
+        let got = |after| Vec::from(in_turn(all(), after));
+        assert_eq!(
+            got(None),
+            [ip("2001:db8::1"), ip("192.0.2.1"), ip("192.0.2.2")]
+        );
+        assert_eq!(got(Some(ip("2001:db8::1")))[0], ip("192.0.2.1"));
+        assert_eq!(got(Some(ip("192.0.2.2")))[0], ip("2001:db8::1"));
+        assert_eq!(got(Some(ip("203.0.113.1")))[0], ip("2001:db8::1"));
+        assert!(in_turn(vec![], Some(ip("192.0.2.1"))).is_empty());
+    }
+
     fn channel() -> ChannelConfig {
         ChannelConfig::new(ChannelId(1), ProtoId(1), "roa4", T)
     }
@@ -740,6 +810,7 @@ mod tests {
             p: Rpki::new("rtr", Arc::default(), [100; 2], 0),
             conn: Some(Conn {
                 id: SockId(1),
+                ip: [127, 0, 0, 1].into(),
                 stream,
                 token: 1,
                 connecting: false,
@@ -748,6 +819,8 @@ mod tests {
                 deaf: false,
                 interest: Interest::READ,
             }),
+            addrs: VecDeque::new(),
+            silent: None,
             chans: [Some(rib.open_channel(channel()).unwrap().importer()), None],
             vrf: IfIndex(0),
             stopping: false,
