@@ -428,14 +428,18 @@ fn pipe_both_ways_no_loop() {
     rib.close_pipe(ProtoId(8)).unwrap();
     until("pipe2 清空", || log.flushed.lock().unwrap().len() == 2);
     // 换过滤器
-    rib.reconfigure_pipe(
-        PipeConfig {
-            export: FilterSpec::Reject,
-            ..cfg
-        },
-        true,
-    )
-    .unwrap();
+    let c = rib.reconfigure_pipe(PipeConfig {
+        export: FilterSpec::Reject,
+        ..cfg
+    });
+    assert_eq!(
+        c,
+        Ok(Changed {
+            import: false,
+            export: true
+        })
+    );
+    rib.reload_pipe(ProtoId(9), false, true);
     rib.settle();
     assert_eq!(dump(&rib, T1).len(), 1);
     assert_eq!(dump(&rib, T0).len(), 3);
@@ -2584,7 +2588,7 @@ fn pipe_reports_when_fed() {
             export: FilterSpec::Reject,
             ..cfg.clone()
         };
-        rib.reconfigure_pipe(shut, false).unwrap();
+        rib.reconfigure_pipe(shut).unwrap();
         rib.settle();
         assert_eq!((take(), dump(&rib, T1).len()), (vec![], N));
         rib.reload_pipe(cfg.proto, false, true);
@@ -2600,7 +2604,8 @@ fn pipe_reports_when_fed() {
             }),
             ..cfg.clone()
         };
-        rib.reconfigure_pipe(less, true).unwrap();
+        assert!(rib.reconfigure_pipe(less).unwrap().export);
+        rib.reload_pipe(cfg.proto, false, true);
         rib.settle();
         assert_eq!(take(), [a]);
         // 灌到一半又重灌:只报最后一遍。过滤器卡着,各分片都走不完第一遍
@@ -2701,6 +2706,47 @@ fn a_pipe_traces_what_it_sends() {
     assert_eq!(step(Some(2000)), both("removed", "removed [sole]"));
     // 本来就没送过去
     assert!(step(None).is_empty());
+}
+
+/// 同一次换配置里既换过滤器又删路由:先删,再重灌,对端表里一下都不该出现。重灌排在前面就会先送过去再撤。
+#[test]
+fn a_pipe_feeds_after_the_withdrawals() {
+    let (rib, log) = rib(1, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "other", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    rib.add_proto(ProtoId(9), "pp", ProtoClass::Pipe);
+    let cfg = PipeConfig {
+        proto: ProtoId(9),
+        router_id: RouterId(1),
+        primary: ChannelId(10),
+        primary_table: T0,
+        peer: ChannelId(11),
+        peer_table: T1,
+        import: FilterSpec::Reject,
+        export: FilterSpec::Reject,
+        import_limit: None,
+        export_limit: None,
+        trace_routes: true,
+        trace_filters: false,
+    };
+    rib.open_pipe(cfg.clone()).unwrap();
+    let mut all = |on: bool| {
+        for k in 0..100 {
+            let to = on.then(|| attrs(100, "198.51.100.1"));
+            send(&mut a, &format!("10.0.{k}.0/24"), to);
+        }
+    };
+    all(true);
+    rib.settle();
+    let export = FilterSpec::Accept;
+    let c = rib.reconfigure_pipe(PipeConfig { export, ..cfg }).unwrap();
+    all(false);
+    rib.reload_pipe(ProtoId(9), c.import, c.export);
+    rib.settle();
+    assert_eq!(dump(&rib, T1).len(), 0);
+    let seen = log.traces.lock().unwrap();
+    assert!(seen.is_empty(), "{:?}", &seen[..seen.len().min(4)]);
 }
 
 /// 取的一方歇着时:内核里那条走不通了(撤了、被过滤掉、换了下一跳),哪怕有别的顶上,也要马上叫,

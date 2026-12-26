@@ -146,6 +146,8 @@ pub struct Daemon {
     todo: VecDeque<ProtoId>,
     /// 刚起来的 direct,等 `todo` 做完再报。
     late: Vec<ProtoId>,
+    /// 过滤器变了、要重灌的 pipe。等这次换配置里别的都交出去再灌,与官方一样。
+    refeed: Vec<(ProtoId, rbird_rib::Changed)>,
     /// 正在跑的查询线程;等着开始的记在各自的连接里。
     pub running: crate::route::Running,
     pub query: u64,
@@ -387,6 +389,7 @@ impl Daemon {
             hits: Hits::default(),
             todo: VecDeque::new(),
             late: Vec::new(),
+            refeed: Vec::new(),
             running: Default::default(),
             query: 0,
             stall: Default::default(),
@@ -669,6 +672,9 @@ impl Daemon {
         self.commit_mrtdump(&c);
         self.commit_protos(&c, how);
         self.drain();
+        for (id, c) in std::mem::take(&mut self.refeed) {
+            self.rib.reload_pipe(id, c.import, c.export);
+        }
         warn_ties(&c, false);
         self.maybe_done();
         if self.configuring {
@@ -834,13 +840,12 @@ impl Daemon {
                 self.debug_remote(id, debug);
             }
             (Driver::Pipe, ProtoKind::Pipe(k)) => {
-                if self
-                    .rib
-                    .reconfigure_pipe(pipe_config(new, k, rid), !soft)
-                    .is_err()
-                {
+                let Ok(changed) = self.rib.reconfigure_pipe(pipe_config(new, k, rid)) else {
                     p.conf = old;
                     return false;
+                };
+                if !soft {
+                    self.refeed.push((id, changed));
                 }
             }
             (d, k) => {
