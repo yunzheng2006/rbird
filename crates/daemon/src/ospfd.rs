@@ -21,6 +21,7 @@ use rbird_sys::thread::{lock_stack, spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -53,6 +54,9 @@ impl OspfShow {
 }
 
 pub enum OspfMsg {
+    /// 这个实例现在用的墙上时间差。
+    #[cfg(test)]
+    Wall(ProtoId, Sender<i64>),
     Start {
         rib: Arc<Rib>,
         proto: ProtoId,
@@ -60,6 +64,8 @@ pub enum OspfMsg {
         channel: Box<ChannelConfig>,
         /// 通道的 `preference`。
         preference: u16,
+        /// 带 `-R` 接手:头一次算完要报 [`IgpNotice::Learnt`]。
+        recover: bool,
         /// 建好了(日志也写完了)答真,通道打不开答假。之后主线程记 up,再发 `Run`。
         reply: Sender<bool>,
     },
@@ -73,6 +79,8 @@ pub enum OspfMsg {
     },
     /// 清掉 `hold` 停下的那些留着的路由。
     Release,
+    /// 恢复期结束。还没算完的是到时限了,写明在等什么,不再看。
+    GrDone,
     Reconfigure {
         proto: ProtoId,
         cfg: Box<OspfConfig>,
@@ -164,6 +172,12 @@ struct Inst {
     preference: u16,
     /// 导出还有没取完的。
     pending: bool,
+    /// 头一次算完要报。
+    recover: bool,
+    /// 下次什么时候看算完没有;接口还没给它时是 `None`。
+    first_at: Option<BTime>,
+    /// 上次报的是不是算完了。
+    learnt: bool,
     err_at: Option<BTime>,
 }
 
@@ -191,6 +205,26 @@ struct Worker {
     syncs: Vec<(Sender<()>, HashMap<u32, u64>)>,
 }
 
+/// 起来以后待发报文的峰值(字节),各实例里最大的;`show status load` 看。
+/// 每批事件处理完 `out` 就发空,平时读到的当前值总是 0,所以只记峰值。
+pub struct Pending {
+    pub peak: AtomicUsize,
+    pub neigh_peak: AtomicUsize,
+    /// 给各邻居的数据库应答之和的峰值,上限管的是它。
+    pub reply_peak: AtomicUsize,
+    /// 累计:到上限没答的、同一批里重复没再答的 LSA 条数。
+    pub dropped: AtomicU64,
+    pub repeated: AtomicU64,
+}
+
+pub static PENDING: Pending = Pending {
+    peak: AtomicUsize::new(0),
+    neigh_peak: AtomicUsize::new(0),
+    reply_peak: AtomicUsize::new(0),
+    dropped: AtomicU64::new(0),
+    repeated: AtomicU64::new(0),
+};
+
 /// 最多多少个实例。
 const SLOTS: usize = 1024;
 /// 一次事件从一个套接字最多收多少个,收完让计时器和别的套接字跑一轮。
@@ -200,6 +234,8 @@ const RX_TURN: usize = 32;
 const RX_DRAIN: usize = 4096;
 const EXPORT_TURN: usize = 256;
 const RETRY: i64 = 1000;
+/// 恢复期里隔多久看一次头一次算完没有(微秒)。
+const FIRST: i64 = 100_000;
 
 fn id(serial: u32, i: IfaceId) -> Token {
     Token(u64::from(serial) << 32 | u64::from(i.0))
@@ -265,7 +301,8 @@ impl Worker {
         loop {
             let next = self.insts.iter().filter_map(|i| i.p.next_deadline()).min();
             let again = self.back.retry().then(|| BTime(BTime::now().0 + RETRY));
-            match [next, again].into_iter().flatten().min() {
+            let first = self.insts.iter().filter_map(|i| i.first_at).min();
+            match [next, again, first].into_iter().flatten().min() {
                 Some(t) => self.r.timers.set(TimerId(0), t),
                 None => self.r.timers.cancel(TimerId(0)),
             }
@@ -273,6 +310,11 @@ impl Worker {
             if let Err(e) = self.r.poll(&mut ev) {
                 self.log(BLevel::Error, format!("OSPF: {e}"));
                 return;
+            }
+            // 每次醒来现取,系统校时之后口令的有效期当场按新时间算
+            let wall = wall_base();
+            for x in &mut self.insts {
+                x.p.set_wall_base(wall);
             }
             // 要在收积压、判失联之前
             let stall = self.r.stall();
@@ -368,12 +410,51 @@ impl Worker {
         self.export(i, now);
         self.outputs(i);
         self.import(i);
+        self.learnt(i, now);
+    }
+
+    /// 恢复期里每隔 `FIRST` 看一次 OSPF 学来的路由算完没有,算完并且都送进路由表就报,又没好也报。
+    fn learnt(&mut self, i: usize, now: BTime) {
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let Some(at) = x.first_at else { return };
+        for (n, s) in &x.bfd {
+            if s.state() == rbird_bfd::State::Up {
+                x.p.handle(now, Input::BfdUp(*n));
+            }
+        }
+        let bfd = &x.bfd;
+        // 没有 BFD 协议接管的一直是 AdminDown
+        let none = |n| (bfd.get(&n)).is_none_or(|s| s.state() == rbird_bfd::State::AdminDown);
+        // 报过算完之后,邻居一断当场就要报,不等下一次:正好这时放开就晚了
+        if at > now && !(x.learnt && !x.p.first_up(now, &none)) {
+            return;
+        }
+        x.first_at = Some(BTime(now.0 + FIRST));
+        // `import` 刚把结果取完;分片忙时没取完,下次再看。
+        // 报过算完也接着看,直到恢复期真的结束:别的协议还没好时邻居可能又断了(旧 BFD 会话超时就在这时候)
+        let ok = x.p.first_done(now, &none) && (x.learnt || !x.importer.is_blocked());
+        if ok != x.learnt {
+            x.learnt = ok;
+            self.back.give(Back::Notice(x.proto, IgpNotice::Learnt(ok)));
+        }
     }
 
     fn outputs(&mut self, i: usize) {
         let Some(x) = self.insts.get_mut(i) else {
             return;
         };
+        let s = x.p.take_out_stats();
+        if s.peak > 0 {
+            PENDING.peak.fetch_max(s.peak, Relaxed);
+            PENDING.neigh_peak.fetch_max(s.neigh_peak, Relaxed);
+            PENDING.reply_peak.fetch_max(s.reply_peak, Relaxed);
+        }
+        if s.dropped + s.repeated > 0 {
+            PENDING.dropped.fetch_add(s.dropped, Relaxed);
+            PENDING.repeated.fetch_add(s.repeated, Relaxed);
+        }
         while let Some(o) = x.p.pop_output() {
             let mut err = None;
             match o {
@@ -549,9 +630,13 @@ impl Worker {
                 cfg,
                 channel,
                 preference,
+                recover,
                 reply,
             } => {
                 let ok = self.start(rib, proto, *cfg, *channel, preference);
+                if let Some(x) = self.insts.last_mut().filter(|_| ok) {
+                    x.recover = recover;
+                }
                 // 日志也走这条路,排在它们后面
                 self.back.give(Back::Answer(reply, ok));
             }
@@ -561,6 +646,7 @@ impl Worker {
                         let e = IfaceEvent::Update(i.clone());
                         x.p.handle(now, Input::Iface(e));
                     }
+                    x.first_at = std::mem::take(&mut x.recover).then_some(now);
                 }
             }
             OspfMsg::Stop { proto, hold } => self.stop(proto, hold),
@@ -572,6 +658,23 @@ impl Worker {
                         c.importer.op(ChannelOp::Flush);
                         self.finish(i);
                     }
+                }
+            }
+            OspfMsg::GrDone => {
+                let mut l = Vec::new();
+                for x in &mut self.insts {
+                    x.recover = false;
+                    if x.first_at.take().is_some() && !x.learnt {
+                        let w = x.p.first_waits(now, &|_| false);
+                        let w = w.unwrap_or_else(|| "routing table calculation".into());
+                        l.push(format!(
+                            "{}: Not recovered in time, waiting for {w}",
+                            x.name
+                        ));
+                    }
+                }
+                for m in l {
+                    self.log(BLevel::Warn, m);
                 }
             }
             OspfMsg::Reconfigure {
@@ -608,12 +711,16 @@ impl Worker {
                     x.p.set_debug(rbird_bfd::from_conf::debug(d));
                 }
             }
+            #[cfg(test)]
+            OspfMsg::Wall(p, tx) => {
+                if let Some(x) = self.at(p).and_then(|i| self.insts.get(i)) {
+                    let _ = tx.send(x.p.wall_base());
+                }
+            }
             OspfMsg::Ifaces(s) => {
                 let l = iface_changes(&self.ifaces, &s);
                 self.ifaces = s;
                 for x in &mut self.insts {
-                    // 借这个机会跟上校时
-                    x.p.set_wall_base(wall_base());
                     for e in &l {
                         x.p.handle(now, Input::Iface(e.clone()));
                     }
@@ -703,6 +810,9 @@ impl Worker {
             src,
             preference,
             pending: true,
+            recover: false,
+            first_at: None,
+            learnt: false,
             err_at: None,
         });
         self.outputs(self.insts.len() - 1);
@@ -895,6 +1005,7 @@ mod tests {
                 cfg: cfg(1),
                 channel: chan(),
                 preference: 150,
+                recover: false,
                 reply,
             });
             assert!(rx.recv().unwrap());
@@ -913,6 +1024,7 @@ mod tests {
             let (tx, rx) = channel();
             send(OspfMsg::Status(vec![p], tx));
             assert_eq!(rx.recv().unwrap(), [(p, "Alone".to_string())]);
+            crate::bfdd::wall_follows(&|tx| send(OspfMsg::Wall(p, tx)));
             send(OspfMsg::Stop { proto: p, hold });
             if hold {
                 // 答得了这句就是已经停了;路由要等放开才清

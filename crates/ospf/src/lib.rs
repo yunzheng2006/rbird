@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod config;
+mod first;
 pub mod from_conf;
 mod iface;
 mod lsa;
@@ -21,5 +22,5 @@ mod sim;
 
 pub use api::*;
 pub use config::{Limits, OspfConfig};
-pub use proto::{Ospf, Stats};
+pub use proto::{Ospf, OutStats, Stats};
 pub use spf::SpfJob;

@@ -31,6 +31,8 @@ pub enum Msg {
     Pressure(crate::overload::Report),
     /// 第几次改动之前送进路由表的都处理完了。
     Settled(u64),
+    /// 恢复期里要等的都到了,它们之前送进路由表的也处理完了。
+    GrSettled,
     /// `show route` 的一批输出;带着结尾行的是最后一批。
     Rows {
         client: u64,

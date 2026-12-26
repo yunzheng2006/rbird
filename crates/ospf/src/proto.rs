@@ -66,6 +66,21 @@ pub struct Stats {
     pub tx: u64,
 }
 
+/// 待发报文的计数,见 [`Ospf::take_out_stats`]。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct OutStats {
+    /// 待发报文占的内存,最多到过多少字节(按缓冲的容量算)。
+    pub peak: usize,
+    /// 其中给同一个邻居的数据库应答,最多到过多少字节。
+    pub neigh_peak: usize,
+    /// 给各邻居的数据库应答之和,最多到过多少字节。上限管的是这个。
+    pub reply_peak: usize,
+    /// 到上限没有答的条数;对方过一个重传间隔会再来要。
+    pub dropped: u64,
+    /// 同一批里已经答过、没有再答的条数。
+    pub repeated: u64,
+}
+
 /// 一个 `protocol ospf`。
 pub struct Ospf {
     pub(crate) cf: Arc<OspfConfig>,
@@ -111,9 +126,22 @@ pub struct Ospf {
     started: u64,
     next_mark: u64,
     marks: Vec<Mark>,
+    /// 见 [`Ospf::first_done`]。
+    pub(crate) first_mark: Option<u64>,
+    /// 什么时候起来的。
+    pub(crate) began: BTime,
     /// 最近一次调用给的时刻。
     clock: BTime,
     pub(crate) out: VecDeque<Output>,
+    /// `out` 里各报文的缓冲容量之和,只用来计数。
+    pub(crate) out_bytes: usize,
+    /// 其中给各邻居的数据库应答。`out` 取空时清掉,中途取走的不减。
+    pub(crate) reply_bytes: BTreeMap<NeighId, usize>,
+    /// `reply_bytes` 各项之和。
+    pub(crate) reply_total: usize,
+    /// 这一批里已经答过谁哪一条的哪一版(序号、校验和、是不是撤销)。与 `reply_bytes` 同时清。
+    pub(crate) answered: BTreeMap<(NeighId, Key), (i32, u16, bool)>,
+    pub(crate) out_stats: OutStats,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) scratch: Vec<u8>,
     pub(crate) log_pkt: Tbf,
@@ -188,8 +216,15 @@ impl Ospf {
             started: 0,
             next_mark: 0,
             marks: Vec::new(),
+            first_mark: None,
+            began: now,
             clock: now,
             out: VecDeque::with_capacity(256),
+            out_bytes: 0,
+            reply_bytes: BTreeMap::new(),
+            reply_total: 0,
+            answered: BTreeMap::new(),
+            out_stats: OutStats::default(),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
             scratch: Vec::with_capacity(1 << 16),
             log_pkt: Tbf::new(1, 5),
@@ -229,6 +264,9 @@ impl Ospf {
     /// 墙上时间换算:`BTime(0)` 对应的 UNIX 微秒数。用于口令有效期和 v2 的认证序号。
     pub fn set_wall_base(&mut self, base: i64) {
         self.wall_base = base;
+    }
+    pub fn wall_base(&self) -> i64 {
+        self.wall_base
     }
 
     pub(crate) fn log(&mut self, l: Level, m: String) {
@@ -395,11 +433,33 @@ impl Ospf {
                 });
             }
             Input::BfdDown(n) => self.bfd_down(n, now),
+            Input::BfdUp(n) => {
+                if let Some(n) = self.neighs.get_mut(&n) {
+                    n.bfd_up = true;
+                }
+            }
         }
     }
 
     pub fn pop_output(&mut self) -> Option<Output> {
-        self.out.pop_front()
+        let o = self.out.pop_front();
+        if let Some(Output::Send { data, .. }) = &o {
+            self.out_bytes = self.out_bytes.saturating_sub(data.capacity());
+        }
+        if self.out.is_empty() {
+            // 应答的账每次取空都从零记起:漂了会从此不答,邻接起不来
+            debug_assert_eq!(self.out_bytes, 0);
+            self.out_bytes = 0;
+            self.reply_bytes.clear();
+            self.reply_total = 0;
+            self.answered.clear();
+        }
+        o
+    }
+
+    /// 上次取过以来的计数,取走就清零。
+    pub fn take_out_stats(&mut self) -> OutStats {
+        std::mem::take(&mut self.out_stats)
     }
 
     /// 还回发完的缓冲。
@@ -1058,6 +1118,7 @@ impl Ospf {
             self.iface_shutdown(i, now);
             self.iface_remove(i, now);
         }
+        self.wake_queued(now);
         let gone: Vec<u32> = self
             .areas
             .iter()

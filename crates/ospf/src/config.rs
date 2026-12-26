@@ -476,7 +476,17 @@ pub struct Limits {
     pub reserve_lsas: usize,
     /// 全部接口上的邻居总数。
     pub neighbors: usize,
+    /// 一批里给同一个邻居的数据库应答最多攒多少字节:整库的 [`REPLY_DB`] 倍,夹在这两个数之间。
+    pub reply_min: usize,
+    pub reply_max: usize,
+    /// 一批里给各邻居的数据库应答合计最多多少字节。只数应答:把泛洪、重传也算进来的话,
+    /// 一个邻居灌的大 LSA 就能把别人的应答挡掉。
+    pub reply_total: usize,
 }
+
+/// 整库按"LSA 头加正文"算,占的内存是报文缓冲,小报文也占 2 KiB,最浪费时(一包只装得下一条)
+/// 约 2.8 倍;取 4 倍,对方一批里把整库要一遍也碰不到。
+pub(crate) const REPLY_DB: usize = 4;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -487,6 +497,13 @@ impl Default for Limits {
             // 等于 lsas:运行中不再扩数组。没用到的部分只占地址空间
             reserve_lsas: 100_000,
             neighbors: 1024,
+            // 实际部署的库约 100–130 条、10 KB 上下,4 倍远不到这个下限
+            reply_min: 1 << 20,
+            // MTU 1500 的一个请求最多要 121 条,每条最大 64 KB,合 7.9 MB。正常邻居要齐一批才要下一批,
+            // 所以不管 LSA 多大都碰不到。库可以被邻居灌到 64 MiB,倍数管不住,靠这个封顶
+            reply_max: 8 << 20,
+            // 三个邻居各到上限,还剩 8 MiB 给别人。一千个邻居各来一个装满的请求、LSA 都是平常大小时约 15 MB,也碰不到
+            reply_total: 32 << 20,
         }
     }
 }

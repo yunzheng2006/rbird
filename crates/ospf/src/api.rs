@@ -36,6 +36,8 @@ pub enum Input {
     FeedEnd,
     /// BFD 通知里的 `down`。
     BfdDown(NeighId),
+    /// 会话现在是 Up。只有接手时的 [`first_done`](crate::Ospf::first_done) 用;重复告诉没关系。
+    BfdUp(NeighId),
 }
 
 /// 引入的路由里 OSPF 用得到的部分。

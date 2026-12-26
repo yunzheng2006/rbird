@@ -102,6 +102,8 @@ pub(crate) struct Neigh {
     pub csn: u32,
     pub csn64: [u64; 5],
     pub bfd: bool,
+    /// BFD 会话到过 Up。
+    pub bfd_up: bool,
 }
 
 impl Ospf {
@@ -159,6 +161,7 @@ impl Ospf {
                 csn: 0,
                 csn64: [0; 5],
                 bfd: false,
+                bfd_up: false,
             },
         );
         Some(id)
@@ -217,6 +220,10 @@ impl Ospf {
             return;
         }
         n.state = st;
+        if st < NState::TwoWay {
+            // 又断过:要重新看 BFD
+            n.bfd_up = false;
+        }
         let (iface, gr) = (n.iface, n.gr_active);
         let part = |s| matches!(s, NState::Exchange | NState::Loading);
         self.padj = self.padj + part(st) as u32 - part(old) as u32;
