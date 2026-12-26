@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
-COVERS = ["PIPE-REFEED"]
+COVERS = ["CFG-097"]
 EMPTY_OK = {"不该送过去的,送了几条": "重灌在删除之后,一条都不该有;听得见由最后只换过滤器那一次证明"}
 N, ROUNDS = 1000, 30
 GONE = [f"198.{18 + (k >> 8 & 1)}.{k & 255}.0/24" for k in range(500)] + [f"10.{k >> 8}.{k & 255}.0/24" for k in range(N - 500)]

@@ -2749,6 +2749,52 @@ fn a_pipe_feeds_after_the_withdrawals() {
     assert!(seen.is_empty(), "{:?}", &seen[..seen.len().min(4)]);
 }
 
+/// 记下来要重灌的 pipe,轮到时已经关了:什么都不做,也灌不到顶替它的那个上。
+#[test]
+fn a_pipe_that_is_gone_is_not_fed() {
+    let (rib, log) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "other", NetType::Ip4);
+    let mut a = chan(&rib, 1, T0, |_| {}).importer();
+    for k in 0..100 {
+        let to = Some(attrs(100, "198.51.100.1"));
+        send(&mut a, &format!("10.0.{k}.0/24"), to);
+    }
+    let pipe = |id: u32, export| PipeConfig {
+        proto: ProtoId(id),
+        router_id: RouterId(1),
+        primary: ChannelId(10 * id),
+        primary_table: T0,
+        peer: ChannelId(10 * id + 1),
+        peer_table: T1,
+        import: FilterSpec::Reject,
+        export,
+        import_limit: None,
+        export_limit: None,
+        trace_routes: true,
+        trace_filters: false,
+    };
+    rib.add_proto(ProtoId(8), "old", ProtoClass::Pipe);
+    rib.add_proto(ProtoId(9), "new", ProtoClass::Pipe);
+    rib.open_pipe(pipe(8, FilterSpec::Reject)).unwrap();
+    rib.settle();
+    let c = rib.reconfigure_pipe(pipe(8, FilterSpec::Accept)).unwrap();
+    assert!(c.export);
+    rib.close_pipe(ProtoId(8)).unwrap();
+    rib.reload_pipe(ProtoId(8), c.import, c.export);
+    until("清空", || log.flushed.lock().unwrap().len() == 2);
+    rib.settle();
+    assert_eq!(dump(&rib, T1).len(), 0);
+    rib.open_pipe(pipe(9, FilterSpec::Accept)).unwrap();
+    rib.settle();
+    let traces = || log.traces.lock().unwrap().len();
+    let was = traces();
+    assert_eq!((dump(&rib, T1).len(), was > 0), (100, true));
+    rib.reload_pipe(ProtoId(8), c.import, c.export);
+    rib.settle();
+    assert_eq!((dump(&rib, T1).len(), traces()), (100, was));
+}
+
 /// 取的一方歇着时:内核里那条走不通了(撤了、被过滤掉、换了下一跳),哪怕有别的顶上,也要马上叫,
 /// 更好的那条已经送出、还没取走时也一样;来了更好的、同一来源只换属性,旧的还走得通,攒着等它自己回来。
 #[test]
