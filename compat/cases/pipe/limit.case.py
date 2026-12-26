@@ -8,7 +8,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
-COVERS = []  # 编号登记后填
+COVERS = ["CFG-098"]
 MUTATE = ("export limit 3 action block", "export limit 30 action block")
 
 

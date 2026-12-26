@@ -12,6 +12,7 @@ from common import head, link  # noqa: E402
 
 COVERS = ["BGP-040", "BGP-052"]
 MUTATE = ("limit 10 action disable", "limit 60 action disable")
+EMPTY_OK = {"超限后三秒仍开着的会话": "记的是没停下来的,该是一个也没有;每一遍先等到十二个会话都报了超限才来数"}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1; error forget time 1;"
 N, ROUNDS = 12, 12
 KINDS = ("import", "receive", "export")

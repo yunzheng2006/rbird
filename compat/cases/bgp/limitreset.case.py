@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
-COVERS = []  # 编号登记后填
+COVERS = ["BGP-059", "RCF-003", "M6-proto-receive-limit", "M6-proto-export-limit"]
 MUTATE = ("import limit 3 action block", "import limit 30 action block")
 
 B = "error wait time 1, 2; connect retry time 1; connect delay time 1;"
