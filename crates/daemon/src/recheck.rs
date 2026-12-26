@@ -153,9 +153,8 @@ impl Daemon {
         if memory >= PressureLevel::High && self.rib.recheck_bytes() > 0 {
             self.bgp.broadcast(|| BgpMsg::Recheck);
         }
-        match self.recheck_waiting() {
-            true => self.after(T_RECHECK, SECOND),
-            false => {}
+        if self.recheck_waiting() {
+            self.after(T_RECHECK, SECOND);
         }
         // 可能一条都不用重判,也可能恢复等它等到头了
         self.gr_check();
