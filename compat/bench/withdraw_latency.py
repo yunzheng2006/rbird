@@ -273,7 +273,7 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         until("marker 路由进内核", lambda: has_route(dut_ns, check_prefix), 30, 0.1)
     else:
         canaries = bulk_canaries(bulk_count)
-        until("marker 路由进内核", lambda: all(has_route(dut_ns, c) for c in canaries), 60, 0.2)
+        until("marker 路由进内核", lambda: sum(bool(has_route(dut_ns, c)) for c in canaries) == len(canaries) > 0, 60, 0.2)
     print(f"  marker 路由已进内核 ({tier})", flush=True)
 
     feed = None

@@ -96,7 +96,7 @@ def selftest():
     ]
     for name, good in checks:
         print("过" if good else "没过", name)
-    return 0 if all(g for _, g in checks) else 1
+    return 0 if checks and not [n for n, g in checks if not g] else 1
 
 
 if __name__ == "__main__":
