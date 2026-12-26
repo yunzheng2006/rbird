@@ -601,6 +601,46 @@ fn corrupt_data_is_refused() {
     assert!(matches!(h.last(), Pdu::Error { code: 0, .. }));
 }
 
+/// 改版本范围、`ignore max length`:能不动就不动,能重置就不重启,记录一直留着。
+#[test]
+fn reconfigure_versions() {
+    type F = fn(&mut RpkiConfig);
+    let run = |ver: u8, lost: bool, f: F| {
+        let mut h = synced(ver);
+        if lost {
+            h.drop_conn("");
+        }
+        let (n, mut cf) = (h.sent.len(), (**h.c.config()).clone());
+        f(&mut cf);
+        let r = h.c.reconfigure(h.now, cf.into());
+        h.drain();
+        let asked = h.sent.len() > n;
+        (r, h, asked)
+    };
+    // 连在版本 0,上限改成 1:什么都不用做
+    let (r, h, asked) = run(0, false, |c| c.max_version = 1);
+    assert_eq!((r, asked, h.roas.len()), (Reconfigure::Applied, false, 3));
+    assert_eq!(h.c.status(), "Established");
+    // 连在版本 2,上限改成 1:同一条连接上用版本 1 重新要一遍
+    let (r, mut h, asked) = run(2, false, |c| c.max_version = 1);
+    assert_eq!((r, asked, h.connects), (Reconfigure::Applied, true, 1));
+    assert_eq!((h.last(), h.roas.len()), (Pdu::ResetQuery, 3));
+    assert_eq!(h.sent.last().unwrap()[0], 1);
+    h.rx(1, &full(2));
+    assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
+    // 同时改了周期:重连,也不清记录
+    let (r, h, _) = run(2, false, |c| {
+        c.max_version = 1;
+        c.retry.secs = 90;
+    });
+    assert_eq!((r, h.connects, h.roas.len()), (Reconfigure::Applied, 2, 3));
+    // 断着的时候要降、最低版比现在的高:重启
+    let (r, ..) = run(2, true, |c| c.max_version = 1);
+    assert_eq!(r, Reconfigure::Restart);
+    let (r, ..) = run(0, false, |c| c.min_version = 1);
+    assert_eq!(r, Reconfigure::Restart);
+}
+
 #[test]
 fn reconfigure() {
     let mut h = synced(1);
