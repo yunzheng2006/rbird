@@ -9,7 +9,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
-COVERS = []  # 编号登记后填
+COVERS = ["CFG-099", "RCF-003"]
+# 30.0.9.0/24 那条:换过去的内容错了要看得出来
+MUTATE = ("bgp_med = 100011;", "bgp_med = 7;")
 SIZES = (15000, 60000)
 
 
@@ -42,6 +44,8 @@ def run(t):
 
     def change(text):
         """换一次配置:总用时;另开一条连接不停地问,最长一次等了多久;各线程的 CPU。"""
+        if t.mutate and t.mutate[0] in text:
+            text, t.mutated = text.replace(*t.mutate), True
         d.write(text)
         was, slow, stop = cpu(d.pid()), [0.0], threading.Event()
 

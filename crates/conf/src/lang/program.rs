@@ -160,6 +160,7 @@ pub struct Program {
     pub(crate) roa_v6: Vec<Option<bool>>,
     pub(super) uid: Uid,
     /// 给扩展属性赋值的每一处,按在配置里出现的次序:(所在代码的下标, 属性, 位置)。
+    /// 下标只增不减,[`assigns`](Self::assigns) 靠这一点按段查找;次序乱了会查漏,少报警告而不出错。
     pub(crate) sites: Vec<(u32, AttrCode, Site)>,
 }
 
