@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 231 | 215 | 5 | 0 | 201 | 5 |
-| 2 | 111 | 91 | 2 | 0 | 78 | 6 |
+| 1 | 232 | 215 | 6 | 0 | 200 | 5 |
+| 2 | 111 | 91 | 2 | 0 | 75 | 6 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
-| 4 | 108 | 8 | 51 | 0 | 50 | 8 |
+| 4 | 108 | 8 | 55 | 0 | 50 | 8 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 455 | 314 (69%) | 62 | 0 | 333 | 19 |
-| 全部 | 881 | 431 (49%) | 63 | 0 | 450 | 19 |
+| **1–4 合计(替换前必须全绿)** | 456 | 314 (69%) | 67 | 0 | 329 | 19 |
+| 全部 | 882 | 431 (49%) | 68 | 0 | 446 | 19 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,16 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts、cases/static/metric。
+用例 98 个已在官方 bird 上跑通且两遍一致,18 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/filter/evalroa、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts、cases/rpki/stall、cases/static/metric。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -49,7 +49,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CFG-011 | 2 | `debug protocols { states };` | 上层系统 | 用例:日志出现状态变化 | conf, daemon | ix/rs | 旧版结果 |
 | CFG-012 | 1 | 表与协议可以在使用处**之前或之后**的文件里定义:按 bird 的规则,先用后定义报错的地方也要报错 | B/conf/confbase.Y、cf-lex.l | 用例:正反各一 | conf | conf/errors | 旧版结果 |
 | CFG-013 | 1 | 语法错误的报法 `文件:行:列 说明`,行、列、文件名(含 include 进来的文件)与 bird 相同 | 上层系统;B/conf/conf.c:560 | 用例:一组错误配置,比较行列;说明文字列差异 | conf | conf/errors | 旧版结果 |
-| CFG-014 | 1 | 不支持的语法必须报错并给出行号,不得静默忽略 | DESIGN 2 | 用例:M6 各关键字逐个给 rbird,要么行为一致要么报错 | conf | conf/options.only(专有) | 旧版结果 |
+| CFG-014 | 1 | 不支持的语法必须报错并给出行号,不得静默忽略 | DESIGN 2 | 用例:M6 各关键字逐个给 rbird,要么行为一致要么报错 | conf | conf/options.only(专有)<br>filter/aspa.only(专有) | 未测 |
 | CFG-015 | 2 | 协议名、过滤器名、函数名允许的字符与长度;协议重名报错;未命名协议自动取名(`direct1` `device1`) | 上层系统 | 用例 | conf | ix/rs | 旧版结果 |
 | CFG-016 | 2 | 只有注释的 `sessions/00-empty.conf` 等空文件能 include | 上层系统 | 用例 | conf | conf/lang | 旧版结果 |
 
@@ -160,7 +160,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | FLT-025 | 1 | `bgp_local_pref` 读、写、相减;没有该属性时读到的值(eBGP 导入时) | 上层系统 | 用例 | filter | bgp/ebgp | 旧版结果 |
 | FLT-026 | 1 | `bgp_next_hop` 比较与赋值;在导出过滤器里赋值后覆盖 `next hop self/keep` 的结果 | 上层系统 | 用例:对端收到的下一跳 | filter, bgp | rib/reject<br>rib/select | 旧版结果 |
 | FLT-027 | 1 | `bgp_origin = ORIGIN_IGP;` | 上层系统 | 用例 | filter | bgp/ebgp | 旧版结果 |
-| FLT-028 | 2 | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | 上层系统 | 用例:maxlen、多条 ROA、AS0 | filter, rib | rpki/rtr | 旧版结果 |
+| FLT-028 | 2 | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | 上层系统 | 用例:maxlen、多条 ROA、AS0 | filter, rib | rpki/rtr<br>filter/evalroa(官方未跑通) | 未测 |
 | FLT-029 | 1 | `net.type = NET_IP4 && !(net ~ 集合)` | 上层系统 | 用例 | filter | conf/lang | 旧版结果 |
 | FLT-030 | 1 | 常量表达式与集合里用已 `define` 的名字 | 上层系统 | 用例 | conf, filter | filter/eval | 旧版结果 |
 | FLT-034 | 1 | 加载配置时就对常量表达式求值;求值出错(如除零)即配置错误,报 `文件:行:列 filter preevaluation, line N: …` 并拒绝加载 | B/filter/f-inst.c 常量折叠;实跑 | 用例 | conf, filter | conf/lang | 旧版结果 |
@@ -296,13 +296,13 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | RPKI-002 | 2 | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | B/proto/rpki/packets.c | 用例 | rpki | rpki/rtr | 旧版结果 |
 | RPKI-003 | 2 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | B/proto/rpki/rpki.c:512 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-004 | 2 | 两个以上 rpki 协议共用同一对 ROA 表;一个断开不影响另一个提供的记录 | 上层系统 | 用例 | rpki, rib | rpki/rtr | 旧版结果 |
-| RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 平时必须一样,不得自作主张重载(会多向对端发刷新请求)。**有意与官方不同(协调方 12-26 定),唯一例外:** 本次进程首次灌 ROA 期间收下的路由,在该来源首次收齐或到时限时,用当时完整的 ROA 在本机重判一次,只对结论变了的路由动内核与邻居,判完即释放留存,不向对端发请求;见 RPKI-013 | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr | 旧版结果 |
+| RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 平时必须一样,不得自作主张重载(会多向对端发刷新请求)。**有意与官方不同(协调方 12-26 定),唯一例外:** 本次进程首次灌 ROA 期间收下的路由,在该来源首次收齐或到时限时,用当时完整的 ROA 在本机重判一次,只对结论变了的路由动内核与邻居,判完即释放留存,不向对端发请求;见 RPKI-013 | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr<br>rpki/stall(官方未跑通) | 未测 |
 | RPKI-008 | 6 | 配了 `import table on` 的 BGP 通道、以及 pipe 等非 BGP 通道:ROA 变化后在安定时间(1–20 秒)后自动重新过滤 | B/nest/proto.c:315-345;B/doc/bird.sgml:780 | 用例 | rib | — | 未测 |
 | RPKI-009 | 5 | **可选,默认关闭**(关着时行为与 RPKI-005 完全一致):不配 `import table on`,也能在 ROA 变化后只重新判定受影响的前缀(被变化的 ROA 覆盖的那些),不全表重载、不影响其他路由。开关不写进 bird 配置语法。需要保留过滤前属性的代价(内存)要写明并实测 | rbird 新增 | 用例:开关两种状态;判定从有效变无效、从无效变有效、从未知变有效;统计被重算的条数 | rib, rpki, bgp | — | 未测 |
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 旧版结果 |
 | RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-010 | 1 | ROA 变化时,会自动重判的通道(BGP 开了 `import table on`)正在建立或刚建立也不能漏,最终都按新 ROA 判 | B/nest/proto.c channel_roa_subscribe;上层系统(来源校验) | 用例:反复许多遍,改 ROA 落在会话建立前后的不同位置 | sys, rib, rpki | bgp/roarush | 不一致 |
-| RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏。漏的原因有两种,都要修:ROA 读出来了还没生效;ROA 还没从套接字读出来。多拒是同一件事的另一面:一条路由有几条 ROA 覆盖,只到了对不上的那条就会判成无效 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方六遍都不漏,rbird 五遍每遍都多收同一条;官方那条 ROA 比路由早约半秒进表。没带修法的程序在首台规模带 `-R` 重启里,三遍有一遍少了 3 条有效路由,官方同场都在;这 3 条都是两条 ROA 覆盖、对不上的先到,没有拒收名单,原因是推断 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少,官方没拒的也一条不得多拒,有一条就算不过;另量余量:两边都把余量最小的那条路由逐档提早发,rbird 开始漏判或多拒的那档不得早于官方;不得靠拖慢收路由 | rib, rpki | — | 不一致 |
+| RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏。漏的原因有两种,都要修:ROA 读出来了还没生效;ROA 还没从套接字读出来。多拒是同一件事的另一面:一条路由有几条 ROA 覆盖,只到了对不上的那条就会判成无效 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方六遍都不漏,rbird 五遍每遍都多收同一条;官方那条 ROA 比路由早约半秒进表。没带修法的程序在首台规模带 `-R` 重启里,三遍有一遍少了 3 条有效路由,官方同场都在;这 3 条都是两条 ROA 覆盖、对不上的先到,没有拒收名单,原因是推断 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少,官方没拒的也一条不得多拒,有一条就算不过;另量余量:两边都把余量最小的那条路由逐档提早发,rbird 开始漏判或多拒的那档不得早于官方;不得靠拖慢收路由 | rib, rpki | rpki/stall(官方未跑通) | 不一致 |
 | RPKI-012 | 1 | 一台 ROA 服务器只发不收、又不停发空刷新时:没发出去的查询占的内存有上限,只留最新的一个;别的 ROA 服务器照常生效;它肯收以后收到的查询个个完整,不等重试计时器就重新收齐 | rbird 自查(12-25) | 用例:连发几万圈空刷新再放开;另一台改 ROA 照常生效 | rpki, daemon | rpki/deaf.only(专有) | 未测 |
 | RPKI-013 | 1 | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判过的路由留一份过滤前的,该来源首次收齐或到时限时全部重判,之后与官方一样。留不下的(到内存上限)按当时的 ROA 判一次再释放,没重判的条数要在日志和 `show` 里看得见。`rpki reload off` 的通道不做;运行中新加的来源不触发 | rbird 新增,**有意与官方不同**。原因:ROA 比路由晚到时漏判、误拒会一直留着,彩排里(ROA 晚 5 秒、限速)rbird 漏判 12、18 条而官方 0 条 | 用例:ROA 与路由任意交错,收齐后与先灌完 ROA 再收路由完全一样;全速、晚 5 秒且限速两种来源下漏判、误拒都是 0;判完内存归还;抓包没有刷新请求 | rib, rpki, bgp | — | 未测 |
 
@@ -362,7 +362,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CMD-048 | 2 | `show ospf topology all 协议`、`show ospf state [all]`、`show ospf interface`、`show ospf`、`show ospf lsadb` | 上层系统 | 用例 | cli, ospf | ospf/basic | 旧版结果 |
 | CMD-049 | 2 | `show bfd sessions [协议]`(含表头列宽)与 `all` | 上层系统;B/proto/bfd/bfd.c:1189-1285 | 用例 | cli, bfd | bfd/ospf | 旧版结果 |
 | CMD-050 | 1 | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必须一致(12-26 查出:`via 地址%接口` 里的接口名,官方会多登记一行 undefined,rbird 没有,要补),且同一份配置多次执行、重启之后次序固定 | 上层系统 | 用例 | cli | cli/show<br>cli/symbols<br>static/pin | 不一致 |
-| CMD-051 | 2 | `eval 表达式` | 上层系统 | 用例 | cli, filter | filter/eval | 旧版结果 |
+| CMD-051 | 2 | `eval 表达式` | 上层系统 | 用例 | cli, filter | filter/eval<br>filter/evalroa(官方未跑通) | 未测 |
 
 ### 8.3 写命令
 
@@ -522,7 +522,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
 | OVL-001 | 4 | BFD、OSPF hello、keepalive 永远先发:全表收敛 + CPU 被抢占时邻居不掉 | DESIGN 5.1、5.6 | 限 CPU 的 cgroup + 抢占程序 | daemon, bfd, ospf | load/bfdbusy(官方未跑通) | 未测 |
-| OVL-002 | 4 | 撤销与下一跳失效先于新增处理 | DESIGN 5.1 | 用例:积压时量撤销延迟 | rib, bgp | — | 未测 |
+| OVL-002 | 4 | 撤销与下一跳失效先于新增处理 | DESIGN 5.1 | 用例:积压时量撤销延迟 | rib, bgp | daemon/withdraw_prio.only(专有) | 未测 |
 | OVL-003 | 4 | 过载时控制口仍可用(见 CMD-080…082) | DESIGN 5.1 | 压力用例 | cli | — | 待核 |
 | OVL-004 | 4 | 内存上限取 配置 / cgroup `memory.max` / 物理内存比例 的最小;PSI 与换页计入 | DESIGN 5.2 | 用例:三种来源各一 | daemon | daemon/memlimit.only(专有) | 未测 |
 | OVL-005 | 4 | CPU 压力看排队时延,不看使用率:跑满但不排队不算过载 | DESIGN 5.2 | 用例 | daemon | — | 未测 |
@@ -650,9 +650,9 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | CMT-053 | 4 | 自动退回之后又重启:磁盘上仍是被退掉的那份内容时继续用存档并说明;磁盘内容一变就读磁盘 | DESIGN 6.4 | 用例:退回后强杀两次,再改磁盘 | daemon | commit/crash.only(专有) | 旧版结果 |
 | CMT-054 | 4 | bird 的倒计时中,`configure`(或 SIGHUP)读到**写错的**配置:本次应用失败,同时**倒计时取消、旧配置丢弃**,之后 `confirm`、`undo` 都答 `Nothing to do`,不会再自动退回。`configure check` 不影响倒计时。`compat` 下照此 | B/sysdep/unix/main.c cmd_reconfig 先调 config_free_old;实跑 | 对照用例:命令与 SIGHUP 各一 | daemon | commit/compat | 旧版结果 |
 | CMT-055 | 4 | **两段式提交**的倒计时中,普通 `configure`(或 SIGHUP)读到写错的配置:本次失败,倒计时**不取消**,仍可确认、回退,到时照样自动退回。与 bird 自己的 `configure timeout`(CMT-054)不同 | 主线定 | 用例:命令与 SIGHUP 各一 | daemon | commit/plan.only(专有) | 旧版结果 |
-| CMT-056 | 4 | `rbird.limits` 写 `config-archive = no` 时存档目录完全不碰:没有就不建,有旧的(含未确认的标记)也不打开、不改,启动一律用磁盘上的配置;bird 原有命令的应答与官方逐字相同;两段式命令拒绝并说明原因;与 `strict` 同时写就不启动 | 协调方定(12-25):第一台必须关 | 用例:目录不存在、缺省位置、有旧存档(inotify 证明没打开过,同一目录开着启动作对照) | daemon | — | 未测 |
-| CMT-057 | 4 | 启动日志说清用的是哪一份:用存档时写明原因、版本、时间、目录;用磁盘而最后确认的那份与它不同时同样写明;不带配置内容 | 协调方定(12-25) | 用例:两种各一,两份相同时不写 | daemon | — | 未测 |
-| CMT-058 | 4 | 存档目录或里面的文件不是运行它的用户自己的,或是符号链接:不写,记错误日志,属主、权限、内容原样留着;bird 原有的命令照常。属主按换用户(`-u`)之后的身份判,自己建的不得判成别人的 | 协调方定(12-25) | 用例:目录属主、文件属主、符号链接各一;带 `-u` 连着启动两次 | daemon, sys | — | 未测 |
+| CMT-056 | 4 | `rbird.limits` 写 `config-archive = no` 时存档目录完全不碰:没有就不建,有旧的(含未确认的标记)也不打开、不改,启动一律用磁盘上的配置;bird 原有命令的应答与官方逐字相同;两段式命令拒绝并说明原因;与 `strict` 同时写就不启动 | 协调方定(12-25):第一台必须关 | 用例:目录不存在、缺省位置、有旧存档(inotify 证明没打开过,同一目录开着启动作对照) | daemon | commit/archive.only(专有) | 未测 |
+| CMT-057 | 4 | 启动日志说清用的是哪一份:用存档时写明原因、版本、时间、目录;用磁盘而最后确认的那份与它不同时同样写明;不带配置内容 | 协调方定(12-25) | 用例:两种各一,两份相同时不写 | daemon | commit/archive.only(专有) | 未测 |
+| CMT-058 | 4 | 存档目录或里面的文件不是运行它的用户自己的,或是符号链接:不写,记错误日志,属主、权限、内容原样留着;bird 原有的命令照常。属主按换用户(`-u`)之后的身份判,自己建的不得判成别人的 | 协调方定(12-25) | 用例:目录属主、文件属主、符号链接各一;带 `-u` 连着启动两次 | daemon, sys | commit/archive.only(专有) | 未测 |
 
 ## 15. 里程碑 6:bird 2.17.5 有而上层系统没用到的功能
 
