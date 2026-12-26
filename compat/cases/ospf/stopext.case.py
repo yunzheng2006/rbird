@@ -16,6 +16,22 @@ from ospfnet import full, ospf  # noqa: E402
 
 COVERS = ["OSPF-012", "OSPF-018"]
 MUTATE = ("route 198.51.100.0/24 unreachable;", "route 198.51.101.0/24 unreachable;")
+# 每种停法之前都有正对照:真冲刷一条,b 的日志认得出;BGP 对端的日志认得出更新。旁听另由普通停法证明看得到清内核
+EMPTY_OK = {
+    "普通:BGP 对端先收到的更新": "停下时不该先撤路由",
+    "普通:core4 断开之前收到的冲刷": "停下时不该先冲刷",
+    "普通:core6 断开之前收到的冲刷": "停下时不该先冲刷",
+    "平滑重启:BGP 对端先收到的更新": "停下时不该先撤路由",
+    "平滑重启:core4 断开之前收到的冲刷": "停下时不该先冲刷",
+    "平滑重启:core6 断开之前收到的冲刷": "停下时不该先冲刷",
+    "信号:BGP 对端先收到的更新": "停下时不该先撤路由",
+    "信号:core4 断开之前收到的冲刷": "停下时不该先冲刷",
+    "信号:core6 断开之前收到的冲刷": "停下时不该先冲刷",
+    "普通,OSPF 写在 BGP 前面:BGP 对端先收到的更新": "停下时不该先撤路由",
+    "普通,OSPF 写在 BGP 前面:core4 断开之前收到的冲刷": "停下时不该先冲刷",
+    "普通,OSPF 写在 BGP 前面:core6 断开之前收到的冲刷": "停下时不该先冲刷",
+    "平滑重启:内核里动过的": "平滑重启要留着内核路由",
+}
 N = int(os.environ.get("STOP_N", 600))  # 每族条数,最多 16000;大了要另给 STOP_WAIT
 WAIT = float(os.environ.get("STOP_WAIT", 1))  # 各处等待上限的倍数
 PTP = "type ptp; cost 10;"
@@ -63,6 +79,11 @@ def left(b, i):
     return sum(len(f) == 6 and f[2] == "192.0.2.1" and re.fullmatch("[0-9a-f]{8}", f[3]) is not None and int(f[4]) < 3600 for f in rows)
 
 
+def flush(x, i):
+    """这一行日志是不是 b 收到了 a 的 LSA 冲刷(老化时间 3600)。官方的写法:Type、Id、Rt、Seq、Age 依次排。"""
+    return re.search(rf" {i}: +LSA +Type: \w+, .*Rt: 192\.0\.2\.1, Seq: \w+, Age: 3600\b", x) is not None
+
+
 def run(t):
     import lab
     import routemon
@@ -86,6 +107,17 @@ def run(t):
         lab.wait_until("内核写全", lambda: half or len(a.routes(3100).splitlines()) == 2 * (N + M), 20 * WAIT, 0.3)
         if not half:
             time.sleep(3)
+            # 正对照:真冲刷一条,b 的日志里必须认得出,否则后面的"收到 0 条"不算数
+            had, mark = [left(b, i) for i in ("core4", "core6")], len(b.log())
+            for s in ("s4", "s6"):
+                d(f"disable {s}")
+            lab.wait_until("没测到:真冲刷时 b 的日志认不出", lambda: [any(flush(x, i) for x in b.log()[mark:].split("\n")) for i in ("core4", "core6")] == [True, True], 20)
+            for s in ("s4", "s6"):
+                d(f"enable {s}")
+            lab.wait_until("撤掉的又宣告", lambda: [left(b, i) for i in ("core4", "core6")] == had, 30, 0.3)
+            if not re.search(r"\bd: Got UPDATE", c.log()):
+                raise lab.Fail("没测到:BGP 对端的日志里认不出更新")
+            time.sleep(3)
             t.rec(f"{name}:停之前 b 库里 a 的外部 LSA", [left(b, i) for i in ("core4", "core6")])
         mon = routemon.Mon(a)
         cat = len(c.log())
@@ -108,6 +140,9 @@ def run(t):
         r = mon.stop()
         if how == "graceful restart":
             t.rec(f"{name}:内核里动过的", len(r.pick(table=3100)))
+        elif not half:
+            # 正对照:普通停法要清内核,旁听必须看得到
+            t.rec(f"{name}:旁听看得到清内核", len(r.pick(table=3100)) > 0)
         said = re.findall(r"d: (Got \w+|.*[Cc]onnection.*|Received: .*)", c.log()[cat:])
         said = [x for x in said if x != "Got KEEPALIVE"]
         print(f"{t.impl} {name}:BGP 对端收到 {said[:6]}", flush=True)
@@ -124,7 +159,7 @@ def run(t):
                 if re.search(r"Neighbor .* changed state from \w+ to (Init|Down)", x):
                     gone = datetime.datetime.fromisoformat(x[:23])
                     break
-                flushed += re.search(r"LSA +Type: \w+, .*Rt: 192\.0\.2\.1, Age: 3600", x) is not None
+                flushed += flush(x, i)
             dt = (gone - t0).total_seconds() if gone else None
             print(f"{t.impl} {name} {i}:断开前收到冲刷 {flushed} 条,{dt} 秒后断开,进程 {took:.2f} 秒后退出", flush=True)
             t.rec(f"{name}:{i} 断开之前收到的冲刷", flushed)

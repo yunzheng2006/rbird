@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""首台条件下的压力级别实测:单核、1968 MB 内存、5.4 GB 换页区、360 MB 活跃旁边进程。
+"""限内存、单核条件下的压力级别实测,旁边另有一个常访问内存的进程。
 
   pressure_level.py <mrt_feed> <数据目录> <rbird> <bird> [选项]
     --peer 81          MRT 对端编号(默认 81)
     --rounds 3         每种程序跑几遍(默认 3)
     --out 目录          结果 JSON 输出
+    --mem --swap --hot  内存上限、换页上限、旁边进程占多少(MB)。缺省值是随便取的整数;要照某台机器的样子就自己给
 
 灌入全表(v4+v6),记录:
   - 每次升降级的时刻与原因(rbird 才有)
@@ -13,10 +14,9 @@
   - 换页量(pswpin+pswpout)
   - 与官方停了再起官方对比
 
-在 cgroup 里模拟:memory.max=1968M, memory.swap.max=5632M, 单核 taskset,
-360 MB 活跃进程占着。每遍先用官方灌满建立基线,然后停掉换被测。
+在 cgroup 里模拟:memory.max、memory.swap.max、单核 taskset,活跃进程占着一块。每遍先用官方灌满建立基线,然后停掉换被测。
 
-环境:在 E5 实验虚拟机(root)里跑,需要独占锁。
+环境:在实验虚拟机(root)里跑,需要独占锁。
 """
 import argparse
 import ctypes
@@ -32,9 +32,10 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MEM_LIMIT = 1968  # MB
-SWAP_LIMIT = 5632  # MB (5.4 GiB ≈ 5632 MiB)
-BALLAST_MB = 360
+SWAPFILE = os.environ.get("LAB_SWAPFILE", "")  # 换页区不够时建在哪个文件上;整个文件会被重写
+MEM_LIMIT = 2048  # MB
+SWAP_LIMIT = 4096  # MB
+BALLAST_MB = 300
 libc = ctypes.CDLL(None)
 
 
@@ -178,7 +179,7 @@ class Cgroup:
 
 def setup_swap(size_mb):
     """确保有足够的换页区。"""
-    swapfile = "/root/lab/swap"
+    swapfile = SWAPFILE
     # 检查已有换页区总量
     r = subprocess.run(["swapon", "--show=SIZE", "--noheadings", "--bytes"],
                        capture_output=True, text=True)
@@ -192,6 +193,8 @@ def setup_swap(size_mb):
         print(f"换页区已有 {total >> 20} MB >= 需要 {size_mb} MB", flush=True)
         return
     # 如果文件不存在或太小,重建
+    if not swapfile:
+        sys.exit("换页区不够:环境变量 LAB_SWAPFILE 要写成换页文件的路径,或者事先开够")
     if not os.path.exists(swapfile) or os.path.getsize(swapfile) < need:
         # 先关闭旧的
         subprocess.run(["swapoff", swapfile], capture_output=True)
@@ -438,7 +441,8 @@ def run_one(tmp, dut_ns, peer_ns, cg, sock, log, program, is_rbird,
 
 
 def main():
-    p = argparse.ArgumentParser(description="首台条件压力级别实测")
+    global MEM_LIMIT, SWAP_LIMIT, BALLAST_MB
+    p = argparse.ArgumentParser(description="压力级别实测")
     p.add_argument("feed", help="mrt_feed 二进制路径")
     p.add_argument("data", help="MRT 数据目录")
     p.add_argument("rbird", help="rbird 二进制路径")
@@ -446,7 +450,11 @@ def main():
     p.add_argument("--peer", default="81", help="MRT 对端编号")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--out", default="", help="结果输出目录")
+    p.add_argument("--mem", type=int, default=MEM_LIMIT)
+    p.add_argument("--swap", type=int, default=SWAP_LIMIT)
+    p.add_argument("--hot", type=int, default=BALLAST_MB)
     a = p.parse_args()
+    MEM_LIMIT, SWAP_LIMIT, BALLAST_MB = a.mem, a.swap, a.hot
 
     # 准备换页区
     setup_swap(SWAP_LIMIT + 512)  # 多留余量

@@ -9,6 +9,10 @@ from ospfnet import *  # noqa: E402, F403
 
 COVERS = ["OSPF-011", "OSPF-012", "OSPF-017"]
 MUTATE = ("cost 20;", "cost 21;")
+EMPTY_OK = {
+    "强杀后重起:条目": "列的是重起前后只有一边有的;两边都有的至少 4 条,当场核对",
+    "正常退出后重起:条目": "同上",
+}
 CONF = head(1) + KERN + ospf("a", {"to-b": PTP.format(10), "to-c": PTP.format(20)})
 RID = "192.0.2.1"
 
@@ -78,6 +82,8 @@ def run(t):
         timed(w, d.start, ready, 25)
         settle(t, d, w, ready)
         now = mine()
+        if len(set(was) & set(now)) < 4:
+            raise AssertionError(f"没测到:重起前后都有的条目太少 {was} {now}")
         t.rec(w + ":每条的序号都比旧的大", [k for k in was if k in now and now[k][0] <= was[k][0]])
         t.rec(w + ":条目", sorted(set(was) ^ set(now)))
         snap(w)

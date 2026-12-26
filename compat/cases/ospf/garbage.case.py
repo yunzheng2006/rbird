@@ -10,6 +10,7 @@ from common import head, link  # noqa: E402
 
 COVERS = []
 MUTATE = ("hello 2;", "hello 3;")
+EMPTY_OK = {"对端看到 BFD 掉过": "一次都不许掉;结尾真断一次,看不到就报错"}
 IF = "type ptp; cost 10; hello 2; dead 20; bfd yes;"
 BFD = 'protocol bfd { interface "*" { min rx interval 300 ms; min tx interval 300 ms; multiplier 5; }; }\n'
 conf = lambda n, extra="": head(n) + extra + BFD + f"""protocol static s {{ ipv4; route 198.18.{n}.0/24 unreachable; }}
@@ -72,12 +73,13 @@ def run(t):
     time.sleep(0.5)
     got = [re.sub(r"^\S+ \S+ ", "", y) for y in d.log()[n:].split("\n") if "<RMT>" in y]
     t.rec("限速:出现过的行", "\n".join(sorted(set(got))))
-    t.rec("限速:没有记满 40 条", len(got) < 20)
+    t.rec("限速:记了,没有记满 40 条", 0 < len(got) < 20)
     time.sleep(2)
     t.rec("进程没换、都还在", (d.pid() == pid, up(d), up(p)))
     cut = lambda m, k: re.findall(rf"\w+: \S+ .*changed state from {k}.*", p.log()[m:])
     # 冒充邻居发的坏 DBD、坏请求、坏确认会让邻接退回 ExStart 重来,官方也这样;BFD 不许掉
-    t.rec("对端看到邻接重来几次、BFD 掉过没有", (cut(mark, "Full"), cut(mark, "Up")))
+    t.rec("对端看到邻接重来几次", cut(mark, "Full"))
+    t.rec("对端看到 BFD 掉过", cut(mark, "Up"))
     t.routes("路由", d("show route where source ~ [ RTS_OSPF, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ]").raw)
     # 靠"日志里没有"来判:真断一次,两种都必须看得到,否则上面不算数
     mark = len(p.log())
