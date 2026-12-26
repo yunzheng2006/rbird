@@ -1488,7 +1488,12 @@ impl Daemon {
         let of = |i: usize| {
             p.chans
                 .get(i)
-                .and_then(|c| self.rib.limit_state(c.id))
+                // 停了之后路由表里没有这个通道了,官方还显示停之前到没到过
+                .map(|c| {
+                    let (hit, id) = (c.hit, c.id);
+                    let down = (hit[0], hit[1], hit[2]);
+                    self.rib.limit_state(id).unwrap_or(down)
+                })
                 .unwrap_or_default()
         };
         limit(o, "Import limit:", &c.in_limit, of(0).1);

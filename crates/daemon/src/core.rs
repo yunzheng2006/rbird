@@ -1649,14 +1649,20 @@ impl Daemon {
                     self.set_state(id, ProtoState::Start);
                 }
             }
-            ProtoKind::Pipe(k) => match self.rib.open_pipe(pipe_config(&conf, k, rid)) {
-                Ok(()) => {
-                    // 灌完由分片报([`Msg::Fed`])
-                    self.all_channels(id, ChannelState::Up);
-                    self.set_state(id, ProtoState::Up);
+            ProtoKind::Pipe(k) => {
+                // 上一次起来时到过上限的记号,这一次从头算
+                for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+                    c.hit = [false; 3];
                 }
-                Err(e) => log!(Err, "{name}: Cannot start pipe: {e}"),
-            },
+                match self.rib.open_pipe(pipe_config(&conf, k, rid)) {
+                    Ok(()) => {
+                        // 灌完由分片报([`Msg::Fed`])
+                        self.all_channels(id, ChannelState::Up);
+                        self.set_state(id, ProtoState::Up);
+                    }
+                    Err(e) => log!(Err, "{name}: Cannot start pipe: {e}"),
+                }
+            }
             ProtoKind::Bgp(b) => {
                 let channels = conf
                     .channels
@@ -2609,10 +2615,12 @@ impl Daemon {
         }
     }
 
+    /// 哪个协议的哪个通道。按 `chans` 找而不是按配置里写的找:pipe 有两头,配置里只写着一头,
+    /// 查不到的话,另一头到了上限没人停协议,跟踪也没有。
     pub fn find_channel(&self, c: ChannelId) -> Option<(&Proto, &'static str)> {
         self.protos.iter().find_map(|p| {
-            let x = p.conf.channels.iter().find(|x| x.id == c)?;
-            Some((p, x.name))
+            let i = p.chans.iter().position(|x| x.id == c)?;
+            Some((p, chan_logs(&p.conf).get(i)?.name))
         })
     }
 
