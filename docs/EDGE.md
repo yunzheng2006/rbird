@@ -3,7 +3,7 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 394 条:绿 0,红 18,待核 55,旧版结果 291,有用例无有效结果 24,没有用例 6**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
+**必需 408 条:绿 0,红 28,待核 55,旧版结果 291,有用例无有效结果 24,没有用例 10**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
@@ -35,7 +35,7 @@
 | OVL-008 | 不一致 | igp | conf | load/high.only 加 load/firstmem.py(首台形状)、load/crowd.py(24 会话);反证:关掉限速必须不过 |
 | OVL-014 | 不一致 | bgp | conf | 默认配置下,数值取自程序实际在用的量和对端收表用时,不看日志:杀 1、2 次与平常相同,第 3 次起一轮读取量、完整下发快慢、在途批数都收紧;同一进程稳定满窗口后数值回到平常;每次跑 8 秒再杀、窗口 20 秒也要能进(按退出时刻数);还要在真 systemd 单元下跑一遍(`Type=forking`、`RuntimeDirectory=bird`、`Restart=on-failure`),强杀 3 次由 systemd 拉起,必须进;反证:去掉收紧的程序必须不过 |
 | OVL-015 | 不一致 | igp、rib互测 | rib、igp | 收件箱等几项第七批才改。本候选上:首台形状实测的队列峰值与估算的约 180 MB 相符、OVL-026 也过,验收才在 results.json 里改记,第一台不再挡;OSPF 待发报文那项见 OSPF-020 |
-| OVL-018 | 不一致 | igp | bgp、rib、sys | bench/turns.py、idle.py:空闲和每秒 30、80、500 条四档,1、2、4 核,CPU 时间(不挂 perf)、周期、常驻都≤官方 1.0 倍 |
+| OVL-018 | 不一致 | igp | bgp、rib、sys | bench/turns.py、idle.py:空闲(平时加定期扫内核表,折成 600 秒合计)和每秒 30、80、500 条四档,1、2、4 核,CPU 时间(不挂 perf)、周期、常驻都≤官方 1.0 倍 |
 | OVL-020 | 待核 | igp | conf、rib | load/stress.py --squeeze:限 1 核、2 核各≥10 遍有效,与官方交替跑,数 OOM 次数、能否自己恢复;每遍碰上限要超过 100 次才算测到 |
 | OVL-025 | 待核 | igp | conf、rib | load/memory.py --cpus 加抢占:020 到 024 五条逐条判,同场官方;020 过了再跑 |
 | OVL-026 | 待核 | igp | rib | bench 整机放进 2 GB、单核的组,按首台实测条数重跑换装和灌表,量峰值、OOM 数、断线数;不许换页;另量断开重连、整表重过滤两种情形下各队列占的字节峰值,与估算的约 180 MB 对照(取数办法由 rib 提供,igp 跑) |
@@ -45,28 +45,38 @@
 | OVL-034 | 待核 | igp | rib、sys | 单核,抢 CPU、限内存各触发 Elevated、High,100 万条到对端收齐、内核写齐≤官方 1.5 倍;Critical 要一直前进;日志证明到了级别 |
 | CMT-056 | 没有有效结果 | 验收 | conf | commit/archive.only:关着存档时目录不存在、缺省位置、留有旧存档各一场,inotify 盯着不许打开,同一目录开着作对照;原有命令的应答与官方逐字相同 |
 
-## 红(18)
+## 红(28)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | CFG-010 | conf | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | — |
+| CFG-097 | rib | 同一次 `configure` 里既换 pipe 的过滤器、又删或改静态路由:先做完配置里的删改再重灌,对端表里不得短暂出现已经删掉的路由,也不得通知出去 | — |
+| CFG-098 | conf, rib | pipe 的 `import limit`、`export limit` 四种动作都要生效:写日志、停或重启 pipe、`[HIT]` 显示,与官方相同 | — |
+| CFG-099 | conf, daemon | 几万条静态路由全改时,`configure` 的用时随条数线性增长,不高于官方;期间控制口和 BFD 不受影响 | — |
 | RIB-014 | rib | 改**导入**过滤器,没开 `import table`,请对端重发(路由刷新)后全表重算完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 … | — |
+| BGP-058 | rib | 同一次 `configure` 既删路由、又把 `export limit` 调到旧条数以下:删完不超的不得误报超限,会话不得因此停掉;真超的一定报,只报一次。对端一直不收时,核之… | — |
+| BGP-059 | conf, rib | 每次 `configure`,接收、导入、导出上限的状态都从头算,再按现有条数核一遍;`block` 挡住以后,条数降下来或把上限抬高再 `configure`,后来的路由要进得来… | — |
 | BGP-009 | bgp, sys | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | bgp/options |
 | OSPF-021 | ospf | 故意造的、碰得到 OSPF-020 那道上限的大库(约 8 MB、约 20 MB,七个邻居同时初次同步):每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限… | — |
 | OSPF-022 | ospf, conf | 协议里写 `graceful restart yes`:要能接受,不得拒绝整份配置;带 `-R` 起来时占住恢复期,等首次算完才放开(与 KRN-026 同一套等待,上限也同)。停… | — |
 | RPKI-011 | rib | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005… | rpki/stall(官方未跑通) |
+| RPKI-015 | rpki, conf | 在线改 RPKI 的 `min version`、`max version`、`ignore max length`、三个时间:连着时 ROA 一条不少,不整个重启;断着时要降版本… | — |
+| RPKI-017 | rpki, rib | 主机位不为 0 的 ROA 前缀:忽略并记 `Ignoring bogus prefix … received via …`,计入收到和无效两个计数;撤销这种前缀不写日志 | — |
 | CMD-050 | cli | `show static [协议]`、`show symbols`。**有意差异(协调方定):** `show symbols` 不同名字之间的先后可以不同;每行格式、内容、条数必… | cli/show<br>cli/symbols<br>static/pin |
 | CMD-073 | conf | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict`(12-26 查出:pipe 的 … | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log |
 | CMD-084 | conf | `configure` 不比 bird 慢 | — |
 | CMD-090 | cli, rib | `show route` 的前缀可以是 ROA:`show route <前缀> max N as 号码 table <ROA 表>`(v4、v6),`for`、`in` 后面能写… | — |
 | KRN-026 | igp | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没… | — |
+| KRN-030 | rib, sys | 不带 `-R` 起动(强杀之后、换程序都算):内核里本来就对的本机路由不得先删后加;默认路由不得空一段;递归路由不得先写成不可达再改 | — |
+| KRN-031 | sys | `scan time` 从每次扫描的起点算,与官方相同;扫一遍比间隔还长时怎么办也照官方 | — |
 | OVL-008 | conf | "高":每个会话减速。**判据(12-24 协调者改,按效果判)**:发得猛的会话读速降到限速值以内;同时在场的少量更新会话,从收到到下发的时延不超过没压力时的 1.5 倍和 1 … | load/high.only(专有) |
 | OVL-012 | conf | 升降级、丢弃、恢复都有日志,并有命令可查;新增命令不影响原有命令的输出 | load/refused.only(专有) |
 | OVL-014 | conf | 10 分钟内异常退出 3 次进入保守模式,稳定后自动恢复 | daemon/conserve.only(专有)<br>daemon/conserve_feed.only(专有)<br>daemon/conserve_unit.only(专有) |
 | OVL-015 | rib、igp | 所有队列有上限;对端长度字段先校验再分配 | bgp/garbage |
-| OVL-018 | bgp、rib、sys | **分两级(业主 12-24 同意):第一台换装,各档位、各核数的 CPU 时间(不挂 perf)和周期(挂 perf)都 ≤ 官方 1.0 倍,常驻内存 ≤ 1.0 倍(含限内存… | — |
+| OVL-018 | bgp、rib、sys | **空闲 CPU 按合计判(业主 12-26 12:08 认可):平时加定期扫内核表,折成 600 秒,不高于同场官方;单看平时的那部分另立 OVL-052,不挡铺开。** **分… | — |
 | OVL-030 | bgp | 限速的速率反复变(压力起落、会话进出引起平分变化)时,每个会话仍读得到保底的量,不因此断开;换速率不得白丢已经攒下的时间 | — |
 | OVL-033 | conf | 反复断线重灌之后,常驻要停在一个水平:至少 20 轮,每轮静止后取数,后 10 轮没有上升趋势(三条都过才算:斜率不到误差的 2 倍;斜率加 2 倍误差推 10 轮不超过均值的 5… | — |
+| OVL-052 | bfd, daemon | 平时(两次扫内核表之间、没有更新)的 CPU 不高于官方。**不挡铺开(业主 12-26 定,CPU 按合计判,见 OVL-018)** | — |
 
 ## 待核(55)
 
@@ -157,7 +167,7 @@
 | CMT-057 | daemon | 启动日志说清用的是哪一份:用存档时写明原因、版本、时间、目录;用磁盘而最后确认的那份与它不同时同样写明;不带配置内容 | commit/archive.only(专有) |
 | CMT-058 | daemon, sys | 存档目录或里面的文件不是运行它的用户自己的,或是符号链接:不写,记错误日志,属主、权限、内容原样留着;bird 原有的命令照常。属主按换用户(`-u`)之后的身份判,自己建的不得判… | commit/archive.only(专有) |
 
-## 没有用例(6)
+## 没有用例(10)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
@@ -165,6 +175,10 @@
 | RIB-016 | rib | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性… | — |
 | OSPF-019 | ospf, sys | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down… | — |
 | RPKI-013 | rib, rpki, bgp | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判… | — |
+| RPKI-014 | rpki, daemon | RTR 服务器不认识我们的版本时要能连上:回错误码 4 的用报文里的版本马上重连(与官方相同);收到查询就断开、一个字节不回的,降一版马上再连;一直不回的,每等满 `retry` … | — |
+| RPKI-016 | rpki, rib, daemon | 首次收齐之前收过一部分 ROA 又重新全量收的,收齐后清掉没再出现的;清掉过的要写警告,写明靠它们放行的路由没有重判、怎么办 | — |
+| RPKI-018 | rpki | RTR 致命协议错误之后隔 1 秒再连 | — |
+| CMD-091 | cli, rib | `show route` 直接写 VPN、flowspec、SADR、MPLS、ASPA 前缀的写法,能查什么、报什么错,与官方逐字相同 | — |
 | KRN-029 | sys | `merge paths` 默认关(no,krt.h:48 zeroed):同前缀两条等价候选时,内核只写单下一跳,与官方一致。不写时按默认关生效。**默认那一档必测**:两条等价… | — |
 | EXC-008 | 谁的问题谁改 | 上层系统自己的集成实验在换成 rbird 后结果不变 | — |
 
