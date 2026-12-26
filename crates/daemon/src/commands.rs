@@ -286,7 +286,8 @@ impl Daemon {
     fn command(&mut self, id: u64, c: Command, o: &mut Out) {
         let reads = matches!(
             c,
-            Command::ShowRoute(_) | Command::ShowProtocols { all: true, .. }
+            // eval 里的 roa_check 查的也是表,而且快照由后台线程发布
+            Command::ShowRoute(_) | Command::ShowProtocols { all: true, .. } | Command::Eval(_)
         );
         if reads && self.settled != self.changed {
             return self.hold(id, c);
@@ -378,6 +379,9 @@ impl Daemon {
                 self.apply_reply(id, new, how, timeout, "configure", None, o);
             }
             Command::ConfigurePlan { soft, file } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let Some(new) = self.load(file.as_deref(), o) else {
                     return;
@@ -393,6 +397,9 @@ impl Daemon {
                 }
             }
             Command::ConfigureCommit { plan, timeout } => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 let t = timeout.unwrap_or(crate::txn::DEFAULT_CONFIRM);
                 if t == 0 {
@@ -410,6 +417,9 @@ impl Daemon {
                 self.apply_reply(id, p.cfg, how, Some(t), &origin, Some(p.id), o);
             }
             Command::ConfigureRollback(want) => {
+                if let Some(e) = self.txn.refused() {
+                    return o.end(8011, e);
+                }
                 self.txn.use_new_commands();
                 self.rollback(want.as_deref(), o);
             }
@@ -528,16 +538,18 @@ impl Daemon {
                 }
                 o.end(0, "");
             }
-            Command::Eval(t) => match rbird_conf::cli::eval(&self.cfg, &t) {
-                Ok(s) => o.end(23, s),
-                // 具体原因官方只写进日志
-                Err(e) if e.msg.starts_with("runtime error") => {
-                    let why = e.msg.rsplit_once(" (").map_or(&*e.msg, |x| x.1);
-                    log!(Err, "filters, {}", why.trim_end_matches(')'));
-                    o.end(8008, "runtime error");
+            Command::Eval(t) => {
+                match rbird_conf::cli::eval(&self.cfg, &t, || self.rib.filter_env()) {
+                    Ok(s) => o.end(23, s),
+                    // 具体原因官方只写进日志
+                    Err(e) if e.msg.starts_with("runtime error") => {
+                        let why = e.msg.rsplit_once(" (").map_or(&*e.msg, |x| x.1);
+                        log!(Err, "filters, {}", why.trim_end_matches(')'));
+                        o.end(8008, "runtime error");
+                    }
+                    Err(e) => o.end(9001, e.msg),
                 }
-                Err(e) => o.end(9001, e.msg),
-            },
+            }
             Command::Unsupported(n) => o.end(8010, format!("Command '{n}' is not supported")),
         }
     }
@@ -774,6 +786,13 @@ impl Daemon {
             ),
         );
         row("Route updates:", format!("{} waiting", self.rib.backlog()));
+        // 三样都问真正用到它们的地方,不在这里另算
+        row("Conservative:", self.conserve.text(BTime::now()));
+        let read = crate::overload::reading(self.limits_pressure(), false).0;
+        row("Read size:", format!("{} KB", read >> 10));
+        let (slow, batches) = self.rib.pacing();
+        row("Feed pace:", format!("1/{slow}"));
+        row("Feed batches:", batches.to_string());
         let mut acc = self.limits_pressure().accounts();
         acc.sort();
         for (n, v) in acc {

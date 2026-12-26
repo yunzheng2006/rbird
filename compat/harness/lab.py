@@ -279,6 +279,11 @@ class Daemon:
         self.spawned = None
 
     def write(self, text, name="bird.conf"):
+        if name == "rbird.limits":
+            # RBIRD_LIMITS="键 = 值; …":整套用例换一种设置跑。用例自己写了的键不动
+            for x in filter(None, map(str.strip, os.environ.get("RBIRD_LIMITS", "").split(";"))):
+                if not re.search(rf"^{re.escape(x.split('=')[0].strip())}\s*=", text, re.M):
+                    text = text.rstrip("\n") + f"\n{x}\n"
         with open(f"{self.dir}/{name}", "w") as f:
             f.write(text)
 

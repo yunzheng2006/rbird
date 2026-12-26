@@ -118,6 +118,10 @@ pub trait ExportPolicy: Send + Sync {
     fn passes(&self, _src: ProtoId, _attrs: &RouteAttrs) -> bool {
         self.origin_only()
     }
+    /// 真:保守模式不收小它的批量,只有真的有压力才收。写内核的用:路由晚到内核,断的时间就更长。
+    fn prompt(&self) -> bool {
+        false
+    }
 }
 
 /// 没有特别规则的协议用它。

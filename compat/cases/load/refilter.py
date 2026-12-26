@@ -65,10 +65,11 @@ protocol bgp sink {{ local 192.0.2.9 as 64500; neighbor 192.0.2.10 as 64502; hol
 """
 
 
-def _run_one(impl, o):
+def _run_one(impl, o, cpu_quota=None):
     """运行一个 impl 的所有 configure 种类,返回 [(kind, wall_seconds)] 和详细记录。
 
     wall_seconds 为 None 表示 180 秒内没完成。
+    cpu_quota: 红反证用——限制 cgroup 的 CPU 配额(微秒/100ms 周期),如 5000 = 5%。
     """
     hogs = []
     cg = f"/sys/fs/cgroup/compat-refilter-{os.getpid()}-{impl}"
@@ -123,6 +124,15 @@ def _run_one(impl, o):
             code = f"import time\nwhile 1:\n e=time.monotonic()+{o.side / 100}\n while time.monotonic()<e: pass\n time.sleep({1 - o.side / 100})\n"
             a.ask(op="spawn", argv=["taskset", "-c", ",".join(map(str, cpus)), "python3", "-c", code], cwd="/", output="/dev/null")
         time.sleep(15)  # 等级别回到平时
+
+        # 红反证:限制 CPU 配额,让 configure 变慢
+        if cpu_quota:
+            try:
+                with open(f"{cg}/cpu.max", "w") as fh:
+                    fh.write(f"{cpu_quota} 100000")
+                print(f"  红反证:cpu.max = {cpu_quota}/100000", flush=True)
+            except OSError as ex:
+                print(f"  警告:设置 cpu.max 失败({ex}),CPU 红反证可能不生效", flush=True)
 
         def threads():
             v = {}
@@ -202,14 +212,18 @@ def main():
     ap.add_argument("--mem",
                     help="守护进程的内存上限")
     ap.add_argument("--only", default="导入,导出,一起", help="只改哪几种")
+    ap.add_argument("--redcpu", type=int, default=0,
+                    help="红反证:给 rbird 限 CPU 配额(微秒/100ms 周期),如 5000 = 5%%。"
+                         "三臂时只限 rbird 臂;单 impl 时限被测进程")
     ap.add_argument("--json")
     o = ap.parse_args()
 
     if o.impl:
         # 旧模式:单 impl,原始数据,不判
         all_out, levels = [], []
+        q = o.redcpu or None
         for r in range(o.rounds):
-            out, lv = _run_one(o.impl, o)
+            out, lv = _run_one(o.impl, o, cpu_quota=q)
             for x in out:
                 x["第几遍"] = r + 1
             all_out.extend(out)
@@ -242,7 +256,8 @@ def main():
         print(f"\n--- 第 {t + 1}/{min_rounds} 轮,次序:{order} ---")
         for arm in order:
             impl = impl_of(arm)
-            out, _ = _run_one(impl, o)
+            q = o.redcpu if o.redcpu and arm == "rbird" else None
+            out, _ = _run_one(impl, o, cpu_quota=q)
             for rec in out:
                 k = rec["改"]
                 wall = rec["秒"]

@@ -264,6 +264,9 @@ SAME = [
     'template bgp x { local as 64500; } protocol bgp y from x { neighbor 192.0.2.2 as 64501; ipv4 { import all; export none; }; }',
     'roa4 table r4; protocol rpki { roa4 { table r4; }; remote 192.0.2.9 port 323; transport tcp { authentication md5; password "x"; }; min version 0; max version 1; refresh keep 100; retry 50; expire keep 1000; ignore max length; local address 192.0.2.1; }',
     'protocol bfd { accept ipv4 direct; strict bind; neighbor 192.0.2.2 local 192.0.2.1 multihop yes; multihop { passive; }; interface "*" { authentication simple; password "x"; }; }',
+    "protocol mrt { table \"master4\"; filename \"/tmp/x\"; period 300; }",
+    "protocol bgp b { local as 64500; neighbor range 192.0.2.0/24 as 64501; ipv4 { import all; export none; }; }",
+    'mrtdump "/tmp/x"; mrtdump protocols all;',
 ]
 
 

@@ -385,13 +385,18 @@ def _build_red(real_bin, tmpdir):
         so_path = os.path.join(tmpdir, "inflate.so")
         with open(c_src, "w") as f:
             f.write(_INFLATE_C)
-        r = subprocess.run(["gcc", "-shared", "-fPIC", "-O2",
-                            "-o", so_path, c_src],
-                           capture_output=True, text=True, timeout=30)
-        if r.returncode == 0:
-            preload = so_path
-        else:
-            print(f"  警告:编译 LD_PRELOAD 失败,跳过内存红反证")
+        for cc in ("cc", "gcc"):
+            try:
+                r = subprocess.run([cc, "-shared", "-fPIC", "-O2",
+                                    "-o", so_path, c_src],
+                                   capture_output=True, text=True, timeout=30)
+                if r.returncode == 0:
+                    preload = so_path
+                    break
+            except FileNotFoundError:
+                continue
+        if not preload:
+            print(f"  警告:编译 LD_PRELOAD 失败(需要 cc 或 gcc),跳过内存红反证")
     else:
         print(f"  注意:静态链接,LD_PRELOAD 不适用,跳过内存红反证")
 

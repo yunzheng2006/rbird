@@ -25,7 +25,7 @@ use crate::lang::value::{FType, Value};
 use crate::sources::{Files, Sources};
 use crate::{Config, ConfigError};
 use lex::{Lexer, Tok};
-use rbird_core::{FilterId, ProtoId, TableId};
+use rbird_core::{FilterEnv, FilterId, ProtoId, TableId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -714,17 +714,22 @@ pub fn parse_cli_filter(cfg: &Config, text: &str) -> PResult<CliFilter> {
     .unwrap_or_else(|e| Err(plain_err(e.to_string())))
 }
 
-pub fn eval_cli(cfg: &Config, text: &str) -> PResult<String> {
+pub fn eval_cli<E: FilterEnv>(
+    cfg: &Config,
+    text: &str,
+    env: impl FnOnce() -> E + Send,
+) -> PResult<String> {
     big_stack(|| {
+        let env = env();
         let mut p = cli_parser(cfg, text);
         let t = p.term()?;
         p.expect(&Tok::End)?;
-        let env = Eval {
+        let ev = Eval {
             prog: &p.prog,
             sink: &p.msgs,
-            env: None,
+            env: Some(&env),
         };
-        match inst::eval(&env, t) {
+        match inst::eval(&ev, t) {
             Ok(v) => Ok(v.format()),
             Err(e) => Err(plain_err(format!("runtime error: {e}"))),
         }

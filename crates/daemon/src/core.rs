@@ -6,6 +6,7 @@ use crate::bfdd::{BfdHub, BfdRequest, BfdSub, IgpNotice};
 use crate::bgp::{BgpMsg, Pool};
 use crate::children::Children;
 use crate::clients::Clients;
+use crate::crash::Conserve;
 use crate::direct::{Change, Direct};
 use crate::hits::Hits;
 use crate::ifmon::IfMsg;
@@ -91,6 +92,8 @@ pub const T_WAIT: TimerId = TimerId(8);
 pub const T_QUERY: TimerId = TimerId(4);
 pub const T_KERNEL: TimerId = TimerId(9);
 pub const T_ACCEPT: TimerId = TimerId(10);
+/// 保守模式到时间了。
+pub const T_CONSERVE: TimerId = TimerId(11);
 /// `protocol mrt` 各有一个,低 32 位是协议编号。
 const T_MRT: u64 = 1 << 32;
 pub fn mrt_timer(p: ProtoId) -> TimerId {
@@ -167,6 +170,7 @@ pub struct Daemon {
     pub kernel_last: Vec<(ProtoId, crate::settled::Progress)>,
     /// 最近一次级别变化。
     pub report: Option<Report>,
+    pub conserve: Conserve,
 }
 
 #[derive(Default)]
@@ -196,6 +200,9 @@ pub struct Parts {
     pub ifaces: Snapshot,
     pub pressure: Arc<Pressure>,
     pub txn: Txn,
+    /// 窗口内异常退出了几次,是不是因此进了保守模式。
+    pub crashes: usize,
+    pub conservative: bool,
 }
 
 /// 目前接不上的配置:明确报错,不静默忽略。
@@ -384,6 +391,7 @@ impl Daemon {
             query: 0,
             stall: Default::default(),
             gr,
+            conserve: Conserve::new(p.conservative, p.crashes, now, p.limits.crash_window),
             pressure: p.pressure,
         }
     }
@@ -429,6 +437,9 @@ impl Daemon {
             log!(Warn, "{MAY_LOSE}");
         }
         self.configuring = false;
+        if let Some(t) = self.conserve.until {
+            self.r.timers.set(T_CONSERVE, t);
+        }
         if self.gr.init {
             log!(Info, "Graceful restart started");
             self.gr.init = false;
@@ -1079,6 +1090,20 @@ impl Daemon {
     pub fn all_unsure(&self) -> Vec<ChannelId> {
         let all = self.protos.iter().flat_map(|p| &p.chans).map(|c| c.id);
         all.filter(|c| self.unsure(*c)).collect()
+    }
+
+    /// 保守模式到时间了:压力不高就恢复平常的批量,否则过一秒再看。线程数要到下次启动才变。
+    fn conserve_step(&mut self) {
+        if self.conserve.over(BTime::now(), self.pressure.level()) {
+            self.conserve.until = None;
+            self.pressure.set_floor(rbird_core::PressureLevel::Normal);
+            log!(
+                Info,
+                "Conservative mode ended, batch sizes are back to normal"
+            );
+        } else if self.conserve.until.is_some() {
+            self.after(T_CONSERVE, 1_000_000);
+        }
     }
 
     fn overload_step(&mut self) {
@@ -2306,6 +2331,7 @@ impl Daemon {
         match t {
             TimerId(n) if n & T_MRT != 0 => self.mrt_timer(ProtoId(n as u32)),
             T_LOAD => self.overload_step(),
+            T_CONSERVE => self.conserve_step(),
             T_SETTLE => self.settle_late(),
             T_QUERY => self.start_queries(),
             T_KERNEL => self.kernel_silent(),

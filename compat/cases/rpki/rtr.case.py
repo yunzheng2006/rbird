@@ -37,6 +37,14 @@ protocol static s4 {{ ipv4;
 protocol static s6 {{ ipv6; route 2001:db8:100::/48 unreachable; route 2001:db8:101::/48 unreachable; }}
 protocol bgp d {{ local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; {T} ipv4 {{ import none; export all; }}; ipv6 {{ import none; export all; next hop address 2001:db8:1::2; }}; }}
 """
+EMPTY_OK = {
+    "增量更新后:ROA 变了、路由不变(没有配 import table):服务器 2 收到": "这一步没动服务器 2 的数据,也没断过连接,没有理由再去问它",
+    "手工 reload in 之后:服务器 1 收到": "重载 BGP 只向 BGP 对端要路由,不问 ROA 服务器",
+    "手工 reload in 之后:服务器 2 收到": "重载 BGP 只向 BGP 对端要路由,不问 ROA 服务器",
+    "一台撤掉、另一台还有:服务器 2 收到": "这一步没动服务器 2 的数据,也没断过连接,没有理由再去问它",
+    "恢复正常:服务器 2 收到": "这一步没动服务器 2 的数据,也没断过连接,没有理由再去问它",
+    "回来时最高版本 1:服务器 2 收到": "这一步没动服务器 2 的数据,也没断过连接,没有理由再去问它",
+}
 ONE = [["198.51.100.0/24", 24, 64501], ["198.51.101.0/24", 24, 65000], ["198.51.102.0/24", 25, 64501], ["198.51.103.0/24", 24, 65010], ["2001:db8:100::/48", 48, 64501]]
 
 
@@ -106,9 +114,20 @@ def run(t):
         db(1, {"garbage": 8, "error": 9, "short": 10}[mode], two, mode)
         time.sleep(3)
         t.routes(f"坏应答 {mode}:ROA 数", d("show route table r4 count").raw)
+        x = heard(1)
+        if not x:
+            raise lab.Fail(f"{mode}:被测没来问过,坏应答没有发出去")
+        t.rec(f"坏应答 {mode}:服务器 1 收到", x)
+        # 坏应答之后它停在"等应答",再通知也不理。不重启的话,后面几种就都没测到
+        db(1, 7, two)
+        d("restart rpki1")
+        lab.wait_until("重启后重新收齐", lambda: "Established" in d("show protocols rpki1").text and "AS65011" in d("show route table r4").text, 30)
+        time.sleep(1)
         heard(1)
-    db(1, 11, two)
-    snap("恢复正常", lambda: n(5))
+    db(1, 11, two + [["198.51.104.0/24", 24, 64501]])
+    snap("恢复正常", lambda: "198.51.104.0/24" in d("show route table r4").text)
+    db(1, 12, two)
+    lab.wait_until("多加的那条撤掉", lambda: n(5), 30)
     os.kill(pids[1], 9)
     time.sleep(4)
     t.routes("服务器 1 没了:ROA 保留", d("show route table r4").raw)

@@ -4,7 +4,7 @@
 use crate::lang::program::Program;
 use crate::parser;
 use crate::{Config, ConfigError, Symbol};
-use rbird_core::FilterId;
+use rbird_core::{FilterEnv, FilterId};
 use std::sync::Arc;
 
 /// 临时过滤器。用 `rbird_filter::compile_program(&f.program, f.id)` 得到可执行的。
@@ -22,8 +22,15 @@ pub fn parse_filter(cfg: &Config, text: &str) -> Result<CliFilter, ConfigError> 
 
 /// `eval <表达式>`:求值并按 BIRD 的格式给出文字。
 /// 运行时错误时 `msg` 以 `runtime error` 开头,后面是细节。
-pub fn eval(cfg: &Config, text: &str) -> Result<String, ConfigError> {
-    parser::eval_cli(cfg, text)
+///
+/// `env` 现建一份查 ROA 表用的环境。求值在另一个线程里做,环境带着缓存、不能跨线程借用,
+/// 所以给的是建法。
+pub fn eval<E: FilterEnv>(
+    cfg: &Config,
+    text: &str,
+    env: impl FnOnce() -> E + Send,
+) -> Result<String, ConfigError> {
+    parser::eval_cli(cfg, text, env)
 }
 
 impl Symbol {

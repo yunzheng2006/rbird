@@ -1,5 +1,6 @@
 //! 导入:校验、填递归下一跳、入方向过滤、去重、按分片攒批。在收报文的线程里跑。
 
+use crate::ahead::{Ahead, Step, HOLD};
 use crate::api::*;
 use crate::channel::ChannelShared;
 use crate::drive::Owed;
@@ -9,13 +10,14 @@ use crate::host::{bare, Countdown, Host, HostState};
 use crate::mailbox::Waker;
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
+use crate::roa::RoaTable;
 use crate::shard::{Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 第一次见到的下一跳最多等这么久。等不到先当不可达,结果出来后照常更新。
 const HOST_WAIT: Duration = Duration::from_millis(500);
@@ -23,6 +25,16 @@ const HOST_WAIT: Duration = Duration::from_millis(500);
 const CACHE: usize = 1024;
 /// 协议给的原件,按地址直接寻址。真实的更新流里相邻两条属性相同的极少,隔几十上百条再来的却很多。
 const RECENT: usize = 256;
+/// 收下的 ROA 攒到这么多条就先生效,不等这一轮收完:收一轮的工夫里别的线程照样在过滤路由。
+/// 每生效一次,碰到的桶都要重抄,不能太碎。
+const EARLY: usize = 16 * 1024;
+/// 先收下、还没往分片送的 ROA 最多攒这么多条,一条 24 字节;内存紧张时少攒。零碎的折算见
+/// [`Ahead::weight`]。
+const AHEAD: usize = 1 << 20;
+const AHEAD_TIGHT: usize = 32 * 1024;
+/// [`Importer::flush_some`] 一次送多少条(折合)。单核上这么多约占十毫秒 CPU,几个线程抢着跑时要等到
+/// 四五十毫秒才送完。
+const BITE: usize = 16 * 1024;
 /// 扩展属性超过这么多字节的,上面两处只留最近一份:份数有上限而每份多大由对端说了算,开了扩展
 /// 报文时一份能到 64 KB,全留着一个会话能攒一百多兆。正常的只有一两百字节。
 const BIG: usize = 2048;
@@ -79,6 +91,57 @@ pub struct Importer {
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
+    /// 往 ROA 表里交的才有:表、它的订阅编号。
+    roa: Option<(Arc<RoaTable>, u32)>,
+    /// 收下了、还没提前生效的 ROA;提前生效过、还没全送进分片的那一轮。
+    fresh: Vec<Net>,
+    round: Option<u64>,
+    /// 先收下、还没往分片送的 ROA。
+    ahead: Ahead,
+    /// 它占的内存;头一次用到才记账。
+    ahead_mem: Option<Arc<MemAccount>>,
+    /// 一共收下多少条(操作也算一条)、其中已经往分片送完多少。
+    taken: u64,
+    handed: u64,
+    /// 整理好了、分片还没全收下的,最晚什么时候该接着送。
+    started: Option<Instant>,
+}
+
+/// [`Importer::flush_some`] 送到了哪一步。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sent {
+    /// 都送完了。
+    All,
+    /// 送了一段,还有排着的,分片也还收得下。没有人会来叫醒,要自己接着送。
+    Some,
+    /// 分片忙,没收完;腾出位置会叫醒。
+    Stuck,
+}
+
+/// 先收下、还没往分片送的有多少,见 [`Importer::behind`]。
+#[derive(Clone, Copy, Debug)]
+pub struct Behind {
+    /// 折合多少条,连同正往分片送、还没收下的。
+    pub len: usize,
+    /// 到了这么多就先别读,降到一半再读。
+    pub max: usize,
+    /// 是因为内存紧张才只让攒这么多。看此刻的级别,压力一过就照常读。
+    pub tight: bool,
+    /// 紧张已经过去一阵了(降级有延时),再紧张就算另一次。
+    pub calm: bool,
+    /// 不能先读着(导入过滤器要逐条算),而分片又没收完:先别读。
+    pub stuck: bool,
+    /// 每读一轮就该送一次。
+    pub direct: bool,
+    /// 没送完的最晚什么时候该开始送,堵在半路的也算;都送完了是 `None`。要不要送、定时器定到几时,
+    /// 都只看它:两处各算各的,对不上就空转。
+    pub due: Option<Instant>,
+}
+impl Behind {
+    /// 该不该停读;`was` 是现在停着没有。停下之后降到一半再读,免得读读停停。
+    pub fn full(&self, was: bool) -> bool {
+        self.stuck || self.len >= if was { self.max / 2 } else { self.max }
+    }
 }
 
 /// 在这一批里排第几;刚用过的不再放一份(开了 `import table` 时过滤前后的两份交替出现,
@@ -120,6 +183,14 @@ impl Importer {
             backlog: (0..n).map(|_| VecDeque::new()).collect(),
             blocked: false,
             replay: None,
+            roa: rib.roa_sub(ch.cfg().table),
+            fresh: Vec::new(),
+            round: None,
+            ahead: Ahead::default(),
+            ahead_mem: None,
+            taken: 0,
+            handed: 0,
+            started: None,
             rib,
             ch,
         }
@@ -160,11 +231,107 @@ impl Importer {
     /// 处理完一批后要调 [`flush`](Self::flush)。
     pub fn update(&mut self, u: RouteUpdate) {
         self.refresh();
-        self.submit(u, None);
+        self.taken += 1;
+        let u = match self.ahead.is_empty() {
+            true => u,
+            // 前面还有排着的,不能抢到它们前头
+            false => match self.ahead.push(u) {
+                Ok(()) => return,
+                Err(u) => u,
+            },
+        };
+        self.submit(u, None, false);
     }
 
-    /// `replay` 是从 `import table` 取出来的那份属性。
-    fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>) {
+    /// 收下一条 ROA,先不往分片送。收完一轮调 [`take_effect`](Self::take_effect),过滤器就看得见;
+    /// 进表要等 [`flush`](Self::flush),没有别的可读了再调。攒多了见 [`behind`](Self::behind)。
+    pub fn put_off(&mut self, u: RouteUpdate) {
+        self.refresh();
+        // 有过滤器的先过滤才知道要不要,照原来的走
+        if !self.reads_ahead() {
+            return self.update(u);
+        }
+        self.taken += 1;
+        if let Err(u) = self.ahead.push(u) {
+            self.submit(u, None, false);
+        }
+    }
+
+    /// 收下的 ROA 当场生效,不等进表。
+    pub fn take_effect(&mut self) {
+        self.show_early();
+        let ok = self.shows_early() && self.reads_ahead();
+        if !ok {
+            self.ahead.not_early();
+        }
+        let Some((t, _)) = &self.roa else { return };
+        // 各段各有自己的一轮,但一起换上去:段切得很碎时,逐段换要慢几千倍
+        let mut new: Vec<_> = (self.ahead.unseen())
+            .map(|c| (c.fresh(), &mut c.round))
+            .collect();
+        new.retain(|(n, _)| !n.is_empty());
+        if !new.is_empty() {
+            t.early_all(new.iter_mut().map(|(n, r)| (&mut **r, &n[..])));
+        }
+        self.note_mem();
+    }
+
+    /// 手里没送出去的记进过载的账。只给 ROA:别的通道一堵就停读,攒不下来。
+    fn note_mem(&mut self) {
+        if self.roa.is_none() {
+            return;
+        }
+        let n = self.ahead.bytes() + self.pending() * size_of::<Item>();
+        if n > 0 && self.ahead_mem.is_none() {
+            let name = self.rib.proto(self.ch.proto).map(|p| p.name);
+            let name = format!("{}.{} queue", name.as_deref().unwrap_or("?"), self.cfg.name);
+            self.ahead_mem = Some(self.rib.pressure.account(name));
+        }
+        if let Some(m) = &self.ahead_mem {
+            m.store(n);
+        }
+    }
+
+    /// 整理好了、分片还没收下的条数。
+    fn pending(&self) -> usize {
+        let sealed = self.backlog.iter().flatten().map(|x| x.0);
+        sealed.sum::<usize>() + self.batch.iter().map(|b| b.len()).sum::<usize>()
+    }
+
+    /// 收下的可以先排着,接着读。
+    fn reads_ahead(&self) -> bool {
+        self.roa.is_some() && matches!(self.cfg.in_filter, FilterSpec::Accept)
+    }
+
+    /// 收下了、还没往分片送的。
+    pub fn behind(&self) -> Behind {
+        let tight = self.rib.pressure.now().0 > PressureLevel::Normal;
+        Behind {
+            len: self.ahead.weight() + self.pending(),
+            max: if tight { AHEAD_TIGHT } else { AHEAD },
+            tight,
+            calm: self.rib.pressure.parts().0 == PressureLevel::Normal,
+            stuck: self.blocked && !self.reads_ahead(),
+            direct: !self.reads_ahead(),
+            due: self.started.into_iter().chain(self.ahead.due()).min(),
+        }
+    }
+
+    /// (一共收下多少, 其中往分片送完多少)。想知道此刻手里的什么时候送完:记下前一个,等后一个追上。
+    pub fn progress(&self) -> (u64, u64) {
+        (self.taken, self.handed)
+    }
+
+    /// 本通道的 ROA 可不可以不等分片就生效:会不会超限、收不收新的要分片才知道,这样的不行。
+    fn shows_early(&self) -> bool {
+        self.roa.is_some()
+            && self.cfg.limits.import.is_none()
+            && self.cfg.limits.receive.is_none()
+            && self.ch.intake.get() == Intake::Open
+    }
+
+    /// `replay` 是从 `import table` 取出来的那份属性;`shown` 表示已经提前生效过。
+    fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>, shown: bool) {
         let hash = self.rib.seeds.net(&u.net);
         let s = Seeds::shard(hash, self.batch.len());
         let (mut rejected, mut raw) = (false, RawPart::None);
@@ -176,6 +343,20 @@ impl Importer {
             Some(a) => {
                 self.counted[0] += 1;
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
+                // 被过滤掉、只是留着看的不算
+                let taken = matches!(
+                    k,
+                    ItemKind::Route {
+                        filtered: false,
+                        ..
+                    }
+                );
+                if taken && !shown && self.shows_early() {
+                    self.fresh.push(u.net);
+                    if self.fresh.len() >= EARLY {
+                        self.show_early();
+                    }
+                }
                 let last = self.recent.get(self.at).and_then(Option::as_ref);
                 raw = match (replay, last) {
                     (Some(a), _) => RawPart::Replay(a),
@@ -263,7 +444,7 @@ impl Importer {
                     src: f.route.src,
                     attrs: Some(a.clone()),
                 };
-                self.submit(u, Some(a));
+                self.submit(u, Some(a), false);
             }
         }
         self.replay = match r.next {
@@ -475,8 +656,37 @@ impl Importer {
     }
 
     /// 对通道全部路由的操作,与之前提交的更新保序。分片忙时会先留在句柄里,
-    /// 和更新一样要看 [`is_blocked`](Self::is_blocked) 再调 [`flush`](Self::flush)。
+    /// 和更新一样要看 [`is_blocked`](Self::is_blocked) 再调 [`flush`](Self::flush);还有排着的 ROA 时只排在
+    /// 它们后面,一定要再调。
     pub fn op(&mut self, op: ChannelOp) {
+        self.taken += 1;
+        // 正往分片送的还堵着时也排队:直接整理好的不算进上限
+        if !self.ahead.is_empty() || self.blocked && self.reads_ahead() {
+            if matches!(op, ChannelOp::Flush) {
+                // 马上要清空,排着的不用再送
+                self.discard();
+            } else {
+                // 只排队:在这里送的话要把前面几十万条都送完,期间收方不能读
+                self.ahead.push_op(op);
+                return;
+            }
+        }
+        self.queue_op(op);
+        self.flush();
+    }
+
+    /// 排着的 ROA 作废。提前生效过的也要放标记,否则一直丢不掉。
+    fn discard(&mut self) {
+        while let Some(s) = self.ahead.pop() {
+            if let (Step::Chunk(c), Some((t, sub))) = (s, &self.roa) {
+                if let Some(n) = c.round {
+                    t.hand_in(&self.rib.shards, *sub, n);
+                }
+            }
+        }
+    }
+
+    fn queue_op(&mut self, op: ChannelOp) {
         let done = Arc::new(Countdown::new(self.batch.len()));
         for s in 0..self.batch.len() {
             self.seal(s);
@@ -493,7 +703,6 @@ impl Importer {
                 },
             ));
         }
-        self.flush();
     }
 
     /// 重置接收、导入上限的状态(请对端重发之前调,`channel_request_reload()`)。
@@ -565,15 +774,104 @@ impl Importer {
     }
 
     fn flush_to(&mut self, mut owed: Option<&mut Owed>) -> bool {
-        self.count();
         self.refresh();
+        self.take_effect();
+        loop {
+            match self.step(owed.as_deref_mut()) {
+                Sent::All => return true,
+                Sent::Stuck => return false,
+                Sent::Some => {}
+            }
+        }
+    }
+
+    /// 同 [`flush`](Self::flush),但排着的 ROA 送够一口(折合约 16384 条)就回来,让收方先看看又来了
+    /// 什么:单核上分片一边收、这里一边送,一直不堵,几十万条要送几百毫秒,这期间到的就都没读。
+    pub fn flush_some(&mut self) -> Sent {
+        self.refresh();
+        self.take_effect();
+        let to = self.ahead.weight().saturating_sub(BITE);
+        loop {
+            // 零碎的几步并成一口:一轮只送一步的话,来得比送得快
+            match self.step(None) {
+                Sent::Some if self.ahead.weight() > to => {}
+                x => return x,
+            }
+        }
+    }
+
+    fn step(&mut self, mut owed: Option<&mut Owed>) -> Sent {
+        // 一段全送出去了才接下一段:标记不受收件箱上限约束,放早了会跑到还没送的前头
+        let sent = if !self.push_out(owed.as_deref_mut()) {
+            Sent::Stuck
+        } else if !self.next_ahead() {
+            Sent::All
+        } else if !self.push_out(owed) {
+            Sent::Stuck
+        } else if self.ahead.is_empty() {
+            Sent::All
+        } else {
+            Sent::Some
+        };
+        self.note_mem();
+        sent
+    }
+
+    /// 整理好的都送出去,没送完返回假。
+    fn push_out(&mut self, owed: Option<&mut Owed>) -> bool {
+        if self.send_all(owed) {
+            self.started = None;
+            self.handed = self.taken - self.ahead.len() as u64;
+            return true;
+        }
+        self.started.get_or_insert_with(|| Instant::now() + HOLD);
+        false
+    }
+
+    /// 排着的取一段出来往分片送。返回假:没有了。
+    fn next_ahead(&mut self) -> bool {
+        let Some(s) = self.ahead.pop() else {
+            return false;
+        };
+        self.started = Some(s.due());
+        match s {
+            Step::Op(op, _) => self.queue_op(op),
+            Step::Chunk(c) => {
+                self.round = c.round;
+                let shown = c.round.is_some();
+                c.updates().for_each(|u| self.submit(u, None, shown));
+            }
+        }
+        true
+    }
+
+    fn send_all(&mut self, mut owed: Option<&mut Owed>) -> bool {
+        self.count();
+        self.show_early();
         let mut ok = true;
         for s in 0..self.batch.len() {
             self.seal(s);
             ok &= self.send(s, owed.as_deref_mut());
         }
         self.blocked = !ok;
+        if ok {
+            self.hand_in();
+        }
         ok
+    }
+
+    /// 收下的 ROA 先生效,再往分片送:分片忙时送出去也要等。
+    fn show_early(&mut self) {
+        if let (Some((t, _)), false) = (&self.roa, self.fresh.is_empty()) {
+            self.round = Some(t.early(self.round, &self.fresh));
+            self.fresh.clear();
+        }
+    }
+    /// 这一轮都送出去了:跟着放标记,过了标记就不用再替它们先生效。
+    fn hand_in(&mut self) {
+        if let (Some((t, sub)), Some(n)) = (&self.roa, self.round.take()) {
+            t.hand_in(&self.rib.shards, *sub, n);
+        }
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -591,11 +889,18 @@ impl Importer {
 /// 句柄没了,已经提交的不能丢(里面可能有 `Flush`)。
 impl Drop for Importer {
     fn drop(&mut self) {
-        self.count();
-        for s in 0..self.batch.len() {
-            self.seal(s);
-            for (_, m) in self.backlog[s].drain(..) {
-                self.rib.shards[s].push_control(m);
+        loop {
+            self.count();
+            for s in 0..self.batch.len() {
+                self.seal(s);
+                for (_, m) in self.backlog[s].drain(..) {
+                    self.rib.shards[s].push_control(m);
+                }
+            }
+            // 没有标记的话,提前生效的就一直丢不掉
+            self.hand_in();
+            if !self.next_ahead() {
+                break;
             }
         }
     }

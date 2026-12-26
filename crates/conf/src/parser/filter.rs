@@ -785,6 +785,10 @@ impl Parser<'_> {
                 self.at(inst::dispatch(l, &w, &ms, a, vec![b], 0))
             }
             "roa_check" | "aspa_check" => {
+                // ASPA 还没做。放过去的话恒得"未知",过滤器会照着错的结果放行
+                if &*w == "aspa_check" && !self.lenient {
+                    return self.err(format!("{w} is not supported"));
+                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;
@@ -805,6 +809,9 @@ impl Parser<'_> {
                 })
             }
             "aspa_check_upstream" | "aspa_check_downstream" => {
+                if !self.lenient {
+                    return self.err(format!("{w} is not supported"));
+                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;

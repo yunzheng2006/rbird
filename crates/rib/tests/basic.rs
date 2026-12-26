@@ -1337,11 +1337,15 @@ fn next_hop_changes_go_first() {
     assert_eq!(ev.len(), 101);
 }
 
-fn learnt(pref: u16) -> RouteAttrs {
-    let mut a = attrs(pref, "198.51.100.1");
+/// 从 BGP 对端学来的。别的来源一律当要紧的发,测普通变化时不能用。
+fn from_peer(mut a: RouteAttrs) -> RouteAttrs {
     a.source = RtsSource::Bgp;
     a.bgp = Some(some_peer(1));
     a
+}
+
+fn learnt(pref: u16) -> RouteAttrs {
+    from_peer(attrs(pref, "198.51.100.1"))
 }
 
 /// 去邻居的路(不是从 BGP 对端学来的)和默认路由不排在整表后面;再多也不把撤销挤慢,
@@ -1414,6 +1418,164 @@ fn routes_to_neighbours_do_not_wait_behind_a_full_table() {
     let end = ev.iter().rposition(|a| *a == 12).unwrap() + 1;
     let got = [13, 10].map(|a| count(&ev[end..][..800], a));
     assert!(near(got[0], 150) && near(got[1], 650), "{got:?}");
+}
+
+/// 取的一方歇着时:普通变化只攒不叫;急的一来就叫,而且把攒着的一起带走,同一前缀先后不乱,
+/// 最后一次一定是最新的样子。
+#[test]
+fn urgent_changes_take_the_gathered_ones_along() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut i = chan(&rib, 1, T0, |_| {}).importer();
+    // 只换属性,下一跳不动;换了几回看度量
+    let to = |g: u8| {
+        let mut a = from_peer(attrs(200, "198.51.100.1"));
+        a.igp_metric = g as u32;
+        Some(a)
+    };
+    // 这个前缀另有一条次优的:最优撤了它顶上
+    let mut spare = chan(&rib, 3, T0, |_| {}).importer();
+    send(
+        &mut spare,
+        "10.0.5.0/24",
+        to(8).map(|mut a| {
+            a.preference = 100;
+            a
+        }),
+    );
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), to(1));
+    }
+    let n = Arc::new(AtomicUsize::new(0));
+    let m = n.clone();
+    let wake: Waker = Arc::new(move || {
+        m.fetch_add(1, Relaxed);
+    });
+    let mut e = chan(&rib, 2, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    collect(&rib, &mut e);
+    for (urgent, then) in [
+        ("10.0.3.0/24", None),
+        ("10.0.5.0/24", Some(8)),
+        ("0.0.0.0/0", Some(9)),
+    ] {
+        assert!(e.rest());
+        n.store(0, Relaxed);
+        // 先攒着:每个前缀来回改,包括马上要撤的那个
+        for g in [2, 3, 4] {
+            for k in 0..20 {
+                send(&mut i, &format!("10.0.{k}.0/24"), to(g));
+            }
+            rib.settle();
+        }
+        assert_eq!(n.load(Relaxed), 0, "普通变化不该叫");
+        send(&mut i, urgent, if then == Some(9) { to(9) } else { None });
+        rib.settle();
+        assert_eq!(n.load(Relaxed), 1);
+        let mut now: BTreeMap<Net, Vec<Option<u32>>> = BTreeMap::new();
+        for x in collect(&rib, &mut e) {
+            if let ExportEvent::Route(c) = x {
+                let g = c.new.map(|r| r.attrs.igp_metric);
+                now.entry(c.net).or_default().push(g);
+            }
+        }
+        let g = |g: u8| Some(g as u32);
+        let u = now.remove(&net(urgent)).unwrap();
+        assert_eq!(u.last(), Some(&then.and_then(g)));
+        assert!(now.len() >= 19, "攒着的没有一起带走");
+        for (k, v) in now {
+            assert!(v.is_sorted() && v.last() == Some(&g(4)), "{k}: {v:?}");
+        }
+        // 前一轮撤掉的加回来,取干净再歇
+        for back in ["10.0.3.0/24", "10.0.5.0/24"] {
+            send(&mut i, back, to(1));
+        }
+        rib.settle();
+        collect(&rib, &mut e);
+    }
+}
+
+/// 取的一方歇着时:下一跳换了、失效了,靠它的路由都要马上叫,一条都不能等。
+#[test]
+fn a_changed_or_lost_next_hop_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    table(&rib, T1, "igp", NetType::Ip4);
+    let mut igp = chan(&rib, 1, T1, |_| {}).importer();
+    let mut i = chan(&rib, 2, T0, |_| {}).importer();
+    send(&mut igp, "203.0.113.0/24", Some(attrs(200, "198.51.100.1")));
+    let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
+    a.recursive = Some(Arc::new(Recursive {
+        table: T1,
+        via: "203.0.113.7".parse().unwrap(),
+        ll: None,
+        labels: Default::default(),
+    }));
+    for k in 0..20 {
+        send(&mut i, &format!("10.0.{k}.0/24"), Some(a.clone()));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let wake: Waker = Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    });
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    rib.settle();
+    collect(&rib, &mut e);
+    for (what, to) in [
+        ("换了", Some(attrs(200, "198.51.100.2"))),
+        ("失效", None),
+        ("又有了", Some(attrs(200, "198.51.100.3"))),
+    ] {
+        assert!(e.rest());
+        calls.store(0, SeqCst);
+        send(&mut igp, "203.0.113.0/24", to);
+        rib.settle();
+        assert!(calls.load(SeqCst) > 0, "下一跳{what}没叫");
+        assert_eq!(collect(&rib, &mut e).len(), 20, "下一跳{what}");
+    }
+}
+
+/// 取的一方歇着时会话断了:成批切到备份,马上叫,一条不落。
+#[test]
+fn a_lost_session_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const N: usize = 500;
+    let (rib, _) = rib(2, Tuning::default());
+    table(&rib, T0, "master4", NetType::Ip4);
+    let mut im = [1, 2].map(|k| chan(&rib, k, T0, |_| {}).importer());
+    for k in 0..N {
+        let n = format!("10.{}.{}.0/24", k >> 8, k & 255);
+        send(&mut im[0], &n, Some(from_peer(attrs(200, "198.51.100.1"))));
+        send(&mut im[1], &n, Some(from_peer(attrs(100, "198.51.100.2"))));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let wake: Waker = Arc::new(move || {
+        c.fetch_add(1, SeqCst);
+    });
+    let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(wake);
+    e.gather();
+    e.start();
+    collect(&rib, &mut e);
+    assert!(e.rest());
+    calls.store(0, SeqCst);
+    im[0].op(ChannelOp::Flush);
+    rib.settle();
+    assert!(calls.load(SeqCst) > 0, "没叫");
+    let back = |x: &ExportEvent| {
+        let ExportEvent::Route(c) = x else {
+            return false;
+        };
+        let r = c.new.as_ref().unwrap();
+        r.attrs.dest.next_hops()[0].gw == Some("198.51.100.2".parse().unwrap())
+    };
+    assert_eq!(collect(&rib, &mut e).iter().filter(|x| back(x)).count(), N);
 }
 
 /// 同优先级的几条静态:启动时按声明次序定最优,与到达先后无关;启动之后先到先得。
@@ -2494,4 +2656,540 @@ fn a_pipe_that_never_passed_anything_exported_nothing() {
         assert_eq!(rib.query_count(q.clone()).shown, 0, "{peer:?}");
         assert_eq!(rib.query(q).unwrap().count(), 0, "{peer:?}");
     }
+}
+
+/// 取的一方歇着时:内核里那条走不通了(撤了、被过滤掉、换了下一跳),哪怕有别的顶上,也要马上叫,
+/// 更好的那条已经送出、还没取走时也一样;来了更好的、同一来源只换属性,旧的还走得通,攒着等它自己回来。
+#[test]
+fn losing_the_best_route_wakes_a_resting_consumer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    struct Low;
+    impl RouteFilter for Low {
+        fn run(&self, _: &FilterCtx<'_>, r: &mut Route) -> Verdict {
+            match r.attrs.preference < 1000 {
+                true => Verdict::Accept,
+                false => Verdict::Reject,
+            }
+        }
+        fn same(&self, _: &dyn RouteFilter) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "low"
+        }
+    }
+    // (第几个对端, 优先级和下一跳的末位);空的是撤销。一开始 0 号是 200、走 1,1 号是 100、走 2。
+    // 最后一步叫不叫看第三栏,之前的都不该叫
+    type Step = (usize, Option<(u16, u8)>);
+    let cases: [(&str, &[Step], bool); 13] = [
+        ("最优撤了,次优顶上", &[(0, None)], true),
+        ("最优被过滤掉,次优顶上", &[(0, Some((1000, 1)))], true),
+        ("最优只换属性", &[(0, Some((210, 1)))], false),
+        ("最优换了下一跳", &[(0, Some((210, 3)))], true),
+        ("最优变差,让给次优", &[(0, Some((50, 1)))], false),
+        ("最优换了下一跳,让给次优", &[(0, Some((50, 3)))], true),
+        ("来了更好的", &[(1, Some((300, 2)))], false),
+        ("撤的是落选的", &[(1, None)], false),
+        ("落选的换下一跳", &[(1, Some((90, 3)))], false),
+        (
+            "更好的攒着时,内核里那条撤了",
+            &[(1, Some((300, 2))), (0, None)],
+            true,
+        ),
+        (
+            "更好的攒着时,内核里那条换下一跳",
+            &[(1, Some((300, 2))), (0, Some((200, 3)))],
+            true,
+        ),
+        (
+            "更好的攒着时,内核里那条只换属性",
+            &[(1, Some((300, 2))), (0, Some((210, 1)))],
+            false,
+        ),
+        ("更好的攒着,又撤了", &[(1, Some((300, 2))), (1, None)], true),
+    ];
+    for mode in [ExportMode::Optimal, ExportMode::Any] {
+        for (what, steps, urgent) in cases {
+            let (rib, _) = rib(2, Tuning::default());
+            table(&rib, T0, "master4", NetType::Ip4);
+            let mut im = [1, 2].map(|k| {
+                let c = chan(&rib, k, T0, |c| {
+                    c.in_filter = FilterSpec::Filter(Arc::new(Low));
+                });
+                c.importer()
+            });
+            let n = "10.0.0.0/24";
+            send(&mut im[0], n, Some(from_peer(attrs(200, "198.51.100.1"))));
+            send(&mut im[1], n, Some(from_peer(attrs(100, "198.51.100.2"))));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let mut e = chan(&rib, 9, T0, |c| {
+                c.mode = mode;
+                // 必拒的不叫醒,要看叫不叫得放行
+                c.out_filter = FilterSpec::Accept;
+            })
+            .exporter(Arc::new(move || {
+                c.fetch_add(1, SeqCst);
+            }));
+            e.gather();
+            e.start();
+            rib.settle();
+            let mut v = vec![];
+            while e.poll(100, &mut v) {}
+            assert!(e.rest());
+            // 逐条导出的不写内核,落选的变化另算,只看最优的
+            if mode == ExportMode::Any && steps.len() > 1 {
+                continue;
+            }
+            for (i, &(who, to)) in steps.iter().enumerate() {
+                let from = calls.load(SeqCst);
+                let to = to.map(|(p, g)| from_peer(attrs(p, &format!("198.51.100.{g}"))));
+                send(&mut im[who], n, to);
+                rib.settle();
+                let want = urgent && i + 1 == steps.len();
+                assert_eq!(calls.load(SeqCst) > from, want, "{mode:?} {what} 第 {i} 步");
+            }
+        }
+    }
+}
+
+fn roa(k: u32, asn: u32) -> Net {
+    Net::Roa4 {
+        prefix: Prefix4::masked((0x0b00_0000 + (k << 8)).into(), 24).unwrap(),
+        max_len: 24,
+        asn,
+    }
+}
+fn covered(k: u32) -> Net {
+    Net::Ip4(Prefix4::masked((0x0b00_0000 + (k << 8)).into(), 24).unwrap())
+}
+fn give(i: &mut Importer, a: &Arc<RouteAttrs>, k: u32, asn: u32, on: bool) {
+    let src = i.source(0);
+    i.update(RouteUpdate {
+        net: roa(k, asn),
+        src,
+        attrs: on.then(|| a.clone()),
+    });
+}
+fn roa_table(rib: &Rib, settle: i64) {
+    let mut c = TableConfig::new("r4", NetType::Roa4);
+    c.min_settle = BTime::from_secs(settle);
+    c.max_settle = BTime::from_secs(settle);
+    rib.create_table(T1, c).unwrap();
+}
+
+/// 收下的 ROA 当场生效,不等分片;走原路的这时还没到(不然什么也没测到)。之后不管表里有没有变化,
+/// 结果都不倒退,也不因此多通知重载。
+#[test]
+fn accepted_roas_count_at_once() {
+    const N: u32 = 100_000;
+    let (rib, log) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    (0..N).for_each(|k| give(&mut r, &a, k, 1, true));
+    // 分片收不下这么多,送不完;看得见的不受影响
+    assert!(!r.flush(), "一次就送完了,用例测不出东西");
+    assert_eq!(
+        (at(N - 1, 1), at(N - 1, 2)),
+        (RoaResult::Valid, RoaResult::Invalid)
+    );
+    r.flush_wait();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    rib.settle();
+    // 整表重报:分片那边一条变化也没有。这期间一直查,一刻都不能没有
+    for _ in 0..3 {
+        (0..N).for_each(|k| give(&mut r, &a, k, 1, true));
+        r.flush_wait();
+        for k in (0..N).step_by(997) {
+            assert_eq!(at(k, 1), RoaResult::Valid, "{k}");
+        }
+    }
+    rib.settle();
+    assert!((0..N).step_by(97).all(|k| at(k, 1) == RoaResult::Valid));
+    assert!(std::time::Instant::now() < end + std::time::Duration::from_secs(60));
+    // 撤掉的最后要没有
+    (0..N).for_each(|k| give(&mut r, &a, k, 1, false));
+    r.flush_wait();
+    until("撤销生效", || {
+        (0..N).step_by(97).all(|k| at(k, 1) == RoaResult::Unknown)
+    });
+    assert!(log.roa.lock().unwrap().is_empty(), "不能多通知重载");
+}
+
+/// 没被收下的,不留在过滤器看的那份里;另一个来源还有的,撤一个不受影响;句柄没送完就没了也一样收尾。
+#[test]
+fn early_roas_leave_no_trace() {
+    let (rib, _) = rib(2, Tuning::default());
+    roa_table(&rib, 1);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    let mut one = chan(&rib, 1, T1, |_| {}).importer();
+    let mut two = chan(&rib, 2, T1, |_| {}).importer();
+    // 加了马上撤
+    give(&mut one, &a, 1, 1, true);
+    give(&mut one, &a, 1, 1, false);
+    // 两个来源都有,撤一个
+    give(&mut one, &a, 2, 1, true);
+    give(&mut two, &a, 2, 1, true);
+    one.flush_wait();
+    two.flush_wait();
+    give(&mut one, &a, 2, 1, false);
+    one.flush_wait();
+    until("加了又撤的没了", || at(1, 1) == RoaResult::Unknown);
+    rib.settle();
+    assert_eq!(at(2, 1), RoaResult::Valid);
+    // 被过滤器拒的,`import keep filtered` 也不生效
+    let no = |c: &mut ChannelConfig| {
+        c.in_filter = FilterSpec::Reject;
+        c.keep_filtered = true;
+    };
+    let mut kept = chan(&rib, 3, T1, no).importer();
+    give(&mut kept, &a, 3, 1, true);
+    kept.flush();
+    assert_eq!(at(3, 1), RoaResult::Unknown);
+    // 有条数上限的走原路
+    let lim = |c: &mut ChannelConfig| {
+        c.limits.import = Some(Limit {
+            max: 1,
+            action: LimitAction::Block,
+        });
+    };
+    let mut few = chan(&rib, 4, T1, lim).importer();
+    // 名额各分片共用,谁先处理谁占:一起给的话,占到的不一定是第一条
+    for k in 10..13 {
+        give(&mut few, &a, k, 1, true);
+        few.flush_wait();
+        rib.settle();
+    }
+    until("上限内的生效", || at(10, 1) == RoaResult::Valid);
+    assert_eq!(
+        (at(11, 1), at(12, 1)),
+        (RoaResult::Unknown, RoaResult::Unknown)
+    );
+    // 句柄没送完就丢:送出去的照常,清空之后什么都不剩
+    (100..60_100).for_each(|k| give(&mut two, &a, k, 1, true));
+    two.flush();
+    two.op(ChannelOp::Flush);
+    drop(two);
+    until("清空", || {
+        [2, 100, 30_000, 60_099]
+            .iter()
+            .all(|k| at(*k, 1) == RoaResult::Unknown)
+    });
+}
+
+fn later(i: &mut Importer, a: &Arc<RouteAttrs>, k: u32, asn: u32, on: bool) {
+    let src = i.source(0);
+    i.put_off(RouteUpdate {
+        net: roa(k, asn),
+        src,
+        attrs: on.then(|| a.clone()),
+    });
+}
+
+/// 先收下、后进表:生效不等进表,也不往分片送;进表的次序与收到的一样。随机增删、刷新、随时送一点,
+/// 和逐条照做的比。
+#[test]
+fn roas_read_ahead_keep_their_order() {
+    let (rib, _) = rib(3, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    // 属性换了要另起一段
+    let b = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 101));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let at = |k: u32, asn: u32| env.roa_check(T1, &covered(k), asn);
+    later(&mut r, &a, 9999, 1, true);
+    assert_eq!(at(9999, 1), RoaResult::Unknown, "还没说这一轮收完了");
+    r.take_effect();
+    assert_eq!(at(9999, 1), RoaResult::Valid);
+    assert!(r.behind().len > 0);
+    assert_eq!(r.progress(), (1, 0), "不该送出去");
+    r.flush_wait();
+    assert_eq!((r.behind().len, r.progress()), (0, (1, 1)));
+
+    const KEYS: u32 = 400;
+    let mut rng = Rng(11);
+    // 值是"这一次刷新里报过没有"
+    let mut want = std::collections::HashMap::from([((9999, 1), true)]);
+    let mut fresh = false;
+    for step in 0..40_000 {
+        let (k, asn) = (rng.below(KEYS as u64) as u32, 1 + rng.below(3) as u32);
+        match rng.below(1000) {
+            0 if !fresh => {
+                fresh = true;
+                want.values_mut().for_each(|v| *v = false);
+                r.op(ChannelOp::RefreshBegin);
+            }
+            1..4 if fresh => {
+                fresh = false;
+                want.retain(|_, v| *v);
+                r.op(ChannelOp::RefreshEnd);
+            }
+            4..8 => drop(r.flush()),
+            8..20 => r.take_effect(),
+            x => {
+                let on = x % 5 < 3;
+                let with = if x % 7 == 0 { &b } else { &a };
+                // 混着走原路的,也不能抢先
+                let f = if x % 11 == 0 { give } else { later };
+                f(&mut r, with, k, asn, on);
+                if on {
+                    want.insert((k, asn), true);
+                } else {
+                    want.remove(&(k, asn));
+                }
+            }
+        }
+        if step % 4000 == 3999 {
+            r.flush_wait();
+            let (all, done) = r.progress();
+            assert_eq!(all, done);
+            until("和逐条照做的一样", || {
+                (0..KEYS).all(|k| {
+                    let any = (1..4).any(|n| want.contains_key(&(k, n)));
+                    (1..4).all(|n| {
+                        let to = match (want.contains_key(&(k, n)), any) {
+                            (true, _) => RoaResult::Valid,
+                            (_, true) => RoaResult::Invalid,
+                            _ => RoaResult::Unknown,
+                        };
+                        at(k, n) == to
+                    })
+                })
+            });
+        }
+    }
+}
+
+/// 分片卡住时来源一直灌:攒到上限就停读,占的内存也记在账上;要逐条过滤的通道一堵就停。通了以后都收完。
+#[test]
+fn a_stuck_shard_stops_the_reading() {
+    const TURN: u32 = 13_000;
+    let ours: FilterSpec = FilterSpec::Filter(Arc::new(F("all", Box::new(|_, _| true))));
+    // (要逐条过滤, 内存级别, 最多攒多少)
+    for (filter, level, cap) in [
+        (false, PressureLevel::Normal, 1 << 20),
+        (false, PressureLevel::Elevated, 32 * 1024),
+        (true, PressureLevel::Normal, 32 * 1024),
+    ] {
+        let p = Arc::new(Pressure::default());
+        p.set(level, PressureLevel::Normal);
+        p.set_now(level, PressureLevel::Normal);
+        let log = Arc::new(Log::default());
+        let rib = Rib::new(RibConfig {
+            shards: 1,
+            pressure: p.clone(),
+            ..RibConfig::new(log.clone())
+        });
+        roa_table(&rib, 60);
+        let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+        let mut r = chan(&rib, 1, T1, |c| {
+            if filter {
+                c.in_filter = ours.clone();
+            }
+        })
+        .importer();
+        // "清空做完了"是在分片线程里报的:拿着这把锁,它就停在那里
+        let held = log.flushed.lock().unwrap();
+        chan(&rib, 2, T1, |_| {}).importer().op(ChannelOp::Flush);
+        // 照收报文的线程那样:停读之前一轮接一轮
+        let (mut k, mut full) = (0, false);
+        // 排着的都取出来了、只堵着半路上的:照样算有没送完的,收的一方靠这个定时
+        while r.flush() {
+            assert_eq!(r.behind().due, None);
+            for _ in 0..1000 {
+                later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);
+                k += 1;
+            }
+            assert!(k < 100_000, "堵不住");
+        }
+        let b = r.behind();
+        assert!(b.len > 0 && b.len <= 1000 && b.due.is_some(), "{b:?}");
+        while !full {
+            for _ in 0..TURN {
+                later(&mut r, &a, k % 0xffff, 1 + k / 0xffff, true);
+                k += 1;
+            }
+            r.take_effect();
+            r.flush();
+            full = r.behind().full(false);
+            assert!(k < 3_000_000, "停不下来");
+        }
+        let b = r.behind();
+        assert!(
+            b.len <= cap + TURN as usize && k as usize <= cap + 32 * 1024 + 2 * TURN as usize,
+            "{b:?} {k}"
+        );
+        let used: usize = p
+            .accounts()
+            .iter()
+            .filter(|x| x.0.ends_with(" queue"))
+            .map(|x| x.1)
+            .sum();
+        // `len` 是折合的,每一段多折了 64 条;整段整段的差不到百分之一
+        assert!(used >= b.len * 24 / 100 * 99, "{used} {b:?}");
+        println!(
+            "{filter} {level:?}: 上限 {}, 灌了 {k}, 攒着 {}, 记账 {used} 字节",
+            b.max, b.len
+        );
+        r.flush();
+        assert!(r.behind().full(true), "没腾出位置,不能又去读");
+        drop(held);
+        r.flush_wait();
+        assert!(!r.behind().full(true));
+        assert_eq!(r.behind().len, 0);
+    }
+}
+
+/// 来源一轮里塞进来的:一对空刷新、一条零散的 ROA,重复 `n` 次。
+fn scraps(r: &mut Importer, a: &Arc<RouteAttrs>, k: &mut u32, n: u32) {
+    for _ in 0..n {
+        r.op(ChannelOp::RefreshBegin);
+        later(r, a, *k % 0xffff, 1, true);
+        r.op(ChannelOp::RefreshEnd);
+        *k += 1;
+    }
+}
+
+/// 来源不等我们查询,连着报"整个重来"和单条的 ROA,分片又卡住:很快就停读,不按条数攒到一百万步。
+#[test]
+fn a_flood_of_scraps_stops_the_reading() {
+    let p = Arc::new(Pressure::default());
+    let log = Arc::new(Log::default());
+    let rib = Rib::new(RibConfig {
+        shards: 1,
+        pressure: p.clone(),
+        ..RibConfig::new(log.clone())
+    });
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let held = log.flushed.lock().unwrap();
+    chan(&rib, 2, T1, |_| {}).importer().op(ChannelOp::Flush);
+    let mut k = 0;
+    // 一开头就排着,不走直接送的路
+    later(&mut r, &a, 0xffff, 1, true);
+    while !r.behind().full(false) {
+        scraps(&mut r, &a, &mut k, 2000);
+        r.take_effect();
+        r.flush_some();
+        assert!(k <= 10_000, "停不下来:{:?}", r.behind());
+    }
+    let used: usize = p
+        .accounts()
+        .iter()
+        .filter(|x| x.0.ends_with(" queue"))
+        .map(|x| x.1)
+        .sum();
+    // 一步至少几十字节,每次三步
+    assert!(used >= k as usize * 3 * 40 && used < 16 << 20, "{used} {k}");
+    drop(held);
+    r.flush_wait();
+    assert_eq!(r.behind().len, 0);
+}
+
+/// 同样的来源一直不停,分片不堵:中间夹的一条撤销几轮之内就送出去,不会一轮只送一步、排在后头等。
+#[test]
+fn a_withdrawal_among_scraps_is_not_left_behind() {
+    let (rib, _) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let mut k = 0;
+    later(&mut r, &a, 0xffff, 1, true);
+    scraps(&mut r, &a, &mut k, 500);
+    later(&mut r, &a, 0xffff, 1, false);
+    let to = r.progress().0;
+    let mut turns = 0;
+    let end = Instant::now() + Duration::from_secs(30);
+    while r.progress().1 < to {
+        assert!(Instant::now() < end, "{:?}", r.progress());
+        match r.flush_some() {
+            // 分片忙是另一回事,不算轮数
+            Sent::Stuck => std::thread::sleep(Duration::from_millis(1)),
+            _ => turns += 1,
+        }
+        if !r.behind().full(false) {
+            scraps(&mut r, &a, &mut k, 500);
+        }
+        assert!(turns <= 20, "{:?}", r.progress());
+    }
+}
+
+/// 灌到一半协议停了、句柄没了:排着的和提前生效的都不留。
+#[test]
+fn roas_read_ahead_vanish_with_the_channel() {
+    const N: u32 = 100_000;
+    let (rib, _) = rib(1, Tuning::default());
+    roa_table(&rib, 60);
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let env = rib.filter_env();
+    let at = |k: u32| env.roa_check(T1, &covered(k), 1);
+    let gone = |what| {
+        until(what, || {
+            (0..N).step_by(997).all(|k| at(k) == RoaResult::Unknown)
+        })
+    };
+    let load = |id| {
+        let mut r = chan(&rib, id, T1, |_| {}).importer();
+        (0..N).for_each(|k| later(&mut r, &a, k, 1, true));
+        r.take_effect();
+        assert_eq!(at(N - 1), RoaResult::Valid);
+        assert!(!r.flush() && r.behind().len > 0, "一次就送完了,测不出东西");
+        r
+    };
+    let mut r = load(1);
+    r.op(ChannelOp::Flush);
+    r.flush_wait();
+    gone("停掉之后");
+    // 还能照常用
+    later(&mut r, &a, 5, 1, true);
+    r.take_effect();
+    r.flush_wait();
+    until("重新来的", || at(5) == RoaResult::Valid);
+    r.op(ChannelOp::Flush);
+    drop(r);
+    gone("再清一次");
+    // 没清空就放手:收下的照样进表
+    drop(load(2));
+    rib.settle();
+    until("放手的也进表", || {
+        (0..N).step_by(997).all(|k| at(k) == RoaResult::Valid)
+    });
+}
+
+/// 加了马上又撤,表里从头到尾没有变化。可这期间收到的路由可能已经照它判了,要通知开了 `import table` 的重判。
+#[test]
+fn a_roa_seen_only_briefly_is_still_reported() {
+    let (rib, log) = rib(1, Tuning::default());
+    let mut c = TableConfig::new("r4", NetType::Roa4);
+    c.min_settle = BTime(20_000);
+    rib.create_table(T1, c).unwrap();
+    let a = Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, 100));
+    let mut r = chan(&rib, 1, T1, |_| {}).importer();
+    let env = rib.filter_env();
+    let n = || log.roa.lock().unwrap().len();
+    // 一直有的那条:重报不算变
+    give(&mut r, &a, 1, 1, true);
+    r.flush_wait();
+    until("头一次的通知", || n() == 1);
+    give(&mut r, &a, 1, 1, true);
+    r.flush_wait();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n(), 1, "重报不该通知");
+    give(&mut r, &a, 2, 1, true);
+    give(&mut r, &a, 2, 1, false);
+    r.flush_wait();
+    until("闪过一下的也要通知", || n() == 2);
+    assert_eq!(env.roa_check(T1, &covered(2), 1), RoaResult::Unknown);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n(), 2, "只通知一次");
 }

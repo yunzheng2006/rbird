@@ -233,6 +233,10 @@ impl Inner {
     pub fn roa_table(&self, t: TableId) -> Option<Arc<RoaTable>> {
         read(&self.roa).get(&t).map(|x| x.0.clone())
     }
+    /// 同上,连同它的订阅编号。
+    pub fn roa_sub(&self, t: TableId) -> Option<(Arc<RoaTable>, u32)> {
+        read(&self.roa).get(&t).cloned()
+    }
     pub fn proto(&self, p: ProtoId) -> Option<ProtoInfo> {
         read(&self.protos).get(p.index())?.clone()
     }
@@ -464,9 +468,12 @@ impl Rib {
                 sub,
                 self.shards(),
                 self.inner.tuning.export_window,
+                // 起源校验用的,晚了会放过无效的路由
+                true,
             ));
             q.set_waker(Some(aux_waker(self.inner.aux.clone())));
-            let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone());
+            let mem = self.inner.pressure.account(format!("{} early", cfg.name));
+            let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone(), mem);
             lock(&self.inner.roa_new).push(b);
             write(&self.inner.roa).insert(id, (t, sub));
             let gen = self.inner.next_gen();
@@ -498,7 +505,7 @@ impl Rib {
         }
         put(&mut g, id.index(), None);
         if let Some((t, sub)) = write(&self.inner.roa).remove(&id) {
-            t.closed.store(true, Relaxed);
+            t.close();
             self.inner.control(|| Msg::SubStop(sub, None));
             lock(&self.inner.subs).0.push(sub);
         }
@@ -847,6 +854,16 @@ impl Rib {
         self.inner.shards.iter().map(|s| s.load()).sum()
     }
 
+    /// 此刻完整下发放慢几倍、每个导出队列最多压几批(内核通道不受保守模式影响,不在内):与分片用的是同一处算出来的。
+    pub fn pacing(&self) -> (u32, u32) {
+        let p = &self.inner.pressure;
+        let window = self.inner.tuning.export_window;
+        (
+            crate::shard::slowdown(p, false),
+            crate::export::in_flight(window, crate::shard::tight(p, false)),
+        )
+    }
+
     /// 正在跟踪的递归下一跳个数。
     pub fn next_hops(&self) -> usize {
         self.inner.hosts.len()
@@ -858,7 +875,8 @@ impl Rib {
     ///
     /// 之后才提交的更新不会拖住它。不包括路由表之外的事:收到 `roa_changed` 之后由使用者
     /// 发起的重载、`import table` 没走完的重放;导入句柄因分片忙而积压、又没人再调 `flush` 的,
-    /// 会一直等到超时。
+    /// 会一直等到超时。导入句柄里先收下、还没往分片送的([`Importer::put_off`],以及排在它们后面的)
+    /// 也不算,要先等句柄送完(见 [`Importer::progress`])。
     pub fn fence(&self) -> Fence {
         Fence {
             pending: self.inner.clock.turn(),

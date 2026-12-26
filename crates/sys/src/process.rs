@@ -16,6 +16,30 @@ pub fn trim_heap() {
     }
 }
 
+/// 让内核不再给这个进程用透明大页,之后起的线程也一样。官方启动时就这么做。
+///
+/// 系统设成 `always` 时,后台会把只剩一页在用的 2 MB 也合成整块,分配器零碎还掉的页因此可能又被占上。
+pub fn no_huge_pages() -> io::Result<()> {
+    let (on, no): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    // SAFETY: 不涉及内存参数;没用到的几个按接口要求给 0。
+    cvt(unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, no, no, no) }).map(drop)
+}
+
+/// 常驻的匿名内存,和从堆里分配出去的(含单独映射的大块),都是字节数;取不到时没有。
+/// 逐个锁住各分配区、把空闲块走一遍,碎块多时不算快,别放进常做的事里。
+pub fn heap_use() -> Option<(u64, u64)> {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: 没有参数,返回一份统计。
+        let m = unsafe { libc::mallinfo2() };
+        let t = std::fs::read_to_string("/proc/self/status").ok()?;
+        let l = t.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+        let kb: u64 = l.trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some((kb * 1024, (m.uordblks + m.hblkhd) as u64))
+    }
+    #[cfg(not(target_env = "gnu"))]
+    None
+}
 /// `get_uid`:数字直接用,否则查系统。
 pub fn uid_of(name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {
@@ -54,6 +78,12 @@ pub fn drop_gid(gid: u32) -> io::Result<()> {
         cvt(libc::setgroups(0, std::ptr::null()))?;
         cvt(libc::setresgid(gid, gid, gid)).map(drop)
     }
+}
+
+/// 现在以哪个用户的身份访问文件。
+pub fn euid() -> u32 {
+    // SAFETY: 没有参数,不会失败。
+    unsafe { libc::geteuid() }
 }
 
 /// 换到普通用户,留下收发报文和改路由要用的权限(`sysdep/linux/syspriv.h`)。

@@ -1,5 +1,6 @@
 //! 路由表:分片、选路、pipe、递归下一跳、ROA。用法见 `docs/modules/rib.md`。
 
+mod ahead;
 mod api;
 mod channel;
 mod clue;
@@ -30,7 +31,7 @@ pub use api::*;
 pub use drive::Owed;
 pub use env::RibEnv;
 pub use export::Exporter;
-pub use import::Importer;
+pub use import::{Behind, Importer, Sent};
 pub use mailbox::Waker;
 pub use ops::{OspfOps, StaticOps};
 pub use query::{

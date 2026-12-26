@@ -22,7 +22,7 @@ use crate::wave::{Tagged, Waves};
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
@@ -475,8 +475,10 @@ enum Lane {
     ///
     /// 按来源分,不按主机路由分:主机路由对端想发多少有多少。
     Vital,
-    /// 前缀没了,或下一跳变了:晚了会把流量送进黑洞。
+    /// 内核里现在那条走不通了:被撤、被过滤掉、会话断了、换了下一跳。有没有别的顶上都一样,
+    /// 晚一刻就多送一刻到没人收的地方。BIRD 每条即写,没有先后之分。
     First,
+    /// 旧的还走得通:来了更好的,或只换了属性。
     Rest,
 }
 impl Lane {
@@ -530,6 +532,9 @@ struct Sub {
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
     sent: PagedBits,
+    /// 换过最优、已经送出但对方歇着没来取的前缀:内核里还是更早的那条,见 [`Sub::behind`]。
+    /// 只会多记(取走了一部分的不去抠),下次从空的压起时清掉。
+    held: HashSet<u32, ahash::RandomState>,
     /// 能就地挡下的才有。每次变化、每个订阅都要查,所以要用的都摆在手边。
     gate: Option<Gate>,
 }
@@ -542,17 +547,23 @@ impl Sub {
         self.lines.iter().map(|l| l.q.len()).sum()
     }
     /// 取下一个要发的。
-    fn next(&mut self) -> Option<u32> {
+    fn next(&mut self) -> Option<(u32, Lane)> {
         self.turn = self.turn.wrapping_add(1);
         for lane in Lane::order(self.turn) {
             let l = &mut self.lines[lane as usize];
             if let Some(n) = l.q.pop_front() {
                 l.popped += 1;
                 l.has.clear(n);
-                return Some(n);
+                return Some((n, lane));
             }
         }
         None
+    }
+    /// 对方手里可能还不是现在的最优:有变化排着,或送出了还没取走。这时撤掉一条落选的,撤的也许
+    /// 正是内核里那条。从没送过的不用管。
+    fn behind(&self, net: u32) -> bool {
+        (self.mode != ExportMode::Optimal || self.sent.test(net))
+            && (self.pending.test(net) || !self.held.is_empty() && self.held.contains(&net))
     }
     /// 前缀有变化,记进待发集合。已经在里面的就不重复记:发的时候取当时的状态。
     /// 已经排在别的队里、后来又要紧了的,再排进要紧的队,先轮到哪边就由哪边发。
@@ -918,6 +929,41 @@ const LOOKAHEAD: usize = 16;
 /// 攒够这么多条更新才重新算一遍内存账。
 const ACCOUNT: usize = 256;
 
+/// 完整下发一类的活放慢几倍,1 是不放慢。
+///
+/// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
+/// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
+/// 自己却在本来就分不到 CPU 的时候又慢几倍。
+/// `prompt`:只看真实的压力,不管保守模式。
+pub(crate) fn slowdown(p: &Pressure, prompt: bool) -> u32 {
+    let memory = match memory(p, prompt) {
+        PressureLevel::Normal => 1,
+        PressureLevel::Elevated => 2,
+        PressureLevel::High => 4,
+        PressureLevel::Critical => 10,
+    };
+    let cpu = if p.now().1 >= PressureLevel::High {
+        2
+    } else {
+        1
+    };
+    memory.max(cpu)
+}
+
+/// 要不要少压几批在途的。
+pub(crate) fn tight(p: &Pressure, prompt: bool) -> bool {
+    memory(p, prompt) > PressureLevel::Normal
+}
+
+fn memory(p: &Pressure, prompt: bool) -> PressureLevel {
+    let real = p.parts().0;
+    if prompt {
+        real
+    } else {
+        p.sizing(real)
+    }
+}
+
 impl Shard {
     pub fn new(id: usize, rib: Arc<Inner>) -> Self {
         let seeds = rib.seeds.clone();
@@ -993,11 +1039,13 @@ impl Shard {
             self.nhu_step(quantum * 4);
             left += 1;
         }
-        let slow = self.slowdown();
+        let slow = slowdown(&self.rib.pressure, false);
+        // 放慢只是因为保守模式:写内核的照走
+        let exempt = slow > 1 && slowdown(&self.rib.pressure, true) <= 1;
         let bulk = self.bulk.wait(slow, Instant::now);
         // 放慢时才计时
         let from = (slow > 1 && bulk.is_none() && self.has_bulk()).then(Instant::now);
-        let waiting = self.drain(bulk.is_none());
+        let waiting = self.drain(bulk.is_none(), exempt);
         left += waiting.0 as u32;
         let mut lazy = waiting.1;
         for _ in 0..self.jobs.len() {
@@ -1047,26 +1095,6 @@ impl Shard {
         }
     }
 
-    /// 完整下发一类的活放慢几倍,1 是不放慢。
-    ///
-    /// 内存看稳过的级别:发得越快,对方没收走的占得越多。CPU 看此刻的,排队只高一瞬就只慢一瞬,
-    /// 稳过的要多等十秒才降下来;让得也少:这类活本来就一步一小批夹着变化走,多歇旁人得不到多少,
-    /// 自己却在本来就分不到 CPU 的时候又慢几倍。
-    fn slowdown(&self) -> u32 {
-        let p = &self.rib.pressure;
-        let memory = match p.parts().0 {
-            PressureLevel::Normal => 1,
-            PressureLevel::Elevated => 2,
-            PressureLevel::High => 4,
-            PressureLevel::Critical => 10,
-        };
-        let cpu = if p.now().1 >= PressureLevel::High {
-            2
-        } else {
-            1
-        };
-        memory.max(cpu)
-    }
     /// 有没有正轮到的完整下发一类的活。
     fn has_bulk(&self) -> bool {
         let feeding = |id: &u32| {
@@ -2671,9 +2699,15 @@ impl Shard {
         let gone = new == NONE && old != NONE;
         let every = self.tab(t).every > 0;
         let near = every && (self.mergable(nb, new) || self.mergable(ob, old));
+        // 旧的那条走不通了
+        let dead = old != NONE && (new == NONE || changed || new != old && !self.keeps(old, new));
+        let lost = dead && (old == ob || every && self.mergable(ob, old));
         let lane = match self.tab(t).subs.is_empty() || !(best_moved || every) {
             true => Lane::Rest,
-            false => self.lane(t, net, nb, ob),
+            false => match self.lane(t, net, nb, ob) {
+                Lane::Rest if lost => Lane::First,
+                l => l,
+            },
         };
         // 来历借着来源表,记待发要改订阅和前缀表:分开借,一遍走完
         let me = self.id;
@@ -2692,7 +2726,7 @@ impl Shard {
         });
         let (attrs, clues, mut seen) = (&self.attrs, &self.clues, Seen::default());
         let tab = tables[t.index()].as_mut();
-        if let Some(tab) = tab.filter(|_| best_moved || every) {
+        if let Some(tab) = tab.filter(|_| best_moved || every || dead) {
             for &id in &tab.subs {
                 let Some(Some(s)) = subs.get_mut(id as usize) else {
                     continue;
@@ -2725,7 +2759,13 @@ impl Shard {
                         best_moved || (one.is_none() && best.is_some()) || near
                     }
                 };
-                if hit && s.mark(me, ready, id, net, lane) {
+                // 逐条导出的不写内核,也不攒
+                let late = dead && s.mode != ExportMode::Any && s.behind(net);
+                let lane = match lane {
+                    Lane::Rest if late => Lane::First,
+                    l => l,
+                };
+                if (hit || late) && s.mark(me, ready, id, net, lane) {
                     tab.nets.add_ref(net);
                 }
             }
@@ -3049,6 +3089,7 @@ impl Shard {
             queued: true,
             ch: None,
             sent: PagedBits::default(),
+            held: HashSet::default(),
             gate: None,
         }));
         self.ready.push_back(id);
@@ -3080,6 +3121,25 @@ impl Shard {
             s.queued = true;
             ready.push_back(id);
         }
+    }
+
+    /// 同一来源从 `old` 换成 `new`:原来的下一跳它是不是还宣告着。按对端给的比,不看解析成什么。
+    fn keeps(&self, old: u32, new: u32) -> bool {
+        let (a, b) = (self.rtes.get(old).attr, self.rtes.get(new).attr);
+        if a == b {
+            return true;
+        }
+        let (a, b) = (self.attrs.arc(a), self.attrs.arc(b));
+        let same =
+            |x: &NextHop, y: &NextHop| (x.gw, x.iface, &x.labels) == (y.gw, y.iface, &y.labels);
+        a.recursive == b.recursive
+            && match (&a.dest, &b.dest) {
+                // 少一个都算没了;权重变了照样走得通
+                (Dest::Unicast(x), Dest::Unicast(y)) => {
+                    x.iter().all(|x| y.iter().any(|y| same(x, y)))
+                }
+                (x, y) => x == y,
+            }
     }
 
     /// 最优路由从 `ob` 变成 `nb`(没有为 `NONE`),要排哪条队。
@@ -3192,11 +3252,11 @@ impl Shard {
         Some(g.blocks(o, &self.attrs, &self.clues, net_of, &mut Seen::default()))
     }
 
-    /// 给每个能收的订阅发一批。返回(还有没有立即能做的, 有没有因压力缓着的)。
-    fn drain(&mut self, bulk: bool) -> (bool, bool) {
+    /// 给每个能收的订阅发一批。`bulk`:现在许不许做完整下发;`exempt`:写内核的不管它,总是许。返回(还有没有立即能做的, 有没有因压力缓着的)。
+    fn drain(&mut self, bulk: bool, exempt: bool) -> (bool, bool) {
         let mut lazy = false;
         // 在途的每条都带着填好的属性。内存紧时只留两批:快慢另由 `BulkPace` 管,对方照样接得上
-        let tight = self.rib.pressure.parts().0 > PressureLevel::Normal;
+        let cut = [false, true].map(|prompt| tight(&self.rib.pressure, prompt));
         for _ in 0..self.ready.len() {
             let Some(id) = self.ready.pop_front() else {
                 break;
@@ -3205,12 +3265,18 @@ impl Shard {
                 continue;
             };
             s.queued = false;
-            if !s.q.credit(self.id, tight) {
+            let few = cut[usize::from(s.q.prompt)];
+            if !s.q.credit(self.id, few) {
                 s.stalled = true;
                 self.subs[id as usize] = Some(s);
                 continue;
             }
-            let more = self.fill(&mut s, bulk);
+            let feed = bulk || exempt && s.q.prompt;
+            let mut more = self.fill(&mut s, feed);
+            // 给 ROA 快照的一次发满窗口:每步只发一批的话,进得比出得快,越落越远
+            while more && s.ch.is_none() && s.q.credit(self.id, few) {
+                more = self.fill(&mut s, feed);
+            }
             if more {
                 s.queued = true;
                 self.ready.push_back(id);
@@ -3226,7 +3292,7 @@ impl Shard {
         let busy = self.ready.iter().any(|id| {
             self.subs[*id as usize]
                 .as_ref()
-                .is_some_and(|s| bulk || s.queued() > 0)
+                .is_some_and(|s| bulk || exempt && s.q.prompt || s.queued() > 0)
         });
         (busy, lazy)
     }
@@ -3253,20 +3319,27 @@ impl Shard {
             b.items.reserve(due.min(max));
         }
         self.last_out = NONE;
+        let mut urgent = false;
+        // 原来送过、这次换掉的
+        let mut over: SmallVec<[u32; 8]> = SmallVec::new();
         // 完整下发也要留位子:变化源源不断时,不留就永远发不完
         let own = match s.feed {
             Some(_) if bulk => max - (max / 4).max(1),
             _ => max,
         };
         while b.items.len() < own.max(1) {
-            let Some(n) = s.next() else {
+            let Some((n, lane)) = s.next() else {
                 break;
             };
             if s.pending.clear(n) {
                 let blocked = self.blocked(s, n);
                 if !s.skip(self.id, n, |_| blocked, false) {
+                    if s.mode != ExportMode::Optimal || s.sent.test(n) {
+                        over.push(n);
+                    }
                     let it =
                         self.snapshot(s, n, false, blocked.unwrap_or(Pass::Unknown), &mut b.attrs);
+                    urgent |= lane != Lane::Rest || it.routes.is_empty() || it.net.plen() == 0;
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
@@ -3336,7 +3409,15 @@ impl Shard {
         s.q.set_waiting(self.id, s.queued() + feed);
         if !b.items.is_empty() || b.feed_end.is_some() || b.mark.is_some() || b.gone > 0 {
             s.q.sent(b.items.len());
-            s.q.push(self.id, b);
+            urgent |= b.feed_end.is_some() || b.mark.is_some();
+            let n = b.items.len();
+            let (first, resting) = s.q.push(self.id, b, n, urgent);
+            if first {
+                s.held.clear();
+            }
+            if resting {
+                s.held.extend(over);
+            }
         }
         s.queued() > 0 || (bulk && s.feed.is_some())
     }
@@ -4075,11 +4156,71 @@ mod tests {
         assert_eq!(p.wait(10, || now), None);
     }
 
+    /// 保守模式收小批量,写内核的不收;真的有压力时谁都不例外。没设下限就什么都不变。
+    #[test]
+    fn conservative_mode_spares_the_kernel() {
+        use PressureLevel::*;
+        // (真实的内存级别, 下限, 普通的放慢几倍、在途几批, 写内核的同样两项)
+        for (real, floor, plain, kernel) in [
+            (Normal, Normal, (1, 8), (1, 8)),
+            (Normal, Elevated, (2, 2), (1, 8)),
+            (Elevated, Normal, (2, 2), (2, 2)),
+            (Elevated, Elevated, (2, 2), (2, 2)),
+            (High, Elevated, (4, 2), (4, 2)),
+        ] {
+            let mut s = bgp_shard(1);
+            let p = peer(1, false);
+            let h = track(&s, 1, 1);
+            for k in 0..2000 {
+                bgp(&mut s, k, &p, Some((&h, 1, 0)));
+            }
+            idle(&mut s);
+            let q = [0, 1].map(|i| Arc::new(SubQueue::new(i, 1, 8, i == 1)));
+            for x in &q {
+                s.sub_start(x.clone(), T, ExportMode::Optimal, 1, 1);
+            }
+            s.rib.pressure.set(real, Normal);
+            s.rib.pressure.set_floor(floor);
+            let slow = [false, true].map(|k| slowdown(&s.rib.pressure, k));
+            assert_eq!(slow, [plain.0, kernel.0]);
+            let exempt = slow[0] > 1 && slow[1] <= 1;
+            // 正歇着:只有写内核的、而且只因保守模式才歇的,照样下发
+            for _ in 0..40 {
+                s.drain(false, exempt);
+            }
+            let out = |q: &SubQueue| std::iter::from_fn(|| q.pop()).count();
+            assert_eq!(out(&q[0]), 0);
+            assert_eq!(out(&q[1]), if exempt { 8 } else { 0 });
+            for x in &s.subs {
+                assert_eq!(x.is_some(), x.as_ref().is_some_and(|x| x.feed.is_some()));
+            }
+            // 没歇着:各压到各自的上限为止
+            let mut s2 = s;
+            for i in 0..2 {
+                if let Some(x) = s2.subs[i].as_mut() {
+                    x.stalled = false;
+                    if !x.queued {
+                        x.queued = true;
+                        s2.ready.push_back(i as u32);
+                    }
+                }
+            }
+            for _ in 0..40 {
+                s2.drain(true, exempt);
+            }
+            assert_eq!(
+                [out(&q[0]), out(&q[1])],
+                [plain.1, kernel.1],
+                "{real:?} {floor:?}"
+            );
+        }
+    }
+
     /// 撑大的待发队列闲够了才缩;窗口里用得多的不缩,缩过之后用量不变也不再动。
     #[test]
     fn roomy_queues_shrink_only_after_a_quiet_window() {
         let mut s = bgp_shard(1);
-        let q = Arc::new(SubQueue::new(0, 1, 8));
+        let q = Arc::new(SubQueue::new(0, 1, 8, false));
         s.sub_start(q, T, ExportMode::Optimal, 1, 0);
         idle(&mut s);
         let id = s.subs.iter().position(|x| x.is_some()).unwrap();
@@ -4488,6 +4629,15 @@ mod tests {
     }
     /// 来源 `id` 对第 `k` 个前缀的更新:走哪个下一跳、邻居 AS、MED;`None` 是撤销。
     fn bgp(s: &mut Shard, k: u32, p: &PeerRef, r: Option<(&Arc<Host>, u32, u32)>) {
+        bgp_on(s, CH, k, p, r)
+    }
+    fn bgp_on(
+        s: &mut Shard,
+        ch: ChannelId,
+        k: u32,
+        p: &PeerRef,
+        r: Option<(&Arc<Host>, u32, u32)>,
+    ) {
         let given = r.map(|(h, asn, med)| {
             let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
             a.bgp = Some(p.clone());
@@ -4509,7 +4659,7 @@ mod tests {
             net: nth(k),
             hash: s.rib.seeds.net(&nth(k)),
             src: RouteSrc {
-                proto: ProtoId(0),
+                proto: ProtoId(ch.0),
                 private: p.remote_id.0,
                 global: p.remote_id.0,
             },
@@ -4520,7 +4670,7 @@ mod tests {
         }];
         let at = BTime::now();
         s.message(Msg::Updates {
-            ch: CH,
+            ch,
             items,
             attrs,
             at,
@@ -4537,6 +4687,155 @@ mod tests {
     }
     fn idle(s: &mut Shard) {
         while s.step(&mut Taken::default()) != Next::Idle {}
+    }
+
+    /// 一个取最优的订阅。
+    fn follow(s: &mut Shard, window: u32) -> (usize, Arc<SubQueue>) {
+        let q = Arc::new(SubQueue::new(0, 1, window, false));
+        s.sub_start(q.clone(), T, ExportMode::Optimal, 1, 0);
+        let id = s.subs.iter().position(|x| x.is_some()).unwrap();
+        (id, q)
+    }
+    /// 前缀排在哪条队里,没排着为 `None`。
+    fn lane_of(s: &Shard, sub: usize, k: u32) -> Option<Lane> {
+        let n = s.tab(T).nets.find(&nth(k))?;
+        let sub = s.subs[sub].as_ref().unwrap();
+        let on = |l: &Lane| sub.lines[*l as usize].has.test(n);
+        [Lane::Vital, Lane::First]
+            .into_iter()
+            .find(on)
+            .or(sub.pending.test(n).then_some(Lane::Rest))
+    }
+
+    /// 内核里现在那条的下一跳还有没有人收:没人收了的排急的那条队,有没有别的顶上都一样;
+    /// 还走得通的(来了更好的、只换了属性)照平常排。官方每条即写,没有先后之分。
+    #[test]
+    fn a_dead_next_hop_is_replaced_first() {
+        use Lane::*;
+        // (第几个对端, 走第几个下一跳, MED);下一跳为空是撤销。同一个邻居 AS,先比 MED 再比度量
+        type Step = (u32, Option<usize>, u32);
+        // 一开始一号走 0、MED 1,二号走 1、MED 5,都已经送出去;`sent` 为假是还没送过
+        let cases: [(&str, bool, &[Step], Option<Lane>); 15] = [
+            ("最优撤了,有备份", true, &[(1, None, 0)], Some(First)),
+            (
+                "两条先后都撤了",
+                true,
+                &[(2, None, 0), (1, None, 0)],
+                Some(First),
+            ),
+            (
+                "最优换了下一跳,仍最优",
+                true,
+                &[(1, Some(2), 1)],
+                Some(First),
+            ),
+            ("最优换了下一跳,让位", true, &[(1, Some(2), 9)], Some(First)),
+            ("最优只换属性", true, &[(1, Some(0), 2)], Some(Rest)),
+            ("最优只换属性,让位", true, &[(1, Some(0), 9)], Some(Rest)),
+            ("来了更好的", true, &[(3, Some(2), 0)], Some(Rest)),
+            ("撤的是落选的", true, &[(2, None, 0)], None),
+            ("落选的换下一跳", true, &[(2, Some(2), 5)], None),
+            // 更好的还排着没送,内核里仍是一号那条
+            (
+                "更好的排着时,内核里那条撤了",
+                true,
+                &[(3, Some(2), 0), (1, None, 0)],
+                Some(First),
+            ),
+            (
+                "更好的排着时,内核里那条换了下一跳",
+                true,
+                &[(3, Some(2), 0), (1, Some(3), 1)],
+                Some(First),
+            ),
+            (
+                "更好的排着时,内核里那条只换属性",
+                true,
+                &[(3, Some(2), 0), (1, Some(0), 2)],
+                Some(Rest),
+            ),
+            (
+                "更好的排着又撤了,回到原来那条",
+                true,
+                &[(3, Some(2), 0), (3, None, 0)],
+                Some(First),
+            ),
+            (
+                "让位排着时,内核里那条撤了",
+                true,
+                &[(1, Some(0), 9), (1, None, 0)],
+                Some(First),
+            ),
+            ("从没送过,撤的是落选的", false, &[(2, None, 0)], Some(Rest)),
+        ];
+        let mut wrong = vec![];
+        for (what, sent, steps, want) in cases {
+            let mut s = bgp_shard(1);
+            let hosts: Vec<_> = (0..4).map(|k| track(&s, k, 1)).collect();
+            let peers: Vec<_> = (0..4).map(|i| peer(i, false)).collect();
+            let (id, q) = follow(&mut s, 8);
+            idle(&mut s);
+            bgp(&mut s, 0, &peers[1], Some((&hosts[0], 1, 1)));
+            bgp(&mut s, 0, &peers[2], Some((&hosts[1], 1, 5)));
+            if sent {
+                idle(&mut s);
+                while q.pop().is_some() {}
+                assert_eq!(lane_of(&s, id, 0), None);
+            }
+            for &(p, h, med) in steps {
+                let r = h.map(|h| (&hosts[h], 1, med));
+                bgp(&mut s, 0, &peers[p as usize], r);
+            }
+            let got = lane_of(&s, id, 0);
+            if got != want {
+                wrong.push(format!("{what}:排在 {got:?},该是 {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// 会话断开,成批切到备份:一条都不排在平常那条队里。
+    #[test]
+    fn a_lost_session_moves_everything_to_its_backup_first() {
+        const N: u32 = 500;
+        let back = ChannelId(1);
+        let mut s = bgp_shard(64);
+        s.message(Msg::AddChannel(Arc::new(ChannelShared::new(
+            ChannelConfig::new(back, ProtoId(1), "ipv4", T),
+            ProtoClass::Bgp,
+            1,
+            1,
+            Arc::default(),
+        ))));
+        let (a, b) = (track(&s, 1, 1), track(&s, 2, 1));
+        let (p1, p2) = (peer(1, false), peer(2, false));
+        let (id, q) = follow(&mut s, 10_000);
+        for k in 0..N {
+            bgp(&mut s, k, &p1, Some((&a, 1, 1)));
+            bgp_on(&mut s, back, k, &p2, Some((&b, 1, 5)));
+        }
+        idle(&mut s);
+        while q.pop().is_some() {}
+        let popped = |s: &Shard| {
+            s.subs[id]
+                .as_ref()
+                .unwrap()
+                .lines
+                .each_ref()
+                .map(|l| l.popped)
+        };
+        let was = popped(&s);
+        s.flush(CH, None);
+        idle(&mut s);
+        assert!((0..N).all(|k| best(&s, k) == Some(2)));
+        let mut got = 0;
+        while let Some((_, b, ..)) = q.pop() {
+            got += b.items.iter().filter(|i| i.routes.len() == 1).count();
+        }
+        assert_eq!(got, N as usize);
+        let now = popped(&s);
+        let by = |l: Lane| now[l as usize] - was[l as usize];
+        assert_eq!((by(Lane::First), by(Lane::Rest)), (N as u64, 0));
     }
 
     /// 原最优的下一跳变差、还没轮到重算时,它换成了走别的下一跳的路由:比旧的好,却不如

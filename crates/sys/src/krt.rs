@@ -183,6 +183,51 @@ const TRIES: u32 = 10;
 /// 连续几批一条都没成就认定内核不收了,不再逐批试下去。
 const HOPELESS: u32 = 3;
 
+/// 写内核的一批该记多少账。
+///
+/// 看得出有别人在等 RTNL 就全额记;看不出也记八分之一,免得认不出来时变成完全不歇。
+#[derive(Debug, Default)]
+struct Charge {
+    /// 没人抢时每条的 CPU 耗时(微秒的 65536 分之一)。零是还不知道。
+    base: i64,
+}
+
+impl Charge {
+    /// 少于这么多条的批,每条的耗时不准,不拿来比。
+    const MIN: usize = 32;
+
+    fn of(&mut self, n: usize, wall: i64, cpu: i64, slept: bool) -> i64 {
+        let per = (cpu << 16) / n.max(1) as i64;
+        let big = n >= Self::MIN && per > 0;
+        if big && (self.base == 0 || per < self.base) {
+            self.base = per;
+        }
+        let busy = slept || big && per > self.base * 2;
+        if big {
+            // 参考线要能回升,不然机器变慢以后一直当成有人在抢。正有人抢时升得慢得多:
+            // 升快了,抢得久一点就把自己当成平常了
+            self.base += (per - self.base) >> if busy { 12 } else { 8 };
+        }
+        if busy {
+            wall
+        } else {
+            0
+        }
+    }
+}
+
+/// 本线程的 CPU 耗时(微秒)和主动让出次数。
+fn thread_cpu() -> (i64, i64) {
+    // SAFETY: 全零是合法的;指针在调用期间有效。
+    unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+        (t.tv_sec * 1_000_000 + t.tv_nsec / 1000, u.ru_nvcsw)
+    }
+}
+
 pub struct Syncer<K> {
     io: K,
     tables: HashMap<KrtId, Table>,
@@ -205,6 +250,7 @@ pub struct Syncer<K> {
     /// 写内核花掉的时间(微秒),调用者取走后清零。
     spent: i64,
     target: i64,
+    charge: Charge,
 }
 
 enum Work {
@@ -317,6 +363,7 @@ impl<K: KernelIo> Syncer<K> {
             batch_msgs: BATCH_MSGS / 4,
             spent: 0,
             target: 2000,
+            charge: Charge::default(),
         }
     }
 
@@ -688,16 +735,18 @@ impl<K: KernelIo> Syncer<K> {
         if self.batch.is_empty() {
             return true;
         }
+        let (cpu0, csw0) = thread_cpu();
         let from = Instant::now();
         let r = self.io.exec(&self.batch);
-        let us = from.elapsed().as_micros() as i64;
-        self.spent += us;
-        // 每批控制在目标耗时上下
+        let wall = from.elapsed().as_micros() as i64;
+        let (cpu1, csw1) = thread_cpu();
         let n = self.slots.len();
-        if us > self.target {
-            let fit = n as i64 * self.target / us.max(1);
+        self.spent += self.charge.of(n, wall, cpu1 - cpu0, csw1 > csw0);
+        // 每批控制在目标耗时上下
+        if wall > self.target {
+            let fit = n as i64 * self.target / wall.max(1);
             self.batch_msgs = (fit as usize).clamp(BATCH_MIN, BATCH_MSGS);
-        } else if us < self.target / 2 && n >= self.batch_msgs {
+        } else if wall < self.target / 2 && n >= self.batch_msgs {
             self.batch_msgs = (self.batch_msgs * 2).min(BATCH_MSGS);
         }
         self.batch.clear();
@@ -2149,5 +2198,61 @@ mod tests {
         let v: Vec<_> = r.dump().iter().map(|x| x.net).collect();
         assert_eq!(v, [net(1), net(2), net(3), net(4)]);
         assert_eq!(r.s.unsynced(ID), (0, 0));
+    }
+
+    /// 一直是小批:看不出有没有人抢,不记。
+    #[test]
+    fn pace_small_batches_zero_when_calm() {
+        let mut c = Charge::default();
+        assert_eq!((0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(), 0);
+        assert_eq!(c.of(4, 800, 8, true), 800, "睡过的小批全额记");
+    }
+
+    /// 起来时就有人在抢:参考线偏高,认不出来,不记;那人走了再来就认得出。
+    #[test]
+    fn pace_contended_from_the_start() {
+        let mut c = Charge::default();
+        assert_eq!((0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(), 0);
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
+    }
+
+    /// 机器变慢:先当成有人在抢,过一阵认清是平常;再变快,马上跟下来。
+    #[test]
+    fn pace_follows_machine_speed() {
+        let mut c = Charge::default();
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
+        for _ in 0..5000 {
+            c.of(100, 800, 600, false);
+        }
+        assert_eq!(c.of(100, 800, 600, false), 0);
+        c.of(100, 200, 200, false);
+        assert_eq!(c.of(100, 800, 600, false), 800);
+    }
+
+    /// 有人一直抢着:几百批之内不能把它当成平常。
+    #[test]
+    fn pace_long_contention_stays_visible() {
+        let mut c = Charge::default();
+        c.of(100, 200, 200, false);
+        assert!((0..800).all(|_| c.of(100, 800, 600, false) == 800));
+    }
+
+    /// 写内核真的走这套记账,不是另算一遍。
+    #[test]
+    fn pace_flush_uses_charge() {
+        struct Slow;
+        impl KernelIo for Slow {
+            fn exec(&mut self, _: &Builder) -> io::Result<Vec<(u32, i32)>> {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                Ok(Vec::new())
+            }
+        }
+        let mut s = Syncer::new(Slow);
+        s.batch.begin(libc::RTM_NEWROUTE, 0, 0);
+        s.batch.end();
+        s.flush();
+        assert!(s.take_spent() >= 1000, "睡过的就全额记");
     }
 }
