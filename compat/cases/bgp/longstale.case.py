@@ -120,7 +120,7 @@ def run(t):
     old = settle("进了长期保留", three(kept, kept, set()), 20)
     write("进了长期保留", old, SAME)
     give(2, WHOLE)
-    lab.wait_until("ROA 收齐", lambda: roas() == len({r[0] for r in WHOLE}), 30)
+    lab.wait_until("ROA 收齐", lambda: roas() == len(set(WHOLE)), 30)
     time.sleep(3)
     if "Established" in d("show protocols up").text:
         raise lab.Fail("对端不该回来")
