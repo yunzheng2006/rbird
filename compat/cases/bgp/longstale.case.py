@@ -129,7 +129,7 @@ def run(t):
     got = settle("收齐之后", three(kept, kept, set()))
     write("收齐之后", got, SAME)
     for n in ("主表", "认得的对端"):
-        bare = [x for x, r in got[n].items() if "(65535, 6)" not in r and "llgr_stale" not in r.lower()]
+        bare = [x for x, r in got[n].items() if "(65535,6)" not in r.replace(" ", "") and "llgr_stale" not in r.lower()]
         if bare:
             raise lab.Fail(f"{n}里 {len(bare)} 条没带过期标记:{sorted(bare)[:5]}")
     if t.impl == "rbird":
