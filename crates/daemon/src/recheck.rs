@@ -8,6 +8,7 @@ use crate::core::{filter, Daemon, T_RECHECK};
 use crate::msg::Msg;
 use rbird_conf::{Config, ProtoKind};
 use rbird_core::*;
+use rbird_rib::RecheckReport;
 use rbird_sys::log::Level;
 use rbird_sys::{log, Lane};
 use std::time::Duration;
@@ -171,16 +172,10 @@ impl Daemon {
         }
         for p in &self.protos {
             for c in &p.conf.channels {
-                let kept = self
-                    .rib
-                    .recheck_report(c.id)
-                    .map_or(0, |r| match r.waiting {
-                        true => r.kept[0] + r.kept[1],
-                        false => 0,
-                    });
-                if kept == 0 {
+                let Some((left, lost)) = self.rib.recheck_report(c.id).and_then(|r| unjudged(&r))
+                else {
                     continue;
-                }
+                };
                 let need = tables(&p.conf.all, c);
                 let wait: Vec<_> = (self.recheck.tables.iter())
                     .filter(|f| need.contains(&f.table) && !f.ending)
@@ -199,11 +194,17 @@ impl Daemon {
                 self.recheck.warned = Some(now);
                 log!(
                     Warn,
-                    "{}.{}: {kept} routes are still waiting to be checked again, no complete ROA set in {}. Fix that source or disable it, or run \"reload in {}\" to have the peer send them again",
+                    "{}.{}: {left} routes are still waiting to be checked again, no complete ROA set in {}. Fix that source or disable it, or run \"reload in {}\" to have the peer send them again{}",
                     p.name,
                     c.name,
                     wait.join(", "),
-                    p.name
+                    p.name,
+                    match lost {
+                        0 => String::new(),
+                        n => format!(
+                            ". {n} of them were not kept, only that can have them checked"
+                        ),
+                    }
                 );
             }
         }
@@ -340,9 +341,34 @@ impl Daemon {
     }
 }
 
+/// 还在等的通道:一共几条没判,其中几条因为内存紧没留住。没有的为 `None`。
+fn unjudged(r: &RecheckReport) -> Option<(u32, u32)> {
+    let lost = r.lost[0] + r.lost[1];
+    let all = r.kept[0] + r.kept[1] + lost;
+    (r.waiting && all > 0).then_some((all, lost))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 内存放不下、一条都没留住的也在等,一样要告警;等完了的、没有路由的不用。
+    #[test]
+    fn routes_not_kept_are_waiting_too() {
+        let r = |on, kept, lost| {
+            unjudged(&RecheckReport {
+                waiting: on,
+                kept,
+                lost,
+                ..Default::default()
+            })
+        };
+        assert_eq!(r(true, [2, 1], [0, 0]), Some((3, 0)));
+        assert_eq!(r(true, [0, 0], [200, 100]), Some((300, 300)));
+        assert_eq!(r(true, [5, 0], [0, 7]), Some((12, 7)));
+        assert_eq!(r(true, [0, 0], [0, 0]), None);
+        assert_eq!(r(false, [0, 0], [200, 100]), None);
+    }
 
     fn waiting(t: u32, sources: &[u32]) -> Filling {
         Filling {
