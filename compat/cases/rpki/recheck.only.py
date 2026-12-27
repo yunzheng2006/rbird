@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
 COVERS = ["RPKI-013"]
+EMPTY_OK = {"请对端重发几次": "本机重判,一次都不该请对端重发;对端日志抓没抓到,由会话建立那一行核"}
 N = 300
 nth = lambda k: f"10.{k >> 8}.{k & 255}.0/24"
 WHOLE = [(nth(k), 24, 65000) for k in range(N) if k % 10 in (0, 1)] + [(nth(k), 24, 64501) for k in range(N) if k % 10 not in (0, 2)]

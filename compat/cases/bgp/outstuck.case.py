@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 
 COVERS = ["BGP-058"]
+EMPTY_OK = {"卡住时报过几次超": "那时还没有真超,该是 0;最后真超那一步报 2 次", "到这时报过几次超": "同上"}
 MUTATE = ("export limit 50 action disable", "export limit 3 action disable")
 N, LEFT = 8000, 5
 B = "error wait time 1, 2; connect retry time 1; connect delay time 1;"

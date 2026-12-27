@@ -12,6 +12,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 
 COVERS = ["BGP-058"]
+EMPTY_OK = {
+    "under_block:10 遍里报超几次": "删完并没有超,该是 0;换成改之前的程序会变成 8 到 10",
+    "under_disable:10 遍里报超几次": "删完并没有超,该是 0;换成改之前的程序会变成 8 到 10",
+    "under_restart:10 遍里报超几次": "删完并没有超,该是 0;换成改之前的程序会变成 8 到 10",
+    "under_warn:10 遍里报超几次": "删完并没有超,该是 0;换成改之前的程序会变成 8 到 10",
+}
 MUTATE = ("export limit 50 action block", "export limit 5 action block")
 
 B = "error wait time 1, 2; connect retry time 1; connect delay time 1;"
