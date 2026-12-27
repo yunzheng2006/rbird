@@ -185,7 +185,9 @@ const HOPELESS: u32 = 3;
 
 /// 写内核的一批该记多少账。
 ///
-/// 看得出有别人在等 RTNL 就全额记;看不出也记八分之一,免得认不出来时变成完全不歇。
+/// 看得出有别人在抢 RTNL 才记,记的是本线程用掉的 CPU 时间。不记墙上时间:那里头有等别人放锁的,
+/// 那段是别人占着,不是我们;别人占几秒,照那样记我们就要停写十几秒,路由早算好了也不进内核。
+/// 持有者正在运行时等锁的会空转,空转也算 CPU,分不出来,由 [`Pace`] 的上限兜着。
 #[derive(Debug, Default)]
 struct Charge {
     /// 没人抢时每条的 CPU 耗时(微秒的 65536 分之一)。零是还不知道。
@@ -196,7 +198,7 @@ impl Charge {
     /// 少于这么多条的批,每条的耗时不准,不拿来比。
     const MIN: usize = 32;
 
-    fn of(&mut self, n: usize, wall: i64, cpu: i64, slept: bool) -> i64 {
+    fn of(&mut self, n: usize, cpu: i64, slept: bool) -> i64 {
         let per = (cpu << 16) / n.max(1) as i64;
         let big = n >= Self::MIN && per > 0;
         if big && (self.base == 0 || per < self.base) {
@@ -209,7 +211,7 @@ impl Charge {
             self.base += (per - self.base) >> if busy { 12 } else { 8 };
         }
         if busy {
-            wall
+            cpu
         } else {
             0
         }
@@ -296,6 +298,7 @@ enum Work {
 /// 所有网络操作。限额和命名空间都管不住它,只能自己让。
 ///
 /// 按内核处理耗时算:平均占用不超过 `share`,但积攒了一小段突发额度,所以平常的增减不受影响。
+/// 欠得再多,一次也只歇到 [`MAX_REST`](Self::MAX_REST):歇着时撤销、换下一跳也写不进去。
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     /// 千分之几。
@@ -304,15 +307,21 @@ pub struct Pace {
     pub burst: i64,
     tokens: i64,
     at: i64,
+    /// 正歇着,歇到几时。
+    until: i64,
 }
 
 impl Pace {
+    /// 一次最多歇多久(微秒)。平常一批两毫秒,歇六到二十毫秒,碰不到它。
+    pub const MAX_REST: i64 = 250_000;
+
     pub fn new(share: u32, burst: i64) -> Self {
         Self {
             share: share.clamp(10, 1000),
             burst: burst.max(1000),
             tokens: burst.max(1000),
             at: 0,
+            until: 0,
         }
     }
     fn refill(&mut self, now: BTime) {
@@ -320,7 +329,8 @@ impl Pace {
             let dt = (now.0 - self.at).clamp(0, 60_000_000);
             self.tokens = (self.tokens + dt * i64::from(self.share) / 1000).min(self.burst);
         }
-        self.at = now.0;
+        // 歇的那一段已经预支了
+        self.at = self.at.max(now.0);
     }
     /// 刚写内核花了 `us`。
     pub fn spend(&mut self, now: BTime, us: i64) {
@@ -329,12 +339,18 @@ impl Pace {
     }
     /// 现在可以接着写就是 `None`,否则给出到什么时候。
     pub fn wait(&mut self, now: BTime) -> Option<BTime> {
-        self.refill(now);
-        (self.tokens <= 0).then(|| {
-            // 攒回四分之一突发再动手,免得每次只写几条
-            let need = self.burst / 4 - self.tokens;
-            BTime(now.0 + need * 1000 / i64::from(self.share) + 1)
-        })
+        if now.0 >= self.until {
+            self.refill(now);
+            if self.tokens > 0 {
+                return None;
+            }
+            // 攒回四分之一突发再动手,免得每次只写几条。到上限还没攒够的不再欠着
+            let need = (self.burst / 4 - self.tokens) * 1000 / i64::from(self.share) + 1;
+            self.until = now.0 + need.min(Self::MAX_REST);
+            self.tokens = self.burst / 4;
+            self.at = self.until;
+        }
+        Some(BTime(self.until))
     }
 }
 
@@ -741,7 +757,7 @@ impl<K: KernelIo> Syncer<K> {
         let wall = from.elapsed().as_micros() as i64;
         let (cpu1, csw1) = thread_cpu();
         let n = self.slots.len();
-        self.spent += self.charge.of(n, wall, cpu1 - cpu0, csw1 > csw0);
+        self.spent += self.charge.of(n, cpu1 - cpu0, csw1 > csw0);
         // 每批控制在目标耗时上下
         if wall > self.target {
             let fit = n as i64 * self.target / wall.max(1);
@@ -2204,55 +2220,74 @@ mod tests {
     #[test]
     fn pace_small_batches_zero_when_calm() {
         let mut c = Charge::default();
-        assert_eq!((0..100).map(|_| c.of(4, 800, 800, false)).sum::<i64>(), 0);
-        assert_eq!(c.of(4, 800, 8, true), 800, "睡过的小批全额记");
+        assert_eq!((0..100).map(|_| c.of(4, 800, false)).sum::<i64>(), 0);
+        assert_eq!(c.of(4, 8, true), 8, "睡过的小批记自己用的,不记等的");
     }
 
     /// 起来时就有人在抢:参考线偏高,认不出来,不记;那人走了再来就认得出。
     #[test]
     fn pace_contended_from_the_start() {
         let mut c = Charge::default();
-        assert_eq!((0..100).map(|_| c.of(100, 800, 600, false)).sum::<i64>(), 0);
-        c.of(100, 200, 200, false);
-        assert_eq!(c.of(100, 800, 600, false), 800);
+        assert_eq!((0..100).map(|_| c.of(100, 600, false)).sum::<i64>(), 0);
+        c.of(100, 200, false);
+        assert_eq!(c.of(100, 600, false), 600);
     }
 
     /// 机器变慢:先当成有人在抢,过一阵认清是平常;再变快,马上跟下来。
     #[test]
     fn pace_follows_machine_speed() {
         let mut c = Charge::default();
-        c.of(100, 200, 200, false);
-        assert_eq!(c.of(100, 800, 600, false), 800);
+        c.of(100, 200, false);
+        assert_eq!(c.of(100, 600, false), 600);
         for _ in 0..5000 {
-            c.of(100, 800, 600, false);
+            c.of(100, 600, false);
         }
-        assert_eq!(c.of(100, 800, 600, false), 0);
-        c.of(100, 200, 200, false);
-        assert_eq!(c.of(100, 800, 600, false), 800);
+        assert_eq!(c.of(100, 600, false), 0);
+        c.of(100, 200, false);
+        assert_eq!(c.of(100, 600, false), 600);
     }
 
     /// 有人一直抢着:几百批之内不能把它当成平常。
     #[test]
     fn pace_long_contention_stays_visible() {
         let mut c = Charge::default();
-        c.of(100, 200, 200, false);
-        assert!((0..800).all(|_| c.of(100, 800, 600, false) == 800));
+        c.of(100, 200, false);
+        assert!((0..800).all(|_| c.of(100, 600, false) == 600));
     }
 
-    /// 写内核真的走这套记账,不是另算一遍。
+    /// 别人占着锁,等了很久才写成:等的不记。自己真在写的照记。
     #[test]
-    fn pace_flush_uses_charge() {
-        struct Slow;
+    fn pace_flush_ignores_waiting() {
+        struct Slow(u64, u64);
         impl KernelIo for Slow {
             fn exec(&mut self, _: &Builder) -> io::Result<Vec<(u32, i32)>> {
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                std::thread::sleep(std::time::Duration::from_millis(self.0));
+                let from = thread_cpu().0;
+                while thread_cpu().0 - from < self.1 as i64 * 1000 {}
                 Ok(Vec::new())
             }
         }
-        let mut s = Syncer::new(Slow);
-        s.batch.begin(libc::RTM_NEWROUTE, 0, 0);
-        s.batch.end();
-        s.flush();
-        assert!(s.take_spent() >= 1000, "睡过的就全额记");
+        let spent = |wait, work| {
+            let mut s = Syncer::new(Slow(wait, work));
+            s.batch.begin(libc::RTM_NEWROUTE, 0, 0);
+            s.batch.end();
+            s.flush();
+            s.take_spent()
+        };
+        assert!(spent(300, 0) < 20_000, "等的 300 毫秒不该记");
+        assert!(spent(5, 30) >= 30_000, "写了 30 毫秒要记");
+    }
+
+    /// 记错了、或者真干了很久,一次也只歇到上限;歇完就能写,不是接着还债。
+    #[test]
+    fn a_rest_has_a_limit() {
+        for share in [10, 250, 1000] {
+            let mut p = Pace::new(share, 20_000);
+            p.spend(BTime(1_000_000), 30_000_000);
+            let end = BTime(1_000_000 + Pace::MAX_REST);
+            assert_eq!(p.wait(BTime(1_000_000)), Some(end), "{share}");
+            assert_eq!(p.wait(BTime(end.0 - 1)), Some(end), "{share}");
+            assert_eq!(p.wait(end), None, "{share}");
+        }
     }
 }
