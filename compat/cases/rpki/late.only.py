@@ -29,7 +29,8 @@ protocol rpki rtr {{ roa4 {{ table r4; }}; remote 192.0.2.2 port 8282; retry 8; 
 filter imp {{ if roa_check(r4, net, bgp_path.last) = ROA_INVALID then reject; accept; }}
 protocol bgp up {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ipv4 {{ import filter imp; export none; }}; }}
 """
-PEER = head(2) + "protocol static s { ipv4;\n" + "".join(f"  route {nth(k)} unreachable {{ bgp_path.prepend({k + 1}); bgp_path.prepend(64501); }};\n" for k in range(N)) + f"""}}
+# 起源(路径最后一个)都是 64501,和 ROA 对得上;中间那个各不相同,属性就不会合成一份
+PEER = head(2) + "protocol static s { ipv4;\n" + "".join(f"  route {nth(k)} unreachable {{ bgp_path.prepend(64501); bgp_path.prepend({k + 1}); }};\n" for k in range(N)) + f"""}}
 protocol bgp src {{ debug {{ packets }}; local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; {T} ipv4 {{ import none; export all; }}; }}
 """
 WARN = "routes are still waiting to be checked again, no complete ROA set in r4 (rtr is "
