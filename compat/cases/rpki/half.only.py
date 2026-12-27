@@ -78,3 +78,4 @@ def run(t):
         log = c[n][0].log()
         if len(re.findall(SAID, log)) != want or log.count("routes again after the first ROA load") != 1:
             raise lab.Fail(f"{n}:警告或重判的次数不对")
+    t.rec("两台的警告、重判次数都对", len(c))

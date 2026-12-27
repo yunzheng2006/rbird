@@ -110,3 +110,4 @@ def run(t):
             raise lab.Fail(f"{n}:v4 不是正好判一次")
         if n in want and table(n, 4) != want[n] or "Got ROUTE-REFRESH" in c[n][2].log():
             raise lab.Fail(f"{n}:又变了,或请对端重发了")
+    t.rec("各台都正好判一次,没请对端重发", len(c))

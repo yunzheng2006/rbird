@@ -100,3 +100,4 @@ def run(t):
     for n in c:
         if "Got ROUTE-REFRESH" in c[n][1].log():
             raise lab.Fail(f"{n}:请对端重发了")
+    t.rec("三台里留着的、归零的、没留住的都对", len(c))
