@@ -11,7 +11,7 @@ pub enum Class {
     Critical,
     /// 主线程、接口监听、压力监视。
     Normal,
-    /// 路由表分片、BGP 会话、内核写入:让着上面两类。
+    /// BGP 会话、内核写入、扫描:不占留给关键线程的核,也可以调低优先级。
     Worker,
 }
 
@@ -20,6 +20,8 @@ pub enum Class {
 pub struct SchedPolicy {
     /// 关键线程用实时调度;否则(或没权限时)只降低 nice。
     pub realtime: bool,
+    /// 0 是不动,照进程起来时的。缺省不调低:单线程的路由程序平常就是普通优先级,调低以后有别的
+    /// 进程抢 CPU 时只分到一小份,写内核落后就是转发在断;拿着内核锁被抢走也要更久才轮得回来。
     pub worker_nice: i32,
     /// 给关键线程留几个核不让工作线程用。总核数不够时自动减少。
     pub reserve_cores: usize,
@@ -29,7 +31,7 @@ impl Default for SchedPolicy {
     fn default() -> Self {
         Self {
             realtime: true,
-            worker_nice: 5,
+            worker_nice: 0,
             reserve_cores: 1,
         }
     }
@@ -66,7 +68,10 @@ fn apply(class: Class, p: SchedPolicy) -> io::Result<()> {
         }
         Class::Worker => {
             reserve(p.reserve_cores)?;
-            set_nice(p.worker_nice)
+            match p.worker_nice {
+                0 => Ok(()),
+                n => set_nice(n),
+            }
         }
     }
 }
@@ -205,6 +210,21 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(n, if total >= 2 { total - 1 } else { total });
+    }
+
+    /// 缺省不调低工作线程;设了才调。
+    #[test]
+    fn workers_keep_the_priority_of_the_process() {
+        // SAFETY: 只读本线程的 nice。
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let of = |p| {
+            let t = spawn("w", Class::Worker, p, |e| panic!("{e}"), nice);
+            t.unwrap().join().unwrap()
+        };
+        let p = SchedPolicy::default();
+        assert_eq!(of(p), nice());
+        let worker_nice = nice().max(0) + 3;
+        assert_eq!(of(SchedPolicy { worker_nice, ..p }), worker_nice);
     }
 
     #[test]

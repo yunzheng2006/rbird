@@ -57,7 +57,7 @@ loop {
 
 - `nl`:netlink 编解码。解析不会 panic,有随机变异测试。
 - `log`:`log!(Info, "…")`,限速用 `log_rl!`;格式、级别、轮转与 BIRD 相同,另有 `format_time`(支持 `%3f`)。
-- `thread::spawn(名字, Class, 策略, …)`:关键线程实时调度,工作线程降 nice 并让出核。没有权限只告警。`lock_stack` / `lock_slice` 锁内存。
+- `thread::spawn(名字, Class, 策略, …)`:关键线程实时调度,工作线程让出核,`worker-nice` 不为 0 时再降 nice。没有权限只告警。`lock_stack` / `lock_slice` 锁内存。
 - `pressure`:取数(cgroup、PSI、换页)和判级;写进 `rbird_core::Pressure` 的是守护进程的监视线程。
 - `signal`:起线程之前建一次 `Signals`。
 
