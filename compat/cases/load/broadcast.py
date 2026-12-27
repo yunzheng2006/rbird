@@ -31,7 +31,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 from memory import Boxed, Group  # noqa: E402
 
 # ── 喂表子进程:全部 eBGP,各灌各的路由,export all 让被测往外发 ──────
@@ -174,7 +174,7 @@ def once(o, limit_mb, impl):
             except lab.Fail:
                 n = int(d("show route where bgp_community ~ [(65010, 6)] count").text.split()[0])
             time.sleep(10)
-            # 检查每个对端收到的路由数
+            # 导出给每个对端几条(问被测);对端真收到的只有字节数,见"收了合计 MB"
             info_out = []
             for k in range(o.sessions):
                 try:
@@ -184,7 +184,7 @@ def once(o, limit_mb, impl):
                 info_out.append(c)
             # 每个对端该收到其它 (sessions-1) 路的路由
             expected = (o.sessions - 1) * o.each
-            if not all(c == expected for c in info_out):
+            if not every(info_out, lambda c: c == expected, o.sessions):
                 n = -2
 
         ev = g.events()
@@ -207,7 +207,7 @@ def once(o, limit_mb, impl):
             "停稳 MB": round(int(g.get("memory.current")) / 1e6, 1),
             "限额事件": ev,
             "最后一版条数": n,
-            "对端收到条数": info_out if alive and r["阶段"] == "停" else [],
+            "导出给各对端的条数(被测自己数的)": info_out if alive and r["阶段"] == "停" else [],
             "nolimit": o.nolimit,
         }
 
@@ -222,7 +222,7 @@ def once(o, limit_mb, impl):
             if not has_high and limit:
                 print("(没升到过高:余量够,限速没用上)")
 
-        status = "过" if all(ok.values()) else "不过:" + "、".join(k for k, v in ok.items() if not v)
+        status = "过" if every(ok.values(), bool, 3) else "不过:" + "、".join(k for k, v in ok.items() if not v)
         print(f"== {impl} 上限 {limit_mb or '无'} MB {'(无窗口上限)' if o.nolimit else ''}:", status, flush=True)
         for k, v in ok.items():
             print("  达标" if v else "  不达标", k)
@@ -249,6 +249,8 @@ def main():
     ap.add_argument("--nolimit", action="store_true", help="关掉接收窗口总上限(反证)")
     ap.add_argument("--json", help="结果追加写到这个文件")
     o = ap.parse_args()
+    if o.sessions < 2 or o.each < 1 or o.times < 1:
+        sys.exit("至少两条会话、每条至少发一条、至少一遍,不然没东西可查")
     impls = o.impl.split(",")
     limits = [float(x) or None for x in o.limits.split(",")]
     got = json.load(open(o.json)) if o.json and os.path.exists(o.json) else {}
@@ -257,7 +259,7 @@ def main():
     if 100 in [x for x in limits if x]:
         print("== 先确认官方在 100 MB 下能跑完")
         bird_r, bird_ok = once(o, 100, "bird")
-        if not all(bird_ok.values()):
+        if not every(bird_ok.values(), bool, 3):
             print("== 官方 100 MB 下跑不完,需要放宽限额")
             # 量不限时的峰值,按同一比例放宽
             bird_free, _ = once(o, None, "bird")
@@ -266,7 +268,7 @@ def main():
             new_limit = round(steady / ratio * (100 / 45), 1)  # 按原来 45 MB→100 MB 的同一比例
             print(f"== 官方不限时 {steady:.1f} MB,放宽到 {new_limit:.0f} MB")
             limits = [x if x is None else new_limit for x in limits]
-        got.setdefault("bird_100mb_check", []).append({"ok": all(bird_ok.values()),
+        got.setdefault("bird_100mb_check", []).append({"ok": every(bird_ok.values(), bool, 3),
                                                         "peak": bird_r["最高 MB"]})
 
     rc, sums = [], {}
@@ -275,8 +277,8 @@ def main():
             r, ok = once(o, limit_mb, impl)
             key = f"{impl}_{limit_mb or 'free'}{'_nolimit' if o.nolimit else ''}"
             got.setdefault(key, []).append(r)
-            rc.append(all(ok.values()))
-            sums.setdefault((impl, limit_mb), []).append((all(ok.values()), r["最高 MB"]))
+            rc.append((impl, limit_mb, every(ok.values(), bool, 3)))
+            sums.setdefault((impl, limit_mb), []).append((rc[-1][2], r["最高 MB"]))
             if o.json:
                 json.dump(got, open(o.json, "w"), ensure_ascii=False)
 
@@ -294,7 +296,10 @@ def main():
                 print(f"== 反证 {impl}(无窗口上限):最高 {nl_peaks} MB,应该比正常时冲高")
 
     sys.stdout.flush()
-    sys.exit(0 if rc[0] else 1)
+    # 每一遍都要过;官方不过说明这个限额不合适,也不能算过
+    bad = [x[:2] for x in rc if not x[2]]
+    print(f"== 共 {len(rc)} 遍,不过 {len(bad)} 遍{bad or ''}", flush=True)
+    sys.exit(1 if bad or len(rc) < o.times * len(limits) * len(impls) else 0)
 
 
 if __name__ == "__main__":

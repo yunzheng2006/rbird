@@ -40,6 +40,30 @@ def link(a, b, an, bn, a_addrs=(), b_addrs=(), k=1):
         lab.wait_until(f"{i} 的链路本地地址", lambda: "fe80::" in (o := n.sh(["ip", "-6", "addr", "show", "dev", i, "scope", "link"])) and "tentative" not in o)
 
 
+def every(rows, ok, least):
+    """rows 至少有 least 条、而且条条满足 ok。不够数就抛 lab.Short,不返回真假。
+
+    不要裸写 all(…):对空的恒为真,两边都没量到东西时照样"一致"。least 写该有几条,不是写 1 了事。lint.py 会拦。"""
+    import lab
+
+    rows = list(rows)
+    if least < 1:
+        raise ValueError("least 至少是 1")
+    if len(rows) < least:
+        raise lab.Short(f"只有 {len(rows)} 条,至少要 {least} 条:{str(rows)[:200]}")
+    return all([ok(x) for x in rows])
+
+
+def settle(what, f, timeout=20):
+    """等到为止;等不到也往下走,让后面的记录项显出差别,而不是停在等待上、说不清坏在哪。"""
+    import lab
+
+    try:
+        return lab.wait_until(what, f, timeout)
+    except lab.Timeout:
+        return None
+
+
 def wait_from(d, proto, prefix, timeout=20):
     """等某协议的某条路由。不能用 `show route P protocol X` 的应答码:前缀存在但不属于 X 时也不报 8001。"""
     import lab

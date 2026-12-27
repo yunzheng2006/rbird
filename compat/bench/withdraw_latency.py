@@ -31,7 +31,7 @@ veth 传输延迟可忽略,故 send() 时刻 ≈ DUT 收到时刻。
   single: 198.51.100.0/24 (TEST-NET-2,不在 MRT 全表里)
   bulk:   100.64.{0..19}.{0..255}/24 → 5000 条 (Shared Address Space)
 
-环境:在 E5 实验虚拟机(root)里跑,需要独占锁。
+环境:在实验虚拟机(root)里跑,需要独占锁。
 """
 import argparse
 import ctypes
@@ -273,7 +273,7 @@ protocol bgp marker {{ local 192.0.2.5 as 64500; neighbor 192.0.2.10 as 64502; p
         until("marker 路由进内核", lambda: has_route(dut_ns, check_prefix), 30, 0.1)
     else:
         canaries = bulk_canaries(bulk_count)
-        until("marker 路由进内核", lambda: all(has_route(dut_ns, c) for c in canaries), 60, 0.2)
+        until("marker 路由进内核", lambda: sum(bool(has_route(dut_ns, c)) for c in canaries) == len(canaries) > 0, 60, 0.2)
     print(f"  marker 路由已进内核 ({tier})", flush=True)
 
     feed = None
@@ -390,7 +390,7 @@ def main():
     p.add_argument("--peer", type=int, default=81)
     p.add_argument("--rounds", type=int, default=5, help="每个情景的有效遍数")
     p.add_argument("--fill-pct", type=int, default=40, help="FIB 填充百分比")
-    p.add_argument("--out", default="/root/lab/withdraw-latency")
+    p.add_argument("--out", default="withdraw-latency")
     p.add_argument("--tiers", choices=["single", "bulk", "both"], default="both")
     p.add_argument("--bulk-count", type=int, default=BULK_DEFAULT)
     a = p.parse_args()

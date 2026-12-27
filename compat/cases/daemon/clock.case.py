@@ -5,7 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link, wait_from  # noqa: E402
+from common import every, head, link, wait_from  # noqa: E402
 
 COVERS = ["EXC-009", "CMT-041"]
 MUTATE = ("hold time 9;", "hold time 9; disabled;")
@@ -55,6 +55,6 @@ def run(t):
         # 靠"日志里没有"来判:真断一次,两头三种都必须看得到,否则上面不算数
         n, m = len(d.log()), len(p.log())
         a.sh(["nft", "add table inet z; add chain inet z i { type filter hook input priority 0; policy drop; }; add chain inet z o { type filter hook output priority 0; policy drop; }"])
-        lab.wait_until("真断时日志里都看得到", lambda: all(all(v) for v in cuts(n, m).values()), 30)
+        lab.wait_until("真断时日志里都看得到", lambda: every(cuts(n, m).values(), lambda v: every(v, bool, 2), len(CUT)), 30)
     finally:
         time.clock_settime(time.CLOCK_REALTIME, real + time.monotonic() - mono)

@@ -9,10 +9,30 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from common import head, link, wait_from  # noqa: E402
+from common import every, head, link, settle, wait_from  # noqa: E402
 
-COVERS = ["BGP-015", "BGP-027", "BGP-028", "BGP-030", "BGP-043", "BGP-044", "BGP-046", "LOG-005"]
+COVERS = ["BGP-015", "BGP-028", "BGP-043", "BGP-044", "BGP-046", "LOG-005"]
 MUTATE = ("error wait time 2, 8;", "error wait time 1, 1;")
+# 原因只写官方那一遍实际记下的
+EMPTY_OK = {
+    "没有对端时的状态:只在这几个之间变": "官方记录:([], True),没见过这三种以外的状态",
+    "disable:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "disable:最近错误": '官方记录:没有 Last error 这一行。同样的取法,官方在"接口断"记下 Error: Neighbor lost',
+    "disable 带说明:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "disable 带说明:最近错误": '官方记录:没有 Last error 这一行。同样的取法,官方在"接口断"记下 Error: Neighbor lost',
+    "restart:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "restart:最近错误": '官方记录:没有 Last error 这一行。同样的取法,官方在"接口断"记下 Error: Neighbor lost',
+    "配置变更:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "配置变更:最近错误": '官方记录:没有 Last error 这一行。同样的取法,官方在"接口断"记下 Error: Neighbor lost',
+    "协议删除:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "协议删除:最近错误": '官方记录:没有 Last error 这一行。同样的取法,官方在"接口断"记下 Error: Neighbor lost',
+    "对端强杀再起:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "对端强杀再起:对端日志": '官方记录:空。同一条过滤,官方在"disable"记下 <RMT> d: Received: Administrative shutdown',
+    "接口断:我方日志": '官方记录:空。同一条过滤,官方在"对端正常停"记下 <RMT> up: Received: Administrative shutdown',
+    "接口断:对端日志": '官方记录:空。同一条过滤,官方在"disable"记下 <RMT> d: Received: Administrative shutdown',
+    "对端 disable 带说明:对端日志": '官方记录:空。同一条过滤,官方在"disable"记下 <RMT> d: Received: Administrative shutdown',
+    "对端正常停:对端日志": '官方记录:空。同一条过滤,官方在"disable"记下 <RMT> d: Received: Administrative shutdown',
+}
 CAPS = "010400010001" + "0200" + "4104" + struct.pack("!I", 64501).hex()
 
 
@@ -56,7 +76,7 @@ def run(t):
         """做一件事,看两边日志怎么写、状态怎么显示。"""
         n, m = len(d.log()), len(p.log())
         act()
-        lab.wait_until(w + ":断开", lambda: "Established" not in d("show protocols").text.split("up ")[-1].split("\n")[0], 30)
+        settle(w + ":断开", lambda: "Established" not in d("show protocols").text.split("up ")[-1].split("\n")[0], 30)
         time.sleep(1.5)
         t.rec(w + ":我方日志", "\n".join(sorted({drop(x) for x in d.log()[n:].split("\n") if re.search(r"<(RMT|ERR|WARN|BUG)>", x)})))
         t.rec(w + ":对端日志", "\n".join(sorted({drop(x) for x in p.log()[m:].split("\n") if re.search(r"<(RMT|ERR)>", x)})))
@@ -65,7 +85,8 @@ def run(t):
             back()
         up(w + ":恢复")
 
-    conf = lambda c: (d.write(c), d("configure"))
+    # 运行器只改坏启动时那份配置,重写时要自己跟上
+    conf = lambda c: (d.write(c.replace(*t.mutate) if t.mutate else c), d("configure"))
     why("disable", lambda: d("disable up"), lambda: d("enable up"))
     why("disable 带说明", lambda: d('disable up "maintenance"'), lambda: d("enable up"))
     why("restart", lambda: d("restart up"))
@@ -95,14 +116,24 @@ def run(t):
         with open(f + ".out") as fh:
             return fh.read()
 
+    # 对端建立后不再出声:按协商出的 3 秒断开
+    lab.wait_until("等对端", lambda: info()[-1] != "Established" and ("Active" in info() or "Connect" in info()), 20)
+    n, t0 = len(d.log()), time.monotonic()
+    out = play([["connect"], ["open", CAPS], ["ka"], ["recv", 12]], hold=3)
+    t.rec("对端不出声:对方收到的断开通知", [x for x in out.split("\n") if "NOTIFICATION" in x])
+    t.rec("对端不出声:3 秒上下断开", 2 <= time.monotonic() - t0 <= 6)
+    t.rec("对端不出声:日志", "\n".join(sorted({drop(x) for x in d.log()[n:].split("\n") if re.search(r"<(RMT|ERR)>", x)})))
+
     d("restart up")
     n = len(d.log())
-    play([["listen"], ["recv", 1], ["open", CAPS], ["recv", 1]] * 1 + [["listen"], ["open", CAPS], ["recv", 1]] * 3, **{"as": 64999})
+    # 4 字节 AS 能力里也要写错:被测认的是它
+    bad = CAPS[:-8] + f"{64999:08x}"
+    play([["listen"], ["open", bad], ["recv", 2]] * 4, **{"as": 64999})
     at = [x for x in d.log()[n:].split("\n") if "Bad peer AS" in x]
     t.rec("AS 写错:错误", sorted({drop(x) for x in at}))
     sec = [time.mktime(time.strptime(x[:19], "%Y-%m-%d %H:%M:%S")) for x in at]
     gaps = [int(y - x) for x, y in zip(sec, sec[1:])]
-    t.rec("退避:间隔一次比一次长(约 2、4、8 秒)", (len(gaps), all(abs(g - w) <= 2 for g, w in zip(gaps, (2, 4, 8)))))
+    t.rec("退避:间隔一次比一次长(约 2、4、8 秒,各加 1 秒连接等待)", (len(gaps), every(zip(gaps, (3, 5, 9)), lambda x: abs(x[0] - x[1]) <= 2, 3)))
 
     # 不认识的来源、对端停读
     lab.wait_until("可以连", lambda: info()[-1] in ("Active", "Connect", "Passive") or "Active" in info(), 20)
@@ -115,7 +146,7 @@ def run(t):
     pid = play([["connect"], ["open", CAPS], ["ka"], ["wait", 1], ["ka"], *([["wait", 2], ["ka"]] * 12), ["close"]], bg=True)
     lab.wait_until("会话起来", lambda: "Established" in d.log()[n:] or info()[-1] == "Established", 20)
     t0 = time.monotonic()
-    lab.wait_until("对端停读:断开", lambda: re.search(r"up: (Error|Socket)", d.log()[n:]), 40)
+    settle("对端停读:断开", lambda: re.search(r"up: (Error|Socket)", d.log()[n:]), 40)
     dt = time.monotonic() - t0
     t.rec("对端停读:30 秒内断开(发送缓冲填满后再过 6 秒)", dt <= 30)
     t.rec("对端停读:日志", "\n".join(sorted({drop(x) for x in d.log()[n:].split("\n") if re.search(r"<(RMT|ERR)>", x)})))

@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
 import reconflib as R  # noqa: E402
-from common import link  # noqa: E402
+from common import every, link  # noqa: E402
 
 WANT = ("198.51.100.0/24", "198.51.101.0/24")
 
@@ -31,7 +31,7 @@ def job(a):
         x.dummy("dum0", "198.18.1.1/24")
         d = x.daemon(impl, base)
         y.daemon("bird", strip(R.PEER))
-        here = lambda: all(w in x.routes(3100) for w in WANT)
+        here = lambda: every(WANT, lambda w: w in x.routes(3100), len(WANT))
         lab.wait_until("初始", here, 40)
         for i in range(rounds):
             n = len(d.log())

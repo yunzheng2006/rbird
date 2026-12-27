@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
 COVERS = ["OVL-011", "OVL-012", "OVL-028"]
+EMPTY_OK = {"off 缺的、补齐的、没法确认的": "没打开拒收,本来就一条不缺;打开的那一遍(on)同样的三项都不空,证明抓得到"}
 MIB, EAT = 400, 270
 BROKEN = os.environ.get("REFUSE") == "no"
 LIMITS = "memory-elevated = 40%\nmemory-high = 50%\nmemory-critical = 60%\nrecover-hold = 1s\n"
@@ -186,6 +187,10 @@ def phase(t, oom, tag, refuse):
         for n in NAMES:
             assert since(n) == began[n], f"{n} 断过"
         assert g.kills() == 0
+        t.rec(f"{tag} 级别日志", marks)
+        t.rec(f"{tag} 危急时日志写的用量", used)
+        t.rec(f"{tag} 缺的、补齐的、没法确认的", (lost, back, unsure))
+        t.rec(f"{tag} 最后各有几条", {n: len(table(d, i)) for i, n in enumerate(NAMES, 1)})
     finally:
         if hold and hold.poll() is None:
             hold.kill()

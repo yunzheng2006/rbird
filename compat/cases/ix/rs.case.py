@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, first_feed, growth, link, wait_from  # noqa: E402, F401
 
-COVERS = ["SW-015", "SW-016", "BGP-010", "CFG-011", "CFG-015", "FLT-003", "FLT-023", "BGP-006", "BGP-014", "LOG-006"]
+COVERS = ["SW-015", "SW-016", "CFG-011", "CFG-015", "FLT-003", "FLT-023", "BGP-006", "BGP-014", "LOG-006"]
 MUTATE = ("(64500, 50, 64502) ~ bgp_large_community", "(64500, 50, 64503) ~ bgp_large_community")
 
 A = 64500

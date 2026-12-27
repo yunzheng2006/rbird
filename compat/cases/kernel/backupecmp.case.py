@@ -7,6 +7,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common import every  # noqa: E402
 from igpnet import B, C, ONLY_B, OSPF, Watch, dut, kern, start, wrong  # noqa: E402
 from ospfnet import LO4, LO6, full, settle  # noqa: E402
 
@@ -16,7 +17,7 @@ MUTATE = ("gw = 192.0.2.6;", "gw = 192.0.2.10;")
 
 def run(t):
     ns, d, ps = start(t, dut(kern=kern(), ac=20), ac=20)
-    a, both = ns["a"], lambda k: all(full(d, i, k) for i in OSPF)
+    a, both = ns["a"], lambda k: every(OSPF, lambda i: full(d, i, k), 2)
     two = lambda: both(2) and all("weight" in d(f"show route {x} primary all").text for x in (f"{LO4['c']}/32", f"{LO6['c']}/128"))
     settle(t, d, "到 c 有两条等价路", two)
     snap = Watch(t, ns, d, between=False)

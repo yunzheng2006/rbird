@@ -39,6 +39,7 @@ def run(t):
         got.append((n, len(names), ms, d.rss_kb()))
         print(f"{n} 核:{len(names)} 个线程,空闲每秒用 CPU {ms:.2f} 毫秒,常驻 {d.rss_kb() / 1024:.1f} MB;{' '.join(names)}")
         d.stop()
+    assert len(got) > 1, "只有一个核,没有可比的"
     one = got[0]
     for n, th, ms, rss in got[1:]:
         assert th == one[1], f"{n} 核开了 {th} 个线程,1 核 {one[1]} 个"

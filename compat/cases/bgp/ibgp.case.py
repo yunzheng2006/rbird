@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head, link, wait_from  # noqa: E402, F401
 
-COVERS = ["BGP-002", "BGP-004", "BGP-005", "RIB-001", "RIB-004", "RIB-005"]
+COVERS = ["BGP-002", "BGP-004", "RIB-001", "RIB-004", "RIB-005"]
 MUTATE = ("next hop self ebgp", "next hop keep ebgp")
 
 T = "error wait time 1, 2; connect retry time 1; connect delay time 1;"

@@ -98,12 +98,14 @@ def run(t):
     took = time.monotonic() - t0
     assert r.text.startswith(str(N)), r
     print("排队的查询等了", round(took, 1), "秒;断了", cut(), "个")
+    t.rec("名额全满:排队等了几秒、断了几个", (round(took, 1), cut()))
     assert took < 60, took
     assert cut() == 1, f"一个人在等,断了 {cut()} 个"
     ends = [drain(c) for c in cs]
     assert [k for k, x in enumerate(ends) if not x[0]] == [0], f"断的应是第 0 个(最久):{[(k, x) for k, x in enumerate(ends) if not x[0]]}"
     assert all(x[1] == N for x in ends[1:]), "没被断的内容不全"
     print("被断的收到的最后一行:", ends[0][2][-160:])
+    t.rec("名额全满:各人是否收完、收到几个前缀", [x[:2] for x in ends])
     h.join(120)
     assert res["good"][:2] == (True, N), f"正常速度收的被断了:{res}"
     for c in (*cs, good, wait):
@@ -126,6 +128,8 @@ def run(t):
     for c in (*lows, *top):
         c.close()
     idle()
+
+    t.rec("受限口先断:各人是否收完、收到几个前缀", [x[:2] for x in ends])
 
     # 五、受限口自己的名额满了,总名额还空两个:管理口照查、谁也不断;受限口有查询在等,才断受限口里最久的,拖得更久的管理口不动
     n = cut()
@@ -150,3 +154,5 @@ def run(t):
     ends = [drain(c) for c in lows]
     assert [k for k, x in enumerate(ends) if not x[0]] == [0], f"应断受限口里最久的第 0 个:{[(k, x) for k, x in enumerate(ends) if not x[0]]}"
     assert all(drain(c)[:2] == (True, N) for c in top), "受限口的事断了管理口的"
+    t.rec("受限口名额满:各人是否收完、收到几个前缀", [x[:2] for x in ends])
+    t.rec("一共断了几个", cut())

@@ -158,7 +158,7 @@ class Watch:
 
 def once(o, name, prog, n4, n6, cap):
     import lab
-    from common import head, link
+    from common import every, head, link
     from memory import Boxed, Group
 
     first, _, then = name.partition(">")
@@ -195,7 +195,7 @@ def once(o, name, prog, n4, n6, cap):
         load = lambda k: json.load(open(states[k])) if os.path.exists(states[k]) else {"sent": {}, "ups": 0, "drops": 0}
         for k, s in enumerate(states):
             f.ask(op="spawn", argv=["python3", "-B", os.path.abspath(__file__), "sender", str(k), str(n4), str(n6), s], cwd="/", output=f"{f.dir}/err{k}")
-        lab.wait_until("上游备好", lambda: all("ready" in load(k) for k in range(o.peers)), 120)
+        lab.wait_until("上游备好", lambda: every(range(o.peers), lambda k: "ready" in load(k), o.peers), 120)
         a.ask(op="spawn", argv=["python3", "-B", os.path.join(HERE, "swap.py"), "fibwatch", f"{a.dir}/fib"], cwd="/", output=f"{a.dir}/errfib")
         d = a.daemon(impl(first), conf, start=False)
         d.write(f"state-dir = {d.dir}/state\n", "rbird.limits")
@@ -221,9 +221,9 @@ def once(o, name, prog, n4, n6, cap):
 
         def settle(v, ups, since=0.0):
             begun = time.monotonic()
-            if since:
-                wait("落选的也发完", lambda: all(os.path.exists(x) and json.load(open(x))["发完于"] > since for x in far.values()), every=0.5)
-            wait("发完", lambda: all(load(k)["ups"] > ups[k] - 1 and f"{load(k)['ups']}.{v}" in load(k)["sent"] for k in range(o.peers)), every=0.1)
+            if since and o.lose:  # 没写 --lose 就没有落选的那两路
+                wait("落选的也发完", lambda: every(far.values(), lambda x: os.path.exists(x) and json.load(open(x))["发完于"] > since, 2), every=0.5)
+            wait("发完", lambda: every(range(o.peers), lambda k: load(k)["ups"] > ups[k] - 1 and f"{load(k)['ups']}.{v}" in load(k)["sent"], o.peers), every=0.1)
             # 旁听通知,静下来才整表核对:紧着倒整张表会把写内核拖慢
             wait("写完内核", lambda: last_write(f"{a.dir}/fib", [g for g, n in zip(hops(0, v), (n4, n6)) if n], begun, lambda: written(v)) is not None, every=0.2)
             time.sleep(3)

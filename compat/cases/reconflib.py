@@ -2,7 +2,7 @@
 import re
 import time
 
-from common import head, link
+from common import every, head, link
 
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 
@@ -138,7 +138,7 @@ def check(t, igp):
         t.rec(name, f"应答 {first}\n状态时间变了的 {moved}\n新出现 {added} 消失 {gone}\n" + "\n".join(log))
         if up:
             sess = [n for n in ("up", "two", "three", "inner") if fields(n)]
-            lab.wait_until(f"{name}:会话", lambda: all(fields(n)[-1] == "Established" for n in sess), 40)
+            lab.wait_until(f"{name}:会话", lambda: every(sess, lambda n: fields(n)[-1] == "Established", 1), 40)
         else:
             time.sleep(4)
             # 反复重连时状态名是瞬时的,不比

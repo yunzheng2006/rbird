@@ -117,7 +117,7 @@ class Hold:
 def run(t):
     import lab
 
-    name, extra, bad = "默认", os.environ.get("EXTRA", "") + "\n", []
+    name, extra, bad, took = "默认", os.environ.get("EXTRA", "") + "\n", [], []
     for j, what in enumerate([*PLAIN[:1], *HOLDS, *PLAIN[1:]]):
         a, b, g, h = (t.lab.node(f"{x}{j}") for x in "abgh")
         link(a, b, "eth0", "eth0", ["192.0.2.1/29"], ["192.0.2.2/29", "192.0.2.3/29"])
@@ -155,6 +155,7 @@ def run(t):
         out = json.loads(so or json.dumps({"出错": se[-600:]}))
         if (d_ms := out.get("转发毫秒 [中位,95%,99%,最大]", [0, 0, 0, 1e9])[3]) > MOST:
             bad.append(f"{note or what}:转发最长停 {d_ms} 毫秒")
+        took.append(f"{note or what}:转发最长停 {d_ms} 毫秒")
         if isinstance(what, float) and us < what:
             bad.append(f"没测到:只占住 {us:.2f} 秒,这一档要 {what} 秒")
         if down() > n0:
@@ -164,3 +165,4 @@ def run(t):
         # "没断"靠对端日志里没有那一行:真断了必须看得到
         lab.wait_until("真断了对端日志里看得到", lambda: down() > n0, 20)
     assert not bad, bad
+    t.rec("各档占锁多久、转发最长停多久", "\n".join(took))

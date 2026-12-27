@@ -60,7 +60,13 @@ def run(t):
 
     d, p = t.dut(a, conf_a()), t.peer(b, conf_b())
     info = lambda n: (d(f"show protocols {n}").text.split("\n")[1].split()[5:] or [""])
-    up = lambda n, w=30: lab.wait_until(f"{n} 建立", lambda: info(n)[-1] == "Established", w)
+
+    def up(n, w=30):
+        try:
+            lab.wait_until(f"{n} 建立", lambda: info(n)[-1] == "Established", w)
+        except lab.Timeout:
+            t.rec(f"{n} 没建立", " ".join(info(n)))
+            raise
 
     def show(n):
         time.sleep(1.2)
@@ -95,7 +101,11 @@ def run(t):
         p("configure")
         t.rec(f"{name}:应答", d("configure").text.replace(d.dir, "<目录>"))
         if good:
-            up("x", wait)
+            # 起不来也接着做下一项:后面几项各看各的
+            try:
+                lab.wait_until("x 建立", lambda: info("x")[-1] == "Established", wait)
+            except lab.Timeout:
+                return t.rec(f"{name}:没建立", " ".join(info("x")))
             show("x")
         else:
             time.sleep(6)
@@ -110,6 +120,9 @@ def run(t):
 
     mh = "multihop 4;"
     pair("eBGP 不直连、没写 multihop", x("a"), x("b", mh), False)
+    # iBGP 默认多跳,写了 direct 才要求直连
+    pair("iBGP 不直连、写了 direct", x("a", "direct;", asn=64500, rasn=64500), x("b", asn=64500, rasn=64500), False)
+    pair("iBGP 不直连、什么也没写", x("a", asn=64500, rasn=64500), x("b", asn=64500, rasn=64500), True)
     pair("allow local as 1", x("a", mh + "allow local as 1;"), x("b", mh), True)
     pair("allow local as(不限次数)", x("a", mh + "allow local as;"), x("b", mh), True)
     pair("不认特殊团体", x("a", mh), x("b", mh + "interpret communities off;"), True)
@@ -133,3 +146,44 @@ def run(t):
     t.routes("本机另一个进程:收到", d("show route all protocol x").raw)
     t.routes("本机另一个进程:对方收到", lo("show route all protocol z").raw)
     t.rec("错误日志", "\n".join(sorted({re.sub(r"port \d+", "port N", y.split(" ", 2)[2].replace(d.dir, "<目录>")) for y in d.log().split("\n") if re.search(r"<(RMT|ERR|WARN|AUTH|BUG)>", y)})))
+    # BGP-007: 被测端的 interpret communities 行为
+    # 加 eBGP 第三方 c (AS 64502) 和 iBGP 第三方 e (AS 64500) 做旁观者;
+    # DUT 从 b 收带 NO_EXPORT / NO_ADVERTISE / NO_EXPORT_SUBCONFED 的路由,
+    # 验证:eBGP 旁观者只收到无社区的路由;iBGP 旁观者收到 NO_EXPORT 和 SUBCONFED 但不收 NO_ADVERTISE;
+    # 关掉 interpret communities 后两边都全收
+    c = t.lab.node("c")
+    e = t.lab.node("e")
+    link(a, c, "eth1", "eth0", ["192.0.2.17/29"], ["192.0.2.18/29"], 4)
+    link(a, e, "eth2", "eth0", ["192.0.2.25/29"], ["192.0.2.26/29"], 5)
+    obs_e_proc = t.peer(c, head(4) + f"protocol bgp x {{ local 192.0.2.18 as 64502; neighbor 192.0.2.17 as 64500; passive; {T} ipv4 {{ import all; export none; }}; }}\n")
+    obs_i_proc = t.peer(e, head(5) + f"protocol bgp x {{ local 192.0.2.26 as 64500; neighbor 192.0.2.25 as 64500; passive; {T} ipv4 {{ import all; export none; }}; }}\n")
+    d.write(conf_a(f"""
+protocol bgp obs_e {{ local 192.0.2.17 as 64500; neighbor 192.0.2.18 as 64502; {T} ipv4 {{ import none; export where source = RTS_BGP; }}; }}
+protocol bgp obs_i {{ local 192.0.2.25 as 64500; neighbor 192.0.2.26 as 64500; {T} ipv4 {{ import none; export where source = RTS_BGP; }}; }}
+"""))
+    d("configure")
+    up("obs_e")
+    up("obs_i")
+    lab.wait_until("eBGP 旁观者收到路由", lambda: "203.0.113" in obs_e_proc("show route").text, 20)
+    # iBGP 旁观者应同时收到 NO_EXPORT 和 SUBCONFED(只有 NO_ADVERTISE 被抑制)
+    lab.wait_until("iBGP 旁观者收到 NO_EXPORT", lambda: "198.18.1" in obs_i_proc("show route").text, 20)
+    lab.wait_until("iBGP 旁观者收到 SUBCONFED", lambda: "198.18.3" in obs_i_proc("show route").text, 20)
+    time.sleep(1.5)
+    t.routes("特殊团体:eBGP 第三方收到", obs_e_proc("show route all protocol x").raw)
+    t.routes("特殊团体:eBGP 的 SUBCONFED", obs_e_proc("show route 198.18.3.0/24 all protocol x").raw)
+    t.routes("特殊团体:iBGP 第三方收到", obs_i_proc("show route all protocol x").raw)
+    # 对照:DUT 关掉 interpret communities,两个旁观者应全收
+    d.write(conf_a(f"""
+protocol bgp obs_e {{ local 192.0.2.17 as 64500; neighbor 192.0.2.18 as 64502; interpret communities off; {T} ipv4 {{ import none; export where source = RTS_BGP; }}; }}
+protocol bgp obs_i {{ local 192.0.2.25 as 64500; neighbor 192.0.2.26 as 64500; interpret communities off; {T} ipv4 {{ import none; export where source = RTS_BGP; }}; }}
+"""))
+    d("configure")
+    up("obs_e")
+    up("obs_i")
+    # eBGP 旁观者:之前没有 NO_EXPORT 的路由,现在应该收到
+    lab.wait_until("不认时 eBGP 收到 NO_EXPORT", lambda: "198.18.1" in obs_e_proc("show route").text, 20)
+    # iBGP 旁观者:之前没有 NO_ADVERTISE 的路由,现在应该收到(这是唯一的新路由)
+    lab.wait_until("不认时 iBGP 收到 NO_ADVERTISE", lambda: "198.18.2" in obs_i_proc("show route").text, 20)
+    time.sleep(1.5)
+    t.routes("不认特殊团体时:eBGP 第三方收到", obs_e_proc("show route all protocol x").raw)
+    t.routes("不认特殊团体时:iBGP 第三方收到", obs_i_proc("show route all protocol x").raw)

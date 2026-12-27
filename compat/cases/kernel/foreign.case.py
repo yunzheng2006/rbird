@@ -7,6 +7,7 @@ from common import exits, head  # noqa: E402, F401
 
 COVERS = ["CFG-055", "KRN-004", "KRN-005", "KRN-006", "KRN-007", "KRN-014", "KRN-015", "FLT-013", "FLT-015"]
 MUTATE = ("dest = RTD_UNREACHABLE", "dest = RTD_BLACKHOLE")
+EMPTY_OK = {"退出码": "正常退出就是 0"}
 
 CONF = head() + """
 protocol static s1 {
@@ -50,6 +51,12 @@ def run(t):
     snap("外部删掉一条之后")
     a.ip("route replace 198.18.0.0/24 via 192.0.2.5 metric 640 proto bird table 3100")
     snap("外部改掉一条之后")
+    # 运行中外面冒出来的:写着是我们的(proto bird、同 metric),表里没有,下一次扫描要清掉;别人的同时加一条,不许动
+    a.ip("route add 198.18.201.0/24 via 192.0.2.4 metric 640 proto bird table 3100")
+    a.ip("route add 198.18.202.0/24 via 192.0.2.4 metric 640 proto static table 3100")
+    was = a.sh(["ip", "route", "show", "table", "3100"])
+    assert "198.18.201.0/24" in was and "198.18.202.0/24" in was, "没加进去,下面清没清就看不出来"
+    snap("运行中外面多了一条自己的、一条别人的之后")
     d.kill()
     lab.wait_until("退出", lambda: d.pid() is None)
     snap("强杀之后", 0.2)

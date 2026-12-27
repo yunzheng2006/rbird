@@ -35,6 +35,9 @@ sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 import full  # noqa: E402
 import shape  # noqa: E402
 
+sys.path.append(os.path.join(shape.HERE, "../cases"))  # 放最后:不要盖掉本目录的同名模块
+from common import every  # noqa: E402
+
 GROUPS = {
     # 硬件计数器一次最多四个:多了会轮流复用,低负载时严重失真
     "A": ["cycles:u", "instructions:u", "cycles:k", "instructions:k", "context-switches", "cpu-migrations"],
@@ -121,7 +124,7 @@ def late(r, must=True):
     """上次问过之后,OSPF hello 与 BFD 最多晚了多少毫秒、各抓到几个间隔。一个都没抓到不能写成 0:那是没量到。"""
     n = {k: len(v) for k, v in r.sniff.late.items()}
     ms = r.sniff.take()
-    if must and not all(n.values()):
+    if must and not every(n.values(), bool, 2):
         sys.exit(f"段太短,没抓到间隔:{n}")
     return {f"{k} 最多晚毫秒": ms[k] if n[k] else None for k in ms} | {f"{k} 个数": v for k, v in n.items()}
 
@@ -200,7 +203,8 @@ def collapse(rigs):
     def level():
         """能用大页的几份:都占常驻七成以上,彼此相差不超过 32 MiB。"""
         v = [(x["大页"], x["常驻"]) for x in pages(rigs).values() if x["可用大页"]]
-        return bool(v) and all(h >= 0.7 * t for h, t in v) and max(v)[0] - min(v)[0] <= 32
+        # 一份能用大页的都没有就抛 Short:合不合得成无从谈起,不必等满十分钟
+        return every(v, lambda x: x[0] >= 0.7 * x[1], 1) and max(v)[0] - min(v)[0] <= 32
     show = lambda: {k: open(THP + k).read().strip() for k in ("enabled", "defrag", *("khugepaged/" + x for x in ("max_ptes_none", *fast)))}
     was, before = {k: open(THP + "khugepaged/" + k).read() for k in fast}, pages(rigs)
     try:

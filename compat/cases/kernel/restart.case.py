@@ -7,7 +7,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
-COVERS = ["KRN-003", "KRN-008", "KRN-016", "RCF-018", "RIB-006"]
+COVERS = ["KRN-003", "KRN-008", "KRN-010", "KRN-016", "RCF-018", "RIB-006"]
 MUTATE = ("route 198.18.1.0/24 via 192.0.2.2;", "route 198.18.1.0/24 via 192.0.2.3;")
 
 
@@ -43,6 +43,9 @@ def run(t):
         # 重起时没变过的 v6 路由,bird 会重写一遍(黑洞还先删后加,有空档),rbird 不动它,更合要求(KRN-008):这种重写不比
         same = {k[2] for k, v in r.before.items() if k[0] == 6 and k[1] == 3100 and r.after.get(k) == v}
         if "强杀" in w:
+            # 官方的重写不比,本程序自己不许动它们:一删一加就是空档
+            moved = [f"{e.op} {e.net}" for e in x if e.net in same]
+            assert t.impl != "rbird" or same and not moved, (w, sorted(same), moved)
             x = [e for e in x if e.net not in same]
         t.rec(w + ":变动", "\n".join(f"{e.op} {e.net} metric {e.metric} proto {e.proto} {sorted(e.hops)}" for e in sorted(x, key=lambda e: e.net)))
         t.rec(w + ":之后", kern())
@@ -82,6 +85,8 @@ def run(t):
     time.sleep(5)
     t.rec("写入失败:内核", kern())
     t.rec("写入失败:路由", d("show route 198.18.50.0/24").raw.replace(time.strftime("%Y"), "Y")[:60])
+    # 上面那条只截到日期,标记在它后面,要单独看;没写成的有,写成了的没有
+    t.rec("写入失败:带 ! 标记", [bool(re.search(r"^(?:\d{4}.)?\S+ +unicast \[s1 [^]]*\] .*!", d(f"show route 198.18.{k}.0/24").raw, re.M)) for k in (50, 51)])
     t.rec("写入失败:日志", "\n".join(sorted({re.sub(r"^\S+ \S+ ", "", x) for x in d.log()[n:].split("\n") if re.search("<(WARN|ERR)>", x)})))
     a.ip("addr add 203.0.113.9/32 dev lo")
     lab.wait_until("源地址有了之后扫描补上", lambda: "198.18.50.0/24" in kern(), 10)

@@ -18,7 +18,9 @@ import threading
 import time
 
 sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "../harness")]
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cases"))
 import guard  # noqa: E402
+from common import every  # noqa: E402
 
 guard.isolate()
 
@@ -112,7 +114,7 @@ def main():
             return round(next(int(l.split()[1]) for l in f if l.startswith("VmRSS")) / 1024, 1)
 
     try:
-        until("会话建立", lambda: all(q.s for q in peers.values()), 40)
+        until("会话建立", lambda: every(peers.values(), lambda q: q.s, len(PEERS)), 40)
         time.sleep(3)
         r = {"dut": os.path.basename(a.dut), "start": rss()}
         s, outs = peers["feed"].s, [peers["out1"], peers["out2"]]
@@ -121,7 +123,7 @@ def main():
             at = attr(0x40, 1, b"\0") + attr(0x40, 2, struct.pack(">BBI", 2, 1, 65001)) + attr(0x40, 3, socket.inet_aton("192.0.2.10"))
             at += attr(0xC0, 32, struct.pack(">III", 64499, 0, i) + tail)
             s.sendall(msg(2, b"\0\0" + struct.pack(">H", len(at)) + at + net(i)))
-        until("全部发到", lambda: all(len(q.have) == a.count for q in outs))
+        until("全部发到", lambda: every(outs, lambda q: len(q.have) == a.count, 2))
         time.sleep(3)
         r |= {"full": rss(), "big_sent": [q.big for q in outs]}
         for i in range(a.count):

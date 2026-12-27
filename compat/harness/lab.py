@@ -46,6 +46,10 @@ class Timeout(Fail):
     """等待的条件没有出现。其余 `Fail` 都是环境或用例本身的问题。"""
 
 
+class Short(Fail):
+    """要检查的东西不够数:往下判只会是空过,不管两边一不一样都不算过。"""
+
+
 def oom_report(path, since):
     """限内存的用例收尾时调:本组的 memory.events,连同内核记下的 OOM(谁触发、上限、匿名内存、套接字、slab 各多少)。
     `since` 是用例开始的时间戳;内核里 anon、sock、slab 按字节记,这里都换成 MB。

@@ -26,6 +26,8 @@ def run(t):
     lab.wait_until("邻居", lambda: "Full/" in d("show ospf neighbors").text and " Up " in d("show bfd sessions").text, 40)
     lab.wait_until("收齐", lambda: d("show route count").text.startswith("20000"), 60)
     lab.wait_until("危急", lambda: "critical" in d("show status load").text, 10)
+    # 先证明这句日志抓得到,不然后面"没断过"等于没查
+    assert re.search(r"changed state from .* to Full", p.log()) and re.search(r"changed state from \S+ to Up", p.log()), p.log()[-800:]
     n = len(p.log())
     base = d.rss_kb()
     cs = [d.ctl() for _ in range(100)]

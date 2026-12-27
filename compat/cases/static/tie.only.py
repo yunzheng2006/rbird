@@ -10,7 +10,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["RIB-012"]
 spec = importlib.util.spec_from_file_location("order", os.path.join(os.path.dirname(os.path.abspath(__file__)), "order.case.py"))
@@ -89,3 +89,8 @@ def run(t):
     warned(n, "重配置")
     if bad:
         raise AssertionError("\n".join(bad))
+    # 每组平局各有哪些表、哪张内核表选中了谁;有一处没选出来就是没量到
+    chosen = {k: first[k] for k in first for g in ties if k in (f"a{g[0]}", f"b{g[0]}", f"内核 {g[0]}")}
+    if len(chosen) != 3 * len(ties) or not ties or not every(chosen.values(), bool, 3):
+        raise lab.Fail(f"平局的那几组没有都选出最优:{chosen}")
+    t.rec("平局各选了谁,重起五次、单独一份配置都没变", chosen)
