@@ -3,10 +3,10 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 from ospfnet import settle  # noqa: E402
 
-COVERS = ["CMD-035", "CMD-047", "OSPF-015"]
+COVERS = ["CMD-035", "CMD-047"]
 MUTATE = ('interface "to-b"', 'interface "to-x"')
 
 
@@ -29,7 +29,7 @@ def run(t):
 
     def expect(what, route, router):
         def ok():
-            return all((f"[{p} " in d(f"show route {n} protocol {p} primary").text) == route and ("router 192.0.2.9\n" in d(f"show ospf topology {p}").text) == router for p, n in Q)
+            return every(Q, lambda x: (f"[{x[0]} " in d(f"show route {x[1]} protocol {x[0]} primary").text) == route and ("router 192.0.2.9\n" in d(f"show ospf topology {x[0]}").text) == router, 2)
 
         settle(t, d, what, ok)
         for p, n in Q:

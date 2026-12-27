@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../harness"), os.path.join(HERE, "..")]
 import lab  # noqa: E402
 import routemon  # noqa: E402
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 BFD = 'protocol bfd { interface "*" { min rx interval 250 ms; min tx interval 250 ms; multiplier 4; }; }\n'
 DBG = "debug protocols { states, events };\n"
@@ -81,12 +81,13 @@ def one(impl, stall, mode, rep, out):
         nbr = lambda i, x: bool(re.search(rf"Full/.*\be{i}\b", x))
         kern = lambda: "\n".join(x for x in r.routes(3100).split("\n") if not any(y in x for y in lost))
         est = lambda n, s: bool(re.search(rf"^{n} .*Established", s, re.M))
-        up = lambda: all(est(n, s) for s in [d("show protocols").text] for n in KIND) and all(nbr(i, x) for x in [d("show ospf neighbors").text] for i in (1, 2))
+        estab = lambda names: every(names, lambda n, s=d("show protocols").text: est(n, s), len(names))
+        up = lambda: estab(KIND) and every((1, 2), lambda i, x=d("show ospf neighbors").text: nbr(i, x), 2)
         # 另有:自己的静态 1,两台的 stub 2,四条 OSPF 链路的网段 4
         whole = N * len(KIND) + 7
         good = lambda: up() and len(kern().splitlines()) == whole
         try:
-            lab.wait_until("全部建立", lambda: good() and all(est(n, d("show protocols").text) for n in GONE) and d("show ospf neighbors").text.count("Full/") == 4, 90, 0.3)
+            lab.wait_until("全部建立", lambda: good() and estab(GONE) and d("show ospf neighbors").text.count("Full/") == 4, 90, 0.3)
         except lab.Timeout:
             k = kern().splitlines()
             raise lab.Timeout("没有全部建立:\n" + d("show protocols").text + "\n" + d("show ospf neighbors").text + f"\n内核路由 {len(k)} 条,应有 {whole};不是 198.18 的:{[x for x in k if '198.18.' not in x]}") from None

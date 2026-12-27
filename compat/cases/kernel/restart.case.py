@@ -10,6 +10,10 @@ from common import head  # noqa: E402
 COVERS = ["KRN-003", "KRN-008", "KRN-010", "KRN-016", "RCF-018", "RIB-006"]
 MUTATE = ("route 198.18.1.0/24 via 192.0.2.2;", "route 198.18.1.0/24 via 192.0.2.3;")
 
+EMPTY_OK = {
+    "强杀后原样重起:变动": "配置没变,重起后内核里一条都不该动;同一份旁听在后面几步看得到变动",
+    "正常停:之后": "正常停要把自己写的路由全撤掉,表里不该剩",
+}
 
 def conf(extra="", gone=False, second=True, pfx="192.0.2.2"):
     return head() + f"""

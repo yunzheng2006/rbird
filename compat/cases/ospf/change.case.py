@@ -5,8 +5,20 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from ospfnet import *  # noqa: E402, F403
 
-COVERS = ["OSPF-006", "OSPF-013", "EXC-003"]
+COVERS = ["OSPF-013", "EXC-003"]
 MUTATE = ("cost 20;", "cost 20; stub;")
+# 这几步邻居本来就不该断;"断 to-b"那步必须断,下面的 snap 当场核对,所以空的不是没量到
+EMPTY_OK = {
+    "开始:邻居断过吗": "不该断",
+    "cost 20→15:邻居断过吗": "不该断",
+    "加 stub 口:邻居断过吗": "不该断",
+    "删 stub 口:邻居断过吗": "不该断",
+    "stub router:邻居断过吗": "不该断",
+    "还原:邻居断过吗": "不该断",
+    "不宣告 loopback:邻居断过吗": "不该断",
+    "再宣告:邻居断过吗": "不该断",
+    "恢复 to-b:邻居断过吗": "不该断",
+}
 
 IFS = {"to-b": PTP.format(10), "to-c": PTP.format(20)}
 

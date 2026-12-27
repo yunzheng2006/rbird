@@ -1,6 +1,8 @@
 """OSPF 区域与实例选项:末梢、NSSA 与转换、汇总、外部路由范围、默认路由、等价多路径上限、同一链路上的多个实例。
 
     d ──(area 2,NSSA)── a ══ 两条等价 ══ b ──(area 3,末梢)── e       a 被测;area 0 在 a、b 之间
+
+a 的 v2 把区域 2 写成点分的 0.0.0.2,v3 与对端写成数字:两种写法是同一个区。
 """
 import os
 import re
@@ -11,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 
 COVERS = [
-    "M6-ospf-rfc1583compat", "M6-ospf-rfc5838", "M6-ospf-instance-id", "M6-ospf-tick", "M6-ospf-ecmp", "M6-ospf-merge-external", "M6-ospf-stub", "M6-ospf-nssa",
+    "OSPF-001", "M6-ospf-rfc1583compat", "M6-ospf-rfc5838", "M6-ospf-instance-id", "M6-ospf-tick", "M6-ospf-ecmp", "M6-ospf-merge-external", "M6-ospf-stub", "M6-ospf-nssa",
     "M6-ospf-summary", "M6-ospf-default-nssa", "M6-ospf-default-cost", "M6-ospf-default-cost2", "M6-ospf-translator", "M6-ospf-translator-stability",
     "M6-ospf-networks", "M6-ospf-external"]
 MUTATE = ("ecmp yes limit 2;", "ecmp yes limit 1;")
@@ -26,7 +28,7 @@ def areas(v, n):
     i = lambda *l: "".join(f' interface "{k}" {{ {IF} }};' for k in l)
     # 2.x、3.x 段有的整段汇总,有的隐藏;外部的 1 汇总并改标记,2 隐藏
     return {
-        "a": f"area 0 {{ stubnet {p(1, 1)}; {i('b1', 'b2')} }};\n  area 2 {{ nssa; summary; default nssa; default cost2 77; translator; translator stability 2; networks {{ {r(2)}; {r(4)} hidden; }}; external {{ {x(1)} tag 55; {x(2)} hidden; }}; {i('d1')} }};",
+        "a": f"area 0 {{ stubnet {p(1, 1)}; {i('b1', 'b2')} }};\n  area {'0.0.0.2' if v == 4 else 2} {{ nssa; summary; default nssa; default cost2 77; translator; translator stability 2; networks {{ {r(2)}; {r(4)} hidden; }}; external {{ {x(1)} tag 55; {x(2)} hidden; }}; {i('d1')} }};",
         "b": f"area 0 {{ stubnet {p(1, 2)}; {i('a1', 'a2')} }};\n  area 3 {{ stub; summary off; default cost 33; {i('e1')} }};",
         "d": f"area 2 {{ nssa; stubnet {p(2, 1)}; stubnet {p(2, 9)}; stubnet {p(4, 1)}; stubnet {p(5, 1)}; {i('a1')} }};",
         "e": f"area 3 {{ stub; stubnet {p(3, 1)}; {i('b1')} }};",

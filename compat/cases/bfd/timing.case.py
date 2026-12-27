@@ -7,10 +7,22 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from common import head, link  # noqa: E402
+from common import every, head, link  # noqa: E402
 
 COVERS = ["BFD-003", "BFD-004", "BFD-006"]
 MUTATE = ("multiplier 5;", "multiplier 4;")
+# 报文里 diag、echo、state 为 0 是真实取值,逐字段与官方比
+EMPTY_OK = {
+    "v4:空闲时发的报文": "字段为 0 是真实取值",
+    "v4:建立后的报文": "字段为 0 是真实取值",
+    "v4:判断后的报文": "字段为 0 是真实取值",
+    "v6:空闲时发的报文": "字段为 0 是真实取值",
+    "v6:建立后的报文": "字段为 0 是真实取值",
+    "v6:判断后的报文": "字段为 0 是真实取值",
+    "对端 AdminDown:报文": "字段为 0 是真实取值",
+    "v4:剧本出错": "造报文的脚本没报错",
+    "v6:剧本出错": "造报文的脚本没报错",
+}
 CONF = head(1) + """debug protocols { events, states };
 protocol bfd fast { interface "eth0" { min rx interval 200 ms; min tx interval 300 ms; idle tx interval 1000 ms; multiplier 5; }; neighbor 192.0.2.2 dev "eth0"; neighbor 2001:db8::2 dev "eth0"; }
 """
@@ -83,6 +95,7 @@ def run(t):
         time.sleep(1)
     # 对端管理性关闭:立刻 down,诊断不是超时
     s, _, log = play([{"for": 5}, {"for": 3, "state": 0, "diag": 7}, {"for": 4}])
+    t.rec("对端 AdminDown:之前确实建立了", s[0][1][-1]["state"] == 3)
     dn = next((x["t"] - s[1][0] for x in s[1][1] if x["state"] == 1), None)
     t.rec("对端 AdminDown:0.5 秒内跟着 down", dn is not None and dn < 0.5)
     t.rec("对端 AdminDown:报文", [fields(x) for x in s[1][1] if x["state"] == 1][:1])
@@ -90,6 +103,7 @@ def run(t):
     t.rec("恢复后又建立", any(x["state"] == 3 for x in s[2][1]))
     # TTL 不是 255 的不认:先建立,再改 TTL,应按超时断
     s, _, log = play([{"for": 5}, {"for": 3, "ttl": 254, "state": 3}])
+    t.rec("TTL 254:之前确实建立了", s[0][1][-1]["state"] == 3)
     t.rec("TTL 254:不认,判为断开", any(x["state"] == 1 for x in s[1][1]))
     t.rec("TTL 254:日志", "\n".join(sorted(set(log.split("\n")))))
     # Poll 要用 Final 回
@@ -109,4 +123,6 @@ def run(t):
     with open(f + ".out") as fh:
         rows = [json.loads(x) for x in fh][1:]
     i = next(k for k, x in enumerate(rows) if x["state"] == 3)
-    t.rec("我方改间隔:发了 Poll、没断、最后按新值", (any(x["P"] for x in rows[i:]), all(x["state"] == 3 for x in rows[i:]), rows[-1]["tx"]))
+    # 12 秒里每 0.3–0.5 秒一个,建立之后至少该有十几个
+    t.rec("我方改间隔:建立后收到的够数", len(rows[i:]) >= 12)
+    t.rec("我方改间隔:发了 Poll、没断、最后按新值", (any(x["P"] for x in rows[i:]), every(rows[i:], lambda x: x["state"] == 3, 12), rows[-1]["tx"]))

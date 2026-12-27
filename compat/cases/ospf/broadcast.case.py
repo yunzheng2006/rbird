@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from ospfnet import *  # noqa: E402, F403
 
-COVERS = ["OSPF-002"]
+COVERS = ["OSPF-002", "OSPF-014"]
 MUTATE = ("priority 5;", "priority 0;")
 
 
