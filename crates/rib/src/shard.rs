@@ -554,21 +554,26 @@ enum Lane {
     /// 内核里现在那条走不通了:被撤、被过滤掉、会话断了、换了下一跳。有没有别的顶上都一样,
     /// 晚一刻就多送一刻到没人收的地方。BIRD 每条即写,没有先后之分。
     First,
+    /// 最优是从内部对端(iBGP)学来的,旧的还走得通。自家网络里的地址多半这样来,别的流量的回程、
+    /// 源地址检查可能都指望它;外部整表还在补写时不能排在后面。反射器也可能送来整张表,
+    /// 所以不并进 `Vital`,也给 `Rest` 留着名额。
+    Inner,
     /// 旧的还走得通:来了更好的,或只换了属性。
     Rest,
 }
 impl Lane {
-    const ALL: [Lane; 3] = [Lane::Vital, Lane::First, Lane::Rest];
+    const ALL: [Lane; 4] = [Lane::Vital, Lane::First, Lane::Inner, Lane::Rest];
     /// 第 `turn` 个名额依次问哪几条队,取头一条不空的。
     ///
-    /// 每十六个里 `First` 十二个、`Rest` 三个、`Vital` 一个,`Vital` 那个是从 `Rest` 里出的:
-    /// 去邻居的路再多(内核里学来整张表),撤销最多慢十五分之一,`Rest` 也总有三个。
-    fn order(turn: u8) -> [Lane; 3] {
+    /// 每十六个里 `First` 十二个、`Rest` 两个、`Vital` 和 `Inner` 各一个:哪一条再多,别的也都在前进。
+    /// `First` 空着时它那十二个先给 `Vital`,再给 `Inner`。
+    fn order(turn: u8) -> [Lane; 4] {
         use Lane::*;
         match turn % 16 {
-            0 => [Vital, Rest, First],
-            4 | 8 | 12 => [Rest, First, Vital],
-            _ => [First, Vital, Rest],
+            0 => [Vital, Rest, First, Inner],
+            8 => [Inner, Rest, First, Vital],
+            4 | 12 => [Rest, First, Vital, Inner],
+            _ => [First, Vital, Inner, Rest],
         }
     }
 }
@@ -590,7 +595,7 @@ struct Sub {
     mode: ExportMode,
     pending: PagedBits,
     /// 按 [`Lane`] 分的几条队。
-    lines: [Line; 3],
+    lines: [Line; 4],
     /// 轮到第几个名额。跨批接着数:零散变化一批只有一两条,每批重数就总轮不到后面的。
     turn: u8,
     /// 上次查看以来,几条队合起来最长有过多少,见 [`Shard::rest`]。
@@ -625,7 +630,7 @@ impl Sub {
         self.lines.iter().map(|l| l.q.len()).sum()
     }
     /// 取下一个要发的。`bar`:各条队最多取到第几个。
-    fn next(&mut self, bar: Option<[u64; 3]>) -> Option<(u32, Lane)> {
+    fn next(&mut self, bar: Option<[u64; 4]>) -> Option<(u32, Lane)> {
         self.turn = self.turn.wrapping_add(1);
         for lane in Lane::order(self.turn) {
             let l = &mut self.lines[lane as usize];
@@ -824,7 +829,7 @@ struct Mark {
     /// 是隔断:之前的发完就停下,各分片都到了,导出方换上这份上限、核过,再接着发。这样核的时候,
     /// 换之前排着的都算,之后的一条不算,与官方一件一件做的次序相同。
     bar: Option<Arc<LimitSet>>,
-    due: [u64; 3],
+    due: [u64; 4],
     feed: Option<u32>,
 }
 
@@ -3131,7 +3136,7 @@ impl Shard {
         let lane = match self.tab(t).subs.is_empty() || !(best_moved || every) {
             true => Lane::Rest,
             false => match self.lane(t, net, nb, ob) {
-                Lane::Rest if lost => Lane::First,
+                Lane::Inner | Lane::Rest if lost => Lane::First,
                 l => l,
             },
         };
@@ -3188,7 +3193,7 @@ impl Shard {
                 // 逐条导出的不写内核,也不攒
                 let late = dead && s.mode != ExportMode::Any && s.behind(net);
                 let lane = match lane {
-                    Lane::Rest if late => Lane::First,
+                    Lane::Inner | Lane::Rest if late => Lane::First,
                     l => l,
                 };
                 if (hit || late) && s.mark(me, ready, id, net, lane) {
@@ -3585,6 +3590,8 @@ impl Shard {
             Lane::Vital
         } else if self.in_nhu || nb == NONE && !self.valid(self.tab(t).nets.head(net)) {
             Lane::First
+        } else if nb != NONE && self.src(nb).peer.as_ref().is_some_and(|p| p.0.is_internal) {
+            Lane::Inner
         } else {
             Lane::Rest
         }
@@ -3780,14 +3787,16 @@ impl Shard {
                     }
                     let it =
                         self.snapshot(s, n, false, blocked.unwrap_or(Pass::Unknown), &mut b.attrs);
-                    urgent |= lane != Lane::Rest || it.routes.is_empty() || it.net.plen() == 0;
+                    urgent |= matches!(lane, Lane::Vital | Lane::First)
+                        || it.routes.is_empty()
+                        || it.net.plen() == 0;
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
                 self.reap(s.table, n);
             }
         }
-        // 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另两条里一个前缀最多一个
+        // 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另几条里一个前缀最多一个
         const REST: usize = Lane::Rest as usize;
         let rest = &mut s.lines[REST];
         if rest.q.len() > 1024 && rest.q.len() > 2 * self.tab(s.table).nets.len() {
@@ -5093,6 +5102,12 @@ mod tests {
             deterministic_med: det,
         }))
     }
+    /// 外部对端。
+    fn outer(id: u32) -> PeerRef {
+        let mut p = (*peer(id, false).0).clone();
+        (p.is_internal, p.is_interior, p.remote_as) = (false, false, 64497);
+        PeerRef(Arc::new(p))
+    }
     /// 来源 `id` 对第 `k` 个前缀的更新:走哪个下一跳、邻居 AS、MED;`None` 是撤销。
     fn bgp(s: &mut Shard, k: u32, p: &PeerRef, r: Option<(&Arc<Host>, u32, u32)>) {
         bgp_on(s, CH, k, p, r)
@@ -5167,7 +5182,7 @@ mod tests {
         let n = s.tab(T).nets.find(&nth(k))?;
         let sub = s.subs[sub].as_ref().unwrap();
         let on = |l: &Lane| sub.lines[*l as usize].has.test(n);
-        [Lane::Vital, Lane::First]
+        [Lane::Vital, Lane::First, Lane::Inner]
             .into_iter()
             .find(on)
             .or(sub.pending.test(n).then_some(Lane::Rest))
@@ -5235,10 +5250,14 @@ mod tests {
             ("从没送过,撤的是落选的", false, &[(2, None, 0)], Some(Rest)),
         ];
         let mut wrong = vec![];
-        for (what, sent, steps, want) in cases {
+        let both = [true, false].map(|x| cases.map(|c| (x, c)));
+        for (inner, (what, sent, steps, want)) in both.into_iter().flatten() {
             let mut s = bgp_shard(1);
             let hosts: Vec<_> = (0..4).map(|k| track(&s, k, 1)).collect();
-            let peers: Vec<_> = (0..4).map(|i| peer(i, false)).collect();
+            let one = |i| if inner { peer(i, false) } else { outer(i) };
+            let peers: Vec<_> = (0..4).map(one).collect();
+            // 平常的:内部对端学来的单独一条队
+            let want = want.map(|l| if l == Rest && inner { Inner } else { l });
             let (id, q) = follow(&mut s, 8);
             idle(&mut s);
             bgp(&mut s, 0, &peers[1], Some((&hosts[0], 1, 1)));
@@ -5254,7 +5273,7 @@ mod tests {
             }
             let got = lane_of(&s, id, 0);
             if got != want {
-                wrong.push(format!("{what}:排在 {got:?},该是 {want:?}"));
+                wrong.push(format!("{what}(内部 {inner}):排在 {got:?},该是 {want:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -5303,7 +5322,215 @@ mod tests {
         assert_eq!(got, N as usize);
         let now = popped(&s);
         let by = |l: Lane| now[l as usize] - was[l as usize];
-        assert_eq!((by(Lane::First), by(Lane::Rest)), (N as u64, 0));
+        let slow = by(Lane::Inner) + by(Lane::Rest);
+        assert_eq!((by(Lane::First), slow), (N as u64, 0));
+    }
+
+    /// (第几个前缀, 最优的来源和 MED);撤销为 `None`。
+    type Got = (u32, Option<(u32, u32)>);
+
+    /// 取一批,照真的取法把分片叫醒。
+    fn grab(s: &mut Shard, id: usize, q: &SubQueue) -> Option<Vec<Got>> {
+        idle(s);
+        let (_, b, wake, _) = q.pop()?;
+        if wake {
+            s.urgent(Urgent::Ready(id as u32));
+        }
+        let one = |i: &NetState| {
+            let Net::Ip4(p) = i.net else { panic!() };
+            let best = i.routes.first().map(|r| {
+                let med = match b.attrs[r.at as usize].0.get(AttrCode::BGP_MED) {
+                    Some(AttrRef::U32(m)) => m,
+                    _ => 0,
+                };
+                (r.src.global, med)
+            });
+            (u32::from(p.addr()) >> 8 & 0xffff, best)
+        };
+        Some(b.items.iter().map(one).collect())
+    }
+    fn grab_all(s: &mut Shard, id: usize, q: &SubQueue) -> Vec<Got> {
+        let mut v = vec![];
+        while let Some(x) = grab(s, id, q) {
+            v.extend(x);
+        }
+        v
+    }
+
+    /// 订阅一个,空表的完整下发先走完:途中到的前缀会再送一遍,数起来就不准了。
+    fn fed(s: &mut Shard, window: u32) -> (usize, Arc<SubQueue>) {
+        let (id, q) = follow(s, window);
+        assert!(grab_all(s, id, &q).is_empty());
+        (id, q)
+    }
+
+    /// 外部整表积压着,后到的一条内部路由不排在它后面。
+    #[test]
+    fn an_inner_route_passes_a_big_outer_backlog() {
+        const N: u32 = 5000;
+        let mut s = bgp_shard(64);
+        let h = track(&s, 1, 1);
+        let (out, inn) = (outer(1), peer(2, false));
+        let (id, q) = fed(&mut s, 2);
+        for k in 0..N {
+            bgp(&mut s, k, &out, Some((&h, 1, 1)));
+        }
+        idle(&mut s);
+        bgp(&mut s, N, &inn, Some((&h, 1, 1)));
+        assert_eq!(lane_of(&s, id, N), Some(Lane::Inner));
+        let v = grab_all(&mut s, id, &q);
+        assert_eq!(v.len(), N as usize + 1);
+        let at = v.iter().position(|x| x.0 == N).unwrap();
+        // 已经组好的两批改不了,之后头一批就有它
+        let limit = 3 * s.rib.tuning.export_batch;
+        assert!(at < limit, "排在第 {at} 个");
+    }
+
+    /// 哪条队送来整张表,别的都还在前进,最后一条不少。
+    #[test]
+    fn no_lane_starves() {
+        use Lane::*;
+        const N: u32 = 4000;
+        let mut s = bgp_shard(64);
+        let (a, b) = (track(&s, 1, 1), track(&s, 2, 1));
+        let (out, inn) = (outer(1), peer(2, false));
+        let (id, q) = fed(&mut s, 2);
+        // 第三段先送出去,再撤掉
+        for k in 2 * N..3 * N {
+            bgp(&mut s, k, &out, Some((&a, 1, 1)));
+        }
+        assert_eq!(grab_all(&mut s, id, &q).len(), N as usize);
+        for k in 0..N {
+            bgp(&mut s, k, &out, Some((&a, 1, 1)));
+            bgp(&mut s, N + k, &inn, Some((&b, 1, 1)));
+            bgp(&mut s, 2 * N + k, &out, None);
+            put(&mut s, 3 * N + k);
+        }
+        for (k, l) in [(0, Rest), (N, Inner), (2 * N, First), (3 * N, Vital)] {
+            assert_eq!(lane_of(&s, id, k + N - 1), Some(l));
+        }
+        let v = grab_all(&mut s, id, &q);
+        assert_eq!(v.len(), 4 * N as usize);
+        let of = |v: &[(u32, _)], k| v.iter().filter(|x| x.0 / N == k).count();
+        // 四条都满着时:每十六个里各至少这么多
+        for (k, least) in [(0, 2), (1, 1), (2, 12), (3, 1)] {
+            let n = of(&v[..1600], k);
+            assert!(n + 8 >= 100 * least, "第 {k} 段头 1600 个里只有 {n} 个");
+        }
+    }
+
+    /// 同一前缀先后落在不同的队里:只送最新的样子,一次;旧的不会后到。
+    #[test]
+    fn a_prefix_in_two_lanes_is_sent_once_and_latest() {
+        const N: u32 = 1000;
+        let mut s = bgp_shard(64);
+        let h = track(&s, 1, 1);
+        let (out, inn) = (outer(1), peer(2, false));
+        let (id, q) = fed(&mut s, 1);
+        for k in 0..N {
+            bgp(&mut s, k, &out, Some((&h, 1, 1)));
+        }
+        idle(&mut s);
+        let k = N - 1;
+        // 外部的撤了,换成内部的,内部的又改两次
+        bgp(&mut s, k, &inn, Some((&h, 1, 5)));
+        bgp(&mut s, k, &out, None);
+        bgp(&mut s, k, &inn, Some((&h, 1, 6)));
+        bgp(&mut s, k, &inn, Some((&h, 1, 7)));
+        // 反过来:先内部,再被外部的盖过
+        bgp(&mut s, N, &inn, Some((&h, 1, 5)));
+        bgp(&mut s, N, &out, Some((&h, 1, 1)));
+        let v = grab_all(&mut s, id, &q);
+        let of = |k| {
+            v.iter()
+                .filter(|x| x.0 == k)
+                .map(|x| x.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(k), [Some((2, 7))]);
+        assert_eq!(of(N), [Some((1, 1))]);
+        assert_eq!(v.len(), N as usize + 1);
+    }
+
+    /// 排着时撤销:没送过的不必送;送过的一定撤,而且之后不会再冒出旧的。
+    #[test]
+    fn a_withdrawal_overtakes_what_it_cancels() {
+        const N: u32 = 1000;
+        let mut s = bgp_shard(64);
+        let h = track(&s, 1, 1);
+        let (out, inn) = (outer(1), peer(2, false));
+        let (id, q) = fed(&mut s, 1);
+        bgp(&mut s, N, &inn, Some((&h, 1, 1)));
+        assert_eq!(grab_all(&mut s, id, &q), [(N, Some((2, 1)))]);
+        for k in 0..N {
+            bgp(&mut s, k, &out, Some((&h, 1, 1)));
+        }
+        idle(&mut s);
+        // 送过的:改一次(排进 `Inner`),再撤
+        bgp(&mut s, N, &inn, Some((&h, 1, 2)));
+        bgp(&mut s, N, &inn, None);
+        assert_eq!(lane_of(&s, id, N), Some(Lane::First));
+        // 没送过的:来了又走
+        bgp(&mut s, N + 1, &inn, Some((&h, 1, 1)));
+        bgp(&mut s, N + 1, &inn, None);
+        // 撤了又来
+        bgp(&mut s, N + 2, &inn, Some((&h, 1, 1)));
+        bgp(&mut s, N + 2, &inn, None);
+        bgp(&mut s, N + 2, &inn, Some((&h, 1, 3)));
+        let v = grab_all(&mut s, id, &q);
+        let of = |k| {
+            v.iter()
+                .filter(|x| x.0 == k)
+                .map(|x| x.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(N), [None]);
+        assert!(of(N + 1).iter().all(Option::is_none), "{:?}", of(N + 1));
+        assert_eq!(of(N + 2), [Some((2, 3))]);
+    }
+
+    /// 内外两个来源随机宣告、改、撤,边改边取:取的一方照收到的次序记账,最后和表里的最优逐条相同。
+    #[test]
+    fn random_changes_end_up_as_the_table() {
+        for seed in 1..=20u64 {
+            let mut s = bgp_shard(8);
+            let hosts = [track(&s, 1, 1), track(&s, 2, 1)];
+            let peers = [outer(1), peer(2, false)];
+            let (id, q) = fed(&mut s, 2);
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut roll = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            let mut has = HashMap::new();
+            let mut note = |v: Vec<Got>| {
+                for (k, r) in v {
+                    match r {
+                        Some(r) => has.insert(k, r),
+                        None => has.remove(&k),
+                    };
+                }
+            };
+            for med in 0..6000 {
+                let (k, p) = (roll(300) as u32, roll(2) as usize);
+                let h = &hosts[roll(2) as usize];
+                let r = (roll(4) > 0).then_some((h, 1, med));
+                bgp(&mut s, k, &peers[p], r);
+                if roll(200) == 0 {
+                    note(grab(&mut s, id, &q).unwrap_or_default());
+                }
+            }
+            note(grab_all(&mut s, id, &q));
+            for k in 0..300 {
+                assert_eq!(
+                    has.get(&k).map(|r| r.0),
+                    best(&s, k),
+                    "种子 {seed},第 {k} 个"
+                );
+            }
+        }
     }
 
     /// 原最优的下一跳变差、还没轮到重算时,它换成了走别的下一跳的路由:比旧的好,却不如
