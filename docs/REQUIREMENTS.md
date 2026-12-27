@@ -5,16 +5,16 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 <!-- 统计开始 -->
 | 里程碑 | 条数 | 有用例(官方 bird 已跑通) | 有用例(rbird 专有) | rbird 通过(当前候选) | 旧版结果 | 不一致 |
 |---|---|---|---|---|---|---|
-| 1 | 240 | 215 | 6 | 0 | 200 | 11 |
-| 2 | 116 | 91 | 2 | 0 | 75 | 9 |
+| 1 | 240 | 215 | 8 | 0 | 199 | 11 |
+| 2 | 120 | 87 | 3 | 0 | 69 | 9 |
 | 3 | 5 | 0 | 4 | 0 | 4 | 0 |
 | 4 | 109 | 8 | 55 | 0 | 50 | 9 |
 | 5 | 2 | 0 | 0 | 0 | 0 | 0 |
 | 6 | 424 | 117 | 1 | 0 | 117 | 0 |
-| **1–4 合计(替换前必须全绿)** | 470 | 314 (67%) | 67 | 0 | 329 | 29 |
-| 全部 | 896 | 431 (48%) | 68 | 0 | 446 | 29 |
+| **1–4 合计(替换前必须全绿)** | 474 | 310 (65%) | 70 | 0 | 322 | 29 |
+| 全部 | 900 | 427 (47%) | 71 | 0 | 439 | 29 |
 
-用例 98 个已在官方 bird 上跑通且两遍一致,18 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/words、cases/cli/ifaces、cases/filter/evalroa、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/ifopts、cases/rpki/stall、cases/static/metric。
+用例 98 个已在官方 bird 上跑通且两遍一致,37 个还没有:cases/bgp/edges、cases/bgp/ifdown、cases/bgp/limitreset、cases/bgp/longstale、cases/bgp/outlimit、cases/bgp/outpaths、cases/bgp/outstuck、cases/bgp/words、cases/cli/ifaces、cases/filter/evalroa、cases/interop/rosbulk、cases/interop/routeros、cases/kernel/firstscan、cases/kernel/ifdown、cases/kernel/persist、cases/kernel/samekey、cases/load/bfdbusy、cases/load/flapping、cases/load/frozen、cases/ospf/areas、cases/ospf/defaults、cases/ospf/ifopts、cases/ospf/loaddr、cases/ospf/nbrstate、cases/ospf/ptpopts、cases/ospf/refresh、cases/ospf/stubrouter、cases/ospf/twoll、cases/pipe/limit、cases/pipe/refeed、cases/rib/unreach2、cases/rpki/family、cases/rpki/reconf、cases/rpki/refuse、cases/rpki/stall、cases/static/many、cases/static/metric。
 <!-- 统计结束 -->
 
 ## 怎么读
@@ -43,7 +43,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CFG-005 | 1 | `router id A.B.C.D;`;没写时按接口地址选(见 B/nest/iface.c:660) | 上层系统 | 用例 | conf, daemon | conf/lang | 旧版结果 |
 | CFG-006 | 1 | `timeformat base/log/protocol/route iso long;`;**不写时**用默认格式 | 上层系统 | 用例:两种格式下 show protocols / show route / 日志 | conf, cli, daemon | cli/show | 旧版结果 |
 | CFG-007 | 1 | `ipv4 table 名;` `ipv6 table 名;`,包括**重复声明默认表** `master4` / `master6` | 上层系统 | 用例 | conf, rib | cli/show | 旧版结果 |
-| CFG-008 | 2 | `roa4 table` `roa6 table` | 上层系统 | 用例 | conf, rib | rpki/rtr | 旧版结果 |
+| CFG-008 | 2 | `roa4 table` `roa6 table` | 上层系统 | 用例 | conf, rib | rpki/rtr<br>rpki/reconf(官方未跑通) | 未测 |
 | CFG-009 | 1 | `define 名 = 表达式;`:整数、前缀集(单行、多行、一条一行) | 上层系统 | 用例 | conf | filter/eval | 旧版结果 |
 | CFG-010 | 2 | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | 上层系统 | 用例:5 万条;计时 | conf, filter | — | 不一致 |
 | CFG-011 | 2 | `debug protocols { states };` | 上层系统 | 用例:日志出现状态变化 | conf, daemon | ix/rs | 旧版结果 |
@@ -104,9 +104,9 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | CFG-094 | 1 | `export where dest = RTD_UNICAST`:下一跳从可达变不可达时,**对端表里的路由被撤掉**(属性变化触发重新过滤) | 上层系统 | 用例 | rib | pipe/cond | 旧版结果 |
 | CFG-095 | 2 | 成环的 pipe 不死循环,给出 `Pipe collision detected` 日志 | B/nest/rt-table.c:1331 | 用例 | rib | static/tables | 旧版结果 |
 | CFG-096 | 2 | **有意不同(协调方定):** 配置文件写错、或控制口命令里的过滤器表达式写错时,官方末尾列出"接下来可以写什么"(`expecting …`),这段由语法生成工具产生,rbird 不列;错误码、退出码、文件名、行号和前半句仍须一致。**控制口命令本身写错不在此列,候选仍照官方逐字比。**用例只许抹掉这一段,并打印抹掉的次数 | 协调方定 | 有意不同 | conf | — | 有意不同 |
-| CFG-097 | 1 | 同一次 `configure` 里既换 pipe 的过滤器、又删或改静态路由:先做完配置里的删改再重灌,对端表里不得短暂出现已经删掉的路由,也不得通知出去 | 实跑(12-26):rbird 重灌排在删除之前,多发了一下,官方没有 | 用例:旁听对端表和 eBGP 实收,看全过程 | rib | — | 不一致 |
-| CFG-098 | 1 | pipe 的 `import limit`、`export limit` 四种动作都要生效:写日志、停或重启 pipe、`[HIT]` 显示,与官方相同 | 实跑(12-26):`export limit` 到了 rbird 只挡不办,没有日志,`disable` 不停 | 用例:两个方向、四种动作,降到以下再超,重启后又撞上 | conf, rib | — | 不一致 |
-| CFG-099 | 2 | 几万条静态路由全改时,`configure` 的用时随条数线性增长,不高于官方;期间控制口和 BFD 不受影响 | 实跑(12-26):旧程序按平方增长,6 万条十秒以上,官方不到 0.3 秒 | 用例:1.5 万、6 万条,带不带附加语句各一组;另量主线程连续占住多久 | conf, daemon | — | 不一致 |
+| CFG-097 | 1 | 同一次 `configure` 里既换 pipe 的过滤器、又删或改静态路由:先做完配置里的删改再重灌,对端表里不得短暂出现已经删掉的路由,也不得通知出去 | 实跑(12-26):rbird 重灌排在删除之前,多发了一下,官方没有 | 用例:旁听对端表和 eBGP 实收,看全过程 | rib | pipe/refeed(官方未跑通) | 不一致 |
+| CFG-098 | 1 | pipe 的 `import limit`、`export limit` 四种动作都要生效:写日志、停或重启 pipe、`[HIT]` 显示,与官方相同 | 实跑(12-26):`export limit` 到了 rbird 只挡不办,没有日志,`disable` 不停 | 用例:两个方向、四种动作,降到以下再超,重启后又撞上 | conf, rib | pipe/limit(官方未跑通) | 不一致 |
+| CFG-099 | 2 | 几万条静态路由全改时,`configure` 的用时随条数线性增长,不高于官方;期间控制口和 BFD 不受影响 | 实跑(12-26):旧程序按平方增长,6 万条十秒以上,官方不到 0.3 秒 | 用例:1.5 万、6 万条,带不带附加语句各一组;另量主线程连续占住多久 | conf, daemon | static/many(官方未跑通) | 不一致 |
 
 ### 1.6 组合结构(上层系统会用到的整套写法)
 
@@ -217,8 +217,8 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | BGP-055 | 1 | iBGP 通道写 `igp table X;`(v4、v6 各自):下一跳只在 X 里解析;同一台上有的会话写、有的不写,互不影响;给一条会话加上或去掉它时,会话重置与否同官方 | 上层系统 | 用例:逐条会话切换,比会话建立次数与解析结果 | bgp, rib | bgp/igptable | 旧版结果 |
 | BGP-056 | 1 | 用 `-R` 起来恢复时,何时放开与官方一致:有会话写在配置里却一直没建立、有对端从不发 End-of-RIB 时,都等到上限;全局 `graceful restart wait N` 能缩短上限;会话写 `graceful restart off` 的不参与等待。等待期间对外已保留的路由不撤、内核里已有的不删,放开之后与正常启动逐条相同。**两个程序互相交接也一样**:官方停下由本程序带 `-R` 接手,以及反过来。用例没覆盖:缺省上限 240 秒、大表、RouterOS 对端,由逐台换装演练验。GR 默认 aware(BGP_GR_AWARE=2,config.Y:78),OSPF 默认 aware(OSPF_GR_AWARE=1,config.Y:229),**默认那一档必测** | 协调方;B/nest/proto.c graceful restart 一段 | 用例:四种情形各自的放开时刻(差不超过 1 秒)、对端手里的路由有没有撤过 | bgp, daemon | bgp/handover.only(专有)<br>bgp/recover | 旧版结果 |
 | BGP-057 | 1 | 平滑重启(`graceful restart`)停机时,断开之前不向任何对端撤销路由:从一个会话学来、发给另一个会话的,对端收到的撤销为 0,对端照样替我们保留;内核协议学来的同样。会话分在几个线程上也一样 | 官方单线程,停机时先断开后清表 | 用例:两个以上会话、多线程,旁听另一侧对端收到的撤销;先用没修的程序证明判得出来 | bgp, daemon | bgp/stopleak | 旧版结果 |
-| BGP-058 | 1 | 同一次 `configure` 既删路由、又把 `export limit` 调到旧条数以下:删完不超的不得误报超限,会话不得因此停掉;真超的一定报,只报一次。对端一直不收时,核之前 `Export limit` 后面写 `[NOT CHECKED YET]`(**有意不同**,官方是同步的,没有这句)。已知差别:调低之后马上又删路由,可能少报一次 | 实跑(12-26):2000 条删到 5 条、上限 50,rbird 十次误报九次,官方没有 | 用例:四种动作,最优、合并、add-path 各种导出方式,对端卡住不读 | rib | — | 不一致 |
-| BGP-059 | 1 | 每次 `configure`,接收、导入、导出上限的状态都从头算,再按现有条数核一遍;`block` 挡住以后,条数降下来或把上限抬高再 `configure`,后来的路由要进得来。只用 `debug` 命令时不复位 | B/nest/proto.c channel_reconfigure、channel_verify_limits;实跑(12-26):rbird 一直挡着 | 用例:三种上限乘四种动作;另贴着上限边灌边换配置,量最多多收几条 | conf, rib | — | 不一致 |
+| BGP-058 | 1 | 同一次 `configure` 既删路由、又把 `export limit` 调到旧条数以下:删完不超的不得误报超限,会话不得因此停掉;真超的一定报,只报一次。对端一直不收时,核之前 `Export limit` 后面写 `[NOT CHECKED YET]`(**有意不同**,官方是同步的,没有这句)。已知差别:调低之后马上又删路由,可能少报一次 | 实跑(12-26):2000 条删到 5 条、上限 50,rbird 十次误报九次,官方没有 | 用例:四种动作,最优、合并、add-path 各种导出方式,对端卡住不读 | rib | bgp/outlimit(官方未跑通)<br>bgp/outpaths(官方未跑通)<br>bgp/outstuck(官方未跑通) | 不一致 |
+| BGP-059 | 1 | 每次 `configure`,接收、导入、导出上限的状态都从头算,再按现有条数核一遍;`block` 挡住以后,条数降下来或把上限抬高再 `configure`,后来的路由要进得来。只用 `debug` 命令时不复位 | B/nest/proto.c channel_reconfigure、channel_verify_limits;实跑(12-26):rbird 一直挡着 | 用例:三种上限乘四种动作;另贴着上限边灌边换配置,量最多多收几条 | conf, rib | bgp/limitreset(官方未跑通) | 不一致 |
 | BGP-004 | 1 | `rr client;`:反射、`originator_id` 与 `cluster_list`、环路丢弃 | 上层系统 | 用例:三节点 | bgp | bgp/ibgp<br>bgp/edges(官方未跑通) | 待核 |
 | BGP-005 | 1 | iBGP 学来的不再发给普通 iBGP 邻居 | B/proto/bgp/attrs.c:1740 | 用例 | bgp | bgp/edges(官方未跑通) | 待核 |
 | BGP-006 | 2 | `rs client;`:路径不加自己、下一跳保留、MED 等属性透传;不把路由发回来源(靠过滤器) | 上层系统 | 用例 | bgp | ix/rs | 旧版结果 |
@@ -258,31 +258,31 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| OSPF-001 | 2 | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | 上层系统 | 用例 | ospf | ospf/basic | 待核 |
-| OSPF-002 | 2 | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | 上层系统 | 用例 | ospf | ospf/broadcast | 待核 |
-| OSPF-003 | 2 | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | 上层系统 | 用例:抓 hello 掩码 | ospf | ospf/basic | 待核 |
+| OSPF-001 | 2 | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | 上层系统 | 用例 | ospf | ospf/basic<br>ospf/areas(官方未跑通) | 待核 |
+| OSPF-002 | 2 | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | 上层系统 | 用例 | ospf | ospf/broadcast<br>ospf/defaults(官方未跑通) | 待核 |
+| OSPF-003 | 2 | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | 上层系统 | 用例:抓 hello 掩码 | ospf | ospf/ptpopts(官方未跑通) | 待核 |
 | OSPF-004 | 2 | `stub; cost N;` 接口:宣告网段、不发 hello | 上层系统 | 用例 | ospf | ospf/basic | 待核 |
 | OSPF-005 | 2 | `stubnet P { cost N; };` | 上层系统 | 用例 | ospf | ospf/basic | 旧版结果 |
-| OSPF-006 | 2 | `stub router yes;`:router-LSA 度量取最大,自己的网段仍可达,别人不穿它 | 上层系统 | 用例:三节点 | ospf | ospf/change | 旧版结果 |
+| OSPF-006 | 2 | `stub router yes;`:router-LSA 度量取最大,自己的网段仍可达,别人不穿它 | 上层系统 | 用例:三节点 | ospf | ospf/stubrouter(官方未跑通) | 未测 |
 | OSPF-007 | 2 | `bfd yes;`:BFD 断立即拆邻居,不等 dead | 上层系统 | 用例:计时 | ospf, bfd | bfd/ospf | 旧版结果 |
 | OSPF-008 | 2 | 导入过滤器按 `net ~` 拒绝;导出 `none` 或只放主机路由作 E1(`ospf_metric1`) | 上层系统 | 用例 | ospf, rib | ospf/basic | 旧版结果 |
 | OSPF-009 | 2 | 学到的路由来源区分 `OSPF / OSPF-IA / OSPF-E1 / OSPF-E2`,preference 150,度量与 `show route` 的写法 `(150/20)`、`E1` | 上层系统;B/proto/ospf/ospf.c:568 | 用例 | ospf, cli | ospf/basic | 旧版结果 |
-| OSPF-010 | 2 | 等价多路径:默认开(rt_default_ecmp=16,netlink.c:34),上限 16,写进内核多下一跳。**默认那一档必测**:不写 ecmp 时确实等价且写多下一跳 | 上层系统;B/proto/ospf/config.Y | 用例 | ospf, sys | ospf/basic | 旧版结果 |
-| OSPF-011 | 2 | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | B/proto/ospf/lsupd.c、topology.c | 用例:重启节点 | ospf | ospf/restart | 待核 |
-| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/restart<br>ospf/stopext | 旧版结果 |
+| OSPF-010 | 2 | 等价多路径:默认开(rt_default_ecmp=16,netlink.c:34),上限 16,写进内核多下一跳。**默认那一档必测**:不写 ecmp 时确实等价且写多下一跳 | 上层系统;B/proto/ospf/config.Y | 用例 | ospf, sys | ospf/basic<br>ospf/defaults(官方未跑通) | 未测 |
+| OSPF-011 | 2 | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | B/proto/ospf/lsupd.c、topology.c | 用例:重启节点 | ospf | ospf/restart<br>ospf/refresh(官方未跑通) | 待核 |
+| OSPF-012 | 2 | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | 上层系统 | 用例 | ospf | ospf/linkloss.only(专有)<br>ospf/restart<br>ospf/stopext | 未测 |
 | OSPF-013 | 2 | 改 cost 只重发 LSA 不断邻居;加删接口不影响其余邻居 | 上层系统;B/proto/ospf/ospf.c:675 | 用例(RCF-*) | ospf | ospf/change | 旧版结果 |
-| OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic | 待核 |
-| OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/leave | 待核 |
+| OSPF-014 | 2 | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | 上层系统 | 用例 | ospf, cli | ospf/basic<br>ospf/broadcast<br>ospf/nbrstate(官方未跑通) | 待核 |
+| OSPF-015 | 2 | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | 上层系统 | 用例 | ospf, sys | ospf/loaddr(官方未跑通) | 待核 |
 | OSPF-016 | 2 | v3 使用 link-local 下一跳;`show route` `via fe80::… on if` | 上层系统 | 用例 | ospf | ospf/basic | 旧版结果 |
 | OSPF-017 | 2 | 与官方 bird 混跑:同一区域里一台换成 rbird,数据库与路由一致 | DESIGN 1 | 用例:LSDB 对照 | ospf | ospf/restart | 旧版结果 |
-| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同。OSPF GR 默认 aware(OSPF_GR_AWARE=1,config.Y:229),处理对端 Grace-LSA,**默认那一档必测** | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext | 待核 |
-| OSPF-019 | 2 | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down),量邻居消失与路由撤掉的时刻,与官方比。**默认那一档必测** | 默认值审计;B/proto/ospf/config.Y:479 | 用例:拔链路后邻居状态变化时刻 | ospf, sys | — | 未测 |
+| OSPF-018 | 2 | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之前不冲刷引入的外部路由,与官方同。OSPF GR 默认 aware(OSPF_GR_AWARE=1,config.Y:229),处理对端 Grace-LSA,**默认那一档必测** | 协调方;实跑(官方约 2 毫秒断开) | 用例:四种停法,在邻居上计时并数收到的冲刷 | ospf, daemon | ospf/stopext<br>ospf/defaults(官方未跑通) | 待核 |
+| OSPF-019 | 2 | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down),量邻居消失与路由撤掉的时刻,与官方比。**默认那一档必测** | 默认值审计;B/proto/ospf/config.Y:479 | 用例:拔链路后邻居状态变化时刻 | ospf, sys | ospf/defaults(官方未跑通) | 未测 |
 | OSPF-020 | 2 | 一个邻居发来的请求不得让待发报文无限攒大:同一批报文里对同一邻居重复要的同一条 LSA 只答一次;数据库应答的字节有上限:每个邻居按整库大小的若干倍、且不低于一个固定下限(建议 1 MB),给全部邻居的应答合计另有封顶,免得邻居先把库灌大再撑;合计只数应答,泛洪和重传不占它的份额,否则一个邻居灌大 LSA 就能把别人的应答挡掉(泛洪、重传自己的上限归 OVL-040);数值写明依据。目标网络每实例约 100–130 条 LSA、整库约 10 KB,库大十倍时正常邻居初次同步也不得碰到。超了丢掉的,靠对方按重传间隔再要。实际规模到十倍(约 130 条、1300 条)根本不许碰到上限,一条不丢,用时不超过同场官方加一个重传周期(协调方定);碰得到上限的大库归 OSPF-021。被人故意这样发时,别的邻居的 hello 与 BFD 不受影响 | 协调方定(12-25);读代码查出 | 用例:一份塞满同一条大 LSA 的请求、一份塞满旧版本 LSA 的更新,各量应答字节、待发总量与常驻的峰值;真实大小的 LSDB 初次同步,一条不丢;同时看另一个邻居的 hello、BFD。反证:去掉去重与上限,同一报文必须量到内存暴涨 | ospf | ospf/flood.only(专有) | 未测 |
 | OSPF-021 | 2 | 故意造的、碰得到 OSPF-020 那道上限的大库(约 8 MB、约 20 MB,七个邻居同时初次同步):每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限,向上取整"个重传周期,最后都到 Full、库逐条相同。界不改;判定以被测照常运行、不人为停顿的那种为准,最接近实际部署(协调方定) | 协调方定(12-25);实跑:约 8 MB 的库官方约 20 到 30 秒、rbird 约 55 到 60 秒,对端套接字丢的报文约为官方的两到三倍;去掉上限的程序、没有 OSPF-020 改动的旧程序都一样慢,不是上限造成的;为什么让邻居多丢一倍还没查清。**挡铺开,不挡第一台**(协调方定) | 用例:两种大小各两遍,先后倒过来,被测不停;走走停停、放大对端收包缓冲两种只用来找原因;记两边各邻居丢了几个报文、每 100 毫秒发出多少 | ospf | — | 不一致 |
 | OSPF-022 | 2 | 协议里写 `graceful restart yes`:要能接受,不得拒绝整份配置;带 `-R` 起来时占住恢复期,等首次算完才放开(与 KRN-026 同一套等待,上限也同)。停机时宣告 Grace-LSA 等其余部分(M6-ospf-graceful-restart)没做之前,启动时写一条警告说明哪部分不生效,不得悄悄当作全做了 | 协调方定(12-25);B/proto/ospf/ospf.c:229–275、318;现在拒绝整份配置 | 用例:v2、v3 各写一份,`-p` 通过;带 `-R` 起来,`show status` 里等待的通道含 OSPF,算完才放开;`aware`、`off`、不写与原来相同 | ospf, conf | — | 不一致 |
 | OSPF-023 | 2 | 两个 v3 协议写了同一个接口、同一个实例号(v2 还要网段地址相同):先起的启用,后来的停在 Down;先起的停掉或撤下接口后由后来的接上。没有用例,读代码得出:rbird 两个都启用(锁只在实例内,`ospf/src/iface.rs` 的 `lock_key`;`daemon/src/ospfd.rs` 的 `open` 不查别的实例) | B/proto/ospf/iface.c:664-673、B/nest/locks.c:41-53 | 用例:未写 | ospf, daemon | — | 未测 |
 | OSPF-024 | 2 | 校时(墙上时间跳变,往前往回都算)之后,口令的有效期从下一个收发的报文起就按新时间判;v2 认证序号只在接口头一次发包时取墙上时间,之后只递增,校时不回头改 | B/sysdep/unix/io.c:301-330、B/nest/password.c:20-72、B/proto/ospf/packet.c:88-99 | 单测:校时后不动接口,口令到期、生效、往回拨。不做对拍:虚拟机里改墙上时间会影响同机别人的场次 | ospf, daemon | — | 未测 |
-| OSPF-025 | 2 | v3 一个接口有两个链路本地地址:只启用先来的,别的停在 Down;在用的撤掉由排第一的接上,撤掉又加回的排到最后;加删没在用的不影响已 Full 的邻居 | B/proto/ospf/iface.c:664;彩排 | 用例:起动前就有、运行中加、删在用的、加回 | ospf | — | 未测 |
+| OSPF-025 | 2 | v3 一个接口有两个链路本地地址:只启用先来的,别的停在 Down;在用的撤掉由排第一的接上,撤掉又加回的排到最后;加删没在用的不影响已 Full 的邻居 | B/proto/ospf/iface.c:664;彩排 | 用例:起动前就有、运行中加、删在用的、加回 | ospf | ospf/twoll(官方未跑通) | 未测 |
 
 ## 6. BFD
 
@@ -302,18 +302,18 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
 | RPKI-001 | 2 | `protocol rpki { roa4 { table r4; }; roa6 { table r6; }; remote "主机名或地址" port N; retry N; refresh N; expire N; }`,主机名要解析 | 上层系统 | 用例:本地假 RTR 服务 | rpki | rpki/life | 旧版结果 |
-| RPKI-002 | 2 | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | B/proto/rpki/packets.c | 用例 | rpki | rpki/rtr | 旧版结果 |
+| RPKI-002 | 2 | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | B/proto/rpki/packets.c | 用例 | rpki | rpki/rtr<br>rpki/reconf(官方未跑通)<br>rpki/refuse(官方未跑通) | 未测 |
 | RPKI-003 | 2 | 服务器断开:`expire` 之前保留 ROA,过期后清空 | B/proto/rpki/rpki.c:512 | 用例 | rpki | rpki/life | 旧版结果 |
 | RPKI-004 | 2 | 两个以上 rpki 协议共用同一对 ROA 表;一个断开不影响另一个提供的记录 | 上层系统 | 用例 | rpki, rib | rpki/rtr | 旧版结果 |
 | RPKI-005 | 2 | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 `<WARN> X.ipv4: Automatic RPKI reload not active for import`,已收到的路由保持原判定,直到 `reload in`、重配置或会话重建。rbird 平时必须一样,不得自作主张重载(会多向对端发刷新请求)。**有意与官方不同(协调方 12-26 定),唯一例外:** 本次进程首次灌 ROA 期间收下的路由,在该来源首次收齐或到时限时,用当时完整的 ROA 在本机重判一次,只对结论变了的路由动内核与邻居,判完即释放留存,不向对端发请求;见 RPKI-013 | B/nest/proto.c:389-440;实跑 | 用例:改 ROA 后路由不变,`reload in` 后才变 | rib, rpki | rpki/rtr<br>rpki/stall(官方未跑通) | 未测 |
 | RPKI-008 | 6 | 配了 `import table on` 的 BGP 通道、以及 pipe 等非 BGP 通道:ROA 变化后在安定时间(1–20 秒)后自动重新过滤 | B/nest/proto.c:315-345;B/doc/bird.sgml:780 | 用例 | rib | — | 未测 |
 | RPKI-009 | 5 | **可选,默认关闭**(关着时行为与 RPKI-005 完全一致):不配 `import table on`,也能在 ROA 变化后只重新判定受影响的前缀(被变化的 ROA 覆盖的那些),不全表重载、不影响其他路由。开关不写进 bird 配置语法。需要保留过滤前属性的代价(内存)要写明并实测 | rbird 新增 | 用例:开关两种状态;判定从有效变无效、从无效变有效、从未知变有效;统计被重算的条数 | rib, rpki, bgp | — | 未测 |
 | RPKI-006 | 2 | `show protocols all` 的 RPKI 段字样 | B/proto/rpki/rpki.c:892-970 | 用例 | rpki, cli | rpki/rtr | 旧版结果 |
-| RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life | 旧版结果 |
+| RPKI-007 | 2 | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | B/proto/rpki/rpki.c:416-520 | 用例 | rpki | rpki/life<br>rpki/refuse(官方未跑通) | 未测 |
 | RPKI-010 | 1 | ROA 变化时,会自动重判的通道(BGP 开了 `import table on`)正在建立或刚建立也不能漏,最终都按新 ROA 判 | B/nest/proto.c channel_roa_subscribe;上层系统(来源校验) | 用例:反复许多遍,改 ROA 落在会话建立前后的不同位置 | sys, rib, rpki | bgp/roarush | 不一致 |
 | RPKI-011 | 1 | 启动时 ROA 与上游全表同时灌入、没有配 `import table on`:最后收下的无效路由不得比官方多,有效的路由也不得比官方多拒。判错的一条不会自动重判(RPKI-005),会一直留到 `reload in` 或会话重建,所以启动这一段不能漏。漏的原因有两种,都要修:ROA 读出来了还没生效;ROA 还没从套接字读出来。多拒是同一件事的另一面:一条路由有几条 ROA 覆盖,只到了对不上的那条就会判成无效 | 实跑(12-25):ROA 先收齐时两边拒收逐条相同;同时灌入时官方六遍都不漏,rbird 五遍每遍都多收同一条;官方那条 ROA 比路由早约半秒进表。没带修法的程序在首台规模带 `-R` 重启里,三遍有一遍少了 3 条有效路由,官方同场都在;这 3 条都是两条 ROA 覆盖、对不上的先到,没有拒收名单,原因是推断 | 整机对照:真实全表加真实规模的 ROA,同时启动,两边各 ≥5 遍,拒收名单逐条比,rbird 一条不得少,官方没拒的也一条不得多拒,有一条就算不过;另量余量:两边都把余量最小的那条路由逐档提早发,rbird 开始漏判或多拒的那档不得早于官方;不得靠拖慢收路由 | rib, rpki | rpki/stall(官方未跑通) | 不一致 |
 | RPKI-012 | 1 | 一台 ROA 服务器只发不收、又不停发空刷新时:没发出去的查询占的内存有上限,只留最新的一个;别的 ROA 服务器照常生效;它肯收以后收到的查询个个完整,不等重试计时器就重新收齐 | rbird 自查(12-25) | 用例:连发几万圈空刷新再放开;另一台改 ROA 照常生效 | rpki, daemon | rpki/deaf.only(专有) | 未测 |
-| RPKI-013 | 1 | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判过的路由留一份过滤前的,要等的 ROA 表都首次收齐(一张表有几个来源的,全部收齐)后全部重判,没有时限,之后与官方一样。留不下的(到内存上限)直接放掉、不撤路由,没重判的条数要在日志和 `show` 里看得见。`rpki reload off` 的通道不做;运行中新加的来源不触发。没收齐齐就一条也不判、不撤:拿不全的 ROA 去撤,后到的才放行的路由回不来;起动 5 分钟后写警告,之后每小时一次。拿路由自己的前缀去查另一族的表不用等 | rbird 新增,**有意与官方不同**。原因:ROA 比路由晚到时漏判、误拒会一直留着,彩排里(ROA 晚 5 秒、限速)rbird 漏判 12、18 条而官方 0 条 | 用例:ROA 与路由任意交错,收齐后与先灌完 ROA 再收路由完全一样;全速、晚 5 秒且限速两种来源下漏判、误拒都是 0;判完内存归还;抓包没有刷新请求 | rib, rpki, bgp | — | 未测 |
+| RPKI-013 | 1 | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判过的路由留一份过滤前的,要等的 ROA 表都首次收齐(一张表有几个来源的,全部收齐)后全部重判,没有时限,之后与官方一样。留不下的(到内存上限)直接放掉、不撤路由,没重判的条数要在日志和 `show` 里看得见。`rpki reload off` 的通道不做;运行中新加的来源不触发。没收齐齐就一条也不判、不撤:拿不全的 ROA 去撤,后到的才放行的路由回不来;起动 5 分钟后写警告,之后每小时一次。拿路由自己的前缀去查另一族的表不用等 | rbird 新增,**有意与官方不同**。原因:ROA 比路由晚到时漏判、误拒会一直留着,彩排里(ROA 晚 5 秒、限速)rbird 漏判 12、18 条而官方 0 条 | 用例:ROA 与路由任意交错,收齐后与先灌完 ROA 再收路由完全一样;全速、晚 5 秒且限速两种来源下漏判、误拒都是 0;判完内存归还;抓包没有刷新请求 | rib, rpki, bgp | rpki/half.only(专有)<br>rpki/late.only(专有)<br>rpki/recheck.only(专有)<br>rpki/twosrc.only(专有)<br>rpki/twotab.only(专有)<br>bgp/longstale(官方未跑通)<br>rpki/family(官方未跑通) | 未测 |
 | RPKI-014 | 1 | RTR 服务器不认识我们的版本时要能连上:回错误码 4 的用报文里的版本马上重连(与官方相同);收到查询就断开、一个字节不回的,降一版马上再连;一直不回的,每等满 `retry` 降一版。主机名有几个地址时,连不上、哪一版都没回音、回了但没收齐就断的,换下一个。收齐过的接连三次才降,手里的 ROA 不清。每种失败写一行警告 | **有意与官方不同**:官方不降版、只用第一个地址、只有调试日志。原因:有的公开服务器收到版本 2 就直接断开,官方会一直连不上 | 用例:正常、错误码 4、断开、不回、拒绝、回一半,单地址和两个地址;官方同场 | rpki, daemon | — | 未测 |
 | RPKI-015 | 1 | 在线改 RPKI 的 `min version`、`max version`、`ignore max length`、三个时间:连着时 ROA 一条不少,不整个重启;断着时要降版本的,重启并清空,与官方相同 | B/proto/rpki/rpki.c rpki_reconfigure;实跑(12-26):rbird 重启协议,ROA 清空几秒到十几秒,期间收下的无效路由一直留着 | 用例:每项单独改和一起改,连续采条数;期间对端发无效路由,全部要拒 | rpki, conf | — | 不一致 |
 | RPKI-016 | 1 | 首次收齐之前收过一部分 ROA 又重新全量收的,收齐后清掉没再出现的;清掉过的要写警告,写明靠它们放行的路由没有重判、怎么办 | **有意与官方不同**:官方只在收齐过之后才清,多出来的会一直留着 | 用例:一台给一半就断、另一台收齐;首次收齐只报一次 | rpki, rib, daemon | — | 未测 |
@@ -422,7 +422,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 |---|---|---|---|---|---|---|---|
 | RCF-001 | 1 | 配置没变时 `configure`:一个协议都不重启,BGP 会话不断、路由不重发、内核不动 | 上层系统 | 用例:对端收不到任何 UPDATE,`ip monitor` 无事件 | daemon, 全部 | reconf/rules | 旧版结果 |
 | RCF-002 | 1 | 只重启真正变了的协议;加一个会话不影响别的;日志 `Adding/Removing/Restarting protocol X` | 上层系统;B/nest/proto.c:1379-1420 | 用例 | daemon | reconf/rules | 旧版结果 |
-| RCF-003 | 1 | 每种协议"可以不重启就改"的项与 bird 相同(BGP:过滤器、描述、limit、preference、部分计时器;OSPF:cost、hello、增删接口;static:路由表;direct:接口模式;pipe:过滤器) | 上层系统 | 用例:每项一次,比日志 | 各协议 | reconf/igp<br>reconf/rules | 旧版结果 |
+| RCF-003 | 1 | 每种协议"可以不重启就改"的项与 bird 相同(BGP:过滤器、描述、limit、preference、部分计时器;OSPF:cost、hello、增删接口;static:路由表;direct:接口模式;pipe:过滤器) | 上层系统 | 用例:每项一次,比日志 | 各协议 | reconf/igp<br>reconf/rules<br>bgp/limitreset(官方未跑通)<br>static/many(官方未跑通) | 未测 |
 | RCF-004 | 1 | static 改一条路由:只动那一条 | B/proto/static/static.c:689-770 | 用例 | rib | reconf/rules | 旧版结果 |
 | RCF-005 | 1 | 改不了的必须重启:BGP 换邻居地址 / AS / 源地址 / 密码 / TTL / rr client / strict bind;kernel 换表号、metric、**scan time** 或 learn | B/proto/bgp/bgp.c:2726;B/sysdep/unix/krt.c:1141 | 用例 | bgp, sys | reconf/rules | 旧版结果 |
 | RCF-006 | 1 | 配置错误时 `configure` 报错且**在跑的配置完全不变** | 上层系统 | 用例 | daemon | reconf/undo | 旧版结果 |
@@ -474,7 +474,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 | KRN-023 | 1 | 写内核的导出过滤器里兜底改写:`if source = RTS_BGP && dest = RTD_UNREACHABLE then { if bgp_next_hop = A then { ifname = "I"; gw = G; } }`,先写 ifname 再写 gw,G 可以是 `fe80::`;不可达时内核用兜底首跳,解析恢复后自动换回,两次都不出现空档 | 上层系统 | 用例:OSPF 重启期间逐条比内核,旁路监听有没有删 | rib, sys, conf | kernel/backup | 旧版结果 |
 | KRN-024 | 1 | 进程被杀或崩溃后重启,**BGP 学来的**路由在内核里怎么变与官方一致:不带 `-R` 时一样清掉再学,带 `-R` 时一样不清;停的时候删的与起来之后删的分开比,各自的条数、最多同时缺多少、多久补齐。异常退出后要不要带 `-R` 拉起由上层决定,不由本程序改行为 | 协调方定;B/nest/proto.c、proto/kernel | 用例:对端灌表,强杀、OOM、正常停起三种,旁路监听内核 | sys, daemon | kernel/bgprestart | 旧版结果 |
 | KRN-025 | 4 | 别的进程占住内核路由锁时,转发停顿不超过 100 毫秒:用默认写法(交给写入线程),三档各 3 遍,实测占锁分别不少于 0.7、1.8、10 秒,没占到就是没测到,不算过;量转发最长停多久,会话与带 BFD 的邻居不断。结果写实测的占锁时间。已测(第五批候选 `874842a4`,三档各 3 遍,独占):占 0.76–0.82 秒最长停 3 毫秒,占 1.84–1.96 秒最长停 1 毫秒,占 10.51–12.12 秒最长停 3 毫秒,会话与带 BFD 的邻居都没断。主循环里当场写内核(`kernel-direct-time`)不管省多少 CPU 都默认关,只作选项保留:它会把几十毫秒的停顿变成停满全程;CPU 是否达标不看它 | 协调方定 | 占锁用例,与官方对照;默认值要核对 | sys | kernel/stall.only(专有) | 旧版结果 |
-| KRN-026 | 1 | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没人认领的旧路由;OSPF 没写 `graceful restart yes` 也要等。等待有上限,不超过 `graceful restart wait`;等待期间旧路由原样留着。官方缺省只等 BGP,这里比官方多做一步。**协调方 12-25 定:挡铺开**(12-24 曾降级为不挡,当时只见到下一跳短暂改写,后来看到 OSPF 学来的主机路由整条被撤,约 4 分钟才回来)。第一台不等它修好,但有三个前提,任一条不满足就同样挡:连不上的会话都留着(恢复期等满 240 秒);带 `-R` 的整机试跑证明 OSPF 远早于恢复期结束算完;起点里有的路由(含 iBGP 下一跳的主机路由)一条都没被撤 | 换装演练发现(v6 前缀先写成走静态兜底,59–154 毫秒后改回);B/proto/ospf/ospf.c:318(没写 `graceful restart yes` 就不占恢复期)、nest/proto.c:1576–1584 | 用例:BGP 几秒收齐、OSPF 晚于它算完,旁听内核,起点里有的路由一条不撤、不改写,反证用没修的程序;OSPF 一直起不来时等到上限就放开;另跑大表,兜底与 OSPF 指向不同接口,官方接官方作对照 | ospf, sys, daemon | — | 不一致 |
+| KRN-026 | 1 | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没人认领的旧路由;OSPF 没写 `graceful restart yes` 也要等。等待有上限,不超过 `graceful restart wait`;等待期间旧路由原样留着。官方缺省只等 BGP,这里比官方多做一步。**协调方 12-25 定:挡铺开**(12-24 曾降级为不挡,当时只见到下一跳短暂改写,后来看到 OSPF 学来的主机路由整条被撤,约 4 分钟才回来)。第一台不等它修好,但有三个前提,任一条不满足就同样挡:连不上的会话都留着(恢复期等满 240 秒);带 `-R` 的整机试跑证明 OSPF 远早于恢复期结束算完;起点里有的路由(含 iBGP 下一跳的主机路由)一条都没被撤 | 换装演练发现(v6 前缀先写成走静态兜底,59–154 毫秒后改回);B/proto/ospf/ospf.c:318(没写 `graceful restart yes` 就不占恢复期)、nest/proto.c:1576–1584 | 用例:BGP 几秒收齐、OSPF 晚于它算完,旁听内核,起点里有的路由一条不撤、不改写,反证用没修的程序;OSPF 一直起不来时等到上限就放开;另跑大表,兜底与 OSPF 指向不同接口,官方接官方作对照 | ospf, sys, daemon | ospf/grwait.only(专有) | 不一致 |
 | KRN-027 | 1 | 接口断开又恢复后,内核自己删掉的那些路由(尤其去 iBGP 邻居的主机路由)重新写回要多久,不比官方差:平时、整表正在重灌或大批撤销时各测;断 1 秒和瞬断(断开与恢复的通知落在同一轮)都测。整表正在重灌时放出的一条,从放出到写进内核,中位和最长都不超过"1 秒"和"同场官方的 1.5 倍"中较大的那个。**大批撤销时**(12-24 重量之前定死,出数后不改):放出的单独一条、几千条里的最后一条,各自中位和最长都不超过 1 秒,官方同场照列;第一台换装另加一条,中位不慢于同场官方。官方自己也超过 1 秒时不自行放宽,两边原始数一起报协调者重定。旁听自查落后超过 0.05 秒,或内核报告丢过通知,该遍作废重跑。重灌、撤销分开判,都要过(原来撤销这半也按 1.5 倍判,依据是官方自己要 1.7–1.9 秒,那是量错的,已作废)。瞬断后不得等到平常扫描才补 | 实测复现一次:主机路由缺 6.3 秒,期间对端断开本程序不知道;读代码 | 用例:旁听内核,量每条缺了多久,与官方同场 | sys, ospf, daemon | kernel/ifdown(官方未跑通) | 待核 |
 | KRN-028 | 4 | 带 `-R` 接手后第一轮扫描途中,已扫到的路由再更新或撤销,内核必须当场跟上,不能等下一次定期扫描;新增被内核以"已存在"拒绝时,几秒内要核对一遍:是自己的就改对,是别的程序的不动,不能只等扫描。扫完后 5 秒内,内核与路由表逐条相同 | 验收方定;实跑发现 | 单测;整机:全表规模带 `-R` 起来,扫描途中持续更新和撤销,扫描间隔设 600 秒,不等下一次扫描就逐条比;官方、换装两个方向都做;反证用 `5f96c518` | sys | kernel/takeover.only(专有) | 未测 |
 | KRN-029 | 2 | `merge paths` 默认关(no,krt.h:48 zeroed):同前缀两条等价候选时,内核只写单下一跳,与官方一致。不写时按默认关生效。**默认那一档必测**:两条等价 BGP 路由(不同 next-hop),内核只有一条 next-hop | 默认值审计;B/sysdep/unix/krt.h:48 | 用例:同前缀两条等价候选,验内核只有单下一跳 | sys | — | 未测 |
@@ -718,8 +718,8 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-proto-pass-algorithm | 6 | `algorithm ( keyed md5 \| keyed sha1 \| hmac sha1 \| hmac sha256 \| hmac sha384 \| hmac sha` | B/doc/bird.sgml:995 | 用例 | conf, rib | — | 未测 |
 | M6-channel-debug | 6 | `debug all\|off\|{ states\|routes\|filters [, ...] }` | B/doc/bird.sgml:1014 | 用例 | conf, rib | — | 未测 |
 | M6-proto-import-keep-filtered | 6 | `import keep filtered switch` | B/doc/bird.sgml:1043 | 用例 | conf, rib | — | 未测 |
-| M6-proto-receive-limit | 6 | `receive limit [number \| off ] [action warn \| block \| restart \| disable]` | B/doc/bird.sgml:1073 | 用例 | conf, rib | — | 未测 |
-| M6-proto-export-limit | 6 | `export limit [ number \| off ] [action warn \| block \| restart \| disable]` | B/doc/bird.sgml:1083 | 用例 | conf, rib | — | 未测 |
+| M6-proto-receive-limit | 6 | `receive limit [number \| off ] [action warn \| block \| restart \| disable]` | B/doc/bird.sgml:1073 | 用例 | conf, rib | bgp/limitreset(官方未跑通) | 未测 |
+| M6-proto-export-limit | 6 | `export limit [ number \| off ] [action warn \| block \| restart \| disable]` | B/doc/bird.sgml:1083 | 用例 | conf, rib | bgp/limitreset(官方未跑通) | 未测 |
 | M6-mpls-domain-label-range | 6 | `label range name { start number; length number; [...] }` | B/doc/bird.sgml:1157 | 用例 | rib | — | 未测 |
 | M6-mpls-channel-domain | 6 | `domain name` | B/doc/bird.sgml:1172 | 用例 | rib | — | 未测 |
 | M6-mpls-channel-label-range | 6 | `label range name` | B/doc/bird.sgml:1176 | 用例 | rib | — | 未测 |
@@ -921,7 +921,7 @@ bird 没有对应功能;这里没有"标准答案",按 DESIGN 的文字验收。
 | M6-ospf-link-lsa-suppression | 6 | `link lsa suppression switch` | B/doc/bird.sgml:5123 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
 | M6-ospf-strict-nonbroadcast | 6 | `strict nonbroadcast switch` | B/doc/bird.sgml:5130 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
 | M6-ospf-real-broadcast | 6 | `real broadcast switch` | B/doc/bird.sgml:5134 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
-| M6-ospf-check-link | 6 | `check link switch` | B/doc/bird.sgml:5169 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
+| M6-ospf-check-link | 6 | `check link switch` | B/doc/bird.sgml:5169 | 用例 | ospf | ospf/defaults(官方未跑通)<br>ospf/ifopts(官方未跑通) | 未测 |
 | M6-ospf-ttl-security | 6 | `ttl security [switch \| tx only]` | B/doc/bird.sgml:5185 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
 | M6-ospf-tx-class | 6 | `tx class\|dscp\|priority number` | B/doc/bird.sgml:5198 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |
 | M6-ospf-ecmp-weight | 6 | `ecmp weight number` | B/doc/bird.sgml:5203 | 用例 | ospf | ospf/ifopts(官方未跑通) | 未测 |

@@ -3,7 +3,7 @@
 由 `compat/cases/coverage.py` 生成,不要手改。边缘节点:多上游全表 eBGP、iBGP 反射、OSPF v2/v3 加 BFD、RPKI、多张内核表。
 里程碑 1–4 里不需要的列在 `compat/cases/edge.txt` 并写明理由,其余都必需。
 
-**必需 408 条:绿 0,红 28,待核 55,旧版结果 291,有用例无有效结果 24,没有用例 10**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
+**必需 412 条:绿 0,红 28,待核 55,旧版结果 284,有用例无有效结果 34,没有用例 11**。全绿才可以上线。"绿"只算当前候选程序跑出来的;以前别的程序过的、没记是哪个程序的,都算"旧版结果"。
 
 另有逐台门槛:替换某一台之前,用它的真实配置分别跑官方与 rbird,`compat/bestdiff.py` 逐条比各表最优与内核表,有任何不同就不上;`compat/bestdiff.py check` 报出阻断的警告(BGP-051)也不上。
 
@@ -50,12 +50,12 @@
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | CFG-010 | conf | 几万条的 `define` 前缀集(IRR 生成)能解析,耗时与内存不高于 bird | — |
-| CFG-097 | rib | 同一次 `configure` 里既换 pipe 的过滤器、又删或改静态路由:先做完配置里的删改再重灌,对端表里不得短暂出现已经删掉的路由,也不得通知出去 | — |
-| CFG-098 | conf, rib | pipe 的 `import limit`、`export limit` 四种动作都要生效:写日志、停或重启 pipe、`[HIT]` 显示,与官方相同 | — |
-| CFG-099 | conf, daemon | 几万条静态路由全改时,`configure` 的用时随条数线性增长,不高于官方;期间控制口和 BFD 不受影响 | — |
+| CFG-097 | rib | 同一次 `configure` 里既换 pipe 的过滤器、又删或改静态路由:先做完配置里的删改再重灌,对端表里不得短暂出现已经删掉的路由,也不得通知出去 | pipe/refeed(官方未跑通) |
+| CFG-098 | conf, rib | pipe 的 `import limit`、`export limit` 四种动作都要生效:写日志、停或重启 pipe、`[HIT]` 显示,与官方相同 | pipe/limit(官方未跑通) |
+| CFG-099 | conf, daemon | 几万条静态路由全改时,`configure` 的用时随条数线性增长,不高于官方;期间控制口和 BFD 不受影响 | static/many(官方未跑通) |
 | RIB-014 | rib | 改**导入**过滤器,没开 `import table`,请对端重发(路由刷新)后全表重算完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 … | — |
-| BGP-058 | rib | 同一次 `configure` 既删路由、又把 `export limit` 调到旧条数以下:删完不超的不得误报超限,会话不得因此停掉;真超的一定报,只报一次。对端一直不收时,核之… | — |
-| BGP-059 | conf, rib | 每次 `configure`,接收、导入、导出上限的状态都从头算,再按现有条数核一遍;`block` 挡住以后,条数降下来或把上限抬高再 `configure`,后来的路由要进得来… | — |
+| BGP-058 | rib | 同一次 `configure` 既删路由、又把 `export limit` 调到旧条数以下:删完不超的不得误报超限,会话不得因此停掉;真超的一定报,只报一次。对端一直不收时,核之… | bgp/outlimit(官方未跑通)<br>bgp/outpaths(官方未跑通)<br>bgp/outstuck(官方未跑通) |
+| BGP-059 | conf, rib | 每次 `configure`,接收、导入、导出上限的状态都从头算,再按现有条数核一遍;`block` 挡住以后,条数降下来或把上限抬高再 `configure`,后来的路由要进得来… | bgp/limitreset(官方未跑通) |
 | BGP-009 | bgp, sys | `direct;` / 默认 eBGP 直连检查 / `multihop;` / `multihop N;`(发出的 TTL) | bgp/options |
 | OSPF-021 | ospf | 故意造的、碰得到 OSPF-020 那道上限的大库(约 8 MB、约 20 MB,七个邻居同时初次同步):每个重传周期必须有进展,总用时不超过同场官方加"大库字节 ÷ 单个邻居上限… | — |
 | OSPF-022 | ospf, conf | 协议里写 `graceful restart yes`:要能接受,不得拒绝整份配置;带 `-R` 起来时占住恢复期,等首次算完才放开(与 KRN-026 同一套等待,上限也同)。停… | — |
@@ -66,7 +66,7 @@
 | CMD-073 | conf | `debug 协议 all\|off\|{ states, events, … }`、`echo`、`timeformat`、`restrict`(12-26 查出:pipe 的 … | bgp/updlog<br>cli/states<br>daemon/chanlog<br>daemon/lifelog<br>pipe/log |
 | CMD-084 | conf | `configure` 不比 bird 慢 | — |
 | CMD-090 | cli, rib | `show route` 的前缀可以是 ROA:`show route <前缀> max N as 号码 table <ROA 表>`(v4、v6),`for`、`in` 后面能写… | — |
-| KRN-026 | igp | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没… | — |
+| KRN-026 | igp | 带 `-R` 接手、平滑重启放开那一刻,内核里已有的路由不得被撤掉,也不得先改写成别的下一跳再改回来。恢复期要等 OSPF 首次算出来的结果和下一跳重算都落定,再放开写内核、清掉没… | ospf/grwait.only(专有) |
 | KRN-030 | rib, sys | 不带 `-R` 起动(强杀之后、换程序都算):内核里本来就对的本机路由不得先删后加;默认路由不得空一段;递归路由不得先写成不可达再改 | — |
 | KRN-031 | sys | `scan time` 从每次扫描的起点算,与官方相同;扫一遍比间隔还长时怎么办也照官方 | — |
 | OVL-008 | conf | "高":每个会话减速。**判据(12-24 协调者改,按效果判)**:发得猛的会话读速降到限速值以内;同时在场的少量更新会话,从收到到下发的时延不超过没压力时的 1.5 倍和 1 … | load/high.only(专有) |
@@ -101,14 +101,14 @@
 | BGP-027 | bgp | 连接冲突处理(两边同时连) | bgp/edges(官方未跑通) |
 | BGP-030 | bgp, cli | 状态字样 `Idle Connect Active OpenSent OpenConfirm Established Close Passive Down` | bgp/words(官方未跑通) |
 | BGP-045 | bgp | 与别的实现互通:GoBGP、RouterOS(4 字节 AS、MP v4、大团体、hold 300) | bgp/gobgp |
-| OSPF-001 | ospf | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | ospf/basic |
-| OSPF-002 | ospf | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | ospf/broadcast |
-| OSPF-003 | igp | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | ospf/basic |
+| OSPF-001 | ospf | `protocol ospf v2` / `v3` 各一,多区域,区域号写成整数或点分 | ospf/basic<br>ospf/areas(官方未跑通) |
+| OSPF-002 | ospf | `interface "名" { type ptp\|broadcast…; cost N; };` 默认 hello 10 / dead 40 | ospf/broadcast<br>ospf/defaults(官方未跑通) |
+| OSPF-003 | igp | `ptp netmask yes; ptp address yes;`(v2,与 RouterOS 互通) | ospf/ptpopts(官方未跑通) |
 | OSPF-004 | ospf | `stub; cost N;` 接口:宣告网段、不发 hello | ospf/basic |
-| OSPF-011 | ospf | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | ospf/restart |
-| OSPF-014 | ospf, cli | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | ospf/basic |
-| OSPF-015 | ospf, sys | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | ospf/leave |
-| OSPF-018 | igp | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之… | ospf/stopext |
+| OSPF-011 | ospf | LSA 老化、刷新、MaxAge 清除、序号处理、自生成旧 LSA(重启后) | ospf/restart<br>ospf/refresh(官方未跑通) |
+| OSPF-014 | ospf, cli | 邻居表的 `State`:`Full/PtP` `Full/DR` `Full/BDR` `Full/Other` `Init/…` `Loading/…` | ospf/basic<br>ospf/broadcast<br>ospf/nbrstate(官方未跑通) |
+| OSPF-015 | ospf, sys | 协议 loopback 地址变化(lo 地址增删)后 LSA 更新 | ospf/loaddr(官方未跑通) |
+| OSPF-018 | igp | 停机(`down`、`graceful restart`、SIGTERM,不论 OSPF 写在配置里哪个位置)时当场通知邻居断开,不让邻居等满 dead 时间还往这里送流量;断开之… | ospf/stopext<br>ospf/defaults(官方未跑通) |
 | CMD-042 | cli, sys | `show interfaces`:`名 up\|down (index=N)`、标志行、`\t地址/长度 (Preferred, scope …)`;调用方据此判断地址去留,不得… | cli/show<br>cli/ifaces(官方未跑通) |
 | CMD-080 | conf | `show ospf neighbors` 在 1 秒内答完 | — |
 | CMD-081 | conf | 单条精确前缀的 `show route P protocol X primary`、`show ospf topology X` 在 2 秒内 | — |
@@ -138,10 +138,11 @@
 | CMT-038 | daemon | 确认过的版本、`compat` 下脚本直接 `configure` 的版本,应用后很快崩溃**不算没确认**:仍用它启动,按 OVL-014 的保守模式处理 | commit/crash.only(专有) |
 | CMT-043 | daemon | 过载时回退不推迟 | — |
 
-## 有用例,还没有有效结果(24)
+## 有用例,还没有有效结果(34)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
+| CFG-008 | conf, rib | `roa4 table` `roa6 table` | rpki/rtr<br>rpki/reconf(官方未跑通) |
 | CFG-014 | conf | 不支持的语法必须报错并给出行号,不得静默忽略 | conf/options.only(专有)<br>filter/aspa.only(专有) |
 | CFG-076 | rib | 同一 static 里同前缀写多条时的取舍(`static_rte_better` 只比 igp_metric 扩展属性,平手保旧) | static/nexthop<br>static/metric(官方未跑通) |
 | FLT-028 | filter, rib | `roa_check(表, net, asn)` 返回 `ROA_VALID/INVALID/UNKNOWN`;表空时 UNKNOWN | rpki/rtr<br>filter/evalroa(官方未跑通) |
@@ -149,12 +150,21 @@
 | BGP-029 | bgp, cli | 收到 NOTIFICATION / 连接被拒 / 对端不可达时 `show protocols` Info 列的字样(… | bgp/ebgp<br>bgp/words(官方未跑通) |
 | BGP-043 | bgp, sys | 邻居地址所在接口 down:会话立即断(`check link` / 直连邻居消失),Info 为 `Neighbor lost`。默认 `check link` = auto(c… | bgp/session<br>bgp/ifdown(官方未跑通) |
 | BGP-044 | bgp | 邻居从同一地址重连(对端重启):旧会话释放、新会话建立,路由不重复 | bgp/session<br>bgp/edges(官方未跑通) |
+| OSPF-006 | ospf | `stub router yes;`:router-LSA 度量取最大,自己的网段仍可达,别人不穿它 | ospf/stubrouter(官方未跑通) |
+| OSPF-010 | ospf, sys | 等价多路径:默认开(rt_default_ecmp=16,netlink.c:34),上限 16,写进内核多下一跳。**默认那一档必测**:不写 ecmp 时确实等价且写多下一跳 | ospf/basic<br>ospf/defaults(官方未跑通) |
+| OSPF-012 | ospf | 链路断、恢复、单向丢包、对端重启:收敛时间与 bird 相当 | ospf/linkloss.only(专有)<br>ospf/restart<br>ospf/stopext |
+| OSPF-019 | ospf, sys | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down… | ospf/defaults(官方未跑通) |
 | OSPF-020 | igp | 一个邻居发来的请求不得让待发报文无限攒大:同一批报文里对同一邻居重复要的同一条 LSA 只答一次;数据库应答的字节有上限:每个邻居按整库大小的若干倍、且不低于一个固定下限(建议 1… | ospf/flood.only(专有) |
+| OSPF-025 | ospf | v3 一个接口有两个链路本地地址:只启用先来的,别的停在 Down;在用的撤掉由排第一的接上,撤掉又加回的排到最后;加删没在用的不影响已 Full 的邻居 | ospf/twoll(官方未跑通) |
 | BFD-007 | bfd, daemon | 全表收敛、`show route` 大查询、CPU 抢占时不误报断线 | load/bfdbusy(官方未跑通) |
+| RPKI-002 | rpki | 协议版本协商(2→1→0),Serial / Reset Query,增量更新 | rpki/rtr<br>rpki/reconf(官方未跑通)<br>rpki/refuse(官方未跑通) |
 | RPKI-005 | rib, rpki | ROA 变化后,**没有配 `import table on` 的 BGP 通道不会自动重新过滤**:会话建立时记一条 … | rpki/rtr<br>rpki/stall(官方未跑通) |
+| RPKI-007 | rpki | 服务器连不上、返回错误报文、数据不全时:不清已有记录,按 retry 重试 | rpki/life<br>rpki/refuse(官方未跑通) |
 | RPKI-012 | rpki, daemon | 一台 ROA 服务器只发不收、又不停发空刷新时:没发出去的查询占的内存有上限,只留最新的一个;别的 ROA 服务器照常生效;它肯收以后收到的查询个个完整,不等重试计时器就重新收齐 | rpki/deaf.only(专有) |
+| RPKI-013 | rib, rpki, bgp | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判… | rpki/half.only(专有)<br>rpki/late.only(专有)<br>rpki/recheck.only(专有)<br>rpki/twosrc.only(专有)<br>rpki/twotab.only(专有)<br>bgp/longstale(官方未跑通)<br>rpki/family(官方未跑通) |
 | CMD-051 | cli, filter | `eval 表达式` | filter/eval<br>filter/evalroa(官方未跑通) |
 | CMD-087 | conf | **有意差异(协调方定):** 客户端发来的原文不保存、不外传。`debug commands` 的日志与"最慢一次"只写固定命令名,解析不了的写 … | cli/verbatim.only(专有) |
+| RCF-003 | 各协议 | 每种协议"可以不重启就改"的项与 bird 相同(BGP:过滤器、描述、limit、preference、部分计时器;OSPF:cost、hello、增删接口;static:路由表… | reconf/igp<br>reconf/rules<br>bgp/limitreset(官方未跑通)<br>static/many(官方未跑通) |
 | KRN-009 | sys | 启动后第一次扫描前不动内核(`initialized`);首次装入完成前不删旧的。扫描途中可以动已经扫到的那条(官方收到一条就当场换或删),还没扫到的不许动 | kernel/swap<br>kernel/firstscan(官方未跑通) |
 | KRN-028 | sys | 带 `-R` 接手后第一轮扫描途中,已扫到的路由再更新或撤销,内核必须当场跟上,不能等下一次定期扫描;新增被内核以"已存在"拒绝时,几秒内要核对一遍:是自己的就改对,是别的程序的不… | kernel/takeover.only(专有) |
 | LIFE-019 | igp | 进程或整机停住(8、60、130 秒)再恢复:断开的会话、删掉的内核路由、恢复用时都不比官方差。规则(有意与官方不同,写进兼容说明):本端停顿 ≥ 该会话检测时间且停之前是 up,… | load/frozen(官方未跑通) |
@@ -167,14 +177,15 @@
 | CMT-057 | daemon | 启动日志说清用的是哪一份:用存档时写明原因、版本、时间、目录;用磁盘而最后确认的那份与它不同时同样写明;不带配置内容 | commit/archive.only(专有) |
 | CMT-058 | daemon, sys | 存档目录或里面的文件不是运行它的用户自己的,或是符号链接:不写,记错误日志,属主、权限、内容原样留着;bird 原有的命令照常。属主按换用户(`-u`)之后的身份判,自己建的不得判… | commit/archive.only(专有) |
 
-## 没有用例(10)
+## 没有用例(11)
 
 | 编号 | 归谁 | 要求 | 用例 |
 |---|---|---|---|
 | RIB-015 | rib | 改**导出**过滤器,本地重放,全表重新下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性,… | — |
 | RIB-016 | rib | 导入、导出过滤器**一起改**,全部重算并下发完:≤ 官方的 1.2 倍;1、2、4 核,不抢占与被抢占都要达到(8 核只作参考)。从 `configure` 到对端收齐全部新属性… | — |
-| OSPF-019 | ospf, sys | OSPF `check link` 默认 yes(config.Y:479):接口 down 时立即撤邻居与路由,不等 dead timer。测法:拔链路(对端 veth down… | — |
-| RPKI-013 | rib, rpki, bgp | 首次 ROA 收齐后本机重判一次(RPKI-005 的例外):没有 `import table`、导入过滤器用到 `roa_check` 的 BGP 通道,把首次灌 ROA 期间判… | — |
+| OSPF-023 | ospf, daemon | 两个 v3 协议写了同一个接口、同一个实例号(v2 还要网段地址相同):先起的启用,后来的停在 Down;先起的停掉或撤下接口后由后来的接上。没有用例,读代码得出:rbird 两个… | — |
+| OSPF-024 | ospf, daemon | 校时(墙上时间跳变,往前往回都算)之后,口令的有效期从下一个收发的报文起就按新时间判;v2 认证序号只在接口头一次发包时取墙上时间,之后只递增,校时不回头改 | — |
+| BFD-008 | bfd, daemon | 校时(往前往回都算)之后,BFD 口令的有效期从下一个收发的报文起就按新时间判 | — |
 | RPKI-014 | rpki, daemon | RTR 服务器不认识我们的版本时要能连上:回错误码 4 的用报文里的版本马上重连(与官方相同);收到查询就断开、一个字节不回的,降一版马上再连;一直不回的,每等满 `retry` … | — |
 | RPKI-016 | rpki, rib, daemon | 首次收齐之前收过一部分 ROA 又重新全量收的,收齐后清掉没再出现的;清掉过的要写警告,写明靠它们放行的路由没有重判、怎么办 | — |
 | RPKI-018 | rpki | RTR 致命协议错误之后隔 1 秒再连 | — |
@@ -182,9 +193,9 @@
 | KRN-029 | sys | `merge paths` 默认关(no,krt.h:48 zeroed):同前缀两条等价候选时,内核只写单下一跳,与官方一致。不写时按默认关生效。**默认那一档必测**:两条等价… | — |
 | EXC-008 | 谁的问题谁改 | 上层系统自己的集成实验在换成 rbird 后结果不变 | — |
 
-## 旧版结果(291)
+## 旧版结果(284)
 
-以前过了,要用当前候选重跑:CFG-003、CFG-004、CFG-005、CFG-006、CFG-007、CFG-008、CFG-009、CFG-011、CFG-012、CFG-013、CFG-015、CFG-016、CFG-030、CFG-031、CFG-032、CFG-033、CFG-034、CFG-035、CFG-036、CFG-050、CFG-051、CFG-052、CFG-053、CFG-054、CFG-055、CFG-056、CFG-057、CFG-070、CFG-071、CFG-072、CFG-073、CFG-074、CFG-075、CFG-077、CFG-078、CFG-079、CFG-090、CFG-091、CFG-092、CFG-094、CFG-095、SW-001、SW-002、SW-005、SW-006、SW-007、SW-008、SW-009、SW-010、SW-011、SW-012、SW-013、SW-014、SW-017、FLT-001、FLT-002、FLT-003、FLT-004、FLT-005、FLT-006、FLT-007、FLT-008、FLT-009、FLT-010、FLT-011、FLT-012、FLT-013、FLT-014、FLT-015、FLT-016、FLT-017、FLT-018、FLT-019、FLT-020、FLT-021、FLT-022、FLT-023、FLT-024、FLT-025、FLT-026、FLT-027、FLT-029、FLT-030、FLT-034、FLT-031、FLT-032、FLT-033、RIB-001、RIB-002、RIB-003、RIB-004、RIB-005、RIB-006、RIB-007、RIB-010、RIB-012、RIB-013、RIB-018、RIB-019、RIB-020、BGP-001、BGP-002、BGP-003、BGP-047、BGP-050、BGP-051、BGP-052、BGP-053、BGP-054、BGP-055、BGP-056、BGP-057、BGP-010、BGP-011、BGP-016、BGP-017、BGP-018、BGP-019、BGP-020、BGP-023、BGP-024、BGP-026、BGP-028、BGP-040、BGP-041、BGP-042、BGP-046、OSPF-005、OSPF-006、OSPF-007、OSPF-008、OSPF-009、OSPF-010、OSPF-012、OSPF-013、OSPF-016、OSPF-017、BFD-001、BFD-002、BFD-003、BFD-004、BFD-005、BFD-006、RPKI-001、RPKI-002、RPKI-003、RPKI-004、RPKI-006、RPKI-007、CMD-001、CMD-002、CMD-003、CMD-004、CMD-005、CMD-006、CMD-007、CMD-008、CMD-009、CMD-010、CMD-011、CMD-012、CMD-020、CMD-021、CMD-022、CMD-023、CMD-024、CMD-025、CMD-026、CMD-027、CMD-028、CMD-029、CMD-030、CMD-031、CMD-032、CMD-033、CMD-034、CMD-035、CMD-036、CMD-037、CMD-038、CMD-039、CMD-040、CMD-041、CMD-043、CMD-044、CMD-045、CMD-046、CMD-047、CMD-048、CMD-049、CMD-060、CMD-061、CMD-062、CMD-063、CMD-064、CMD-065、CMD-066、CMD-067、CMD-068、CMD-069、CMD-070、CMD-071、CMD-072、CMD-075、CMD-085、CMD-086、RCF-001、RCF-002、RCF-003、RCF-004、RCF-005、RCF-006、RCF-007、RCF-010、RCF-011、RCF-012、RCF-013、RCF-014、RCF-015、RCF-016、RCF-018、RCF-019、KRN-001、KRN-002、KRN-004、KRN-005、KRN-006、KRN-008、KRN-010、KRN-011、KRN-012、KRN-013、KRN-014、KRN-015、KRN-016、KRN-018、KRN-019、KRN-020、KRN-021、KRN-022、KRN-023、KRN-024、KRN-025、LIFE-001、LIFE-002、LIFE-003、LIFE-004、LIFE-005、LIFE-006、LIFE-007、LIFE-009、LIFE-010、LIFE-012、LIFE-013、LIFE-015、LIFE-016、LIFE-017、LOG-001、LOG-002、LOG-003、LOG-004、LOG-005、LOG-006、LOG-007、LOG-008、EXC-001、EXC-002、EXC-003、EXC-004、EXC-005、EXC-007、EXC-009、OVL-011、OVL-016、OVL-019、OVL-027、OVL-028、OVL-029、CMT-010、CMT-011、CMT-028、CMT-031、CMT-032、CMT-035、CMT-036、CMT-037、CMT-041、CMT-044、CMT-052、CMT-053、CMT-054。
+以前过了,要用当前候选重跑:CFG-003、CFG-004、CFG-005、CFG-006、CFG-007、CFG-009、CFG-011、CFG-012、CFG-013、CFG-015、CFG-016、CFG-030、CFG-031、CFG-032、CFG-033、CFG-034、CFG-035、CFG-036、CFG-050、CFG-051、CFG-052、CFG-053、CFG-054、CFG-055、CFG-056、CFG-057、CFG-070、CFG-071、CFG-072、CFG-073、CFG-074、CFG-075、CFG-077、CFG-078、CFG-079、CFG-090、CFG-091、CFG-092、CFG-094、CFG-095、SW-001、SW-002、SW-005、SW-006、SW-007、SW-008、SW-009、SW-010、SW-011、SW-012、SW-013、SW-014、SW-017、FLT-001、FLT-002、FLT-003、FLT-004、FLT-005、FLT-006、FLT-007、FLT-008、FLT-009、FLT-010、FLT-011、FLT-012、FLT-013、FLT-014、FLT-015、FLT-016、FLT-017、FLT-018、FLT-019、FLT-020、FLT-021、FLT-022、FLT-023、FLT-024、FLT-025、FLT-026、FLT-027、FLT-029、FLT-030、FLT-034、FLT-031、FLT-032、FLT-033、RIB-001、RIB-002、RIB-003、RIB-004、RIB-005、RIB-006、RIB-007、RIB-010、RIB-012、RIB-013、RIB-018、RIB-019、RIB-020、BGP-001、BGP-002、BGP-003、BGP-047、BGP-050、BGP-051、BGP-052、BGP-053、BGP-054、BGP-055、BGP-056、BGP-057、BGP-010、BGP-011、BGP-016、BGP-017、BGP-018、BGP-019、BGP-020、BGP-023、BGP-024、BGP-026、BGP-028、BGP-040、BGP-041、BGP-042、BGP-046、OSPF-005、OSPF-007、OSPF-008、OSPF-009、OSPF-013、OSPF-016、OSPF-017、BFD-001、BFD-002、BFD-003、BFD-004、BFD-005、BFD-006、RPKI-001、RPKI-003、RPKI-004、RPKI-006、CMD-001、CMD-002、CMD-003、CMD-004、CMD-005、CMD-006、CMD-007、CMD-008、CMD-009、CMD-010、CMD-011、CMD-012、CMD-020、CMD-021、CMD-022、CMD-023、CMD-024、CMD-025、CMD-026、CMD-027、CMD-028、CMD-029、CMD-030、CMD-031、CMD-032、CMD-033、CMD-034、CMD-035、CMD-036、CMD-037、CMD-038、CMD-039、CMD-040、CMD-041、CMD-043、CMD-044、CMD-045、CMD-046、CMD-047、CMD-048、CMD-049、CMD-060、CMD-061、CMD-062、CMD-063、CMD-064、CMD-065、CMD-066、CMD-067、CMD-068、CMD-069、CMD-070、CMD-071、CMD-072、CMD-075、CMD-085、CMD-086、RCF-001、RCF-002、RCF-004、RCF-005、RCF-006、RCF-007、RCF-010、RCF-011、RCF-012、RCF-013、RCF-014、RCF-015、RCF-016、RCF-018、RCF-019、KRN-001、KRN-002、KRN-004、KRN-005、KRN-006、KRN-008、KRN-010、KRN-011、KRN-012、KRN-013、KRN-014、KRN-015、KRN-016、KRN-018、KRN-019、KRN-020、KRN-021、KRN-022、KRN-023、KRN-024、KRN-025、LIFE-001、LIFE-002、LIFE-003、LIFE-004、LIFE-005、LIFE-006、LIFE-007、LIFE-009、LIFE-010、LIFE-012、LIFE-013、LIFE-015、LIFE-016、LIFE-017、LOG-001、LOG-002、LOG-003、LOG-004、LOG-005、LOG-006、LOG-007、LOG-008、EXC-001、EXC-002、EXC-003、EXC-004、EXC-005、EXC-007、EXC-009、OVL-011、OVL-016、OVL-019、OVL-027、OVL-028、OVL-029、CMT-010、CMT-011、CMT-028、CMT-031、CMT-032、CMT-035、CMT-036、CMT-037、CMT-041、CMT-044、CMT-052、CMT-053、CMT-054。
 
 ## 第一台不挡、以后要做的(17)
 
