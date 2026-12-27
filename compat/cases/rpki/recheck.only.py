@@ -23,6 +23,7 @@ BAD = {nth(k) for k in range(0, N, 10)}
 LOST = {nth(k) for k in range(1, N, 10)}
 ALL = {nth(k) for k in range(N)}
 
+# 三个邻居同在 b 上,往外发都要写 next hop self:不写就照协议保留原下一跳 192.0.2.2,那是 b 自己的地址,b 会当无效全拒掉
 T = "error wait time 1, 2; connect retry time 1; connect delay time 1;"
 DUT = head(1) + f"""
 roa4 table r4;
@@ -30,7 +31,7 @@ protocol rpki rtr {{ roa4 {{ table r4; }}; remote 192.0.2.2 port 8282; retry 8; 
 filter imp {{ if roa_check(r4, net, bgp_path.last) = ROA_INVALID then reject; accept; }}
 protocol kernel k4 {{ kernel table 3100; scan time 600; ipv4 {{ import none; export where source = RTS_BGP; }}; }}
 protocol bgp up {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ipv4 {{ import filter imp; export none; }}; }}
-protocol bgp out {{ local 192.0.2.1 as 64500; neighbor 192.0.2.3 as 64503; {T} ipv4 {{ import none; export all; }}; }}
+protocol bgp out {{ local 192.0.2.1 as 64500; neighbor 192.0.2.3 as 64503; {T} ipv4 {{ import none; export all; next hop self; }}; }}
 protocol bgp mate {{ local 192.0.2.1 as 64500; neighbor 192.0.2.4 as 64500; {T} ipv4 {{ import none; export all; next hop self; }}; }}
 """
 PEER = head(2) + "ipv4 table mine;\nprotocol static s { ipv4 { table mine; };\n" + "".join(f"  route {nth(k)} unreachable;\n" for k in range(N)) + f"""}}
