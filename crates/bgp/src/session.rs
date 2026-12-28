@@ -946,11 +946,24 @@ impl Session {
         }
     }
 
+    fn vrf_ifaces(&self) -> Option<export::VrfIfaces> {
+        let v = self.p.vrf?;
+        Some(export::VrfIfaces::new(v, &self.ifaces))
+    }
+
     /// 接口变化(`bgp_neigh_notify`)。
     pub fn ifaces(&mut self, now: BTime, ifaces: Ifaces) {
         self.now = now;
         self.ifaces = ifaces;
         self.seen.clear();
+        let vrf = self.vrf_ifaces();
+        if let Some(x) = self.xctx.as_mut().filter(|x| x.vrf != vrf) {
+            x.vrf = vrf;
+            // 改好的属性是按原来那些接口算的
+            for c in &mut self.chans {
+                (c.memo, c.group) = (None, None);
+            }
+        }
         if !self.single_hop() || !matches!(self.state, ProtoState::Start | ProtoState::Up) {
             return;
         }
@@ -1797,6 +1810,7 @@ impl Session {
             proto: self.p.proto,
             remote_ip,
             iface: iface.unwrap_or(IfIndex(0)),
+            vrf: self.p.vrf,
             local_as: cf.local_as,
             remote_as: self.remote_as,
             confederation: cf.confederation,
@@ -1823,6 +1837,7 @@ impl Session {
             rr_cluster_id: self.rr_cluster_id,
             remote_ip,
             iface,
+            vrf: self.vrf_ifaces(),
             as4: self.conns[c].as4,
             peer_llgr_aware: peer.llgr_aware,
         });

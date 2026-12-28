@@ -25,8 +25,26 @@ pub struct ExportCtx {
     pub remote_ip: IpAddr,
     /// 单跳会话所在接口。
     pub iface: Option<IfIndex>,
+    /// 会话写了 `vrf` 才有。
+    pub vrf: Option<VrfIfaces>,
     pub as4: bool,
     pub peer_llgr_aware: bool,
+}
+
+/// 会话所属的 VRF,和现在在里面的接口。接口变了由会话换一份新的。
+#[derive(Clone, PartialEq, Debug)]
+pub struct VrfIfaces {
+    pub vrf: Option<IfIndex>,
+    pub inside: Arc<[IfIndex]>,
+}
+impl VrfIfaces {
+    pub fn new(vrf: Option<IfIndex>, ifaces: &[Arc<Iface>]) -> Self {
+        let inside = ifaces.iter().filter(|i| i.in_vrf(vrf));
+        Self {
+            vrf,
+            inside: inside.map(|i| i.index).collect(),
+        }
+    }
 }
 
 /// 出方向要用到的通道状态。
@@ -418,6 +436,7 @@ struct Params {
     more: (bool, bool, u32, Option<Role>),
     cc: (NhMode, Option<NhMode>, Option<bool>, bool),
     ch: (Af, bool, Nh),
+    vrf: Option<VrfIfaces>,
 }
 
 /// 一个线程记多少份改好的属性。一轮最多取几百条,同组的会话轮流取,都要还在。
@@ -453,6 +472,7 @@ pub fn group(x: &ExportCtx, cf: &BgpConfig, cc: &BgpChannelConfig, ch: &ExportCh
         rr_cluster_id,
         remote_ip: _,
         iface,
+        ref vrf,
         as4,
         peer_llgr_aware: _,
     } = *x;
@@ -463,6 +483,7 @@ pub fn group(x: &ExportCtx, cf: &BgpConfig, cc: &BgpChannelConfig, ch: &ExportCh
     } = *ch;
     let p = Params {
         x: (is_interior, public_as, rr_cluster_id, iface, as4),
+        vrf: vrf.clone(),
         cf: (
             cf.local_as,
             // 只看是不是内部,不看对端 AS 本身:放进来的话每个 eBGP 对端各成一组,就共用不了
@@ -649,6 +670,12 @@ fn next_hop(
         if !af_ok(nh.addr) {
             return false;
         }
+        // 不同 VRF 之间不传;有一边没写 `vrf` 就不管
+        if let (Some(v), Some(Some(from))) = (&x.vrf, src.map(|s| s.vrf)) {
+            if v.vrf != from {
+                return false;
+            }
+        }
         // 和 BIRD 一样只看主地址:只有本地链路的下一跳不传给内部邻居
         (x.is_interior && nh.addr != ZERO6) || src.is_some_and(|s| same_iface(s.iface))
     });
@@ -661,7 +688,11 @@ fn next_hop(
             Dest::Unicast(n) if n.len() == 1 && !force_self => n[0]
                 .gw
                 .filter(|g| !crate::neigh::is_link_local(*g) && af_ok(*g))
-                .filter(|_| x.is_interior || same_iface(n[0].iface)),
+                .filter(|_| {
+                    let i = n[0].iface;
+                    let mine = |v: &VrfIfaces| i == IfIndex(0) || v.inside.contains(&i);
+                    x.vrf.as_ref().is_none_or(mine) && (x.is_interior || same_iface(i))
+                }),
             _ => None,
         };
         match gw.map(|addr| Nh { addr, ll: None }) {
@@ -702,6 +733,7 @@ mod tests {
             rr_cluster_id: 0,
             remote_ip: "192.0.2.2".parse().unwrap(),
             iface: None,
+            vrf: None,
             as4: true,
             peer_llgr_aware: true,
         };
@@ -746,6 +778,7 @@ mod tests {
                 rr_cluster_id: 0,
                 remote_ip: "192.0.2.2".parse().unwrap(),
                 iface: None,
+                vrf: None,
                 as4: true,
                 peer_llgr_aware: aware,
             };
@@ -768,6 +801,7 @@ mod tests {
                 proto: ProtoId(2),
                 remote_ip: "192.0.2.3".parse().unwrap(),
                 iface: IfIndex(1),
+                vrf: None,
                 local_as: 64496,
                 remote_as: 64499,
                 confederation: 0,
@@ -870,6 +904,7 @@ mod tests {
                 rr_cluster_id: r.below(3) as u32,
                 remote_ip: ips[r.below(3) as usize],
                 iface: [None, Some(IfIndex(1))][r.below(2) as usize],
+                vrf: None,
                 as4: r.below(3) > 0,
                 peer_llgr_aware: true,
             };
@@ -926,6 +961,7 @@ mod tests {
             rr_cluster_id: 0,
             remote_ip: "198.51.100.1".parse().unwrap(),
             iface: None,
+            vrf: None,
             as4: true,
             peer_llgr_aware: true,
         };
@@ -967,6 +1003,7 @@ mod tests {
                 rr_cluster_id: 0,
                 remote_ip: IpAddr::from([198, 51, 100, n]),
                 iface: None,
+                vrf: None,
                 as4: true,
                 peer_llgr_aware: n == 1,
             };
@@ -1022,6 +1059,7 @@ mod tests {
                 rr_cluster_id: r.below(3) as u32,
                 remote_ip: "192.0.2.2".parse().unwrap(),
                 iface: None,
+                vrf: None,
                 as4: true,
                 peer_llgr_aware: r.below(2) == 0,
             };
@@ -1031,6 +1069,7 @@ mod tests {
                 proto: from,
                 remote_ip: "192.0.2.3".parse().unwrap(),
                 iface: IfIndex(1),
+                vrf: None,
                 local_as: 64496 + r.below(2) as u32,
                 remote_as: 64499,
                 confederation: 0,

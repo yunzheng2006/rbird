@@ -2782,6 +2782,7 @@ fn some_peer(id: u32) -> PeerRef {
         proto: ProtoId(id),
         remote_ip: std::net::Ipv4Addr::from(0xc000_0200 + id).into(),
         iface: IfIndex(0),
+        vrf: None,
         local_as: 64496,
         remote_as: 64500 + id,
         confederation: 0,

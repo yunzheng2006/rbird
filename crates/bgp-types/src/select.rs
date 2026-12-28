@@ -489,6 +489,7 @@ mod tests {
             proto: ProtoId(id),
             remote_ip: std::net::Ipv4Addr::from(0xc0000200 + id).into(),
             iface: IfIndex(0),
+            vrf: None,
             local_as: 64496,
             remote_as: if internal { 64496 } else { 64500 },
             confederation: 0,

@@ -141,6 +141,7 @@ fn parts(changes: &[RouteChange]) {
         rr_cluster_id: 0,
         remote_ip: ip("192.0.2.2"),
         iface: None,
+        vrf: None,
         as4: true,
         peer_llgr_aware: true,
     };

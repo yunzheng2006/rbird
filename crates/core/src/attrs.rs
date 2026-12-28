@@ -174,6 +174,8 @@ pub struct BgpPeer {
     pub remote_ip: IpAddr,
     /// 单跳会话所在接口;多跳为 0。
     pub iface: IfIndex,
+    /// 会话写的 `vrf`;`None` 是没写,`Some(None)` 是默认的。
+    pub vrf: Option<Option<IfIndex>>,
     pub local_as: u32,
     pub remote_as: u32,
     pub confederation: u32,
