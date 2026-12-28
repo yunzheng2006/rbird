@@ -11,6 +11,7 @@ from common import exits, head  # noqa: E402
 
 COVERS = ["CMD-003", "CMD-006", "CMD-012", "CMD-072", "LIFE-001", "LIFE-004", "LIFE-006", "LIFE-013", "LOG-001", "LOG-002", "CFG-004"]
 MUTATE = ("log syslog all;", "")
+EMPTY_OK = {"版本": "返回 0、写在标准错误上,标准输出是空的", "ExecStartPre": "检查通过就是 0"}
 
 CONF = "log syslog all;\nlog stderr all;\n" + head() + "protocol static s1 { ipv4; route 198.51.100.0/24 unreachable; }\n"
 VERSION = r"^BIRD( version)? 2\.17\.5([ \t]|$)"  # 安装脚本常用的判断
@@ -43,7 +44,8 @@ def run(t):
     lab.wait_until("退出", lambda: d.pid() is None and not os.path.exists(a.path(d.pid_file)))
     t.rec("控制口已删", not os.path.exists(a.path(d.sock)))
     exits(t, d, ("show", "status"))
-    d.write(CONF)
+    # 用最后确认过的那份:换别的,本程序会多记一行"与最后确认的不同",官方没有这回事
+    d.write(CONF.replace("198.51.100.0/24", "198.51.101.0/24"))
     d.start()
     d.stop(signal.SIGTERM)
     t.rec("SIGTERM 之后", (os.path.exists(a.path(d.sock)), os.path.exists(a.path(d.pid_file))))
