@@ -211,6 +211,15 @@ def once(o, impl, prog, case, g):
         time.sleep(2)
         shift, mon = time.time() - time.monotonic(), f"{a.dir}/mon"
         a.ask(op="spawn", argv=["env", "TZ=UTC", "ip", "-o", "-ts", "monitor", "route"], cwd="/", output=mon)
+
+        def heard():
+            # 订阅上之前的变更看不见:自己加一条再删,见到了才开始
+            a.sh(["ip", "route", "add", "blackhole", "198.19.255.1/32"])
+            a.sh(["ip", "route", "del", "blackhole", "198.19.255.1/32"])
+            time.sleep(0.05)
+            return "198.19.255.1" in open(mon).read()
+
+        wait("监听就位", heard, 20)
         for _ in range(0 if o.idle else 4):
             g.set("cgroup.procs", a.ask(op="spawn", argv=["python3", "-c", CPUHOG], cwd="/", output="/dev/null")["pid"])
         o.idle or g.set("cpu.max", "100000 100000")
@@ -267,7 +276,15 @@ def once(o, impl, prog, case, g):
                     out[m[2]] = datetime.datetime.fromisoformat(m[1]).replace(tzinfo=datetime.timezone.utc).timestamp() - shift
             return out
 
-        wait("撤销都到", lambda: not set(sent) - set(deleted()) and not set(sent) - set(read(st("watch"))["到"]), 60)
+        lost = lambda: [sorted(set(sent) - set(x)) for x in (deleted(), read(st("watch"))["到"])]
+        try:
+            wait("撤销都到", lambda: not any(lost()), 20)
+        except lab.Fail:
+            # 分得清是真没撤,还是撤了没看见
+            left = re.findall(r"^198\.19\.(\d+\.\d+) ", a.sh(["ip", "route", "show", "root", "198.19.0.0/16"]), re.M)
+            here = re.findall(r"^198\.19\.(\d+\.\d+)/32", d("show route where net ~ 198.19.0.0/16").text, re.M)
+            no = lost()
+            raise lab.Fail(f"撤销没都到:内核通知没见到 {no[0][:5]},对端没收到 {no[1][:5]};其中内核里还在 {sorted(set(sent) & set(left))[:5]},路由表里还在 {sorted(set(sent) & set(here))[:5]}")
         kern, far, amount = deleted(), read(st("watch"))["到"], read(st("churn"))["量"]
 
         def late(way, got, lo, hi):
