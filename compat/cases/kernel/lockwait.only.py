@@ -108,8 +108,9 @@ class Hold:
         if kind == "睡着":
             self.group = f"/sys/fs/cgroup/lockwait-{os.getpid()}"
             os.makedirs(self.group, exist_ok=True)
+            # 最后一个配额周期总会提前用完,照正好的算会短一两成:留余量
             with open(self.group + "/cpu.max", "w") as f:
-                f.write(f"{max(1000, int(100_000 * t / secs))} 100000")
+                f.write(f"{max(1000, int(100_000 * t / (secs * 1.15)))} 100000")
             self.make(1200)
         else:
             self.make(max(50, min(30000, round(1200 * (secs * 1.25 / t) ** 0.55))))
