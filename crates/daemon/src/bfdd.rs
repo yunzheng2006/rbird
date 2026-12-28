@@ -938,17 +938,39 @@ impl Worker {
         let c = x.b.config().clone();
         let mut errors = Vec::new();
         let vrf = c.vrf.unwrap_or_default();
+        // 别的 VRF 的实例用同一个端口。没绑设备的那个会挡住别人,除非绑的那一刻两边都允许共用;
+        // 绑完马上关掉,免得别的进程也能绑上来截走报文
+        let elsewhere = |x: &&Inst| x.b.config().vrf.unwrap_or_default() != vrf;
+        let share = |on: bool, v: &[Inst]| -> bool {
+            let rx = v.iter().filter(elsewhere).flat_map(|x| &x.rx);
+            let mut any = false;
+            for r in rx.filter(|r| r.2.is_none()) {
+                any |= r.0.set_reuse_addr(on).is_ok();
+            }
+            any
+        };
+        let shared = !x.want_rx.is_empty() && share(true, &self.insts);
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
         match device(vrf, &self.ifaces) {
             Err(_) => {}
             Ok(dev) => {
                 for (af, mh) in std::mem::take(&mut x.want_rx) {
-                    match open_rx(&self.r, &c, af, None, dev.as_deref(), mh) {
+                    let s = open_rx(&self.r, &c, af, None, dev.as_deref(), mh, shared);
+                    match s.and_then(|s| s.set_reuse_addr(false).map(|()| s)) {
                         Ok(s) => x.rx.push((s, mh, None)),
                         Err(e) => errors.push(e),
                     }
                 }
             }
         }
+        if shared {
+            share(false, &self.insts);
+        }
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
         for s in std::mem::take(&mut x.want_tx) {
             errors.extend(open_tx(&self.r, &self.ifaces, x, s).err());
         }
@@ -990,6 +1012,7 @@ fn open_rx(
     bind: Option<(IpAddr, IfIndex)>,
     dev: Option<&str>,
     multihop: bool,
+    share: bool,
 ) -> io::Result<DgramSocket> {
     let o = DgramOpts {
         common: SockOpts {
@@ -1000,11 +1023,11 @@ fn open_rx(
             ..Default::default()
         },
         bind: bind.map(|b| b.0),
+        reuse_addr: share,
         want_dst: true,
         want_ttl: !multihop,
         rcvbuf: 1 << 20,
         no_csum6: c.zero_udp6_checksum_rx,
-        ..Default::default()
     };
     let port = if multihop {
         MULTIHOP_PORT
@@ -1043,7 +1066,11 @@ fn open_tx(r: &Reactor<BfdMsg>, ifs: &Snapshot, x: &mut Inst, s: TxSocket) -> io
         let at = (s.local, s.iface.unwrap_or_default());
         let mh = s.iface.is_none();
         let c = x.b.config().clone();
-        x.rx.push((open_rx(r, &c, af, Some(at), dev, mh)?, mh, Some(s.id)));
+        x.rx.push((
+            open_rx(r, &c, af, Some(at), dev, mh, false)?,
+            mh,
+            Some(s.id),
+        ));
     }
     x.tx.insert(s.id, (k, s));
     Ok(())

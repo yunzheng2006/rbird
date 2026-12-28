@@ -116,9 +116,9 @@ impl BfdConfig {
     }
 
     /// 本实例是否接受这样的会话请求。多个 BFD 实例时,守护进程按配置次序交给第一个接受的。
-    /// `vrf` 是请求方协议的 VRF 设置。
+    /// `vrf` 是请求方协议的 VRF 设置;没写和写了默认的一样看待。
     pub fn accepts(&self, addr: IpAddr, direct: bool, vrf: Option<IfIndex>) -> bool {
-        (self.vrf.is_none() || self.vrf == vrf)
+        self.vrf.is_none_or(|v| v == vrf.unwrap_or_default())
             && (if addr.is_ipv4() {
                 self.accept_ipv4
             } else {
@@ -147,5 +147,23 @@ impl Default for Limits {
             sessions: 1024,
             requests: 4096,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_without_vrf_counts_as_default() {
+        let a = "192.0.2.1".parse().unwrap();
+        let mut c = BfdConfig::new("b");
+        let mut got = |own: Option<u32>| {
+            c.vrf = own.map(IfIndex);
+            [None, Some(0), Some(9)].map(|q| c.accepts(a, true, q.map(IfIndex)))
+        };
+        assert_eq!(got(None), [true, true, true]);
+        assert_eq!(got(Some(0)), [true, true, false]);
+        assert_eq!(got(Some(9)), [false, false, true]);
     }
 }

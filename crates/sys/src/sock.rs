@@ -611,6 +611,11 @@ impl DgramSocket {
             offset,
         )
     }
+    /// 绑好之后再开关:内核只在别人来绑的那一刻看。
+    pub fn set_reuse_addr(&self, on: bool) -> io::Result<()> {
+        let fd = self.fd.as_raw_fd();
+        set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, on.into())
+    }
     pub fn set_broadcast(&self) -> io::Result<()> {
         set_int(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BROADCAST, 1)
     }
@@ -910,6 +915,29 @@ mod tests {
         };
         // SAFETY: 单个本地 pollfd。
         assert_eq!(unsafe { libc::poll(&mut p, 1, 2000) }, 1);
+    }
+
+    #[test]
+    fn a_port_is_shared_only_while_both_sides_allow_it() {
+        let on_lo = || DgramOpts {
+            common: SockOpts {
+                bind_dev: Some("lo".into()),
+                ..Default::default()
+            },
+            reuse_addr: true,
+            ..Default::default()
+        };
+        let a = DgramSocket::udp(Af::V4, 0, &DgramOpts::default()).unwrap();
+        let port = sock_name(a.as_raw_fd(), libc::getsockname).unwrap().1;
+        assert!(DgramSocket::udp(Af::V4, port, &on_lo()).is_err());
+        a.set_reuse_addr(true).unwrap();
+        let b = DgramSocket::udp(Af::V4, port, &on_lo()).unwrap();
+        a.set_reuse_addr(false).unwrap();
+        b.set_reuse_addr(false).unwrap();
+        // 关掉之后两个都还开着,别人绑不上来
+        assert!(DgramSocket::udp(Af::V4, port, &on_lo()).is_err());
+        drop(a);
+        assert!(DgramSocket::udp(Af::V4, port, &on_lo()).is_err());
     }
 
     #[test]

@@ -164,7 +164,9 @@ impl IfTable {
             }
             IfaceEvent::Update(n) => n,
         };
-        if self.vrf.is_some_and(|v| new.master != v && new.index != v) {
+        // VRF 设备只属于它自己那个 VRF,不属于默认的
+        let other = |v: IfIndex| !new.in_vrf(Some(v).filter(|v| v.0 != 0));
+        if self.vrf.is_some_and(other) {
             if let Some(old) = self.ifs.remove(&new.index) {
                 Self::down(&old, &mut out);
             }
@@ -424,6 +426,27 @@ mod tests {
             addrs,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn a_vrf_device_belongs_to_itself_only() {
+        let mut red = (*iface(9, "red", vec![])).clone();
+        red.flags.vrf = true;
+        let mut member = (*iface(2, "a", vec![])).clone();
+        member.master = IfIndex(9);
+        let all = [red, member, (*iface(3, "b", vec![])).clone()];
+        for (vrf, want) in [
+            (None, vec![2, 3, 9]),
+            (Some(0), vec![3]),
+            (Some(9), vec![2, 9]),
+        ] {
+            let mut t = IfTable::new(vrf.map(IfIndex));
+            for i in &all {
+                t.apply(&IfaceEvent::Update(Arc::new(i.clone())));
+            }
+            let got: Vec<_> = t.iter().map(|i| i.index.0).collect();
+            assert_eq!(got, want, "{vrf:?}");
+        }
     }
 
     #[test]

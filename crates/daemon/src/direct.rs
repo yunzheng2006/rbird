@@ -16,6 +16,8 @@ pub struct Change {
 
 pub struct Direct {
     cfg: DirectConfig,
+    /// 协议写的 `vrf`:只看它的接口;`None` 是没写,都看。
+    pub vrf: Option<Option<IfIndex>>,
     pref4: u16,
     pref6: u16,
     announced: BTreeSet<(Net, IfIndex)>,
@@ -25,6 +27,7 @@ impl Direct {
     pub fn new(cfg: DirectConfig, pref4: u16, pref6: u16) -> Self {
         Self {
             cfg,
+            vrf: None,
             pref4,
             pref6,
             announced: BTreeSet::new(),
@@ -32,6 +35,9 @@ impl Direct {
     }
 
     fn wanted(&self, i: &Iface) -> BTreeSet<(Net, IfIndex)> {
+        if self.vrf.is_some_and(|v| !i.in_vrf(v)) {
+            return BTreeSet::new();
+        }
         if !i.flags.up || (self.cfg.check_link && !i.flags.link_up) {
             return BTreeSet::new();
         }
@@ -108,6 +114,29 @@ mod tests {
     fn show(v: &[Change]) -> Vec<String> {
         let s = |c: &Change| if c.attrs.is_some() { "+" } else { "-" };
         v.iter().map(|c| format!("{}{}", s(c), c.net)).collect()
+    }
+
+    /// 写了 `vrf` 只收它的接口;接口搬走就撤。
+    #[test]
+    fn only_interfaces_of_the_vrf() {
+        let cfg = DirectConfig {
+            ifaces: vec![],
+            check_link: false,
+        };
+        let mut d = Direct::new(cfg, 240, 240);
+        let e0 = iface(2, "eth0", &[("192.0.2.1", 24)]);
+        let mut e1 = (*iface(3, "eth1", &[("198.51.100.1", 24)])).clone();
+        e1.master = IfIndex(9);
+        let all = [e0.clone(), Arc::new(e1.clone())];
+        d.vrf = Some(Some(IfIndex(9)));
+        assert_eq!(show(&d.update(&all)), ["+198.51.100.0/24"]);
+        d.vrf = Some(None);
+        assert_eq!(show(&d.update(&all)), ["-198.51.100.0/24", "+192.0.2.0/24"]);
+        d.vrf = None;
+        assert_eq!(show(&d.update(&all)), ["+198.51.100.0/24"]);
+        d.vrf = Some(Some(IfIndex(9)));
+        e1.master = IfIndex(0);
+        assert_eq!(d.update(&[e0, Arc::new(e1)]).len(), 2);
     }
 
     #[test]

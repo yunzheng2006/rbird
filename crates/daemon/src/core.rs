@@ -2116,11 +2116,15 @@ impl Daemon {
     fn refresh_local(&mut self, id: ProtoId) {
         let ifs = self.ifaces.clone();
         let up = |p: &&mut Proto| p.id == id && p.state == ProtoState::Up;
+        // 每次重查:设备可能后来才出现,或者删掉重建换了编号
+        let vrf = (self.proto(id).map(|p| p.conf.vrf.clone())).and_then(|v| self.vrf(&v));
         let Some(p) = self.protos.iter_mut().find(up) else {
             return;
         };
+        p.vrf = vrf;
         let out = match &mut p.driver {
             Driver::Static(s) => {
+                s.set_vrf(vrf, &ifs);
                 let want = s.bfd_wants(&ifs);
                 let old = &mut self.static_bfd;
                 old.retain(|k, _| k.0 != id || want.contains(&(k.1, k.2)));
@@ -2141,7 +2145,10 @@ impl Daemon {
                 let up = bfd_up(&self.static_bfd, id);
                 s.update(&ifs, &up)
             }
-            Driver::Direct(d) => d.update(&ifs).into_iter().map(plain).collect(),
+            Driver::Direct(d) => {
+                d.vrf = vrf;
+                d.update(&ifs).into_iter().map(plain).collect()
+            }
             _ => return,
         };
         self.submit(id, out);

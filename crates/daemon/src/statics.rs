@@ -24,6 +24,11 @@ struct Item {
 
 pub struct Static {
     cfg: StaticConfig,
+    /// 协议写的 `vrf`,只在它的接口里找直连的下一跳;写法同 [`find_neighbor`]。
+    /// 点名了接口的不限,但进过这个 VRF 又搬走的不再用,与 BIRD 相同。
+    vrf: Option<Option<IfIndex>>,
+    /// 起来之后在这个 VRF 里见过的接口。
+    seen: HashSet<IfIndex>,
     pub preference: u16,
     items: Vec<Item>,
 }
@@ -59,6 +64,8 @@ impl Static {
         Self {
             items: index(&cfg.routes),
             cfg,
+            vrf: None,
+            seen: HashSet::new(),
             preference,
         }
     }
@@ -89,8 +96,24 @@ impl Static {
         v
     }
 
+    /// 点名的接口;搬出这个 VRF 的当作没有。
+    fn named<'a>(&self, name: &str, ifaces: &'a [Arc<Iface>]) -> Option<&'a Arc<Iface>> {
+        let i = ifaces.iter().find(|i| i.name == name)?;
+        let left = self.vrf.is_some_and(|v| !i.in_vrf(v)) && self.seen.contains(&i.index);
+        (!left).then_some(i)
+    }
+
+    /// 接口变了,[`bfd_wants`](Self::bfd_wants) 和 [`update`](Self::update) 之前先叫它。
+    pub fn set_vrf(&mut self, vrf: Option<Option<IfIndex>>, ifaces: &[Arc<Iface>]) {
+        self.vrf = vrf;
+        if let Some(v) = vrf {
+            let inside = ifaces.iter().filter(|i| i.in_vrf(v));
+            self.seen.extend(inside.map(|i| i.index));
+        }
+    }
+
     fn hop(&self, n: &StaticNexthop, ifaces: &[Arc<Iface>], bfd: BfdUp) -> Option<NextHop> {
-        let named = |name: &str| ifaces.iter().find(|i| i.name == name);
+        let named = |name: &str| self.named(name, ifaces);
         let iface = match (&n.iface, n.via) {
             // 只写了接口:接口可用就行
             (Some(name), None) => named(name).filter(|i| i.flags.up)?.clone(),
@@ -99,7 +122,7 @@ impl Static {
                     Some(name) => Some(named(name)?.index),
                     None => None,
                 };
-                let nb = find_neighbor(ifaces, via, want, n.onlink, None)?;
+                let nb = find_neighbor(ifaces, via, want, n.onlink, self.vrf)?;
                 // 是自己的地址时不查 BFD(`nb->scope > 0`),但下一跳照样算可用
                 if n.bfd && nb.scope > Scope::Host && bfd(via, nb.iface.index) != Some(true) {
                     return None;
@@ -130,13 +153,13 @@ impl Static {
             for n in h.iter().filter(|n| n.bfd) {
                 let Some(via) = n.via else { continue };
                 let want = match &n.iface {
-                    Some(name) => match ifaces.iter().find(|i| i.name == *name) {
+                    Some(name) => match self.named(name, ifaces) {
                         Some(i) => Some(i.index),
                         None => continue,
                     },
                     None => None,
                 };
-                let nb = find_neighbor(ifaces, via, want, n.onlink, None);
+                let nb = find_neighbor(ifaces, via, want, n.onlink, self.vrf);
                 if let Some(nb) = nb.filter(|nb| nb.scope > Scope::Host) {
                     let k = (via, nb.iface.index);
                     if !v.contains(&k) {
@@ -264,6 +287,7 @@ impl Static {
     /// 停协议:路由由通道统一清空,这里只忘掉状态。
     pub fn stop(&mut self) {
         self.items = index(&self.cfg.routes);
+        self.seen.clear();
     }
 
     /// `show static`,应答编号 1009。
@@ -398,6 +422,50 @@ mod tests {
             ]
         );
         dev.weight = 1;
+    }
+
+    /// 写了 `vrf`:直连下一跳只在它的接口里找,BFD 也是;点名了接口的不限。
+    #[test]
+    fn next_hops_stay_inside_the_vrf() {
+        let mut named = via("192.0.2.9");
+        named.iface = Some("a".into());
+        let mut plain = via("192.0.2.9");
+        plain.bfd = true;
+        let hops = |h| StaticDest::Nexthops(vec![h]);
+        let mut s = Static::new(
+            cfg(vec![
+                route("203.0.113.0/25", hops(plain)),
+                route("203.0.113.128/25", hops(named)),
+            ]),
+            200,
+        );
+        let a = iface(1, "a", "192.0.2.1", 24);
+        let mut b = (*iface(2, "b", "192.0.2.5", 28)).clone();
+        b.master = IfIndex(9);
+        let all = [a, Arc::new(b)];
+        let peer = "192.0.2.9".parse().unwrap();
+        for (vrf, want) in [
+            (None, Some(2)),
+            (Some(None), Some(1)),
+            (Some(Some(IfIndex(9))), Some(2)),
+            (Some(Some(IfIndex(8))), None),
+        ] {
+            s.set_vrf(vrf, &[]);
+            let want: Vec<_> = want.into_iter().map(|i| (peer, IfIndex(i))).collect();
+            assert_eq!(s.bfd_wants(&all), want, "{vrf:?}");
+        }
+        assert_eq!(show(&s.update(&all, NO)), ["+203.0.113.128/25#0 unicast1"]);
+        // 从没进过 VRF 9 的留着;进过默认 VRF、又搬走的停用,搬回来再用
+        s.set_vrf(Some(Some(IfIndex(9))), &all);
+        assert!(s.update(&all, NO).is_empty());
+        s.set_vrf(Some(None), &all);
+        let mut gone = (*all[0]).clone();
+        gone.master = IfIndex(9);
+        let away = [Arc::new(gone)];
+        s.set_vrf(Some(None), &away);
+        assert_eq!(show(&s.update(&away, NO)), ["-203.0.113.128/25#0"]);
+        s.set_vrf(Some(None), &all);
+        assert_eq!(s.update(&all, NO).len(), 1);
     }
 
     #[test]
