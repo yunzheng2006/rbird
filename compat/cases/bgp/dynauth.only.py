@@ -30,7 +30,9 @@ def run(t):
     lab.wait_until("两个都生成", lambda: d("show protocols").text.count("Established") == 2, 30)
     d("disable rs")
     lab.wait_until("原协议停了", lambda: " down " in d("show protocols rs").text)
-    if d("show protocols").text.count("Established") != 2:
+    up = lambda: d("show protocols").text.count("Established")
+    t.rec("停用原协议后,已生成的会话", f"还有 {up()} 条建立着")
+    if up() != 2:
         raise AssertionError("停用原协议不该影响已经生成的会话")
 
     def port():
@@ -45,10 +47,14 @@ def run(t):
 
     swap("")
     lab.wait_until("断开", lambda: d("show protocols").text.count("Established") == 1)
-    if port():
+    opened = port()
+    t.rec("停用后不带密码连监听口", "连上了" if opened else "连不上")
+    if opened:
         raise AssertionError("原协议停用后,不带密码也连上了")
     time.sleep(8)
+    t.rec("换成不带密码的 8 秒后", f"建立着 {up()} 条,只剩另一个")
     if d("show protocols").text.count("Established") != 1:
         raise AssertionError("不带密码的对端建立了会话:\n" + d("show protocols").raw)
     swap(good)
     lab.wait_until("带密码的回来", lambda: d("show protocols").text.count("Established") == 2, 40)
+    t.rec("换回带密码的", f"建立着 {up()} 条")

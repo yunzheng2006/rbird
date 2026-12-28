@@ -144,6 +144,7 @@ def run(t):
         facts = {"放开": took and round(took, 3), "停着时内核": "没变" if left == was else f"变了 {left}", "放开前删": early, "放开后删": late, "最早在放开后几秒": first and round(first, 3), "最多同时缺": short, "写了 off 的那条的路由从放开后几秒缺到几秒": gap, "改写过": wrote, "对端撤": pulled,
                  "最后内核": "对" if kern() == want else kern(), "对端手里": "没变" if mine() == theirs else mine()}
         print(f"{old}→{new} {stop} {kind}{'' if recover else ' 不带 -R'}:{json.dumps(facts, ensure_ascii=False)}", flush=True)
+        t.rec(f"第 {k + 1} 场 {old}→{new} {stop} {kind}{'' if recover else ' 不带 -R'}", f"量到 {json.dumps(facts, ensure_ascii=False)}")
         d.stop()
         if not recover:
             return bool(r.gone(table=3100)) and short > 0 and bool(pulled)
@@ -174,5 +175,6 @@ def run(t):
     if len(gaps) < 3 or mid["bird→rbird"] > mid["bird→bird"] + 0.3:
         bad.append("rbird 接手时断口比官方长,或没量到")
     print(f"{len(todo)} 场,不合要求 {len(bad)} 场:{bad}", flush=True)
+    t.rec("合计", f"{len(todo)} 场,不合要求 {len(bad)} 场;断口中位(秒)官方接官方 {mid.get('bird→bird')}、本程序接官方 {mid.get('bird→rbird')}、官方接本程序 {mid.get('rbird→bird')}")
     if bad:
         raise lab.Fail(f"不合要求:{bad}")

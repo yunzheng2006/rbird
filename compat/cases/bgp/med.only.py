@@ -41,6 +41,7 @@ def run(t):
             bad.append(f"{w}:日志应点名第 {line} 行,实际 {got}")
         if not want and got:
             bad.append(f"{w}:不该警告:{got}")
+        t.rec(f"{w}:日志", f"警告 {len(got)} 条" + (",点名第 " + "、".join(sorted({m[1] for x in got if (m := re.search(r"bird\.conf:(\d+):", x))})) + " 行" if got else ""))
 
     for mode in ("compat", "strict"):
         if mode == "strict":
@@ -53,6 +54,7 @@ def run(t):
                 load(w, head(1) + c + "\n" + bgp(64501), True)
                 wait_from(p, "x", "198.18.1.0/24")
                 x = p("show route 198.18.1.0/24 all").text
+                t.rec(f"{w}:对端看到的", "带 MED" if "BGP.med" in x else "不带 MED")
                 if "BGP.med" in x:
                     bad.append(f"{w}:发了 MED\n{x}")
                 load(w + ",只有 iBGP", head(1) + c + "\n" + bgp(64500), False)
@@ -67,7 +69,9 @@ def run(t):
             d.write(head(1) + SET["静态路由"] + "\n" + bgp(64501))
             d.start()
             time.sleep(1)
-            if not any("<WARN>" in x and "bgp_med" in x for x in d.log()[n:].split("\n")):
+            warned = any("<WARN>" in x and "bgp_med" in x for x in d.log()[n:].split("\n"))
+            t.rec("严格模式起动", "起来了,有警告" if warned else "起来了,没有警告")
+            if not warned:
                 bad.append("严格模式:没有警告")
     if bad:
         raise AssertionError("\n".join(bad))

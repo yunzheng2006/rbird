@@ -13,5 +13,6 @@ COVERS = ["BGP-053"]
 
 def run(t):
     bad, _ = L.rounds(t, 15, 12, False)
+    t.rec("15 遍里超了限、没停用的会话", f"{len(bad)} 个")
     if bad:
         raise AssertionError("没停用:\n" + "\n".join(bad))
