@@ -614,6 +614,8 @@ struct Sub {
     queued: bool,
     /// 比平常的窗口多压着:当时一共取走过几批、从什么时候起没再取。
     ahead: Option<(u64, BTime)>,
+    /// 这一轮完整下发里带着撤销:这样的批收不回来(见 `fill`),就不多压。
+    pinned: bool,
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
     sent: PagedBits,
@@ -3527,6 +3529,7 @@ impl Shard {
             if s.gen == gen {
                 // 重新下发:从头再走,变化照常
                 s.feed = Some((feed, 0));
+                s.pinned = false;
                 Self::enqueue(&mut self.ready, s, id);
                 return;
             }
@@ -3549,6 +3552,7 @@ impl Shard {
             barred: false,
             queued: true,
             ahead: None,
+            pinned: false,
             ch: None,
             sent: PagedBits::default(),
             held: HashSet::default(),
@@ -3748,7 +3752,8 @@ impl Shard {
                 s.queued = false;
                 let few = cut[usize::from(s.q.prompt)];
                 // 两圈看同一个上限:头一圈按平常的看,会把正多压着的当成堵住
-                let ahead = feed && s.feed.is_some() && got >= self.rib.tuning.export_batch;
+                let ahead =
+                    feed && s.feed.is_some() && !s.pinned && got >= self.rib.tuning.export_batch;
                 let times = if ahead { FEED_AHEAD } else { 1 };
                 if !s.q.credit_times(self.id, few, times) {
                     s.stalled = true;
@@ -3823,7 +3828,14 @@ impl Shard {
                 continue;
             }
             s.ahead = None;
+            // 隔断之前排着的要在它前头送到,挪不得
+            if s.barred || s.marks.iter().any(|m| m.bar.is_some()) {
+                continue;
+            }
             let gen = s.gen;
+            let table = s.table;
+            // 收回之前走到了哪里;走完了就是全部
+            let reached = s.feed.map(|f| f.1);
             let back =
                 s.q.take_back(self.id, extra, |b| b.gen == gen && b.from.is_some());
             let mut n = 0;
@@ -3840,6 +3852,14 @@ impl Shard {
                     }
                 };
             }
+            // 收回的里有标记说的"之前排着的":等下发重新走到原处才算送完
+            if !back.is_empty() && !s.marks.is_empty() {
+                let top = self.tables[table.index()].as_ref().map(|t| t.nets.top());
+                let to = reached.or(top).unwrap_or(0);
+                for m in &mut s.marks {
+                    m.feed = Some(m.feed.map_or(to, |f| f.max(to)));
+                }
+            }
             // 已经发到结尾的早不在等了:重新等空位;正好已经有了就马上接着发
             if !back.is_empty() && !s.queued {
                 let few = cut[usize::from(s.q.prompt)];
@@ -3849,7 +3869,7 @@ impl Shard {
                 }
             }
             // 先记排着的再减送出的,理由同 `fill`
-            let (at, table, queued) = (s.feed.map(|f| f.1), s.table, s.queued());
+            let (at, queued) = (s.feed.map(|f| f.1), s.queued());
             let q = s.q.clone();
             let feed = at.map_or(0, |at| self.tab(table).nets.top() - at) as usize;
             q.set_waiting(self.id, queued + feed);
@@ -3964,7 +3984,10 @@ impl Shard {
                 }
             }
             self.fed += b.items.len() - had;
-            b.from = (had == 0 && b.gone == 0).then_some(start);
+            // 带着撤销的不能收回:`sent` 已经清了,再走到时会当成没送过、不发撤销,对方就一直留着旧的。
+            // 补回那一位也不行:等着的这会儿前缀可能删了,编号已经归了别的前缀
+            s.pinned |= b.items[had..].iter().any(|i| i.routes.is_empty());
+            b.from = (had == 0 && b.gone == 0 && !s.pinned).then_some(start);
             s.feed = Some((feed, at));
             if at >= self.tab(s.table).nets.top() {
                 b.feed_end = Some(feed);
@@ -4942,9 +4965,12 @@ mod tests {
 
     /// 不起线程,一步一步驱动一个分片。
     fn single(quantum: usize) -> Shard {
+        tuned(|t| t.quantum = quantum)
+    }
+    fn tuned(f: impl FnOnce(&mut Tuning)) -> Shard {
         let mut cfg = RibConfig::new(Arc::new(Quiet));
         cfg.shards = 1;
-        cfg.tuning.quantum = quantum;
+        f(&mut cfg.tuning);
         let rib = Inner::build(cfg);
         let mut s = Shard::new(0, rib.clone());
         s.message(Msg::AddTable(
@@ -5198,7 +5224,9 @@ mod tests {
     // ---- 下一跳变化与更新交错:单线程固定调度,每次都一样 ----
 
     fn bgp_shard(quantum: usize) -> Shard {
-        let mut s = single(quantum);
+        with_bgp(single(quantum))
+    }
+    fn with_bgp(mut s: Shard) -> Shard {
         let mut o = (*s.rib.ops()).clone();
         o.set(ProtoClass::Bgp, Arc::new(rbird_bgp_types::select::BgpOps));
         s.message(Msg::Ops(Arc::new(o)));
@@ -5479,6 +5507,325 @@ mod tests {
             assert_eq!(on, n - u32::from(how == "堵住"), "{how}");
             assert_eq!(twice, 0, "{how}");
         }
+    }
+
+    /// 不收三号对端来的。
+    struct NoThird;
+    impl ExportPolicy for NoThird {
+        fn never(&self, _: ProtoId, p: Option<&PeerRef>) -> bool {
+            p.is_some_and(|p| p.0.remote_id.0 == 3)
+        }
+    }
+    /// 随手改、删、加、换规则重发,对端走走停停,随时收回多压的:最后对端手里的正好是表里现在该给它的。
+    #[test]
+    fn taking_back_at_random_loses_nothing() {
+        const N: u32 = 900;
+        let (mut taken, mut pinned) = (0, 0);
+        for seed in 1..=400u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: u32| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) as u32 % n
+            };
+            let mut s = with_bgp(tuned(|t| (t.quantum, t.export_batch) = (64, 16)));
+            let who = [1, 2, 3].map(|i| peer(i, false));
+            let h = track(&s, 1, 1);
+            let mut cfg = ChannelConfig::new(ChannelId(9), ProtoId(9), "ipv4", T);
+            cfg.out_filter = FilterSpec::Accept;
+            let sh = Arc::new(ChannelShared::new(
+                cfg,
+                ProtoClass::Bgp,
+                0,
+                1,
+                Arc::default(),
+            ));
+            let lim = sh.limits();
+            s.message(Msg::AddChannel(sh, lim));
+            for k in 0..N {
+                bgp(
+                    &mut s,
+                    k,
+                    &who[(k / 200 % 2 * 2) as usize],
+                    Some((&h, 1, 0)),
+                );
+            }
+            idle(&mut s);
+            let q = Arc::new(SubQueue::new(0, 1, 4, false));
+            let mut feed = 1;
+            s.sub_start(q.clone(), T, ExportMode::Optimal, 1, feed);
+            s.subs[0].as_mut().unwrap().ch = Some(ChannelId(9));
+            s.set_gate(0);
+            let mut third = true;
+            let mut has: HashMap<Net, u32> = HashMap::default();
+            let mut take = |s: &mut Shard, most: u32| {
+                for _ in 0..most {
+                    let Some((_, b, wake, _)) = q.pop() else {
+                        return;
+                    };
+                    for i in &b.items {
+                        match i.routes.first() {
+                            None => has.remove(&i.net),
+                            Some(r) => match b.attrs[r.at as usize].0.get(AttrCode::BGP_MED) {
+                                Some(AttrRef::U32(m)) => has.insert(i.net, m),
+                                _ => panic!(),
+                            },
+                        };
+                    }
+                    q.taken(b.items.len());
+                    if wake {
+                        s.urgent(Urgent::Ready(0));
+                    }
+                }
+            };
+            for _ in 0..120 {
+                let k = rnd(N + 200);
+                match rnd(12) {
+                    0 | 1 => {
+                        let med = rnd(4);
+                        bgp(&mut s, k, &who[rnd(3) as usize], Some((&h, 1, med)))
+                    }
+                    2 => {
+                        for i in 0..rnd(80) {
+                            who.iter().for_each(|w| bgp(&mut s, k + i, w, None));
+                        }
+                    }
+                    3 => take(&mut s, rnd(6)),
+                    4 | 5 => {
+                        let was = q.extra(0).0;
+                        s.back_at = s.back_at.map(|_| BTime(0));
+                        s.give_back(BTime(BTime::now().0 + 3 * AHEAD_STUCK));
+                        taken += was - q.extra(0).0;
+                    }
+                    6 if rnd(4) == 0 => {
+                        third = !third;
+                        let policy: Arc<dyn ExportPolicy> = match third {
+                            true => Arc::new(NoPolicy),
+                            false => Arc::new(NoThird),
+                        };
+                        let g = s.subs[0].as_mut().unwrap().gate.as_mut().unwrap();
+                        g.policy = policy;
+                        *g.memo.borrow_mut() = None;
+                        feed += 1;
+                        s.sub_start(q.clone(), T, ExportMode::Optimal, 1, feed);
+                    }
+                    _ => {
+                        let at = rnd(N);
+                        let one =
+                            |i| Tagged::from(bgp_msg(&s, CH, at + i, &who[1], Some((&h, 1, 9))));
+                        let mut buf = Taken {
+                            main: (0..rnd(200)).map(one).collect(),
+                            ..Taken::default()
+                        };
+                        s.step(&mut buf);
+                    }
+                }
+                pinned += u32::from(s.subs[0].as_ref().unwrap().pinned);
+            }
+            loop {
+                let next = s.step(&mut Taken::default());
+                let some = !q.is_empty();
+                take(&mut s, u32::MAX);
+                if next == Next::Idle && !some && s.ready.is_empty() {
+                    break;
+                }
+            }
+            let mut want: HashMap<Net, u32> = HashMap::default();
+            for n in 0..s.tab(T).nets.top() {
+                let r = match s.tab(T).nets.live(n) {
+                    true => s.tab(T).nets.head(n),
+                    false => NONE,
+                };
+                if !s.valid(r) || !third && s.src(r).src.global == 3 {
+                    continue;
+                }
+                if let Some(AttrRef::U32(m)) =
+                    s.attrs.arc(s.rtes.get(r).attr).get(AttrCode::BGP_MED)
+                {
+                    want.insert(s.tab(T).nets.net(n), m);
+                }
+            }
+            let odd = has.iter().filter(|x| want.get(x.0) != Some(x.1)).count();
+            assert_eq!((odd, has.len()), (0, want.len()), "种子 {seed}");
+            assert_eq!(q.waiting(), 0, "种子 {seed}");
+        }
+        // 真的收回过、也真的遇到过收不回的
+        assert!(taken > 200 && pinned > 200, "{taken} {pinned}");
+    }
+
+    /// 整表重发到一半、对端堵住,多压的收回去再走一遍:对端最后手里的必须正好是现在该有的,该撤的一条不能漏;
+    /// 收回之后、重走到之前又变了、删了、编号被别的前缀占了也一样。等"之前排着的都送完"的标记和隔断不能提前到。
+    #[test]
+    fn taking_back_loses_nothing() {
+        const N: u32 = 4000;
+        // 对端手里有什么:照收到的次序走
+        #[derive(Default)]
+        struct Far {
+            has: HashMap<u32, u32>,
+            /// 标记、隔断到的时候手里有几条。
+            told: Vec<usize>,
+        }
+        impl Far {
+            fn take(&mut self, s: &mut Shard, q: &SubQueue) {
+                while let Some((_, b, wake, _)) = q.pop() {
+                    for i in &b.items {
+                        let Net::Ip4(p) = i.net else { panic!() };
+                        let k = u32::from(p.addr()) >> 8 & 0xffff;
+                        match i.routes.first() {
+                            None => self.has.remove(&k),
+                            Some(r) => match b.attrs[r.at as usize].0.get(AttrCode::BGP_MED) {
+                                Some(AttrRef::U32(m)) => self.has.insert(k, m),
+                                _ => panic!(),
+                            },
+                        };
+                    }
+                    if b.mark.is_some() || b.bar.is_some() {
+                        self.told.push(self.has.len());
+                    }
+                    q.taken(b.items.len());
+                    if wake {
+                        s.urgent(Urgent::Ready(0));
+                    }
+                }
+            }
+            fn all(&mut self, s: &mut Shard, q: &SubQueue) {
+                loop {
+                    let next = s.step(&mut Taken::default());
+                    let some = !q.is_empty();
+                    self.take(s, q);
+                    if next == Next::Idle && !some && s.ready.is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        for how in ["规则收紧", "收紧一半", "换属性", "标记", "隔断"] {
+            let mut s = bgp_shard(512);
+            let (p, late) = (peer(1, false), peer(2, false));
+            let h = track(&s, 1, 1);
+            let mut cfg = ChannelConfig::new(ChannelId(9), ProtoId(9), "ipv4", T);
+            cfg.out_filter = FilterSpec::Accept;
+            let sh = Arc::new(ChannelShared::new(
+                cfg,
+                ProtoClass::Bgp,
+                0,
+                1,
+                Arc::default(),
+            ));
+            let lim = sh.limits();
+            s.message(Msg::AddChannel(sh, lim.clone()));
+            // 标记、隔断要在整表都压进去之后才放
+            let n = if matches!(how, "标记" | "隔断") {
+                1900
+            } else {
+                N
+            };
+            let q = Arc::new(SubQueue::new(0, 1, 8, false));
+            // 后一半从三号来
+            let third = peer(3, false);
+            let half = |k: u32| how == "收紧一半" && (1500..5000).contains(&k);
+            let from = |k: u32| if half(k) { &third } else { &p };
+            for k in 0..n {
+                bgp(&mut s, k, from(k), Some((&h, 1, 0)));
+            }
+            idle(&mut s);
+            s.sub_start(q.clone(), T, ExportMode::Optimal, 1, 1);
+            s.subs[0].as_mut().unwrap().ch = Some(ChannelId(9));
+            s.set_gate(0);
+            let mut far = Far::default();
+            if n == N {
+                far.all(&mut s, &q);
+                assert_eq!(far.has.len(), N as usize);
+                match how {
+                    "规则收紧" => {
+                        // 过滤器只收中了线索的,而一条线索都没有:全部就地挡下
+                        s.subs[0].as_mut().unwrap().gate.as_mut().unwrap().want = Some(0);
+                    }
+                    "收紧一半" => {
+                        s.subs[0].as_mut().unwrap().gate.as_mut().unwrap().policy =
+                            Arc::new(NoThird);
+                    }
+                    _ => {
+                        for k in 0..n {
+                            bgp(&mut s, k, &p, Some((&h, 1, 5)));
+                        }
+                    }
+                }
+                // 重发整表
+                s.sub_start(q.clone(), T, ExportMode::Optimal, 1, 2);
+            }
+            for _ in 0..3 {
+                let one = |k| Tagged::from(bgp_msg(&s, CH, k, &late, Some((&h, 1, 9))));
+                let mut buf = Taken {
+                    main: (0..1024).map(one).collect(),
+                    ..Taken::default()
+                };
+                s.step(&mut buf);
+            }
+            // 全是撤销的收不回来,就不许多压;别的要多压了才测得到
+            assert_eq!(q.extra(0).0 > 0, how != "规则收紧", "{how}");
+            let hold = |s: &mut Shard, bar| {
+                let due = s.subs[0].as_ref().unwrap().lines.each_ref();
+                let due = due.map(|l| l.popped + l.q.len() as u64);
+                let s = s.subs[0].as_mut().unwrap();
+                let (id, feed) = (42, None);
+                s.marks.push_back(Mark { id, bar, due, feed });
+            };
+            match how {
+                "标记" => s.message(Msg::Mark(0, 42)),
+                "隔断" => hold(&mut s, Some(lim)),
+                _ => {}
+            }
+            s.give_back(BTime(BTime::now().0 + 3 * AHEAD_STUCK));
+            let mut want: HashMap<u32, u32> = (0..n).map(|k| (k, 0)).collect();
+            if n == N {
+                // 送过的、收回的、还没走到的,各挑几条:一条删掉,一条换新的;再加几条新前缀,会占用删掉的编号
+                for k in [10, 1030, 1500, 1900, 3000] {
+                    bgp(&mut s, k, &late, None);
+                    bgp(&mut s, k, from(k), None);
+                    bgp(&mut s, k + 1, from(k + 1), Some((&h, 1, 7)));
+                    bgp(&mut s, k + 5000, &p, Some((&h, 1, 7)));
+                    s.step(&mut Taken::default());
+                }
+                want = match how {
+                    "规则收紧" => HashMap::default(),
+                    _ => (0..n).map(|k| (k, 5)).collect(),
+                };
+                if how == "收紧一半" {
+                    want = (0..1500).map(|k| (k, 0)).collect();
+                }
+                if how != "规则收紧" {
+                    for k in [10, 1030, 1500, 1900, 3000] {
+                        want.remove(&k);
+                        if !half(k + 1) {
+                            want.insert(k + 1, 7);
+                        }
+                        want.insert(k + 5000, 7);
+                    }
+                }
+            } else {
+                s.subs[0].as_mut().unwrap().barred = false;
+            }
+            far.all(&mut s, &q);
+            if how == "隔断" {
+                s.urgent(Urgent::Unbar(0, 1));
+                far.all(&mut s, &q);
+            }
+            let odd = far.has.iter().filter(|x| want.get(x.0) != Some(x.1));
+            let odd = odd.count();
+            if odd > 0 || far.has.len() != want.len() {
+                let (has, want) = (far.has.len(), want.len());
+                bad.push(format!(
+                    "{how}:手里 {has} 条,该有 {want} 条,多出或不对 {odd} 条"
+                ));
+            }
+            if n != N && far.told != [n as usize] {
+                bad.push(format!("{how}:该等 {n} 条都到了才报,实际 {:?}", far.told));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// 前缀排在哪条队里,没排着为 `None`。
