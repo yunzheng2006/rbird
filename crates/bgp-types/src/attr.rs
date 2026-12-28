@@ -33,6 +33,8 @@ pub const AS4_AGGREGATOR: u8 = 18;
 pub const AIGP: u8 = 26;
 pub const LARGE_COMMUNITY: u8 = 32;
 pub const OTC: u8 = 35;
+/// BIRD 拿这个号存收到的标签栈。线路上来的一律不收,见 `rbird_bgp` 的解码;我们自己存在别处。
+pub const MPLS_LABEL_STACK: u8 = 0xfe;
 
 /// 线路上的标志位。
 pub const OPTIONAL: u8 = 0x80;
@@ -65,6 +67,8 @@ pub const fn known(id: u8) -> Option<(&'static str, u8)> {
         AIGP => ("aigp", O),
         LARGE_COMMUNITY => ("large_community", OT),
         OTC => ("otc", OT),
+        // BIRD 没给它写标志,所以带"可选"或"可传递"的都算标志冲突
+        MPLS_LABEL_STACK => ("mpls_label_stack", 0),
         _ => return None,
     })
 }

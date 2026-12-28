@@ -462,6 +462,8 @@ impl<'a> Decoder<'_, 'a, '_> {
                 push(AttrRef::Lclist(words.as_chunks::<3>().0))
             }
             OTC => push(AttrRef::U32(u32_attr("OTC", d)?)),
+            // 文字与 BIRD 相同
+            MPLS_LABEL_STACK => Err(Discard("Discarding received attribute #0".into())),
             _ => Ok(()),
         }
     }
