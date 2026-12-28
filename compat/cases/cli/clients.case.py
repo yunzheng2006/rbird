@@ -7,6 +7,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "大查询本身完整": "后一个是应答编号,0 就是正常结束;前一个是 20 万条全到",
+}
 COVERS = ["CMD-007", "CMD-008", "CMD-009"]
 N = 200000
 MUTATE = ("20.0.0.0/24 unreachable", "20.0.0.0/25 unreachable")

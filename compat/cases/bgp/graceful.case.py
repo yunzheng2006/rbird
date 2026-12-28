@@ -7,6 +7,10 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link, wait_from  # noqa: E402
 
+EMPTY_OK = {
+    "对端正常停:内核": "正常停发了 NOTIFICATION,路由当场撤,该空",
+    "对端正常停:能力": "会话断了,没有对方的能力可显示",
+}
 COVERS = ["BGP-016", "BGP-017"]
 MUTATE = ("graceful restart yes;", "graceful restart off;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"

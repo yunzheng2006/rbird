@@ -9,6 +9,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 from rawbgp import msg  # noqa: E402
 
+EMPTY_OK = {
+    "没建立就停住(半个头):日志": "还没收满一个报文头,没有可记的",
+}
 COVERS = ["EXC-007", "OVL-015"]
 MUTATE = ("hold time 6;", "hold time 60;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1;"

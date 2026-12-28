@@ -7,6 +7,11 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "盘满:日志大小": "盘是满的,一个字节也写不进去;腾出空间后又写了另有一项",
+    "盘满:退出码": "正常退出就是 0",
+    "没有 syslog:退出码": "正常退出就是 0",
+}
 COVERS = ["LOG-007", "LOG-008"]
 MUTATE = ("net.len - 24", "net.len - 23")
 BODY = "protocol static s1 { ipv4 { import filter { if 10 / (net.len - 24) > 0 then accept; reject; }; };" + "".join(f" route 198.18.{i}.0/24 unreachable;" for i in range(1, 41)) + " }\n"

@@ -13,6 +13,17 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "start": "systemctl 或 birdc 的退出码,成功就是 0",
+    "birdc 默认控制口": "systemctl 或 birdc 的退出码,成功就是 0",
+    "reload": "systemctl 或 birdc 的退出码,成功就是 0",
+    "再 start": "systemctl 或 birdc 的退出码,成功就是 0",
+    "restart": "systemctl 或 birdc 的退出码,成功就是 0",
+    "stop": "systemctl 或 birdc 的退出码,成功就是 0",
+    "模板 x start": "systemctl 或 birdc 的退出码,成功就是 0",
+    "模板 y start": "systemctl 或 birdc 的退出码,成功就是 0",
+    "stop 之后": "停了:没有主进程的内核路由,控制口文件也没了",
+}
 COVERS = ["LIFE-005", "LIFE-010", "LIFE-011", "LIFE-012"]
 MUTATE = None
 ALONE = True  # 用到整机的 systemd 与 /run/bird,不能与别的用例同时跑

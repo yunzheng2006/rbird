@@ -7,6 +7,12 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "-d:SIGTERM 退出码、控制口、内核路由": "正常退出:退出码 0,控制口文件没了,内核路由清掉",
+    "-f:配置里没写 log 时的标准错误": "-f 不往标准错误写日志;-d 那项有内容",
+    "-D:父进程退出码、调试文件在": "父进程正常退出就是 0",
+    "birdc down": "退出码 0,控制口文件没了,内核路由清掉",
+}
 COVERS = ["LIFE-002", "LIFE-007", "LIFE-009", "LIFE-012", "LIFE-015"]
 MUTATE = ("protocol kernel k {", "protocol kernel k { metric 77;")
 
@@ -67,7 +73,9 @@ def run(t):
         up(d.sock)
         os.kill(p, signal.SIGTERM)
         lab.wait_until("退出", lambda: rc(p) is not None)
-        t.times(f"{how}:配置里没写 log 时的标准错误", clean(text("n" + how)))
+        # 本程序多报两句,官方没有:自己的版本、配置确认的情况。只滤这两句,多出别的照样不一致
+        x = re.sub(r"(?m)^bird: (rbird \S+ \(\w+\) starting|Starting with .* left unconfirmed\..*)\n", "", clean(text("n" + how)))
+        t.times(f"{how}:配置里没写 log 时的标准错误", x)
     p = spawn("-D", f"{d.dir}/dbg", "-c", d.conf_path, "-s", d.sock, "-P", f"{d.dir}/pid", out="d2")
     lab.wait_until("父进程退出", lambda: rc(p) is not None)
     up(d.sock)

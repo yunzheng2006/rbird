@@ -16,6 +16,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
+EMPTY_OK = {
+    "结论没变的,主表里动过几条": "没改判的一条都不许动",
+    "结论没变的,认得的对端里动过几条": "没改判的一条都不许动",
+}
 COVERS = ["RPKI-013"]
 MUTATE = ("long lived graceful restart yes;", "long lived graceful restart off;")
 N = 300
