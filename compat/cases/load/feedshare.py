@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """忙机上给对端发整张表时,收的那边受不受拖累(OVL-034)。
 
-  python3 -B compat/cases/load/feedshare.py [--routes 200000] [--times 3] [--idle] [--only 一个,慢的,四个,十六个] 名字=程序 …
+  python3 -B compat/cases/load/feedshare.py [--routes 200000] [--times 3] [--idle] [--only 一个,慢的,四个,十六个,十六堵,紧] 名字=程序 …
 程序写 bird 就是官方,必须带上它作对照。每一遍里各份程序、各种情形轮着跑,同一份输入。
 
 表先装好、写进内核。被测和四个空转的程序关进一个组,合起来一核;一路落选的对端不停地换整张表的属性。先量 3 秒没有下发的,
 再让要整表的对端连进来,量到它们都收齐。情形:
   一个 四个 十六个   几个要整表的对端同时连进来
   慢的    唯一的那个每秒只收 100 KB,永远收不齐,量 8 秒:它拖不拖累换表那路
+  十六堵  十六个都连上就再也不读,量 8 秒:压在里面的占多少内存,过后还不还
+  紧      同"四个",组的内存上限一直跟着占用调,占用保持在上限的 78%("偏高"级)
 每次都记:
   换表    那一路每秒灌进去多少 MB,没有下发时、下发途中各多少
   撤销    每 0.1 秒从一路单独的会话撤一条,每 0.5 秒在换表那一路的报文中间夹一条。从最后一个字节交给内核算起,
           到被测的内核里没有了、到另一个对端收到撤销,各多久
+  内存    整组的占用比要整表的对端连进来之前多出多少:途中最高、停下那一刻(两种堵住的情形)
   会话    有没有断
-只印数,判的只有:会话不断、每条撤销都到。写内核,独占虚拟机。
+只印数,判的只有:会话不断、每条撤销都到、"紧"真的到过偏高级。写内核,独占虚拟机。
 """
 import argparse
 import datetime
@@ -24,6 +27,7 @@ import select
 import statistics
 import struct
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +38,8 @@ from common import head, link  # noqa: E402
 from memory import CPUHOG, Boxed, Group  # noqa: E402
 
 DUT, MARKS = "192.0.2.1", 200
-CASES = {"一个": 1, "慢的": 1, "四个": 4, "十六个": 16}
+CASES = {"一个": 1, "慢的": 1, "四个": 4, "十六个": 16, "十六堵": 16, "紧": 4}
+STUCK = ("慢的", "十六堵")
 net = lambda g, k: bytes([32, 198, 19, g, k])
 
 
@@ -111,12 +116,18 @@ def marker(local, asn, state):
 
 
 def reader(local, asn, state, slow):
-    """只收。`slow`:每秒 100 KB,不看内容;不然就是观察者,记下每条撤销什么时候到。"""
+    """只收。`slow`:1 每秒 100 KB,不看内容,2 一点不读;0就是观察者,记下每条撤销什么时候到。"""
     dial = swap.dial
     st, buf, s = {"到": {}, "断": 0}, b"", dial(local, asn, DUT)
     if slow:
         s.setsockopt(swap.socket.SOL_SOCKET, swap.socket.SO_RCVBUF, 65536)
     swap.save(state, st)
+    while slow == 2:
+        # 不读也看得见断没断:对方关了会带 HUP 或出错
+        p = select.poll()
+        p.register(s, select.POLLHUP | select.POLLERR)
+        st["断"] = int(bool(p.poll(200)))
+        swap.save(state, st)
     while True:
         select.select([s], [], [], 1)
         try:
@@ -129,7 +140,7 @@ def reader(local, asn, state, slow):
         if not d:
             st["断"] = 1
             return swap.save(state, st)
-        if slow:
+        if slow == 1:
             time.sleep(0.1)
             continue
         buf += d
@@ -207,14 +218,31 @@ def once(o, impl, prog, case, g):
             open(st(x) + ".go", "w").close()
         time.sleep(2)
         t = [time.monotonic()]
+        over, now = threading.Event(), lambda: int(g.get("memory.current"))
+
+        def squeeze():
+            while not over.wait(0.05):
+                g.set("memory.max", int(now() / 0.78))
+
+        if case == "紧":
+            g.set("memory.swap.max", 0)
+            threading.Thread(target=squeeze, daemon=True).start()
         time.sleep(3)
+        base, top = now(), [0]
+
+        def peak():
+            while not over.wait(0.02):
+                top[0] = max(top[0], now())
+
+        threading.Thread(target=peak, daemon=True).start()
         for i in range(outs):
-            role(f"out{i}", *(("reader", ip(4 + i), 64514 + i, 1) if case == "慢的" else ("taker", ip(4 + i), 64514 + i, o.routes)))
-        if case == "慢的":
-            wait("连上", lambda: read(st("out0")), 60)
+            role(f"out{i}", *(("reader", ip(4 + i), 64514 + i, 1 + (case == "十六堵")) if case in STUCK else ("taker", ip(4 + i), 64514 + i, o.routes)))
+        if case in STUCK:
+            wait("连上", lambda: all(read(st(f"out{i}")) for i in range(outs)), 60)
             t.append(time.monotonic())
             time.sleep(8)
             t.append(time.monotonic())
+            r["停下多占 MB"] = round((now() - base) / 1e6, 1)
         else:
             wait("都连上", lambda: all(read(st(f"out{i}.at")) for i in range(outs)), 60)
             t.append(min(read(st(f"out{i}.at")) for i in range(outs)))
@@ -223,10 +251,12 @@ def once(o, impl, prog, case, g):
             t.append(max(read(st(f"out{i}"))["0"] for i in range(outs)))
             r["收齐 [最快,最慢]"] = [round(done[0], 2), round(done[-1], 2)]
             r["全部收齐"] = round(t[2] - t[1], 2)
-        # 放开以后等撤销都到
-        for x in ("mark", "churn"):
-            read(st(x))
+        over.set()
         time.sleep(0.3)
+        r["途中最多多占 MB"] = round((top[0] - base) / 1e6, 1)
+        g.set("memory.max", "max")
+        if case == "紧" and impl == "rbird":
+            r["级别"] = sorted({x for x in re.findall(r"Load level \S+ memory (\w+)", d.log())})
         sent = {f"{n}.{k}": v for n, x in ((1, "churn"), (2, "mark")) for k, v in read(st(x))["撤"].items() if v <= t[2]}
         g.set("cpu.max", "max 100000")
 
@@ -250,7 +280,7 @@ def once(o, impl, prog, case, g):
                 "换表 MB/秒": round((y[1] - x[1]) / 1e6 / max(y[0] - x[0], 0.1), 2),
                 **{f"撤销毫秒 [条,中位,最长] {w},{dst}": late(c, got, lo, hi) for c, w in (("1", "夹在换表里"), ("2", "单独一路")) for dst, got in (("到内核", kern), ("到对端", far))},
             }
-        r["断过"] = [x for x in ("mark", "churn", "watch") if read(st(x))["断"]] + [f"out{i}" for i in range(outs) if os.path.exists(st(f"out{i}") + ".gone") or case == "慢的" and read(st("out0"))["断"]] + ["win"] * read(st("win"))["drops"]
+        r["断过"] = [x for x in ("mark", "churn", "watch") if read(st(x))["断"]] + [f"out{i}" for i in range(outs) if os.path.exists(st(f"out{i}") + ".gone") or case in STUCK and read(st(f"out{i}"))["断"]] + ["win"] * read(st("win"))["drops"]
         d.stop(timeout=120)
     return r
 
@@ -258,7 +288,7 @@ def once(o, impl, prog, case, g):
 def main():
     if sys.argv[1:2] == ["角色"]:
         x = sys.argv[2:]
-        return {"churner": lambda: churner(x[1], int(x[2]), int(x[3]), x[4]), "marker": lambda: marker(x[1], int(x[2]), x[3]), "reader": lambda: reader(x[1], int(x[2]), x[4], x[3] == "1"), "taker": lambda: taker(x[1], int(x[2]), int(x[3]), x[4])}[x[0]]()
+        return {"churner": lambda: churner(x[1], int(x[2]), int(x[3]), x[4]), "marker": lambda: marker(x[1], int(x[2]), x[3]), "reader": lambda: reader(x[1], int(x[2]), x[4], int(x[3])), "taker": lambda: taker(x[1], int(x[2]), int(x[3]), x[4])}[x[0]]()
     ap = argparse.ArgumentParser()
     ap.add_argument("--routes", type=int, default=200000)
     ap.add_argument("--times", type=int, default=3)
@@ -275,7 +305,7 @@ def main():
                 g = Group(f"share{os.getpid()}-{t}-{c}-{n}")
                 try:
                     r = once(o, "bird" if prog == "bird" else "rbird", prog, c, g)
-                    bad |= n != "bird" and bool(r["断过"])
+                    bad |= n != "bird" and (bool(r["断过"]) or c == "紧" and not {"elevated", "high", "critical"} & set(r["级别"]))
                 except lab.Fail as e:
                     r = {"失败": str(e)[:600]}
                     bad |= n != "bird"

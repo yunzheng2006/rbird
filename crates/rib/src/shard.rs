@@ -612,6 +612,8 @@ struct Sub {
     /// 到了隔断,等别的分片也到:这之后的变化先不发,免得算进换上限之前的条数里。
     barred: bool,
     queued: bool,
+    /// 比平常的窗口多压着:当时一共取走过几批、从什么时候起没再取。
+    ahead: Option<(u64, BTime)>,
     ch: Option<ChannelId>,
     /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
     sent: PagedBits,
@@ -993,6 +995,8 @@ pub(crate) struct Shard {
     bulk: BulkPace,
     /// 这一步完整下发送出几条。
     fed: usize,
+    /// 什么时候看一眼多压的要不要收回;没有多压的为 `None`。
+    back_at: Option<BTime>,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
     /// 表还没建好时收到的跟踪请求。
@@ -1019,6 +1023,14 @@ fn slot<T>(v: &mut Vec<Option<T>>, i: usize) -> &mut Option<T> {
     }
     &mut v[i]
 }
+
+/// 完整下发跟着收的多发时,在途的可以比平常多几倍。取的那个线程抢不到核时,平常的一窗口眨眼就满,
+/// 之后几步又只收不发。
+const FEED_AHEAD: u32 = 2;
+/// 多压着的,对方这么久一批都没取(微秒)就收回。
+const AHEAD_STUCK: i64 = 1_000_000;
+/// 隔多久看一眼有没有要收回的(微秒)。
+const AHEAD_LOOK: i64 = 250_000;
 
 /// 一次先查这么多条。
 const LOOKAHEAD: usize = 16;
@@ -1103,6 +1115,7 @@ impl Shard {
             last_out: NONE,
             bulk: BulkPace::default(),
             fed: 0,
+            back_at: None,
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
@@ -1168,6 +1181,7 @@ impl Shard {
             let now = Instant::now();
             self.bulk.spend(slow, now, now - t);
         }
+        self.give_back(self.now);
         self.cause.clear();
         if self.now >= self.pin_next {
             self.pin_next = BTime(self.now.0 + PIN_EVERY * 1000);
@@ -3534,6 +3548,7 @@ impl Shard {
             stalled: false,
             barred: false,
             queued: true,
+            ahead: None,
             ch: None,
             sent: PagedBits::default(),
             held: HashSet::default(),
@@ -3732,12 +3747,23 @@ impl Shard {
                 }
                 s.queued = false;
                 let few = cut[usize::from(s.q.prompt)];
-                if !s.q.credit(self.id, few) {
+                // 两圈看同一个上限:头一圈按平常的看,会把正多压着的当成堵住
+                let ahead = feed && s.feed.is_some() && got >= self.rib.tuning.export_batch;
+                let times = if ahead { FEED_AHEAD } else { 1 };
+                if !s.q.credit_times(self.id, few, times) {
                     s.stalled = true;
                     self.subs[id as usize] = Some(s);
                     continue;
                 }
                 let mut more = self.fill(&mut s, feed);
+                if ahead && s.ahead.is_none() {
+                    let (extra, popped) = s.q.extra(self.id);
+                    if extra > 0 {
+                        s.ahead = Some((popped, self.now));
+                        let look = BTime(self.now.0 + AHEAD_LOOK);
+                        self.back_at = Some(self.back_at.map_or(look, |t| t.min(look)));
+                    }
+                }
                 // 给 ROA 快照的一次发满窗口:每步只发一批的话,进得比出得快,越落越远
                 while more && s.ch.is_none() && s.q.credit(self.id, few) {
                     more = self.fill(&mut s, feed);
@@ -3767,6 +3793,72 @@ impl Shard {
         (busy, lazy)
     }
 
+    /// 多压的那份不能一直占着:对方堵住了(一秒没取走一批),或内存紧了,就从队尾收回来,下发退到那里,以后再发。
+    /// 返回下次什么时候看。
+    fn give_back(&mut self, now: BTime) -> Option<BTime> {
+        if self.back_at.is_none_or(|t| now < t) {
+            return self.back_at;
+        }
+        let cut = [false, true].map(|prompt| tight(&self.rib.pressure, prompt));
+        let mut left = false;
+        for i in 0..self.subs.len() {
+            let Some(s) = self.subs[i].as_mut() else {
+                continue;
+            };
+            let Some((was, since)) = s.ahead else {
+                continue;
+            };
+            let (extra, popped) = s.q.extra(self.id);
+            if extra == 0 {
+                s.ahead = None;
+                continue;
+            }
+            if popped != was && !cut[usize::from(s.q.prompt)] {
+                s.ahead = Some((popped, now));
+                left = true;
+                continue;
+            }
+            if popped == was && now.0 - since.0 < AHEAD_STUCK && !cut[usize::from(s.q.prompt)] {
+                left = true;
+                continue;
+            }
+            s.ahead = None;
+            let gen = s.gen;
+            let back =
+                s.q.take_back(self.id, extra, |b| b.gen == gen && b.from.is_some());
+            let mut n = 0;
+            for b in &back {
+                n += b.items.len();
+                let from = b.from.unwrap_or(0);
+                s.feed = match (s.feed, b.feed_end) {
+                    (Some((id, at)), _) => Some((id, at.min(from))),
+                    (None, Some(id)) => Some((id, from)),
+                    // 下发完了的,最后一批一定带着结尾,它不收回,前面的也就轮不到
+                    (None, None) => {
+                        debug_assert!(false, "收回了已经发完的");
+                        None
+                    }
+                };
+            }
+            // 已经发到结尾的早不在等了:重新等空位;正好已经有了就马上接着发
+            if !back.is_empty() && !s.queued {
+                let few = cut[usize::from(s.q.prompt)];
+                s.stalled = !s.q.credit(self.id, few);
+                if !s.stalled {
+                    self.rib.shards[self.id].push_urgent(Urgent::Ready(i as u32));
+                }
+            }
+            // 先记排着的再减送出的,理由同 `fill`
+            let (at, table, queued) = (s.feed.map(|f| f.1), s.table, s.queued());
+            let q = s.q.clone();
+            let feed = at.map_or(0, |at| self.tab(table).nets.top() - at) as usize;
+            q.set_waiting(self.id, queued + feed);
+            q.taken(n);
+        }
+        self.back_at = left.then_some(BTime(now.0 + AHEAD_LOOK));
+        self.back_at
+    }
+
     /// 组一批发出去。返回还有没有(现在就能发的)。
     fn fill(&mut self, s: &mut Sub, bulk: bool) -> bool {
         // 只在这里取出,所以取之前就是最长的时候
@@ -3783,6 +3875,7 @@ impl Shard {
             mark: None,
             bar: None,
             gone: std::mem::take(&mut s.gone),
+            from: None,
         };
         // 有几条就一次要够,不逐次翻倍
         let due = match s.feed {
@@ -3845,6 +3938,7 @@ impl Shard {
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
             let had = b.items.len();
+            let start = at;
             let mut look = self.rib.tuning.quantum.max(max) * 2;
             let top = self.tab(s.table).nets.top();
             while at < top && b.items.len() < max && look > 0 {
@@ -3870,6 +3964,7 @@ impl Shard {
                 }
             }
             self.fed += b.items.len() - had;
+            b.from = (had == 0 && b.gone == 0).then_some(start);
             s.feed = Some((feed, at));
             if at >= self.tab(s.table).nets.top() {
                 b.feed_end = Some(feed);
@@ -3898,6 +3993,9 @@ impl Shard {
         let asked = b.feed_end.is_some() || b.mark.is_some() || b.bar.is_some();
         if !b.items.is_empty() || asked || b.gone > 0 {
             urgent |= asked;
+            if b.mark.is_some() || b.bar.is_some() {
+                b.from = None;
+            }
             let n = b.items.len();
             let (first, resting) = s.q.push(self.id, b, n, urgent);
             if first {
@@ -4596,6 +4694,15 @@ impl Shard {
     /// 整整 [`TIDY`] 内最多只用到八分之一才缩,而且留一倍余量:要再撑大,得先真的用到那么多,
     /// 所以持续有变化时不会缩了又涨。
     pub fn rest(&mut self, now: BTime) -> Option<Duration> {
+        let back = self.give_back(now);
+        let back = back.map(|t| Duration::from_micros((t.0 - now.0).max(1) as u64));
+        match (self.tidy(now), back) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn tidy(&mut self, now: BTime) -> Option<Duration> {
         if self.regroup_step() {
             return Some(Duration::from_micros(REGROUP_GAP));
         }
@@ -5234,7 +5341,7 @@ mod tests {
             (1, 0, false, vec![1]),
             (1, 100, false, vec![1]),
             (1, 512, false, vec![4]),
-            (1, 4000, false, vec![8]),
+            (1, 4000, false, vec![16]),
             (4, 1024, false, vec![2; 4]),
             (4, 1025, false, vec![3, 2, 2, 2]),
             (16, 1024, false, vec![1; 16]),
@@ -5279,6 +5386,98 @@ mod tests {
             // 收的一条没落下
             let c = s.chans[0].as_ref().unwrap();
             assert_eq!(c.l.sh.stats[0].imp_routes.load(Relaxed), 20_000 + got);
+        }
+    }
+
+    /// 多压的:对方堵住一秒就收回,下发退回去,最后一条不少、不重;收回的里有变了的,以变后的为准。
+    /// 内存紧就不多压,已经多压的马上收回。还在取的不收。
+    #[test]
+    fn what_is_sent_ahead_comes_back() {
+        const N: u32 = 5000;
+        for how in ["堵住", "内存紧", "在取", "一开始就紧", "发到结尾"] {
+            let n = if how == "发到结尾" { 1900 } else { N };
+            let mut s = bgp_shard(512);
+            let (p, late) = (peer(1, false), peer(2, false));
+            let h = track(&s, 1, 1);
+            for k in 0..n {
+                bgp(&mut s, k, &p, Some((&h, 1, 0)));
+            }
+            idle(&mut s);
+            let q = Arc::new(SubQueue::new(0, 1, 8, false));
+            s.sub_start(q.clone(), T, ExportMode::Optimal, 1, 7);
+            s.subs[0].as_mut().unwrap().ch = Some(ChannelId(9));
+            let tight = |s: &Shard| {
+                s.rib
+                    .pressure
+                    .set(PressureLevel::Elevated, PressureLevel::Normal)
+            };
+            if how == "一开始就紧" {
+                tight(&s);
+            }
+            for _ in 0..3 {
+                let one = |k| Tagged::from(bgp_msg(&s, CH, k, &late, Some((&h, 1, 1))));
+                let mut buf = Taken {
+                    main: (0..1024).map(one).collect(),
+                    ..Taken::default()
+                };
+                s.step(&mut buf);
+            }
+            let first = if how == "一开始就紧" { 0 } else { 8 };
+            // 1900 条是 15 批
+            let first = if how == "发到结尾" { 7 } else { first };
+            assert_eq!(q.extra(0).0, first, "{how}");
+            let mut got: Vec<(u32, bool)> = Vec::new();
+            let mut ends = 0;
+            let mut take = |s: &mut Shard, most: usize| {
+                for _ in 0..most {
+                    let Some((_, b, wake, _)) = q.pop() else {
+                        return false;
+                    };
+                    ends += usize::from(b.feed_end == Some(7));
+                    got.extend(b.items.iter().map(|i| (i.id, !i.routes.is_empty())));
+                    q.taken(b.items.len());
+                    if wake {
+                        s.urgent(Urgent::Ready(0));
+                    }
+                }
+                true
+            };
+            let now = BTime::now().0;
+            // 刚压的不收
+            s.give_back(BTime(now + AHEAD_LOOK * 2));
+            assert_eq!(q.extra(0).0, first, "{how}");
+            match how {
+                "内存紧" => tight(&s),
+                "在取" => assert!(take(&mut s, 1)),
+                _ => {}
+            }
+            s.give_back(BTime(now + 3 * AHEAD_STUCK));
+            let left = if how == "在取" { 7 } else { 0 };
+            assert_eq!(q.extra(0).0, left, "{how}");
+            assert_eq!(q.waiting() as u32, n - if how == "在取" { 128 } else { 0 });
+            // 收回的那段里撤一条、换一条
+            if how == "堵住" {
+                bgp(&mut s, 1500, &late, None);
+                bgp(&mut s, 1500, &p, None);
+                bgp(&mut s, 1600, &p, Some((&h, 1, 0)));
+            }
+            loop {
+                let more = s.step(&mut Taken::default());
+                let some = take(&mut s, usize::MAX);
+                if more == Next::Idle && !some && s.ready.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(ends, 1, "{how}");
+            assert_eq!(q.waiting(), 0, "{how}");
+            let mut last: HashMap<u32, bool> = HashMap::default();
+            let mut twice = 0;
+            for (id, on) in &got {
+                twice += usize::from(last.insert(*id, *on).is_some());
+            }
+            let on = last.values().filter(|x| **x).count() as u32;
+            assert_eq!(on, n - u32::from(how == "堵住"), "{how}");
+            assert_eq!(twice, 0, "{how}");
         }
     }
 

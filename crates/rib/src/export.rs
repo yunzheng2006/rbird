@@ -55,6 +55,8 @@ pub(crate) struct Batch {
     pub bar: Option<Arc<LimitSet>>,
     /// 这期间有几条路由被撤销(`Any` 模式,含从没宣告过的),计数用。
     pub gone: u32,
+    /// 整批都是完整下发的,从表里第几个走起;夹着别的为 `None`。还没取走就能收回,退到这里以后再发。
+    pub from: Option<u32>,
 }
 
 struct QueueInner<B> {
@@ -64,6 +66,8 @@ struct QueueInner<B> {
     stalled: Box<[bool]>,
     /// 各分片排着几条。
     items: Box<[usize]>,
+    /// 各分片压的一共取走过几批。
+    popped: Box<[u64]>,
     /// 取的一方正歇着,自己会回来看([`Queue::rest`])。
     resting: bool,
     /// 歇着时某个分片攒到这么多条就叫;`None` 是从不歇。各分片分开算:被挡住的分片靠自己那几批
@@ -95,6 +99,7 @@ impl<B> Queue<B> {
                 out: vec![0; shards].into(),
                 stalled: vec![false; shards].into(),
                 items: vec![0; shards].into(),
+                popped: vec![0; shards].into(),
                 resting: false,
                 gather: None,
             }),
@@ -119,10 +124,14 @@ impl<B> Queue<B> {
     /// 分片问还能不能放。不能时记下来,有空位了由 [`pop`](Self::pop) 的调用者去叫。
     /// `tight`:内存紧,少压几批。
     pub fn credit(&self, shard: usize, tight: bool) -> bool {
+        self.credit_times(shard, tight, 1)
+    }
+    /// 同 [`credit`](Self::credit),窗口放宽到 `times` 倍;内存紧时不放宽。
+    pub fn credit_times(&self, shard: usize, tight: bool, times: u32) -> bool {
         let mut g = lock(&self.inner);
-        let cut = if tight { 4 } else { 1 };
+        let (cut, times) = if tight { (4, 1) } else { (1, times) };
         let ok = match g.gather {
-            None => g.out[shard] < in_flight(self.window, tight),
+            None => g.out[shard] < in_flight(self.window, tight) * times,
             Some(n) => {
                 g.out[shard] < self.window * GATHER_WINDOW / cut
                     && g.items[shard] < (2 * n / cut as usize).max(1)
@@ -166,6 +175,7 @@ impl<B> Queue<B> {
         let (s, n, b) = g.q.pop_front()?;
         g.out[s] -= 1;
         g.items[s] -= n;
+        g.popped[s] += 1;
         let low = match g.gather {
             None => g.out[s] <= self.window / 2,
             Some(n) => g.out[s] <= self.window * GATHER_WINDOW / 2 && g.items[s] <= n,
@@ -178,6 +188,34 @@ impl<B> Queue<B> {
     }
     pub fn is_empty(&self) -> bool {
         lock(&self.inner).q.is_empty()
+    }
+    /// 这个分片比平常的窗口多压了几批、一共被取走过几批。
+    pub fn extra(&self, shard: usize) -> (u32, u64) {
+        let g = lock(&self.inner);
+        let over = match g.gather {
+            None => g.out[shard].saturating_sub(self.window),
+            Some(_) => 0,
+        };
+        (over, g.popped[shard])
+    }
+    /// 从队尾收回这个分片多压的,最多 `most` 批;遇到 `can` 说不行的就停,次序不变。
+    pub fn take_back(&self, shard: usize, most: u32, can: impl Fn(&B) -> bool) -> Vec<B> {
+        let mut g = lock(&self.inner);
+        let mut out = Vec::new();
+        while out.len() < most as usize {
+            let Some(i) = g.q.iter().rposition(|x| x.0 == shard) else {
+                break;
+            };
+            if !can(&g.q[i].2) {
+                break;
+            }
+            if let Some((_, n, b)) = g.q.remove(i) {
+                g.out[shard] -= 1;
+                g.items[shard] -= n;
+                out.push(b);
+            }
+        }
+        out
     }
 }
 
