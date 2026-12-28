@@ -46,7 +46,8 @@ echo "系统 $(cc --version | head -1);$(getconf GNU_LIBC_VERSION)"
 out=$src/target/formal
 [ ! -d "$out" ] || run cargo clean -q --target-dir "$out"
 # 源码目录和依赖缓存的绝对路径会写进程序;不改写,换个目录编出来 sha256 就不一样
-run RUSTFLAGS="--remap-path-prefix=$src=/rbird --remap-path-prefix=$home=/cargo" \
+# 提交短号写进程序,`show status` 和启动日志里报;固定取 8 位,不随仓库大小变
+run RBIRD_COMMIT="${commit:0:8}" RUSTFLAGS="--remap-path-prefix=$src=/rbird --remap-path-prefix=$home=/cargo" \
     cargo build -q --locked --release --target-dir "$out" --bin rbird --bin birdc || exit 1
 
 [ -z "$(git status --porcelain --untracked-files=all)" ] && [ "$(git rev-parse HEAD)" = "$commit" ] || no "编译期间工作区变了,产物作废"

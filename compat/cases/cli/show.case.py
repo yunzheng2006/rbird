@@ -5,6 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import re  # noqa: E402
 
+import norm  # noqa: E402
 from common import exits, head  # noqa: E402, F401
 
 COVERS = ["CMD-001", "CMD-002", "CMD-004", "CMD-005", "CMD-011", "CMD-020", "CMD-022", "CMD-026", "CMD-031",
@@ -49,6 +50,6 @@ def run(t):
         d.write(conf)
         d("configure")
         for c in ("show protocols", "show status", "show route protocol s1"):
-            t.rec("格式:" + c, re.sub(r"\d", "0", d(c).text))
+            t.rec("格式:" + c, re.sub(r"\d", "0", norm.own(d(c).text)))
     exits(t, d, ("-r", "show", "route", "198.51.77.0/24"), ("-r", "disable", "s1"), ("-r", "show", "ospf", "neighbors"),
           ("show", "route", "table", "nosuch"), ("-r", "show", "protocols"), ("nosuch",))

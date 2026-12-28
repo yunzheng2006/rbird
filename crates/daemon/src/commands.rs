@@ -15,7 +15,7 @@ use rbird_cli::command::{
 };
 use rbird_cli::fmt::{pattern_match, secs, size};
 use rbird_cli::session::Input;
-use rbird_cli::VERSION;
+use rbird_cli::{COMMIT, OWN_VERSION, VERSION};
 use rbird_conf::{Config, Symbol, TimeFormat};
 use rbird_core::*;
 use rbird_rib::{ChannelStats, Query, Store, Totals};
@@ -674,6 +674,7 @@ impl Daemon {
     fn show_status(&self, id: u64, o: &mut Out) {
         let f = self.tf(id, &self.cfg.timeformat.base);
         o.more(1000, format!("BIRD {VERSION}"));
+        o.more(1000, format!("rbird {OWN_VERSION} ({COMMIT})"));
         o.more(1011, format!("Router ID is {}", self.router_id));
         o.more(1011, format!("Hostname is {}", self.hostname));
         o.more(

@@ -4,8 +4,8 @@
 
 ## 控制口、装配(系统)
 
-1. `bird --version` 输出到 **stderr**,首行必须匹配 `^BIRD( version)? 2\.17\.5(空白|行尾)`(LIFE-004)。安装脚本据此判断版本,不匹配会重装并**覆盖二进制**。rbird 自己的版本号只能放在第二行以后或别的选项里。
-2. 欢迎行 `0001 BIRD 2.17.5 ready.` 恰好三个词(CMD-002),不能写成 `BIRD 2.17.5 (rbird 0.1) ready.`。
+1. `bird --version` 输出到 **stderr**,首行必须匹配 `^BIRD( version)? 2\.17\.5(空白|行尾)`(LIFE-004)。安装脚本据此判断版本,不匹配会重装并**覆盖二进制**。rbird 自己的版本号跟在后面的括号里:`BIRD version 2.17.5 (rbird 0.2.0)`。`show status` 在 `BIRD 2.17.5` 之后另起一行 `rbird <版本> (<提交短号>)`,启动日志也记一行;不是 `tools/release.sh` 编的,提交短号写 `unknown`。
+2. 欢迎行 `0001 BIRD 2.17.5 ready.` 恰好三个词(CMD-002),一个字不能多:不能写成 `BIRD 2.17.5 (rbird 0.2) ready.`。
 3. 不带 `-s` 的 `birdc` 也在用,默认套接字是 `/run/bird/bird.ctl`(CMD-003)。
 4. 应答码 ≥ 8000 时 birdc 以 1 退出(CMD-005),所以编号本身就是接口。已实测:`Access denied` 8007、`No protocols match` 8003、`Network not found` 8001、语法错 9001 都是退出码 1;`Nothing to do` 0019 是 0;对没 up 的协议 `reload in` **什么都不输出**、退出码 0。
 5. 有的调用方在 `configure` 后只认 `Reconfigured`,否则当成失败(CMD-061)。bird 在有协议要等关闭时答的是 `Reconfiguration in progress`;rbird 不能比 bird 更常答后者。

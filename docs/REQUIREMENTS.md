@@ -345,7 +345,7 @@ rbird 要能完全替代 BIRD 2.17.5:停掉 bird、换上 rbird,上层系统一�
 
 | 编号 | 里 | 要求 | 依据 | 验证 | 模块 | 用例 | 状态 |
 |---|---|---|---|---|---|---|---|
-| CMD-020 | 1 | `show status`:`BIRD 2.17.5`、`Router ID is`、`Hostname is`、`Current server time is`、`Last reboot on`、`Last reconfiguration on`、`Daemon is up and running` | 上层系统 | 用例 | cli | cli/show | 旧版结果 |
+| CMD-020 | 1 | `show status`:`BIRD 2.17.5`(下一行是 rbird 自己的版本和提交短号)、`Router ID is`、`Hostname is`、`Current server time is`、`Last reboot on`、`Last reconfiguration on`、`Daemon is up and running` | 上层系统 | 用例 | cli | cli/show | 旧版结果 |
 | CMD-021 | 2 | 重配置没完成时末行为 `Reconfiguration in progress`(调用方据此判断是否收敛) | 上层系统 | 用例:制造慢关闭的会话 | cli, daemon | reconf/queue | 旧版结果 |
 | CMD-022 | 1 | `show protocols`:表头 `Name Proto Table State Since Info`,列宽 10/10/10/6/12;单通道协议显示表名,多通道显示 `---` | 上层系统 | 用例 | cli | cli/show | 旧版结果 |
 | CMD-023 | 1 | `Since` 列:`iso long` 时是"日期 时间"两个词;默认格式是一个词(当天 `HH:MM:SS.mmm`,更早只有日期);**Active↔Connect 重试不刷新它** | 上层系统 | 用例 | cli, bgp | cli/show | 旧版结果 |

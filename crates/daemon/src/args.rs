@@ -68,12 +68,13 @@ pub fn parse(argv: &[String]) -> Parsed {
         .unwrap_or("bird".into());
     if let [_, a] = argv {
         match a.as_str() {
-            // 上层的安装脚本按首行判断版本,不匹配就重装官方 bird
+            // 上层的安装脚本按首行判断版本,开头必须是这样、后面跟空格,不匹配就重装官方 bird
             "--version" => {
-                return Parsed::Exit(format!("BIRD version {}\n", rbird_cli::VERSION), 0)
+                let (bird, own) = (rbird_cli::VERSION, rbird_cli::OWN_VERSION);
+                return Parsed::Exit(format!("BIRD version {bird} (rbird {own})\n"), 0);
             }
             "--rbird-version" => {
-                return Parsed::Exit(format!("rbird {}\n", env!("CARGO_PKG_VERSION")), 0)
+                return Parsed::Exit(format!("rbird {}\n", rbird_cli::OWN_VERSION), 0)
             }
             "--help" => return Parsed::Exit(help(&name), 0),
             _ => {}
@@ -170,7 +171,13 @@ mod tests {
     fn version_line_is_what_installers_look_for() {
         assert_eq!(
             p("/usr/local/sbin/bird --version"),
-            Parsed::Exit("BIRD version 2.17.5\n".into(), 0)
+            Parsed::Exit(
+                format!(
+                    "BIRD version 2.17.5 (rbird {})\n",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                0
+            )
         );
         assert!(matches!(p("bird --rbird-version"), Parsed::Exit(t, 0) if t.starts_with("rbird ")));
         assert!(matches!(p("bird -h"), Parsed::Exit(t, 0) if t.contains("-P <pid-file>")));

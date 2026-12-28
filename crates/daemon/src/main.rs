@@ -239,6 +239,12 @@ fn main() {
         let e = process::strerror(&e);
         log!(Warn, "Cannot disable transparent huge pages: {e}");
     }
+    log!(
+        Info,
+        "rbird {} ({}) starting",
+        rbird_cli::OWN_VERSION,
+        rbird_cli::COMMIT
+    );
     log!(Info, "Started");
     d.run();
 

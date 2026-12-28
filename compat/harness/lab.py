@@ -13,6 +13,7 @@ import tempfile
 import time
 
 import guard
+import norm
 
 BIRD = os.environ.get("BIRD", "/usr/local/sbin/bird")
 BIRDC = os.environ.get("BIRDC", "/usr/local/sbin/birdc")
@@ -323,7 +324,7 @@ class Daemon:
 
     def log(self):
         with open(self.log_path) as f:
-            return f.read()
+            return norm.own(f.read())
 
     def __call__(self, cmd):
         """在一个新的控制口连接里执行一条命令。"""

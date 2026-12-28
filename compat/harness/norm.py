@@ -19,6 +19,15 @@ VOLATILE = [
 DTIME = re.compile(r"(\t\s*)\d+\.\d{3}(\s)")
 
 
+# rbird 自己多报的一行版本:`show status` 的第二行,和起动日志里的一行(文件或 syslog)。整行一字不差才放过,别的多出来的照样算不一致
+OWN = re.compile(r"^(?:1000 |.*<INFO> |<30>[\w-]+: )?rbird \d+\.\d+\.\d+ \((?:[0-9a-f]{7,40}|unknown)\)(?: starting)?\n", re.M)
+
+
+def own(t):
+    """去掉 rbird 自己的版本行。"""
+    return OWN.sub("", t)
+
+
 def times(t):
     t = TIMES.sub(zero, t)
     t = DTIME.sub(r"\1<剩余>\2", t)

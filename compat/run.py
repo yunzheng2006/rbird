@@ -80,7 +80,7 @@ class T:
         r = d(cmd)
         if routes is None:
             routes = cmd.startswith("show route")
-        (self.routes if routes else self.times)(cmd, r.raw.replace(d.dir, "<目录>"))
+        (self.routes if routes else self.times)(cmd, norm.own(r.raw).replace(d.dir, "<目录>"))
         return r
 
 

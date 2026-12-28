@@ -6,6 +6,7 @@ import stat
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import norm  # noqa: E402
 from common import exits, head  # noqa: E402
 
 COVERS = ["CMD-003", "CMD-006", "CMD-012", "CMD-072", "LIFE-001", "LIFE-004", "LIFE-006", "LIFE-013", "LOG-001", "LOG-002", "CFG-004"]
@@ -50,4 +51,4 @@ def run(t):
     with open(a.path("/run/syslog"), errors="replace") as f:
         s = f.read()
     # <优先级>月 日 时:分:秒 标识: 正文;记录之间没有换行
-    t.rec("syslog", "\n".join(x for x in re.sub(r"CF_\w+", "<记号>", re.sub(r"(<\d+>)\w{3} [ \d]\d \d\d:\d\d:\d\d ", r"\n\1", s).replace(d.dir, "<目录>")).split("\n") if x))
+    t.rec("syslog", norm.own("\n".join(x for x in re.sub(r"CF_\w+", "<记号>", re.sub(r"(<\d+>)\w{3} [ \d]\d \d\d:\d\d:\d\d ", r"\n\1", s).replace(d.dir, "<目录>")).split("\n") if x)))
