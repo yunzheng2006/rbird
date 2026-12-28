@@ -58,6 +58,9 @@ impl Ospf {
     /// 还在等哪个接口、等什么;接口都好了是 `None`(可能还在算)。
     pub fn first_waits(&self, now: BTime, no_bfd: &dyn Fn(NeighId) -> bool) -> Option<String> {
         let say = |i: &OIface, w: &str| Some(format!("{w} on {}", i.name));
+        if self.recovering() {
+            return Some("graceful restart".into());
+        }
         // 先看状态,都到了才去翻库
         for i in self.ifaces.values() {
             if let Some(w) = self.not_up(i, now, no_bfd) {

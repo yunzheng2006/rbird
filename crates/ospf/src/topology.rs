@@ -79,16 +79,23 @@ impl Ospf {
                 || e.maxage()
                 || h.age == MAXAGE);
         self.db.set_body(i, Some(body));
+        let dirty = self.gr_recovery && h.rt == self.router_id();
         let e = self.db.get_mut(i);
         e.hdr = *h;
         e.init_age = h.age;
         e.inst_time = Some(now);
+        e.gr_dirty = dirty;
         self.trace_lsa("Installing LSA", i);
         if change {
             self.lsadb_changed(k, now);
             self.schedule_rtcalc();
         }
         i
+    }
+
+    /// 收到自己名下的 `h` 时,只要把手里这份的序号提上去,不用存收到的。
+    pub(crate) fn only_renews(&self, i: LsaId, h: &LsaHdr) -> bool {
+        !self.db.get(i).maxage() && h.sn != MAXSEQ
     }
 
     /// 收到自己名下、但不是现在这份的 LSA(RFC 2328 13.4)。
@@ -101,7 +108,7 @@ impl Ospf {
         now: BTime,
     ) {
         let i = match en.filter(|i| !self.db.get(*i).maxage()) {
-            Some(i) if h.sn != MAXSEQ => {
+            Some(i) if self.only_renews(i, h) => {
                 // 把自己的序号提到比它高,再发出去
                 self.renew(i, h.sn, now);
                 self.trace_lsa("Advancing LSA", i);
@@ -175,6 +182,7 @@ impl Ospf {
             e.hdr.set_options(n.opts);
         }
         e.hdr.length = (HDR + n.body.len()) as u16;
+        e.gr_dirty = false;
         self.db.set_body(i, Some(n.body.clone()));
         let sn = self.db.get(i).hdr.sn;
         self.renew(i, sn, now);
@@ -196,6 +204,10 @@ impl Ospf {
                 Level::Error,
                 format!("LSA too large to originate (Type: {:04x})", l.ty),
             );
+            return None;
+        }
+        // RFC 3623 2 (1):恢复期里不生成拓扑 LSA
+        if self.gr_recovery && is_topology(l.ty) {
             return None;
         }
         let k = Key {
@@ -225,6 +237,7 @@ impl Ospf {
             e.next = None;
         }
         if !e.maxage()
+            && !e.gr_dirty
             && e.body.as_ref().is_some_and(|b| b[..] == body[..])
             && (!v2 || e.hdr.options() == opts & 0xff)
         {
@@ -271,6 +284,7 @@ impl Ospf {
         let e = self.db.get_mut(i);
         e.nf = None;
         e.next = None;
+        e.gr_dirty = false;
         if e.maxage() {
             return;
         }
@@ -310,6 +324,9 @@ impl Ospf {
 
     /// `ospf_update_topology()`
     pub(crate) fn update_topology(&mut self, now: BTime) {
+        if self.gr_recovery {
+            return;
+        }
         let ids: Vec<u32> = self
             .areas
             .iter()

@@ -98,6 +98,11 @@ pub struct Ospf {
     pub(crate) padj: u32,
     /// 正在帮多少个邻居优雅重启。
     pub(crate) gr_count: u32,
+    /// 本机平滑重启:恢复期、恢复期的上限、等着撤旧 LSA、在等哪一轮计算。见 `restart.rs`。
+    pub(crate) gr_recovery: bool,
+    pub(crate) gr_cleanup: bool,
+    pub(crate) gr_timeout: BTime,
+    pub(crate) gr_mark: Option<u64>,
     /// 要重新计算路由。
     pub(crate) calcrt: bool,
     /// 算完强制重发全部路由。
@@ -181,6 +186,16 @@ pub(crate) enum Timer {
 impl Ospf {
     /// `cf` 要先过 [`OspfConfig::finish`]。
     pub fn new(cf: Arc<OspfConfig>, limits: Limits, seed: u64, now: BTime) -> Self {
+        Self::build(cf, limits, seed, now, false)
+    }
+
+    pub(crate) fn build(
+        cf: Arc<OspfConfig>,
+        limits: Limits,
+        seed: u64,
+        now: BTime,
+        recover: bool,
+    ) -> Self {
         let v2 = cf.is_v2();
         let mut p = Ospf {
             ifs: IfTable::new(cf.vrf),
@@ -195,6 +210,10 @@ impl Ospf {
             next_neigh: 0,
             padj: 0,
             gr_count: 0,
+            gr_recovery: recover,
+            gr_cleanup: false,
+            gr_timeout: after(now, cf.gr_time),
+            gr_mark: None,
             calcrt: false,
             reload: false,
             job_reload: false,
@@ -234,6 +253,9 @@ impl Ospf {
             down: false,
             cf,
         };
+        if recover {
+            p.trace(|| "Graceful restart started".into());
+        }
         for a in p.cf.clone().areas.iter() {
             p.area_add(a);
         }
@@ -576,10 +598,16 @@ impl Ospf {
 
     /// `ospf_disp()`
     fn dispatch(&mut self, now: BTime) {
+        if self.gr_recovery {
+            self.update_recovery(now);
+        }
         self.update_topology(now);
         self.update_lsadb(now);
         self.spf_due |= self.calcrt || self.reload;
         self.place_marks();
+        if self.gr_cleanup {
+            self.finish_recovery(now);
+        }
     }
 
     // ---- 等路由算到位 ----
@@ -707,6 +735,7 @@ impl Ospf {
             rfc1583: c.rfc1583,
             merge_external: c.merge_external,
             vpn_pe: c.vpn_pe,
+            by_data: c.gr_able,
             ecmp: c.ecmp,
         };
         j.generation = self.generation;
@@ -747,12 +776,14 @@ impl Ospf {
                 weight: i.cf.ecmp_weight,
                 rt_pos: i.rt_pos,
                 px_pos: i.px_pos,
+                data: i.link_data(),
                 host_addr: i.addr.is_host(),
                 neigh: i
                     .neighs
                     .iter()
                     .filter_map(|n| self.neighs.get(n))
-                    .filter(|n| n.state == crate::neigh::NState::Full)
+                    // 正在帮它重启的,邻接断着也照样经它走:这时别处一有变化就会重算
+                    .filter(|n| n.state == crate::neigh::NState::Full || n.gr_active)
                     .map(|n| (n.rid, n.ip))
                     .collect(),
             });
@@ -1167,9 +1198,14 @@ impl Ospf {
         for i in &l {
             self.iface_shutdown(*i, now);
         }
+        self.finish_shutdown();
+    }
+
+    pub(crate) fn finish_shutdown(&mut self) {
         for n in self.neighs.values().filter(|n| n.bfd) {
             self.out.push_back(Output::BfdDel(n.id));
         }
+        let l: Vec<IfaceId> = self.ifaces.keys().copied().collect();
         for i in l {
             if self.ifaces.get(&i).is_some_and(|i| i.sock) {
                 self.out.push_back(Output::Close(i));

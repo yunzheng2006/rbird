@@ -99,11 +99,17 @@ pub(crate) struct Neigh {
     pub ackd_at: Option<BTime>,
     pub gr_at: Option<BTime>,
     pub gr_active: bool,
+    /// 对方的数据库描述里有我们(重启前)的 Router-LSA。
+    pub got_my_rt: bool,
     pub csn: u32,
     pub csn64: [u64; 5],
     pub bfd: bool,
     /// BFD 会话到过 Up。
     pub bfd_up: bool,
+    /// 会话到 Up 之后又收到过列着我们的 hello。
+    pub bfd_seen: bool,
+    /// 会话没有 BFD 协议接管。只有平滑重启的恢复期里看。
+    pub bfd_none: bool,
 }
 
 impl Ospf {
@@ -158,10 +164,13 @@ impl Ospf {
                 ackd_at: None,
                 gr_at: None,
                 gr_active: false,
+                got_my_rt: false,
                 csn: 0,
                 csn64: [0; 5],
                 bfd: false,
                 bfd_up: false,
+                bfd_seen: false,
+                bfd_none: false,
             },
         );
         Some(id)
@@ -223,6 +232,7 @@ impl Ospf {
         if st < NState::TwoWay {
             // 又断过:要重新看 BFD
             n.bfd_up = false;
+            n.bfd_seen = false;
         }
         let (iface, gr) = (n.iface, n.gr_active);
         let part = |s| matches!(s, NState::Exchange | NState::Loading);
@@ -256,6 +266,7 @@ impl Ospf {
             }
             n.dds = n.dds.wrapping_add(1);
             n.myimms = DD_I | DD_M | DD_MS;
+            n.got_my_rt = false;
             n.dbdes_at = Some(now);
             n.ackd_at = Some(BTime(now.0 + rxmt / 2));
         }
@@ -642,6 +653,14 @@ impl Ospf {
             iface_id: i.iface_id,
         });
         let own = l.len() - 1;
+        if self.gr_recovery && i.drid == 0 {
+            // RFC 3623 2.2:重启前是 DR / BDR 的接着当,看邻居的 hello 就知道
+            let nid = l[own].nid;
+            let said = |f: fn(&Cand) -> u32| l[..own].iter().any(|c| f(c) == nid);
+            let (dr, bdr) = (said(|c| c.dr), said(|c| c.bdr));
+            l[own].dr = if dr { nid } else { 0 };
+            l[own].bdr = if bdr && !dr { nid } else { 0 };
+        }
         let (mut dr, mut bdr) = elect(&l);
         let (was_dr, was_bdr) = (i.drid == me, i.bdrid == me);
         if was_dr != (dr == Some(own)) || was_bdr != (bdr == Some(own)) {

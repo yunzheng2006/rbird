@@ -99,6 +99,8 @@ pub(crate) struct JobIface {
     pub weight: u8,
     pub rt_pos: (u32, u32),
     pub px_pos: (u32, u32),
+    /// v2 写在 Router-LSA 里的 link data。
+    pub data: u32,
     /// 接口地址是主机地址(无编号链路):下一跳要带 onlink。
     pub host_addr: bool,
     /// 已 Full 的邻居:(路由器号, 地址)。
@@ -113,6 +115,8 @@ pub(crate) struct JobConf {
     pub rfc1583: bool,
     pub merge_external: bool,
     pub vpn_pe: bool,
+    /// 按写在 LSA 里的地址 / 接口号认自己的接口,不看位置:平滑重启时库里的那份是重启前的。
+    pub by_data: bool,
     pub ecmp: u8,
 }
 
@@ -597,6 +601,18 @@ impl Calc<'_> {
         })
     }
 
+    fn data_iface(&self, oa: usize, l: &RtLink) -> Option<&JobIface> {
+        let (a, v2) = (self.j.areas[oa].id, self.v2());
+        let same = |i: &&JobIface| {
+            if v2 {
+                i.data == l.data
+            } else {
+                i.iface_id == l.lif
+            }
+        };
+        self.j.ifaces.iter().filter(|i| i.area == a).find(same)
+    }
+
     fn add_network(
         &mut self,
         oa: usize,
@@ -728,7 +744,10 @@ impl Calc<'_> {
             }]))
         };
         if par == root {
-            let i = self.pos_iface(oa, pos, false)?;
+            let i = match self.db.c.by_data {
+                true => self.data_iface(oa, l)?,
+                false => self.pos_iface(oa, pos, false)?,
+            };
             let (ifindex, weight) = (i.ifindex, i.weight);
             let bad = !self.v2() && i.iface_id != l.lif;
             let id = i.iface_id;

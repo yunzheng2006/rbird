@@ -119,9 +119,6 @@ pub fn config(
     if !o.vlinks.is_empty() {
         return Err("Virtual links are not supported".into());
     }
-    if o.gr_mode == c::GrMode::Able {
-        return Err("OSPF graceful restart is not supported (aware mode is)".into());
-    }
     let v = if o.v3 { Version::V3 } else { Version::V2 };
     let mut r = OspfConfig::new(&*p.name, v);
     r.debug = debug(p.debug);
@@ -139,6 +136,8 @@ pub fn config(
     r.instance_id = o.instance_id;
     r.vpn_pe = o.vpn_pe;
     r.gr_aware = o.gr_mode != c::GrMode::Off;
+    r.gr_able = o.gr_mode == c::GrMode::Able;
+    r.gr_time = o.gr_time;
     r.ecmp = o.ecmp.min(255) as u8;
     r.areas = o.areas.iter().map(area).collect();
     r.finish(!o.asbr)?;

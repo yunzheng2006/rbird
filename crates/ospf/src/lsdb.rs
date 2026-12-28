@@ -44,6 +44,8 @@ pub struct Entry {
     /// 有多少个重传表、泛洪队列引用着它。
     pub ret_count: u32,
     pub mode: Mode,
+    /// 平滑重启恢复期里收回来的自己的 LSA:没重新生成就要撤。
+    pub gr_dirty: bool,
     /// 插入序号,单调递增,也是遍历次序。
     pub seq: u64,
     /// 上次路由计算的结果:到达时的距离。
@@ -128,6 +130,13 @@ impl Lsdb {
             .max_by_key(|i| self.get(*i).seq)
     }
 
+    /// 某台路由器的各条 Router-LSA(v3 可以有几条)。
+    pub fn router_lsas(&self, area: u32, rt: u32) -> impl Iterator<Item = &Entry> {
+        let r = (area, T_RT, rt, 0)..=(area, T_RT, rt, u32::MAX);
+        let l = self.index.range(r).map(|(_, i)| self.get(LsaId(*i)));
+        l.filter(|e| e.body.is_some() && !e.maxage())
+    }
+
     /// 找不到就建一个空条目,排在遍历次序的最后。
     pub fn get_or_insert(&mut self, k: &Key) -> LsaId {
         if let Some(i) = self.find_any(k) {
@@ -152,6 +161,7 @@ impl Lsdb {
             nf: None,
             ret_count: 0,
             mode: Mode::Basic,
+            gr_dirty: false,
             seq: self.seq,
             dist: None,
         };
@@ -209,12 +219,17 @@ impl Lsdb {
 
     /// 还能不能再收一条新的 LSA。
     pub fn has_room(&self, l: &Limits, ty: u16, len: usize) -> bool {
-        if self.len() >= l.lsas || self.bytes + len > l.lsa_bytes {
-            return false;
-        }
-        let part = |v: usize| (v as u64 * l.external_percent.min(100) as u64 / 100) as usize;
-        !is_external(ty)
-            || (self.external < part(l.lsas) && self.external_bytes + len <= part(l.lsa_bytes))
+        self.len() < l.lsas
+            && (!is_external(ty) || self.external < l.external_part(l.lsas))
+            && self.fits(l, ty, len)
+    }
+    /// 已有的一条还能不能再大 `more` 字节;不变大的总可以。
+    pub fn can_grow(&self, l: &Limits, ty: u16, more: usize) -> bool {
+        more == 0 || self.fits(l, ty, more)
+    }
+    fn fits(&self, l: &Limits, ty: u16, more: usize) -> bool {
+        self.bytes + more <= l.lsa_bytes
+            && (!is_external(ty) || self.external_bytes + more <= l.external_part(l.lsa_bytes))
     }
 }
 

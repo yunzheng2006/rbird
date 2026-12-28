@@ -155,9 +155,6 @@ impl LsaHdr {
     pub fn set_options(&mut self, o: u16) {
         self.type_raw = self.type_raw & 0xff | o << 8;
     }
-    pub fn body_len(&self) -> usize {
-        (self.length as usize).saturating_sub(HDR)
-    }
 }
 
 /// LSA 在库里的身份。`ty` 是换算成 v3 编号后的类型。

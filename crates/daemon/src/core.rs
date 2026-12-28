@@ -2039,6 +2039,7 @@ impl Daemon {
                 match p.driver {
                     Driver::Ospf => self.send_ospf(OspfMsg::Stop {
                         proto: id,
+                        graceful: why == Down::Graceful,
                         hold: self.shutting_down,
                     }),
                     Driver::Bfd => self.hub.stop(id),

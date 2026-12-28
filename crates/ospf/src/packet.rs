@@ -191,6 +191,11 @@ impl Ospf {
         } else if i.cf.auth == AuthType::Cryptographic {
             let p = auth::find(&i.cf.passwords, wall, false);
             if let Some((p, alg)) = p.and_then(|p| Some((p, p.alg?))) {
+                // 重启后也只许增(RFC 7166 4.1):头一次用此刻的秒数作高 32 位。官方从 1 开始,邻居
+                // 手里还记着重启前的序号,会当成重放一直丢
+                if self.csn64 == 0 {
+                    self.csn64 = ((wall / SEC).max(0) as u64) << 32;
+                }
                 self.csn64 += 1;
                 let n = alg.mac_len();
                 p16(&mut b, 1);
@@ -535,6 +540,9 @@ impl Ospf {
             return Ok(());
         }
         self.neigh_sm(id_n, Ev::TwoWay, now);
+        if let Some(n) = self.neighs.get_mut(&id_n) {
+            n.bfd_seen = n.bfd_up;
+        }
         let Some(i) = self.ifaces.get_mut(&id) else {
             return Ok(());
         };
@@ -551,7 +559,13 @@ impl Ospf {
         };
         if i.state == IState::Waiting {
             // 对方自称 DR 且没有 BDR,或自称 BDR:不用再等
-            if (dr == nid && bdr == 0) || bdr == nid {
+            // 平滑重启后,对方还认我们是 DR 或 BDR:也不用等
+            let own = match i.addr.ip {
+                IpAddr::V4(a) if v2 => a.into(),
+                _ => me,
+            };
+            let kept = self.gr_recovery && (dr == own || bdr == own);
+            if (dr == nid && bdr == 0) || bdr == nid || kept {
                 self.iface_sm(id, IEv::BackupSeen, now);
             }
         } else if i.state >= IState::DrOther
@@ -763,7 +777,10 @@ impl Ospf {
         let Some(i) = self.ifaces.get(&iface) else {
             return;
         };
-        let Some(a) = self.area(i.area).filter(|a| a.rt.is_some()) else {
+        let Some(a) = self
+            .area(i.area)
+            .filter(|a| a.rt.is_some() || self.gr_recovery)
+        else {
             return;
         };
         let at = if i.cf.auth == AuthType::Cryptographic {
@@ -1014,7 +1031,7 @@ impl Ospf {
         let Some(i) = self.ifaces.get(&n.iface) else {
             return false;
         };
-        let (iface_id, area) = (i.iface_id, i.area);
+        let (iface_id, area, me) = (i.iface_id, i.area, self.router_id());
         for c in b.as_chunks::<HDR>().0 {
             let Some(h) = LsaHdr::parse(c) else { break };
             let (ty, domain) = type_domain(v2, h.type_raw as u32, h.id, iface_id, area);
@@ -1029,6 +1046,11 @@ impl Ospf {
                 rt: h.rt,
                 id: h.id,
             };
+            if ty == T_RT && h.rt == me {
+                if let Some(n) = self.neighs.get_mut(&id) {
+                    n.got_my_rt = true;
+                }
+            }
             let need = match self.db.find(&k) {
                 None => true,
                 Some(l) => compare(&h, &self.db.get(l).hdr) == Cmp::Newer,
@@ -1579,14 +1601,23 @@ impl Ospf {
                 self.log_bad_lsa(id, ty, &h, "LSUPD", "invalid body", now);
                 return Ok(());
             }
-            let old = en.map_or(0, |l| self.db.get(l).hdr.body_len());
-            let grow = body.len().saturating_sub(old);
-            let full = if en.is_none() {
-                !self.db.has_room(&self.limits, ty, body.len())
-            } else {
-                self.db.bytes + grow > self.limits.lsa_bytes
+            let mine = h.rt == self.router_id()
+                || (v2
+                    && ty == T_NET
+                    && self
+                        .ifaces
+                        .values()
+                        .any(|i| i.area == area && i.addr.ip == IpAddr::V4(h.id.into())));
+            let full = match en {
+                None => !self.db.has_room(&self.limits, ty, body.len()),
+                // 只把自己那份的序号提上去,收到的正文不存
+                Some(l) if mine && !self.gr_recovery && self.only_renews(l, &h) => false,
+                Some(l) => {
+                    let old = self.db.get(l).body.as_ref().map_or(0, |b| b.len());
+                    !(self.db).can_grow(&self.limits, ty, body.len().saturating_sub(old))
+                }
             };
-            if full && (h.rt != self.router_id() || en.is_none()) {
+            if full {
                 // 装不下:确认掉,免得对方一直重传;也不再等它,邻居关系照常建立。
                 // 对方每 30 分钟刷新一次,有空位时自然补上
                 self.refuse(now, &k);
@@ -1595,14 +1626,8 @@ impl Ospf {
                 return Ok(());
             }
             let body: Arc<[u8]> = body.into();
-            let mine = h.rt == self.router_id()
-                || (v2
-                    && ty == T_NET
-                    && self
-                        .ifaces
-                        .values()
-                        .any(|i| i.area == area && i.addr.ip == IpAddr::V4(h.id.into())));
-            if mine {
+            // 平滑重启的恢复期里收回重启前自己的那份,照平常装
+            if mine && !self.gr_recovery {
                 self.trace(|| "Received unexpected self-originated LSA".into());
                 self.advance_lsa(en, &k, &h, body, now);
                 return Ok(());
@@ -1619,6 +1644,11 @@ impl Ospf {
             }
             if ty == T_GR {
                 self.grace_lsa(id, l, now);
+            }
+            if self.gr_recovery && ty == T_RT && h.rt == self.router_id() {
+                if let Some(a) = self.area_mut(area) {
+                    a.rt = Some(k);
+                }
             }
             let back = self.flood_lsa(l, Some(id), now);
             if !back && (!backup || from_dr) {

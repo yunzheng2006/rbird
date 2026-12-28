@@ -242,8 +242,12 @@ pub struct OspfConfig {
     pub merge_external: bool,
     pub instance_id: Option<u8>,
     pub vpn_pe: bool,
-    /// 帮助邻居优雅重启。对应 `graceful restart` 不为 `off`;本实例自己的优雅重启还没做。
+    /// 帮助邻居平滑重启。对应 `graceful restart` 不为 `off`。
     pub gr_aware: bool,
+    /// 本机自己也平滑重启:`graceful restart yes`。
+    pub gr_able: bool,
+    /// 请邻居最多等多少秒,也是自己恢复期的上限。
+    pub gr_time: u32,
     /// 0 表示关;`ecmp yes` 为 16。缺省 16。
     pub ecmp: u8,
     pub areas: Vec<AreaConfig>,
@@ -283,6 +287,8 @@ impl OspfConfig {
             instance_id: None,
             vpn_pe: false,
             gr_aware: true,
+            gr_able: false,
+            gr_time: 120,
             ecmp: 16,
             areas: Vec::new(),
             asbr: false,
@@ -487,6 +493,13 @@ pub struct Limits {
 /// 整库按"LSA 头加正文"算,占的内存是报文缓冲,小报文也占 2 KiB,最浪费时(一包只装得下一条)
 /// 约 2.8 倍;取 4 倍,对方一批里把整库要一遍也碰不到。
 pub(crate) const REPLY_DB: usize = 4;
+
+impl Limits {
+    /// `v` 里外部 LSA 最多占多少。
+    pub(crate) fn external_part(&self, v: usize) -> usize {
+        (v as u64 * self.external_percent.min(100) as u64 / 100) as usize
+    }
+}
 
 impl Default for Limits {
     fn default() -> Self {

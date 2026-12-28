@@ -2554,3 +2554,378 @@ fn idle_neighbors_do_not_wake_us_and_acks_still_go_out() {
         }
     }
 }
+
+// ---- 本机的平滑重启 ----
+
+fn able(c: &mut OspfConfig) {
+    c.gr_able = true;
+}
+
+/// 第 `i` 台平滑地停,`secs` 秒之后新的带恢复起来;回环口也给它。
+fn graceful(s: &mut Sim, i: usize, secs: i64) {
+    s.n[i].p.shutdown_graceful(s.now);
+    s.drain(i);
+    s.n[i].dead = true;
+    s.run(secs);
+    let c = s.n[i].p.config().clone();
+    let lo = s.n[i].p.ifs.get(IfIndex(1)).cloned().unwrap();
+    s.run_ms(QUIET / 1000);
+    let n = &mut s.n[i];
+    n.dead = false;
+    n.p = Ospf::recover(c, Limits::default(), 99, s.now);
+    n.p.set_wall_base(1_000_100 * S);
+    n.socks.clear();
+    n.routes.clear();
+    n.spf = None;
+    let devs = n.ports.iter().map(|p| Arc::new(p.dev.clone()));
+    for d in std::iter::once(lo).chain(devs) {
+        n.p.handle(s.now, Input::Iface(IfaceEvent::Update(d)));
+    }
+}
+
+/// 恢复完返回用了几毫秒。
+fn until_recovered(s: &mut Sim, i: usize, most: i64) -> Option<i64> {
+    let t0 = s.now;
+    while s.now.0 - t0.0 <= most * 1000 {
+        if !s.n[i].p.recovering() {
+            return Some((s.now.0 - t0.0) / 1000);
+        }
+        s.run_ms(50);
+    }
+    None
+}
+
+fn said(s: &Sim, i: usize, w: &str) -> bool {
+    s.n[i].logs.iter().any(|(_, m)| m.contains(w))
+}
+
+/// 邻居和更远的一台从头到尾一条路由都没动过;重启的那台算出来的和重启前一样;库最后一致。
+#[test]
+fn a_graceful_restart_moves_no_route_elsewhere() {
+    for v2 in [true, false] {
+        for kind in [IfaceKind::Ptp, IfaceKind::Broadcast] {
+            for (down, ext) in [(0, false), (7, true), (60, true)] {
+                // 0 — 1 — 2,停的是中间那台
+                let mut s = Sim::new(v2, 2);
+                for (i, ports) in [
+                    vec![("eth0", 0)],
+                    vec![("eth0", 0), ("eth1", 1)],
+                    vec![("eth0", 1)],
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let mut c = base(v2, 0x0a00_0001 + i as u32);
+                    c.debug.events = true;
+                    let mut a = AreaConfig::new(RouterId(0));
+                    for p in ports {
+                        a.ifaces.push(iface_cf(p.0, kind, 10));
+                    }
+                    a.ifaces.push(IfaceConfig {
+                        pattern: IfacePattern::name("lo"),
+                        stub: true,
+                        ..IfaceConfig::default()
+                    });
+                    c.areas.push(a);
+                    if i == 1 {
+                        able(&mut c);
+                    }
+                    s.add(c, ports, Limits::default());
+                }
+                s.run(100);
+                let far = if v2 {
+                    "198.51.100.0/24"
+                } else {
+                    "2001:db8:a::/48"
+                };
+                if ext {
+                    s.export(1, far, Some(ExportRoute::default()));
+                    s.run(20);
+                }
+                let what = format!("v2 {v2} {kind:?} 停 {down} 秒 {ext}");
+                assert_eq!(s.fulls(), [1, 2, 1], "{what}");
+                let was: Vec<_> = s.n.iter().map(|n| (n.updates, n.routes.clone())).collect();
+                assert_eq!(was[0].1.contains_key(&net(far)), ext, "{what}");
+                graceful(&mut s, 1, down);
+                let took = until_recovered(&mut s, 1, 130_000);
+                assert!(took.is_some_and(|t| t < 60_000), "{what}:{took:?}");
+                assert!(said(&s, 1, "Graceful restart finished"), "{what}");
+                // 恢复完才把要引入的整张重灌
+                s.n[1].p.handle(s.now, Input::FeedBegin);
+                if ext {
+                    s.export(1, far, Some(ExportRoute::default()));
+                }
+                s.n[1].p.handle(s.now, Input::FeedEnd);
+                s.run(60);
+                assert_eq!(s.fulls(), [1, 2, 1], "{what}");
+                for i in [0, 2] {
+                    assert_eq!(s.n[i].updates, was[i].0, "{what}:第 {i} 台的路由动过");
+                }
+                for (n, w) in s.n.iter().zip(&was) {
+                    assert_eq!(n.routes, w.1, "{what}");
+                }
+                assert!(
+                    !said(&s, 0, "canceled") && !said(&s, 2, "canceled"),
+                    "{what}"
+                );
+                let own = |i: usize| -> BTreeMap<Key, i32> {
+                    let l = s.n[i].p.db.iter();
+                    l.filter(|(_, e)| e.body.is_some() && lsa_scope(e.key.ty) != S_LINK)
+                        .map(|(_, e)| (e.key, e.hdr.sn))
+                        .collect()
+                };
+                assert_eq!(own(0), own(1), "{what}");
+                assert_eq!(own(0), own(2), "{what}");
+                assert!(s.n[1].p.db.iter().all(|(_, e)| !e.gr_dirty), "{what}");
+            }
+        }
+    }
+}
+
+/// 重启后不再引入的外部路由,重灌完就撤。
+#[test]
+fn externals_not_fed_again_are_withdrawn() {
+    let mut s = pair(true, IfaceKind::Ptp, able);
+    s.run(30);
+    let far = "198.51.100.0/24";
+    s.export(0, far, Some(ExportRoute::default()));
+    s.run(20);
+    graceful(&mut s, 0, 0);
+    assert!(until_recovered(&mut s, 0, 60_000).is_some());
+    s.run(20);
+    assert!(s.n[1].routes.contains_key(&net(far)), "还没重灌,先留着");
+    s.n[0].p.handle(s.now, Input::FeedBegin);
+    s.n[0].p.handle(s.now, Input::FeedEnd);
+    s.run(20);
+    assert!(!s.n[1].routes.contains_key(&net(far)));
+}
+
+/// 邻居不在了:等满时限才结束。
+#[test]
+fn a_graceful_restart_gives_up_after_the_grace_period() {
+    let mut s = pair(true, IfaceKind::Ptp, |c| {
+        able(c);
+        c.gr_time = 30;
+    });
+    s.run(30);
+    graceful(&mut s, 0, 0);
+    s.n[1].dead = true;
+    let took = until_recovered(&mut s, 0, 60_000).unwrap();
+    assert!((30_000..34_000).contains(&took), "{took}");
+    assert!(said(&s, 0, "Graceful restart ended - grace period expired"));
+}
+
+/// 停得太久,邻居已经不等了:照平常重新连上,不会卡住。
+#[test]
+fn a_restart_after_the_grace_period_still_converges() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            able(c);
+            c.gr_time = 20;
+        });
+        s.run(60);
+        let was = s.n[1].routes.clone();
+        graceful(&mut s, 0, 80);
+        // v3 的环回口没有链路本地地址,不建接口:只剩直连网段,看不出撤没撤
+        assert!(!v2 || s.n[1].routes != was);
+        assert!(until_recovered(&mut s, 0, 40_000).is_some());
+        s.run(60);
+        assert_eq!((s.fulls(), &s.n[1].routes), (vec![1, 1], &was));
+    }
+}
+
+/// 没写 `graceful restart yes`:两种停法、两种起法发出的东西一模一样。
+#[test]
+fn without_the_option_nothing_differs() {
+    let run = |g: bool| {
+        let mut s = pair(true, IfaceKind::Ptp, |_| {});
+        s.run(30);
+        if g {
+            s.n[0].p.shutdown_graceful(s.now);
+        } else {
+            s.n[0].p.shutdown(s.now);
+        }
+        let mut out: Vec<String> = vec![];
+        while let Some(o) = s.n[0].p.pop_output() {
+            out.push(format!("{o:?}"));
+        }
+        let c = s.n[0].p.config().clone();
+        let make = if g { Ospf::recover } else { Ospf::new };
+        let p = make(c, Limits::default(), 7, s.now);
+        assert!(!p.recovering());
+        out
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// 开了 BFD:邻居都到 Full 了,新会话没建好就不算恢复完,邻居一直在帮忙。
+#[test]
+fn a_graceful_restart_waits_for_bfd() {
+    let mut s = pair(true, IfaceKind::Ptp, |c| {
+        able(c);
+        c.areas[0].ifaces[0].bfd = true;
+    });
+    s.run(60);
+    graceful(&mut s, 0, 0);
+    // 失联时间 8 秒之内
+    s.run(6);
+    assert_eq!(s.fulls(), [1, 1]);
+    assert!(s.n[0].p.recovering() && s.n[1].p.neighs.values().all(|n| n.gr_active));
+    let n = *s.n[0].p.neighs.keys().next().unwrap();
+    s.n[0].p.handle(s.now, Input::BfdUp(n));
+    assert!(until_recovered(&mut s, 0, 10_000).is_some());
+    s.run(5);
+    assert!(s.n[1].p.neighs.values().all(|n| !n.gr_active));
+}
+
+/// 恢复期里把自己的 LSA 收回来也受库的上限管,已有的一条变大也算;平时只提序号、不存正文的不受限。
+#[test]
+fn own_lsas_taken_back_count_against_the_limit() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            able(c);
+            c.areas[0].ifaces[0].bfd = true;
+        });
+        s.check = false;
+        s.run(60);
+        let me = s.n[0].p.router_id();
+        graceful(&mut s, 0, 0);
+        s.run(5);
+        assert_eq!(s.fulls(), [1, 1]);
+        assert!(s.n[0].p.recovering(), "等着 BFD,还在恢复");
+        const MAX: usize = 100_000;
+        s.n[0].p.limits.lsa_bytes = MAX;
+        // 编号不同的几条,都从很小的开始:v2 用外部 LSA,v3 用什么正文都收的路由器信息 LSA
+        let ext = |id: u32, sn: i32, len: usize| {
+            let mut b = vec![0; len];
+            if v2 {
+                b[0] = 0xff;
+            }
+            let h = LsaHdr {
+                age: 1,
+                type_raw: if v2 { 0x0205 } else { 0xc00c },
+                id: if v2 { 0xc633_6400 + id * 256 } else { id },
+                rt: me,
+                sn,
+                checksum: 0,
+                length: (HDR + b.len()) as u16,
+            };
+            let mut x = h.bytes().to_vec();
+            x.extend(b);
+            x
+        };
+        for id in 1..=20 {
+            forge(&mut s, 4, &update(&[ext(id, SN, 16)]));
+        }
+        let was = s.n[0].p.db.bytes;
+        let own = |s: &Sim| s.n[0].p.db.iter().filter(|(_, e)| e.gr_dirty).count();
+        assert!(own(&s) >= 20, "v2={v2} {}", own(&s));
+        // 隔过 MinLSArrival,个个改大
+        s.run(3);
+        for id in 1..=20 {
+            forge(&mut s, 4, &update(&[ext(id, SN + 1, 60_000)]));
+        }
+        let p = &s.n[0].p;
+        assert!(p.recovering());
+        assert!(p.db.bytes <= MAX, "v2={v2} {} → {}", was, p.db.bytes);
+        assert!(p.db.external_bytes <= MAX * 4 / 5, "外部的另有份额");
+        assert!(p.stats().lsa_refused >= 19, "{}", p.stats().lsa_refused);
+
+        // 恢复完:库里已经满了,自己的照样能提序号压过去,一个字节也不多存
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.check = false;
+        s.run(30);
+        let bytes = s.n[0].p.db.bytes;
+        s.n[0].p.limits.lsa_bytes = bytes;
+        forge(
+            &mut s,
+            4,
+            &update(&[foreign(v2, me, SN + (1 << 20), 60_000)]),
+        );
+        let p = &s.n[0].p;
+        assert_eq!((p.db.bytes, p.stats().lsa_refused), (bytes, 0), "v2={v2}");
+        let sn = p.db.iter().filter(|(_, e)| e.key.rt == me);
+        assert_eq!(sn.map(|(_, e)| e.hdr.sn).max(), Some(SN + (1 << 20) + 1));
+    }
+}
+
+/// 加密认证时重启后序号接着增:邻居不当成重放,路由一条不动。
+#[test]
+fn a_graceful_restart_with_cryptographic_authentication() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            able(c);
+            c.debug.events = true;
+            c.areas[0].ifaces[0].auth = AuthType::Cryptographic;
+            let p = Password::new(1, "key", Some(Alg::HmacSha256));
+            c.areas[0].ifaces[0].passwords = Arc::new([p]);
+        });
+        s.n.iter_mut()
+            .for_each(|n| n.p.set_wall_base(1_000_000 * S));
+        s.run(200);
+        let was = (s.n[1].updates, s.n[1].routes.clone());
+        let old = s.n[0].p.csn64;
+        graceful(&mut s, 0, 5);
+        let took = until_recovered(&mut s, 0, 130_000);
+        assert!(took.is_some_and(|t| t < 30_000), "v2={v2} {took:?}");
+        assert!(said(&s, 0, "Graceful restart finished"), "v2={v2}");
+        s.run(30);
+        assert_eq!((s.n[1].updates, s.n[1].routes.clone()), was, "v2={v2}");
+        assert!(!s.n[1].logs.iter().any(|l| l.0 == Level::Auth), "v2={v2}");
+        let new = s.n[0].p.csn64;
+        assert!(
+            v2 && (old, new) == (0, 0) || old >> 32 > 0 && new > old,
+            "{old:x} {new:x}"
+        );
+    }
+}
+
+/// 收回来的 Router-LSA 里写几千条连接、库里有两万条别人的:查一遍恢复进度的时间和连接数、库的大小成正比,
+/// 不是两者的乘积。
+#[test]
+fn checking_recovery_stays_cheap_with_a_big_database() {
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |c| {
+            able(c);
+            c.areas[0].ifaces[0].bfd = true;
+        });
+        s.check = false;
+        s.run(60);
+        let me = s.n[0].p.router_id();
+        graceful(&mut s, 0, 0);
+        s.run(5);
+        assert_eq!(s.fulls(), [1, 1]);
+        assert_eq!(s.n[0].p.recovered(), Ok(true));
+        for i in 0..20_000 {
+            forge(&mut s, 4, &update(&[foreign(v2, FAR + i, SN, 100)]));
+            s.n[0].p.out.clear();
+        }
+        // 自己那份里的连接重复几千遍,最后一条的开销不同
+        let p = &s.n[0].p;
+        let e = p.db.router_lsas(0, me).next().unwrap();
+        let (mut h, body) = (e.hdr, e.body.clone().unwrap());
+        let step = if v2 { 12 } else { 16 };
+        let link = (body[4..].chunks(step)).find(|l| l[if v2 { 8 } else { 0 }] == L_PTP);
+        let link = link.unwrap().to_vec();
+        let n = 60_000 / step;
+        let mut b = body[..4].to_vec();
+        if v2 {
+            b[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+        }
+        (0..n).for_each(|_| b.extend(&link));
+        h.sn += 1;
+        h.length = (HDR + b.len()) as u16;
+        let mut l = h.bytes().to_vec();
+        l.extend(b);
+        s.run(3);
+        forge(&mut s, 4, &update(&[l]));
+        let p = &s.n[0].p;
+        let got = p.db.router_lsas(0, me).next().unwrap();
+        assert_eq!(got.body.as_ref().unwrap().len(), 4 + n * step, "没装上");
+        let t = std::time::Instant::now();
+        assert_eq!(p.recovered(), Ok(true));
+        let t = t.elapsed();
+        println!("v2={v2} 库里 {} 条,连接 {n} 条:{t:?}", p.db.len());
+        assert!(t.as_millis() < 200, "v2={v2} {t:?}");
+    }
+}

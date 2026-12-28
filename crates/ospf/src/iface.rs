@@ -123,7 +123,8 @@ impl OIface {
     pub fn queue_size(&self) -> usize {
         self.tx_length / 24
     }
-    /// Router-LSA 里的 link data:无编号链路写接口号,其余写地址。
+    /// Router-LSA 里的 link data:无编号链路写接口号,其余写地址。没写 `graceful restart yes` 时缺省一律写地址
+    /// (与 bird 的兼容做法相同);写了的,重启后要凭它认出接口,几条链路共用一个地址就认不出。
     pub fn link_data(&self) -> u32 {
         match self.addr.ip {
             IpAddr::V4(a) if self.kind != IfaceKind::Ptp || self.ptp_address => a.into(),
@@ -404,8 +405,7 @@ impl Ospf {
             csn_use: now,
             tx_length: Self::tx_length(&cf, i.mtu),
             ptp_netmask: cf.ptp_netmask.unwrap_or(numbered),
-            // 不支持自己的优雅重启,所以缺省一律写地址(与 bird 的兼容做法相同)
-            ptp_address: cf.ptp_address.unwrap_or(true),
+            ptp_address: cf.ptp_address.unwrap_or(numbered || !self.cf.gr_able),
             marked: false,
             cf,
         };
@@ -820,7 +820,7 @@ impl Ospf {
             );
         let numbered = !i.addr.is_host() && !i.addr.is_peer();
         i.ptp_netmask = new.ptp_netmask.unwrap_or(numbered);
-        i.ptp_address = new.ptp_address.unwrap_or(true);
+        i.ptp_address = new.ptp_address.unwrap_or(numbered || !self.cf.gr_able);
         i.tx_length = Self::tx_length(new, i.mtu);
         self.update_nbma(&mut i);
         for m in ch {

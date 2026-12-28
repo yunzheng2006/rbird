@@ -74,6 +74,8 @@ pub enum OspfMsg {
     /// 停下、路由的清空请求送进各分片之后报 `State(Down)`。
     Stop {
         proto: ProtoId,
+        /// 控制口的 `graceful restart`。
+        graceful: bool,
         /// 邻居马上断开,算出来的路由先留在表里,等 `Release` 再清。
         hold: bool,
     },
@@ -172,13 +174,30 @@ struct Inst {
     preference: u16,
     /// 导出还有没取完的。
     pending: bool,
+    /// 平滑重启还没恢复完,要引入的路由先不收。
+    held: bool,
+    /// 整个恢复期已经结束。
+    gr_over: bool,
     /// 头一次算完要报。
     recover: bool,
+    /// 平滑重启的恢复期:到这时才把接口给它,见 [`rbird_ospf::QUIET`]。
+    run_at: Option<BTime>,
     /// 下次什么时候看算完没有;接口还没给它时是 `None`。
     first_at: Option<BTime>,
     /// 上次报的是不是算完了。
     learnt: bool,
     err_at: Option<BTime>,
+}
+
+impl Inst {
+    /// 把现有的接口都给它。
+    fn go(&mut self, ifaces: &Snapshot, now: BTime) {
+        for i in ifaces.iter() {
+            let e = IfaceEvent::Update(i.clone());
+            self.p.handle(now, Input::Iface(e));
+        }
+        self.first_at = std::mem::take(&mut self.recover).then_some(now);
+    }
 }
 
 /// 已经停下,清空请求还没送完。
@@ -302,7 +321,8 @@ impl Worker {
             let next = self.insts.iter().filter_map(|i| i.p.next_deadline()).min();
             let again = self.back.retry().then(|| BTime(BTime::now().0 + RETRY));
             let first = self.insts.iter().filter_map(|i| i.first_at).min();
-            match [next, again, first].into_iter().flatten().min() {
+            let run = self.insts.iter().filter_map(|i| i.run_at).min();
+            match [next, again, first, run].into_iter().flatten().min() {
                 Some(t) => self.r.timers.set(TimerId(0), t),
                 None => self.r.timers.cancel(TimerId(0)),
             }
@@ -398,6 +418,10 @@ impl Worker {
         // 收空与判断用同一个时刻:中间又耽误了,留给下一轮判
         let now = BTime::now();
         if let Some(x) = self.insts.get_mut(i) {
+            if x.run_at.is_some_and(|t| t <= now) {
+                x.run_at = None;
+                x.go(&self.ifaces, now);
+            }
             if x.p.inactivity_due(now) {
                 // 上面只收了这一批报了可读的,一次最多 64 个套接字、每个 `RX_TURN` 个报文
                 let l: Vec<IfaceId> = x.socks.keys().copied().collect();
@@ -405,12 +429,33 @@ impl Worker {
                     Self::receive(x, &mut self.buf, iface, RX_DRAIN);
                 }
             }
+            if x.p.recovering() {
+                Self::bfd_states(x, now);
+            }
             x.p.poll(now);
+            if x.held && x.gr_over && !x.p.recovering() {
+                x.held = false;
+                x.exporter.start();
+                x.pending = true;
+            }
         }
         self.export(i, now);
         self.outputs(i);
         self.import(i);
         self.learnt(i, now);
+    }
+
+    /// 平滑重启恢复要等 BFD 会话重新建好。
+    fn bfd_states(x: &mut Inst, now: BTime) {
+        for (n, s) in &x.bfd {
+            if s.state() == rbird_bfd::State::Up {
+                x.p.handle(now, Input::BfdUp(*n));
+            }
+        }
+        let bfd = &x.bfd;
+        x.p.recovery_bfd(&|n| {
+            (bfd.get(&n)).is_none_or(|s| s.state() == rbird_bfd::State::AdminDown)
+        });
     }
 
     /// 恢复期里每隔 `FIRST` 看一次 OSPF 学来的路由算完没有,算完并且都送进路由表就报,又没好也报。
@@ -591,7 +636,7 @@ impl Worker {
             return;
         };
         if f == 2 * slot {
-            x.pending = true;
+            x.pending = !x.held;
             x.importer.flush();
             return;
         }
@@ -633,23 +678,24 @@ impl Worker {
                 recover,
                 reply,
             } => {
-                let ok = self.start(rib, proto, *cfg, *channel, preference);
-                if let Some(x) = self.insts.last_mut().filter(|_| ok) {
-                    x.recover = recover;
-                }
+                let ok = self.start(rib, proto, *cfg, *channel, preference, recover);
                 // 日志也走这条路,排在它们后面
                 self.back.give(Back::Answer(reply, ok));
             }
             OspfMsg::Run(p) => {
                 if let Some(x) = self.at(p).and_then(|i| self.insts.get_mut(i)) {
-                    for i in self.ifaces.iter() {
-                        let e = IfaceEvent::Update(i.clone());
-                        x.p.handle(now, Input::Iface(e));
+                    if x.p.recovering() {
+                        x.run_at = Some(BTime(now.0 + rbird_ospf::QUIET));
+                    } else {
+                        x.go(&self.ifaces, now);
                     }
-                    x.first_at = std::mem::take(&mut x.recover).then_some(now);
                 }
             }
-            OspfMsg::Stop { proto, hold } => self.stop(proto, hold),
+            OspfMsg::Stop {
+                proto,
+                graceful,
+                hold,
+            } => self.stop(proto, graceful, hold),
             OspfMsg::Release => {
                 // 倒着来:收完尾的会从列表里去掉
                 for i in (0..self.closing.len()).rev() {
@@ -663,6 +709,7 @@ impl Worker {
             OspfMsg::GrDone => {
                 let mut l = Vec::new();
                 for x in &mut self.insts {
+                    x.gr_over = true;
                     x.recover = false;
                     if x.first_at.take().is_some() && !x.learnt {
                         let w = x.p.first_waits(now, &|_| false);
@@ -701,7 +748,8 @@ impl Worker {
                     x.importer.reset_limits();
                     x.p.reload_routes(now);
                 }
-                if export {
+                // 还压着的,放开时本来就从头灌
+                if export && !x.held {
                     x.exporter.refeed();
                     x.pending = true;
                 }
@@ -720,7 +768,8 @@ impl Worker {
             OspfMsg::Ifaces(s) => {
                 let l = iface_changes(&self.ifaces, &s);
                 self.ifaces = s;
-                for x in &mut self.insts {
+                // 还没给过接口的,到时整份给
+                for x in self.insts.iter_mut().filter(|x| x.run_at.is_none()) {
                     for e in &l {
                         x.p.handle(now, Input::Iface(e.clone()));
                     }
@@ -757,6 +806,7 @@ impl Worker {
         cfg: OspfConfig,
         mut ch: ChannelConfig,
         preference: u16,
+        recover: bool,
     ) -> bool {
         let now = BTime::now();
         let down = |w: &mut Self, m: String| {
@@ -786,7 +836,11 @@ impl Worker {
         importer.set_waker(w.clone());
         let src = importer.source(0);
         let mut exporter = ch.exporter(w);
-        exporter.start();
+        // 平滑重启的恢复期里不收要引入的路由,恢复完再从头灌,与官方同
+        let held = recover && cfg.gr_able;
+        if !held {
+            exporter.start();
+        }
         self.serial = self.serial.wrapping_add(1);
         // 只用来错开计时器和取 v2 认证的起始序号,不要求不可预测
         let seed = (wall_base() as u64)
@@ -794,7 +848,8 @@ impl Worker {
             .wrapping_add(u64::from(self.serial))
             ^ now.0 as u64;
         let name = cfg.name.clone();
-        let mut p = Ospf::new(Arc::new(cfg), Limits::default(), seed, now);
+        let make = if recover { Ospf::recover } else { Ospf::new };
+        let mut p = make(Arc::new(cfg), Limits::default(), seed, now);
         p.set_wall_base(wall_base());
         self.insts.push(Inst {
             rib,
@@ -809,8 +864,11 @@ impl Worker {
             exporter,
             src,
             preference,
-            pending: true,
-            recover: false,
+            pending: !held,
+            held,
+            gr_over: false,
+            recover,
+            run_at: None,
             first_at: None,
             learnt: false,
             err_at: None,
@@ -819,7 +877,7 @@ impl Worker {
         true
     }
 
-    fn stop(&mut self, p: ProtoId, hold: bool) {
+    fn stop(&mut self, p: ProtoId, graceful: bool, hold: bool) {
         let Some(i) = self.at(p) else {
             // 没起来过
             let n = IgpNotice::State(ProtoState::Down);
@@ -827,9 +885,12 @@ impl Worker {
             return;
         };
         if let Some(x) = self.insts.get_mut(i) {
-            x.p.shutdown(BTime::now());
+            match graceful {
+                true => x.p.shutdown_graceful(BTime::now()),
+                false => x.p.shutdown(BTime::now()),
+            }
         }
-        // 告诉邻居的 hello 和关套接字都在这里发出去
+        // 告诉邻居的 hello(平滑停是 Grace-LSA)和关套接字都在这里发出去
         self.outputs(i);
         let mut x = self.insts.remove(i);
         x.exporter.stop();
@@ -1025,7 +1086,11 @@ mod tests {
             send(OspfMsg::Status(vec![p], tx));
             assert_eq!(rx.recv().unwrap(), [(p, "Alone".to_string())]);
             crate::bfdd::wall_follows(&|tx| send(OspfMsg::Wall(p, tx)));
-            send(OspfMsg::Stop { proto: p, hold });
+            send(OspfMsg::Stop {
+                proto: p,
+                graceful: false,
+                hold,
+            });
             if hold {
                 // 答得了这句就是已经停了;路由要等放开才清
                 let (tx, rx) = channel();
