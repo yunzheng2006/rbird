@@ -26,12 +26,35 @@ pub enum RoaResult {
     Invalid = 2,
 }
 
+/// 一张 ASPA 表此刻的样子。
+pub trait AspaTable {
+    /// `asn` 登记的提供者逐份交给 `each`(每个来源一份,从小到大);一份登记也没有返回假。
+    fn providers(&self, asn: u32, each: &mut dyn FnMut(&[u32])) -> bool;
+}
+
+/// 空表。
+pub struct NoAspa;
+impl AspaTable for NoAspa {
+    fn providers(&self, _: u32, _: &mut dyn FnMut(&[u32])) -> bool {
+        false
+    }
+}
+
 /// 过滤器要查的外部状态。全部是读快照,不得等锁太久、不得做 I/O。
 ///
 /// 每个线程各有自己的实例(里面有缓存),所以不要求 `Sync`。
 pub trait FilterEnv {
     /// `net` 必须是 `Ip4` / `Ip6`;表类型不符或表不存在时返回 `Unknown`。
     fn roa_check(&self, table: TableId, net: &Net, asn: u32) -> RoaResult;
+    /// 拿 ASPA 表来判一条 AS 路径。`judge` 从头到尾看的是同一份表;表不存在时给空表。
+    /// 结果的数值与 BIRD 的 `ASPA_*` 相同,正好和 [`RoaResult`] 一样。
+    fn with_aspa(
+        &self,
+        _table: TableId,
+        judge: &mut dyn FnMut(&dyn AspaTable) -> RoaResult,
+    ) -> RoaResult {
+        judge(&NoAspa)
+    }
     /// 过滤器里的 `proto`:路由最初来源协议的名字。
     fn proto_name(&self, proto: ProtoId) -> Option<Arc<str>>;
     fn iface(&self, index: IfIndex) -> Option<Arc<Iface>>;

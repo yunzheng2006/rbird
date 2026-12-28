@@ -1404,13 +1404,16 @@ impl Daemon {
         for (c, l) in v {
             o.more(c, l);
         }
-        for (t, name) in [(NetType::Roa4, "roa4"), (NetType::Roa6, "roa6")] {
+        for (t, name) in [
+            (NetType::Roa4, "roa4"),
+            (NetType::Roa6, "roa6"),
+            (NetType::Aspa, "aspa"),
+        ] {
             match p.conf.channels.iter().find(|c| c.net_type == t) {
                 Some(c) => self.show_channel(p, c, table, o),
                 None => o.more(1006, format!("  No {name} channel")),
             }
         }
-        o.more(1006, "  No aspa channel");
     }
 
     /// `channel_show_info`

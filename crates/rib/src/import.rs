@@ -2,6 +2,7 @@
 
 use crate::ahead::{Ahead, Step, HOLD};
 use crate::api::*;
+use crate::aspa::AspaRec;
 use crate::channel::ChannelShared;
 use crate::drive::Owed;
 use crate::env::RibEnv;
@@ -99,6 +100,8 @@ pub struct Importer {
     roa: Option<(Arc<RoaTable>, u32)>,
     /// 收下了、还没提前生效的 ROA;提前生效过、还没全送进分片的那一轮。
     fresh: Vec<Net>,
+    /// 同上,ASPA 的。
+    fresh_aspa: Vec<AspaRec>,
     round: Option<u64>,
     /// 先收下、还没往分片送的 ROA。
     ahead: Ahead,
@@ -202,6 +205,7 @@ impl Importer {
             over: false,
             roa: rib.roa_sub(ch.cfg().table),
             fresh: Vec::new(),
+            fresh_aspa: Vec::new(),
             round: None,
             ahead: Ahead::default(),
             ahead_mem: None,
@@ -321,7 +325,9 @@ impl Importer {
 
     /// 收下的可以先排着,接着读。
     fn reads_ahead(&self) -> bool {
-        self.roa.is_some() && matches!(self.cfg.in_filter, FilterSpec::Accept)
+        // ASPA 带着属性,压不紧,量也小得多:照平常的走
+        self.roa.as_ref().is_some_and(|(t, _)| t.packs())
+            && matches!(self.cfg.in_filter, FilterSpec::Accept)
     }
 
     /// 收下了、还没往分片送的。
@@ -367,16 +373,24 @@ impl Importer {
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
                 let unsure = self.env.take_unsure();
                 // 被过滤掉、只是留着看的不算
-                let taken = matches!(
-                    k,
+                let taken = match k {
                     ItemKind::Route {
                         filtered: false,
-                        ..
+                        at,
+                    } => Some(at),
+                    _ => None,
+                };
+                if let (Some(at), false, true) = (taken, shown, self.shows_early()) {
+                    match u.net {
+                        Net::Aspa(asn) => {
+                            let who = (self.ch.id, u.src.global);
+                            let given = self.given[s].get(at as usize);
+                            let new = given.and_then(|g| AspaRec::of(asn, who, &g.attrs));
+                            self.fresh_aspa.extend(new);
+                        }
+                        net => self.fresh.push(net),
                     }
-                );
-                if taken && !shown && self.shows_early() {
-                    self.fresh.push(u.net);
-                    if self.fresh.len() >= EARLY {
+                    if self.fresh.len() + self.fresh_aspa.len() >= EARLY {
                         self.show_early();
                     }
                 }
@@ -1011,6 +1025,10 @@ impl Importer {
             self.round = Some(t.early(self.round, &self.fresh));
             self.fresh.clear();
         }
+        if let (Some((t, _)), false) = (&self.roa, self.fresh_aspa.is_empty()) {
+            let new = std::mem::take(&mut self.fresh_aspa);
+            self.round = Some(t.early_aspa(self.round, new));
+        }
     }
     /// 这一轮都送出去了:跟着放标记,过了标记就不用再替它们先生效。
     fn hand_in(&mut self) {
@@ -1077,7 +1095,7 @@ fn validate(net: &Net, a: &RouteAttrs) -> Result<(), &'static str> {
     if !net.is_routable() {
         return Err("bogus route");
     }
-    let wants_dest = !matches!(net, Net::Roa4 { .. } | Net::Roa6 { .. });
+    let wants_dest = !matches!(net, Net::Roa4 { .. } | Net::Roa6 { .. } | Net::Aspa(_));
     if wants_dest == (a.dest == Dest::None) {
         return Err("route with invalid dest");
     }

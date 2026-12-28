@@ -8,9 +8,12 @@
 //! 上层整代丢掉,不必逐条核对:该在的底层已经有了,没被收下的、又撤掉的自然就没了。
 //!
 //! 撤销只走原路,所以会晚一点生效。
+//!
+//! ASPA 表(`aspa_check()`)也走这一套,只是快照里存的不一样,见 [`crate::aspa`]。
 
 use crate::api::{RibHooks, TableConfig};
-use crate::export::SubQueue;
+use crate::aspa::{AspaLayers, AspaMap, AspaRec};
+use crate::export::{RouteOut, SubQueue};
 use crate::mailbox::Mailbox;
 use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
@@ -227,6 +230,7 @@ impl<A: RoaAddr> Set<A> {
 pub(crate) enum RoaSnap {
     V4(SetV4),
     V6(SetV6),
+    Aspa(AspaMap),
 }
 #[derive(Clone, Default)]
 pub(crate) struct SetV4(Set<u32>);
@@ -255,6 +259,7 @@ impl RoaSnap {
     fn new(t: NetType) -> Self {
         match t {
             NetType::Roa6 => Self::V6(SetV6::default()),
+            NetType::Aspa => Self::Aspa(AspaMap::default()),
             _ => Self::V4(SetV4::default()),
         }
     }
@@ -287,7 +292,14 @@ impl RoaSnap {
         match (self, o) {
             (Self::V4(a), Self::V4(b)) => a.0.within(&b.0),
             (Self::V6(a), Self::V6(b)) => a.s.within(&b.s) && a.long.within(&b.long),
+            (Self::Aspa(a), Self::Aspa(b)) => a.within(b),
             _ => false,
+        }
+    }
+    fn aspa(&self) -> Option<&AspaMap> {
+        match self {
+            Self::Aspa(m) => Some(m),
+            _ => None,
         }
     }
     pub fn check(&self, n: &Net, asn: u32) -> RoaResult {
@@ -314,6 +326,15 @@ pub(crate) struct RoaView {
     early: [Option<RoaSnap>; 2],
 }
 impl RoaView {
+    /// 不是 ASPA 表时是空的。
+    pub fn aspa(&self) -> AspaLayers<'_> {
+        let [now, old] = &self.early;
+        AspaLayers([
+            now.as_ref().and_then(RoaSnap::aspa),
+            old.as_ref().and_then(RoaSnap::aspa),
+            self.base.aspa(),
+        ])
+    }
     /// 各层合起来看:哪层说有效就是有效,有一层盖得住就不算未知。
     pub fn check(&self, n: &Net, asn: u32) -> RoaResult {
         let mut r = self.base.check(n, asn);
@@ -374,6 +395,17 @@ impl Layers {
             base: self.base.clone(),
             early: [of(&self.now), self.old.as_ref().and_then(of)],
         }
+    }
+    /// 往正在攒的这一代里放之前:记下是哪一轮的,还没有编号就给一个。
+    fn join(&mut self, round: &mut Option<u64>) -> u64 {
+        let r = round.unwrap_or(self.round + 1);
+        // 新的一轮肯定不在里头,不用找
+        if round.is_none() || !self.now.open.contains(&r) {
+            self.now.open.push(r);
+        }
+        self.round = self.round.max(r);
+        *round = Some(r);
+        r
     }
     fn account(&self) {
         let n = self.now.len + self.old.as_ref().map_or(0, |g| g.len);
@@ -457,6 +489,23 @@ impl RoaTable {
         self.version.fetch_add(1, Release);
         drop(old);
     }
+    /// 排着等进表的能不能压紧了放,见 [`crate::ahead`]。
+    pub fn packs(&self) -> bool {
+        self.net_type != NetType::Aspa
+    }
+    /// 同 [`early`](Self::early),ASPA 的。
+    pub fn early_aspa(&self, mut round: Option<u64>, new: Vec<AspaRec>) -> u64 {
+        let mut g = lock(&self.layers);
+        let l = &mut *g;
+        let r = l.join(&mut round);
+        l.now.len += new.iter().map(AspaRec::weight).sum::<usize>();
+        if let RoaSnap::Aspa(m) = &mut l.now.snap {
+            new.into_iter().for_each(|x| m.put(x));
+        }
+        l.account();
+        self.show(l);
+        r
+    }
     /// 这些 ROA 当场生效。`round` 是上次给的那一轮,头一次给 `None`;返回这一轮的编号,
     /// 送完之后用它放标记([`hand_in`](Self::hand_in))。
     pub fn early(&self, round: Option<u64>, nets: &[Net]) -> u64 {
@@ -469,13 +518,7 @@ impl RoaTable {
         let mut g = lock(&self.layers);
         let l = &mut *g;
         for (round, nets) in new {
-            let r = round.unwrap_or(l.round + 1);
-            // 新的一轮肯定不在里头,不用找
-            if round.is_none() || !l.now.open.contains(&r) {
-                l.now.open.push(r);
-            }
-            l.round = l.round.max(r);
-            *round = Some(r);
+            l.join(round);
             for n in nets {
                 l.now.snap.set(n, true);
             }
@@ -609,6 +652,14 @@ impl RoaBuild {
             }
             self.q.taken(b.items.len());
             for n in b.items {
+                if let (Net::Aspa(asn), RoaSnap::Aspa(m)) = (n.net, &mut self.work) {
+                    let of = |r: &RouteOut| {
+                        let a = &b.attrs.get(r.at as usize)?.0;
+                        AspaRec::of(asn, (r.sender, r.src.global), a)
+                    };
+                    self.dirty |= m.replace(asn, n.routes.iter().filter_map(of).collect());
+                    continue;
+                }
                 let on = !n.routes.is_empty();
                 let moved = if on {
                     self.seen[shard].set(n.id)

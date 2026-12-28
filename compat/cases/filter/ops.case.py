@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import exits, head  # noqa: E402
 
-# 没盖到的:ROUTES_BLOCK_FOR_NEXT(只有 aggregator 用)、ASPA_CHECK_EXPLICIT(还没有 aspa 表)
+# 没盖到的:ROUTES_BLOCK_FOR_NEXT(只有 aggregator 用);ASPA_CHECK_EXPLICIT 在 rpki/aspa
 COVERS = [
     "M6-fi-multiply", "M6-fi-divide", "M6-fi-ec-construct", "M6-fi-pathmask-construct", "M6-fi-defined", "M6-fi-for-loop-start", "M6-fi-path-for-next",
     "M6-fi-clist-for-next", "M6-fi-eclist-for-next", "M6-fi-lclist-for-next", "M6-fi-print", "M6-fi-flush", "M6-fi-net-src", "M6-fi-net-dst",

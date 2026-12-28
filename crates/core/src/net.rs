@@ -113,6 +113,7 @@ pub enum NetType {
     Roa4 = 5,
     Roa6 = 6,
     Mpls = 10,
+    Aspa = 11,
 }
 
 /// 路由表的键。
@@ -133,6 +134,8 @@ pub enum Net {
         asn: u32,
     },
     Mpls(u32),
+    /// 客户 AS;它的提供者在属性 `ASPA_PROVIDERS` 里。
+    Aspa(u32),
 }
 
 impl Net {
@@ -145,6 +148,7 @@ impl Net {
             Net::Roa4 { .. } => NetType::Roa4,
             Net::Roa6 { .. } => NetType::Roa6,
             Net::Mpls(_) => NetType::Mpls,
+            Net::Aspa(_) => NetType::Aspa,
         }
     }
 }
@@ -236,6 +240,7 @@ impl Net {
                 prefix, max_len, ..
             } => ok6(prefix) && (prefix.plen()..=128).contains(max_len),
             Net::Mpls(l) => *l < 1 << 20,
+            Net::Aspa(a) => *a > 0,
         }
     }
     /// 单个地址:`/32` 或 `/128`。
@@ -248,7 +253,7 @@ impl Net {
             IpAddr::V6(a) => Net::Ip6(Prefix6::raw(a.into(), 128)),
         }
     }
-    /// 前缀长度;MPLS 标签是 20。
+    /// 前缀长度;MPLS 标签是 20,ASPA 是 32。
     pub fn plen(&self) -> u8 {
         match self {
             Net::Ip4(p) | Net::Vpn4(_, p) => p.len,
@@ -256,6 +261,7 @@ impl Net {
             Net::Roa4 { prefix, .. } => prefix.len,
             Net::Roa6 { prefix, .. } => prefix.len,
             Net::Mpls(_) => 20,
+            Net::Aspa(_) => 32,
         }
     }
     /// `o` 落在自己之内(`net_in_netX`)。只看地址部分;地址族不同时为假。
@@ -332,6 +338,7 @@ impl fmt::Display for Net {
                 asn,
             } => write!(f, "{prefix}-{max_len} AS{asn}"),
             Net::Mpls(l) => l.fmt(f),
+            Net::Aspa(a) => a.fmt(f),
         }
     }
 }

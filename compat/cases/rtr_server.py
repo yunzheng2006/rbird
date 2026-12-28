@@ -1,7 +1,8 @@
 """假的 RTR 缓存服务器(RFC 6810 / 8210),只为用例。
 
 python3 rtr_server.py 端口 库文件 最高版本 记录文件 [遇到更高版本怎么办] [只听哪个地址]
-库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error|cut|half"}
+库文件是 JSON:{"serial": N, "roas": [["198.51.100.0/24", 24, 64501], …], "mode": "ok|garbage|short|error|cut|half"},
+可以另有 "aspas": [[客户 AS, [提供者, …]], …],只发给版本 2 的会话。
 更高的版本:error(默认,回错误码 4,报文用最高版本)、error0(同,报文用版本 0)、close(一个字节不回就断)、
 reset(同,用 RST 断)、mute(不回也不断)。
 库文件变了就发 Serial Notify;每次查询重新读库。
@@ -17,7 +18,7 @@ import time
 
 PORT, DB, VMAX, LOG = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
 HOW = sys.argv[5] if len(sys.argv) > 5 else "error"
-SESSION, history = 77, {}
+SESSION, history, aspas = 77, {}, {}
 
 
 def load():
@@ -26,6 +27,7 @@ def load():
             with open(DB) as f:
                 d = json.load(f)
             history[d["serial"]] = {tuple(r) for r in d["roas"]}
+            aspas[d["serial"]] = {c: tuple(p) for c, p in d.get("aspas", [])}
             return d
         except ValueError:
             time.sleep(0.02)
@@ -45,13 +47,24 @@ def prefix(v, flag, roa):
     return pdu(v, 4 if n.version == 4 else 6, 0, struct.pack("!BBBB", flag, n.prefixlen, roa[1], 0) + n.network_address.packed + struct.pack("!I", roa[2]))
 
 
-def answer(v, d, old):
+def aspa(v, flag, customer, providers=()):
+    return pdu(v, 11, flag << 8, struct.pack(f"!{1 + len(providers)}I", customer, *providers))
+
+
+def answer(v, d, old, was={}):
     out = pdu(v, 3, SESSION)
     new = history[d["serial"]]
     for r in sorted(old - new):
         out += prefix(v, 0, r)
     for r in sorted(new - old):
         out += prefix(v, 1, r)
+    if v >= 2:
+        now = aspas[d["serial"]]
+        for c in sorted(set(was) - set(now)):
+            out += aspa(v, 0, c)
+        for c in sorted(now):
+            if now[c] != was.get(c):
+                out += aspa(v, 1, c, now[c])
     end = struct.pack("!I", d["serial"]) + (struct.pack("!III", 3600, 2, 7200) if v else b"")
     if d.get("mode") == "short":  # 数据没发完就停
         return out
@@ -121,7 +134,7 @@ def client(c):
                 c.sendall(answer(v, d, set()))
             elif t == 1:
                 s = struct.unpack("!I", body)[0]
-                c.sendall(answer(v, d, history[s]) if s in history and sess == SESSION else pdu(v, 8, 0))
+                c.sendall(answer(v, d, history[s], aspas[s]) if s in history and sess == SESSION else pdu(v, 8, 0))
     except (EOFError, OSError):
         pass
 

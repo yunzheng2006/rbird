@@ -416,12 +416,27 @@ impl RouteShow {
         ));
         for e in a.ext.iter() {
             let bgp = rbird_bgp::show::show_attr(&e, &mut |c, t| out.push(Line(c, t.to_string())));
-            if !bgp {
-                out.push(Line(
-                    1012,
-                    format!("\t{}", attr(&self.cfg, e.code, e.value)),
-                ));
+            if bgp {
+                continue;
             }
+            if let (AttrCode::ASPA_PROVIDERS, AttrRef::Clist(l)) = (e.code, e.value) {
+                // 只写一行,写不下的用 ` ...` 代替(`int_set_format()` 的 -1)
+                const ROOM: usize = 500 - "aspa_providers: ".len() - 24;
+                let mut s = String::new();
+                for (i, p) in l.iter().enumerate() {
+                    if s.len() > ROOM {
+                        s += " ...";
+                        break;
+                    }
+                    s += &format!("{}{p}", if i > 0 { " " } else { "" });
+                }
+                out.push(Line(1012, format!("\taspa_providers: {s}")));
+                continue;
+            }
+            out.push(Line(
+                1012,
+                format!("\t{}", attr(&self.cfg, e.code, e.value)),
+            ));
         }
     }
 }

@@ -12,8 +12,9 @@ use super::program::{build_mask, Op, Program, Unit};
 use super::value::{FType, Value, R};
 use rbird_bgp_types::{aspath, attr};
 use rbird_core::{
-    AttrCode, AttrFlags, AttrRef, Dest, EcSlice, FilterEnv, FilterId, IfIndex, Label, Net, NetType,
-    NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope, TableId, Verdict,
+    AspaTable, AttrCode, AttrFlags, AttrRef, Dest, EcSlice, FilterEnv, FilterId, IfIndex, Label,
+    Net, NetType, NextHop, ProtoClass, ProtoId, RoaResult, Route, RouteAttrs, RouterId, Scope,
+    TableId, Verdict,
 };
 use smallvec::{smallvec, SmallVec};
 use std::cell::Cell;
@@ -644,9 +645,16 @@ impl<'a> State<'a> {
                     let (Value::Path(p), Value::Bool(up)) = (&path, &up) else {
                         return type_err("ASPA_CHECK_EXPLICIT", "bgppath", &path);
                     };
-                    let sink = self.host.sink;
-                    let v = aspa_check(p, *up, |a| sink.aspa_providers(t, a));
-                    s.push(Value::Enum(FType::EnumAspa, v));
+                    if !self.host.prog.aspa.contains(&t) {
+                        return Err("Table type must be ASPA".into());
+                    }
+                    let env = self.host.env.ok_or("Filter environment not available")?;
+                    let room = MAX_STEPS.saturating_sub(self.steps);
+                    let mut used = 0;
+                    let v =
+                        env.with_aspa(t, &mut |table| aspa_check(p, *up, table, room, &mut used));
+                    self.charge(used)?;
+                    s.push(Value::Enum(FType::EnumAspa, v as u32));
                 }
                 Op::Assert(i) => {
                     self.trace = None;
@@ -1306,32 +1314,48 @@ fn path_step(p: &[u8], cur: u64) -> Option<(u32, u64)> {
     ))
 }
 
-/// `aspa_check()`。返回 `ASPA_UNKNOWN` / `VALID` / `INVALID`(0 / 1 / 2)。
-fn aspa_check(path: &[u8], upstream: bool, get: impl Fn(u32) -> Option<Vec<u32>>) -> u32 {
-    const INVALID: u32 = 2;
+/// 查一个 AS 有没有登记,相当于看这么多个元素。
+pub(super) const ASPA_COST: usize = 16;
+
+/// `aspa_check()`。`used` 是花掉的工作量,超过 `room` 就提前停下,结果作废。
+fn aspa_check(
+    path: &[u8],
+    upstream: bool,
+    table: &dyn AspaTable,
+    room: usize,
+    used: &mut usize,
+) -> RoaResult {
+    use RoaResult::*;
+    *used += path.len() / 4;
     if aspath::contains_confed(path) || aspath::contains_set(path) {
-        return INVALID;
+        return Invalid;
     }
-    let mut asns: Vec<u32> = aspath::asns(path).collect();
+    let mut asns: SmallVec<[u32; 16]> = aspath::asns(path).collect();
     asns.dedup();
     if asns.is_empty() {
-        return INVALID;
+        return Invalid;
     }
     let (mut max_up, mut min_up, mut max_down, mut min_down) = (0, 0, 0, 0);
     for (i, a) in asns.iter().enumerate() {
-        let prov = get(*a);
-        let has = |j: Option<usize>| {
-            j.and_then(|j| asns.get(j))
-                .is_some_and(|x| prov.as_ref().is_some_and(|p| p.contains(x)))
-        };
-        let (up, down) = (has(i.checked_sub(1)), has(Some(i + 1)));
+        let near = |j: Option<usize>| j.and_then(|j| asns.get(j));
+        let (left, right) = (near(i.checked_sub(1)), near(Some(i + 1)));
+        if *used > room {
+            return Invalid;
+        }
+        *used += ASPA_COST;
+        let (mut up, mut down) = (false, false);
+        let found = table.providers(*a, &mut |p| {
+            *used += 1 + p.len().checked_ilog2().unwrap_or(0) as usize;
+            up |= left.is_some_and(|x| p.binary_search(x).is_ok());
+            down |= right.is_some_and(|x| p.binary_search(x).is_ok());
+        });
         if upstream {
-            if prov.is_none() {
+            if !found {
                 min_up = i;
             } else if i > 0 && !up {
-                return INVALID;
+                return Invalid;
             }
-        } else if prov.is_none() {
+        } else if !found {
             if max_down == i {
                 max_down = i + 1;
             }
@@ -1353,11 +1377,11 @@ fn aspa_check(path: &[u8], upstream: bool, get: impl Fn(u32) -> Option<Vec<u32>>
     }
     let slack = !upstream as usize;
     if min_up <= min_down + slack {
-        1
+        Valid
     } else if max_up <= max_down + slack {
-        0
+        Unknown
     } else {
-        INVALID
+        Invalid
     }
 }
 

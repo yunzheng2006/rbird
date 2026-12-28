@@ -5,8 +5,10 @@ RPKI-RTR 客户端(RFC 6810、8210),不碰套接字。版本默认从 2 协商�
 - 输入:`start`、`connected`、`closed`、`recv`、`timeout`(时刻由 `next_timeout()` 给)、`shutdown`、`reconfigure`。
 - 输出:`poll()` 取 `Output`。`Connect` 时按 `config()` 连接:有 `ip` 用它,否则解析 `host`;
   解析失败调 `closed(sock, "原因")`。`Close` 前先尽量把 `Send` 的字节写出去(里面可能是 Error 报文)。
-- `State(Down)`:清掉两个通道的路由,没被停用就马上再 `start`。`Up` 变回 `Start` 是断线重连,路由留着。
+- `State(Down)`:清掉各通道的路由,没被停用就马上再 `start`。`Up` 变回 `Start` 是断线重连,路由留着。
 - 路由写进 ROA 表:`Route(通道, Net::Roa4 / Roa6, 属性)`,来源编号 0;`Channel(op)` 与它保序。
+- 版本 2 的 ASPA 报文写进 ASPA 表:`Route(Chan::Aspa, Net::Aspa(客户 AS), 属性)`,提供者在属性 `ASPA_PROVIDERS` 里。
+  同一个客户 AS 再来一条就是整份换掉;没配 `aspa` 通道就跳过。
 - 配置先过 `RpkiConfig::check()`;三个时间的范围检查单独给出(`check_refresh` 等),报错要带行号的在解析时调。
 - 显示:`status()` 是 info 栏;`show()` 是 `show protocols all` 里通道之前的部分。
 
@@ -28,7 +30,9 @@ RPKI-RTR 客户端(RFC 6810、8210),不碰套接字。版本默认从 2 协商�
 
 ## 和 BIRD 不一样的地方
 
-- 不支持 SSH 传输和 ASPA 表:配置里出现要报错。版本 2 会话里收到的 ASPA 报文忽略。
+- 不支持 SSH 传输:配置里出现要报错。
+- 服务器换了会话、要整个重来时,没再出现的 ASPA 照 ROA 的办法清掉。BIRD 开头漏了给 ASPA 表标旧
+  (`rpki_handle_cache_response_pdu()` 只做两张 ROA 表),旧的一直留着,直到协议重启。
 - 服务器不认识我们的版本时,有的不回错误报文,直接断开或不理。发了查询一个字节也没收到就断开的,马上降一版
   再连;一直不回的,等满 `retry` 再降。哪一版都不行就等 `retry`,从最高版重来。这次起动以来收齐过的不再降,同 BIRD:
   降了对方要是不认识低版本、回个错误,协议就得重起,手里的 ROA 会清空;只是接连三次没有回音就换一个地址

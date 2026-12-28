@@ -24,8 +24,8 @@ pub enum RpkiMsg {
         name: Arc<str>,
         cfg: Box<RpkiConfig>,
         /// ROA4、ROA6 通道。
-        channels: [Option<Box<ChannelConfig>>; 2],
-        preference: [u16; 2],
+        channels: [Option<Box<ChannelConfig>>; 3],
+        preference: [u16; 3],
         debug: u32,
         vrf: IfIndex,
     },
@@ -61,6 +61,7 @@ pub fn config(p: &rbird_conf::ProtoConfig, c: &rbird_conf::RpkiConfig) -> RpkiCo
         max_version: c.max_version,
         roa4: has(NetType::Roa4),
         roa6: has(NetType::Roa6),
+        aspa: has(NetType::Aspa),
     }
 }
 
@@ -141,7 +142,7 @@ struct Inst {
     addrs: VecDeque<IpAddr>,
     /// 下次解析完从哪个地址开始。
     turn: Turn,
-    chans: [Option<Importer>; 2],
+    chans: [Option<Importer>; 3],
     vrf: IfIndex,
     /// 主线程要它停,不再自己重来。
     stopping: bool,
@@ -152,7 +153,7 @@ struct Inst {
     /// 收下还没进表的太多,先不读了。
     full: bool,
     /// 各通道这一轮送过、分片没收完:腾出位置会叫醒。叫醒只有一次,没再送过就不能指望它。
-    waiting: [bool; 2],
+    waiting: [bool; 3],
     /// 因为内存紧张而停读,已经说过一次。
     warned: bool,
     /// 起动以来头一次收齐。
@@ -162,8 +163,8 @@ struct Inst {
 #[derive(Clone, Copy)]
 enum Loaded {
     No,
-    /// 收齐了,等着往表里送完:两个通道各要送到第几条。
-    Sending([u64; 2]),
+    /// 收齐了,等着往表里送完:各通道要送到第几条。
+    Sending([u64; 3]),
     Told,
 }
 
@@ -172,7 +173,7 @@ impl Inst {
     fn just_loaded(&mut self) -> bool {
         if matches!(self.loaded, Loaded::No) && self.p.loaded() {
             let all = |c: &Option<Importer>| c.as_ref().map_or(0, |c| c.progress().0);
-            self.loaded = Loaded::Sending([all(&self.chans[0]), all(&self.chans[1])]);
+            self.loaded = Loaded::Sending([0, 1, 2].map(|k| all(&self.chans[k])));
         }
         let Loaded::Sending(to) = self.loaded else {
             return false;
@@ -357,6 +358,7 @@ fn index(w: Which) -> usize {
     match w {
         Which::Roa4 => 0,
         Which::Roa6 => 1,
+        Which::Aspa => 2,
     }
 }
 
@@ -699,7 +701,7 @@ impl Worker {
                 debug,
                 vrf,
             } => {
-                let mut chans = [None, None];
+                let mut chans = [None, None, None];
                 for (c, to) in channels.into_iter().zip(&mut chans) {
                     let Some(c) = c else { continue };
                     match self.rib.open_channel(*c) {
@@ -728,7 +730,7 @@ impl Worker {
                     up: false,
                     more: false,
                     full: false,
-                    waiting: [false; 2],
+                    waiting: [false; 3],
                     warned: false,
                     loaded: Loaded::No,
                 });
@@ -995,8 +997,8 @@ mod tests {
             proto: ProtoId(1),
             name: "rtr".into(),
             cfg: Box::new(cfg),
-            channels: [Some(Box::new(channel())), None],
-            preference: [100; 2],
+            channels: [Some(Box::new(channel())), None, None],
+            preference: [100; 3],
             debug: 0,
             vrf: IfIndex(0),
         };
@@ -1154,7 +1156,7 @@ mod tests {
                 ..Default::default()
             };
             x.conn = None;
-            x.p = Rpki::new("rtr", Arc::new(cfg), [100; 2], 0);
+            x.p = Rpki::new("rtr", Arc::new(cfg), [100; 3], 0);
             x.p.start(BTime::now());
             let mut w = Worker {
                 r,
@@ -1223,7 +1225,7 @@ mod tests {
             proto: ProtoId(1),
             name: "rtr".into(),
             serial: 1,
-            p: Rpki::new("rtr", Arc::default(), [100; 2], 0),
+            p: Rpki::new("rtr", Arc::default(), [100; 3], 0),
             conn: Some(Conn {
                 id: SockId(1),
                 ip: [127, 0, 0, 1].into(),
@@ -1237,13 +1239,17 @@ mod tests {
             }),
             addrs: VecDeque::new(),
             turn: Turn::First,
-            chans: [Some(rib.open_channel(channel()).unwrap().importer()), None],
+            chans: [
+                Some(rib.open_channel(channel()).unwrap().importer()),
+                None,
+                None,
+            ],
             vrf: IfIndex(0),
             stopping: false,
             up: true,
             more: false,
             full: false,
-            waiting: [false; 2],
+            waiting: [false; 3],
             warned: false,
             loaded: Loaded::No,
         };
@@ -1512,8 +1518,8 @@ mod tests {
                 roa4: true,
                 ..Default::default()
             }),
-            channels: [Some(Box::new(channel())), None],
-            preference: [100; 2],
+            channels: [Some(Box::new(channel())), None, None],
+            preference: [100; 3],
             debug: 0,
             vrf: IfIndex(0),
         });
@@ -1573,8 +1579,8 @@ mod tests {
             proto: ProtoId(1),
             name: "rtr".into(),
             cfg: Box::new(cfg),
-            channels: [Some(Box::new(channel())), None],
-            preference: [100; 2],
+            channels: [Some(Box::new(channel())), None, None],
+            preference: [100; 3],
             debug: 0,
             vrf: IfIndex(0),
         };

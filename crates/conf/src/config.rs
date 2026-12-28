@@ -325,6 +325,8 @@ pub struct StaticRoute {
 pub enum StaticDest {
     /// 没写去向,只用于 ROA 等没有下一跳的表。
     None,
+    /// ASPA 的提供者;`transit` 是单独一个 0。
+    Aspa(Vec<u32>),
     Nexthops(Vec<StaticNexthop>),
     Recursive {
         via: IpAddr,

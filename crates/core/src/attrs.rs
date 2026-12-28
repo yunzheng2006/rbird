@@ -41,6 +41,8 @@ impl AttrCode {
     pub const MPLS_LABEL: Self = Self::new(ProtoClass::None, 1);
     pub const MPLS_POLICY: Self = Self::new(ProtoClass::None, 2);
     pub const MPLS_CLASS: Self = Self::new(ProtoClass::None, 3);
+    /// ASPA 记录里的提供者(`Clist`);单独一个 0 表示没有提供者。
+    pub const ASPA_PROVIDERS: Self = Self::new(ProtoClass::None, 4);
 
     pub const BGP_ORIGIN: Self = Self::new(ProtoClass::Bgp, 0x01);
     pub const BGP_AS_PATH: Self = Self::new(ProtoClass::Bgp, 0x02);

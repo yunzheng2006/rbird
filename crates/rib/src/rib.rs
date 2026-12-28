@@ -509,7 +509,7 @@ impl Rib {
         }
         let old = put(&mut g, id.index(), Some(cfg.clone()));
         self.inner.control(|| Msg::AddTable(id, cfg.clone()));
-        if old.is_none() && matches!(cfg.net_type, NetType::Roa4 | NetType::Roa6) {
+        if old.is_none() && matches!(cfg.net_type, NetType::Roa4 | NetType::Roa6 | NetType::Aspa) {
             let sub = self.inner.new_sub();
             let q = Arc::new(SubQueue::new(
                 sub,
@@ -520,14 +520,20 @@ impl Rib {
             ));
             q.set_waker(Some(aux_waker(self.inner.aux.clone())));
             let mem = self.inner.pressure.account(format!("{} early", cfg.name));
+            let net_type = cfg.net_type;
             let (b, t) = RoaBuild::new(id, cfg, q.clone(), self.inner.shards.clone(), mem);
             lock(&self.inner.roa_new).push(b);
             write(&self.inner.roa).insert(id, (t, sub));
             let gen = self.inner.next_gen();
+            // 同一个客户 AS 的几份登记合起来算,只有最优的不够
+            let mode = match net_type {
+                NetType::Aspa => ExportMode::Accepted,
+                _ => ExportMode::Optimal,
+            };
             self.inner.control(|| Msg::SubStart {
                 q: q.clone(),
                 table: id,
-                mode: ExportMode::Optimal,
+                mode,
                 gen,
                 feed: 1,
                 ch: None,

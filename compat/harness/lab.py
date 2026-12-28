@@ -323,7 +323,7 @@ class Daemon:
             return f.read()
 
     def log(self):
-        with open(self.log_path) as f:
+        with open(self.log_path, errors="replace") as f:  # 官方的日志里可能有乱字节
             return norm.own(f.read())
 
     def __call__(self, cmd):

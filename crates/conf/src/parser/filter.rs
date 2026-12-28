@@ -598,7 +598,7 @@ impl Parser<'_> {
             return Ok(Some(FNet::Core(Net::Mpls(self.num()?))));
         }
         if self.kw("aspa")? {
-            return Ok(Some(FNet::Aspa(self.num()?)));
+            return Ok(Some(FNet::Core(Net::Aspa(self.num()?))));
         }
         for (k, v6) in [("flow4", false), ("flow6", true)] {
             if self.kw(k)? {
@@ -785,10 +785,6 @@ impl Parser<'_> {
                 self.at(inst::dispatch(l, &w, &ms, a, vec![b], 0))
             }
             "roa_check" | "aspa_check" => {
-                // ASPA 还没做。放过去的话恒得"未知",过滤器会照着错的结果放行
-                if &*w == "aspa_check" && !self.lenient {
-                    return self.err(format!("{w} is not supported"));
-                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;
@@ -809,9 +805,6 @@ impl Parser<'_> {
                 })
             }
             "aspa_check_upstream" | "aspa_check_downstream" => {
-                if !self.lenient {
-                    return self.err(format!("{w} is not supported"));
-                }
                 self.tok = None;
                 self.expect_ch(b'(')?;
                 let t = self.rtable()?;

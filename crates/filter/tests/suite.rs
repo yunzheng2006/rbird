@@ -6,7 +6,7 @@
 use rbird_conf::lang::env::{LogClass, Sink};
 use rbird_conf::lang::exec::Eval;
 use rbird_conf::lang::net::{to_v6, FNet, Px};
-use rbird_conf::{Config, ProtoKind};
+use rbird_conf::{Config, ProtoKind, StaticDest};
 use rbird_core::*;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -30,11 +30,31 @@ impl Sink for World<'_> {
         }
         true
     }
-    fn aspa_providers(&self, table: TableId, asn: u32) -> Option<Vec<u32>> {
-        let nets = &self.cfg.tests.nets;
-        nets.iter()
-            .find(|n| n.0 == table && matches!(n.1, FNet::Aspa(a) if a == asn))
-            .map(|n| n.2.clone())
+}
+
+struct Aspa<'a>(&'a Config, TableId);
+impl AspaTable for Aspa<'_> {
+    fn providers(&self, asn: u32, each: &mut dyn FnMut(&[u32])) -> bool {
+        let mut any = false;
+        for p in self
+            .0
+            .protos
+            .iter()
+            .filter(|p| p.channels.first().is_some_and(|c| c.table == self.1))
+        {
+            let ProtoKind::Static(s) = &p.kind else {
+                continue;
+            };
+            for r in s.routes.iter().filter(|r| r.net == Net::Aspa(asn)) {
+                if let StaticDest::Aspa(p) = &r.dest {
+                    any = true;
+                    let mut p = p.clone();
+                    p.sort();
+                    each(&p);
+                }
+            }
+        }
+        any
     }
 }
 
@@ -66,6 +86,13 @@ impl FilterEnv for World<'_> {
             }
         }
         seen
+    }
+    fn with_aspa(
+        &self,
+        table: TableId,
+        judge: &mut dyn FnMut(&dyn AspaTable) -> RoaResult,
+    ) -> RoaResult {
+        judge(&Aspa(self.cfg, table))
     }
     fn proto_name(&self, _: ProtoId) -> Option<Arc<str>> {
         None

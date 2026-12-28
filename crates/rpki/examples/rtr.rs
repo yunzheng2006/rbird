@@ -26,7 +26,7 @@ fn main() {
         ..Default::default()
     };
     cf.check().unwrap();
-    let mut c = Rpki::new("rpki1", Arc::new(cf), [100; 2], D_EVENTS);
+    let mut c = Rpki::new("rpki1", Arc::new(cf), [100; 3], D_EVENTS);
     let mut roas: BTreeMap<u8, BTreeSet<String>> = BTreeMap::new();
     let mut stale: BTreeMap<u8, BTreeSet<String>> = BTreeMap::new();
     let mut sock: Option<(SockId, TcpStream)> = None;

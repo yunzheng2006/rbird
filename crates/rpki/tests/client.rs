@@ -32,7 +32,7 @@ impl H {
         f(&mut cf);
         cf.check().unwrap();
         let mut h = H {
-            c: Rpki::new("rpki1", Arc::new(cf), [100; 2], 0xff),
+            c: Rpki::new("rpki1", Arc::new(cf), [100; 3], 0xff),
             now: BTime(SEC),
             sock: None,
             state: ProtoState::Down,
@@ -139,6 +139,87 @@ fn eod(serial: u32, timers: Option<[u32; 3]>) -> Pdu<'static> {
         timers,
     }
 }
+/// 版本 2 的 ASPA:没有通道时跳过;有通道时一条就是整份,加、换、撤;跟踪的文字同官方。
+#[test]
+fn aspa_records() {
+    let l = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|a| a.to_be_bytes()).collect() };
+    let (one, many) = (l(&[64501, 64502]), l(&(65000..65100).collect::<Vec<_>>()));
+    let rec = |add, customer, providers| Pdu::Aspa {
+        add,
+        customer,
+        providers,
+    };
+    let t = Some([100, 20, 900]);
+    let mut h = H::new(|_| {});
+    h.connect();
+    h.rx(2, &[RESP, rec(true, 64500, &one), eod(1, t)]);
+    assert!(h.roas.is_empty() && h.c.status() == "Established");
+    let said = |h: &H, w: &str| h.log.iter().any(|l| l == w);
+    assert!(said(&h, "rpki1: Skip AS64500, missing aspa channel"));
+
+    let cf = RpkiConfig {
+        host: "192.0.2.1".into(),
+        aspa: true,
+        ..Default::default()
+    };
+    cf.check().unwrap();
+    let mut c = Rpki::new("rpki1", Arc::new(cf), [1, 2, 77], 0xff);
+    let now = BTime(SEC);
+    c.start(now);
+    let mut got = vec![];
+    let mut logs = vec![];
+    let mut drain = |c: &mut Rpki| {
+        let mut sock = None;
+        while let Some(o) = c.poll() {
+            match o {
+                Output::Connect(s) => sock = Some(s),
+                Output::Route(w, n, a) => got.push((w, n, a)),
+                Output::Log(_, l) => logs.push(l),
+                _ => {}
+            }
+        }
+        sock
+    };
+    let s = drain(&mut c).unwrap();
+    c.connected(now, s);
+    let l = [
+        RESP,
+        rec(true, 64500, &one),
+        rec(true, 64500, &many),
+        rec(true, 64503, &[]),
+        rec(false, 64500, &[]),
+        eod(1, t),
+    ];
+    let d: Vec<u8> = l.iter().flat_map(|p| p.encode(2)).collect();
+    c.recv(now, s, &d);
+    drain(&mut c);
+    let list = |k: usize| {
+        let (w, n, a) = &got[k];
+        let a = a.as_ref().unwrap();
+        assert_eq!((*w, a.preference), (Chan::Aspa, 77));
+        let Some(AttrRef::Clist(l)) = a.ext.get(AttrCode::ASPA_PROVIDERS) else {
+            panic!("没带提供者");
+        };
+        (*n, l.to_vec())
+    };
+    assert_eq!(list(0), (Net::Aspa(64500), vec![64501, 64502]));
+    assert_eq!(list(1), (Net::Aspa(64500), (65000..65100).collect()));
+    assert_eq!(list(2), (Net::Aspa(64503), vec![]));
+    assert!(got[3].1 == Net::Aspa(64500) && got[3].2.is_none() && got.len() == 4);
+    let has = |w: &str| logs.iter().any(|l| l == w);
+    assert!(
+        has("rpki1: Received ASPA packet 64500 (providers 64501, 64502)"),
+        "{logs:?}"
+    );
+    assert!(has("rpki1: Received ASPA packet 64503 transit"));
+    let long = logs.iter().find(|l| l.contains("65000,")).unwrap();
+    let long = long.strip_prefix("rpki1: Received ASPA packet ").unwrap();
+    assert!(
+        long.len() == 255 && long.ends_with("... <too long>)"),
+        "{long}"
+    );
+}
+
 const RESP: Pdu<'static> = Pdu::CacheResponse { session: 7 };
 
 fn synced(ver: u8) -> H {

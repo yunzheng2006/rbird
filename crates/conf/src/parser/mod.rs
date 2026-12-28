@@ -144,7 +144,7 @@ pub(crate) struct Parser<'c> {
     kinds: HashMap<TableId, NetKind>,
     def_tables: HashMap<NetKind, TableId>,
     /// 本协议块里路由表不支持的静态路由(测试用)。
-    pending_nets: Vec<(crate::lang::net::FNet, Vec<u32>)>,
+    pending_nets: Vec<crate::lang::net::FNet>,
     templates: Vec<proto::Raw>,
     raws: Vec<proto::Raw>,
     counters: HashMap<&'static str, u32>,
@@ -659,6 +659,8 @@ impl<'c> Parser<'c> {
             put(&mut self.prog.table_names, *i as usize, n);
         }
         self.prog.roa_v6 = vec![None; self.prog.table_names.len()];
+        let aspa = self.kinds.iter().filter(|k| *k.1 == NetKind::Aspa);
+        self.prog.aspa = aspa.map(|k| *k.0).collect();
         for (t, k) in &self.kinds {
             self.prog.roa_v6[t.index()] = match k {
                 NetKind::Roa4 => Some(false),

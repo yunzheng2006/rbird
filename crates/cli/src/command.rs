@@ -574,6 +574,9 @@ impl<'a> P<'a> {
 
     /// 前缀,或(`host` 为真时)单个地址。
     fn net(&mut self, host: bool) -> R<Net> {
+        if !host && self.eat("aspa")? {
+            return Ok(Net::Aspa(self.number()?));
+        }
         let (t, end) = self.scan()?;
         let ip = match t {
             Tok::Ip(ip) => ip,
@@ -997,8 +1000,9 @@ impl<'a> P<'a> {
         let Tok::Word(w) = t else {
             return self.unexpected(&[]);
         };
-        const BASE: [&str; 11] = [
+        const BASE: [&str; 12] = [
             "ipv4", "ipv6", "vpn4", "vpn6", "roa4", "roa6", "flow4", "flow6", "mpls", "pri", "sec",
+            "aspa",
         ];
         if !BASE.contains(&w) {
             return self.unexpected(&[]);

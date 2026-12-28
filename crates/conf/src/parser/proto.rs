@@ -780,8 +780,7 @@ impl Parser<'_> {
             mpls_label =
                 Some(self.expr_in(0, (1 << 20) - 1, "MPLS label must be less than 2^20")?);
         }
-        let mut aspa = None;
-        let dest = self.static_dest(&net, &mut aspa)?;
+        let dest = self.static_dest(&net)?;
         let cmds = if self.accept_ch(b'{')? {
             self.route_cmds()?
         } else {
@@ -794,14 +793,14 @@ impl Parser<'_> {
             net.kind(),
             NetKind::Roa4 | NetKind::Roa6 | NetKind::Flow4 | NetKind::Flow6 | NetKind::Aspa
         );
-        if needs == (dest == StaticDest::None) {
+        if needs == matches!(dest, StaticDest::None | StaticDest::Aspa(_)) {
             return self.err("Unexpected or missing nexthop/type");
         }
         let FNet::Core(net) = net else {
             if !self.lenient {
                 return self.err(format!("{} routes are not supported", net.kind().label()));
             }
-            self.pending_nets.push((net, aspa.unwrap_or_default()));
+            self.pending_nets.push(net);
             return Ok(());
         };
         c.routes.push(StaticRoute {
@@ -813,7 +812,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn static_dest(&mut self, net: &FNet, aspa: &mut Option<Vec<u32>>) -> PResult<StaticDest> {
+    fn static_dest(&mut self, net: &FNet) -> PResult<StaticDest> {
         if self.is_kw("via")? {
             return self.nexthops().map(StaticDest::Nexthops);
         }
@@ -842,8 +841,9 @@ impl Parser<'_> {
             if !is_aspa {
                 return self.err("Transit settings available only for ASPA");
             }
-            *aspa = Some(vec![0]);
-        } else if self.kw("providers")? {
+            return Ok(StaticDest::Aspa(vec![0]));
+        }
+        if self.kw("providers")? {
             if !is_aspa {
                 return self.err("Provider settings available only for ASPA");
             }
@@ -858,7 +858,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            *aspa = Some(v);
+            return Ok(StaticDest::Aspa(v));
         }
         Ok(StaticDest::None)
     }
@@ -1480,11 +1480,11 @@ impl Parser<'_> {
         let (t4, t6) = (def(self, NetKind::Ip4), def(self, NetKind::Ip6));
         let mpls = p.has_mpls();
         let want = p.net_type;
-        for (n, v) in std::mem::take(&mut self.pending_nets) {
+        for n in std::mem::take(&mut self.pending_nets) {
             if Some(n.kind()) != want {
                 return self.err(format!("Route {n} incompatible with channel type"));
             }
-            self.cfg.tests.nets.push((table, n, v));
+            self.cfg.tests.nets.push((table, n));
         }
         let Kind::Static(c) = &mut p.kind else {
             return Ok(());

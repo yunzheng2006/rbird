@@ -158,6 +158,8 @@ pub struct Program {
     pub(crate) table_names: Vec<Option<Arc<str>>>,
     /// ROA 表的地址族(按表编号),`true` 为 IPv6。
     pub(crate) roa_v6: Vec<Option<bool>>,
+    /// 哪些是 ASPA 表。
+    pub(crate) aspa: Vec<TableId>,
     pub(super) uid: Uid,
     /// 给扩展属性赋值的每一处,按在配置里出现的次序:(所在代码的下标, 属性, 位置)。
     /// 下标只增不减,[`assigns`](Self::assigns) 靠这一点按段查找;次序乱了会查漏,少报警告而不出错。
@@ -399,7 +401,9 @@ impl Program {
                     Value::Clist(m) => n / 4 * m.len() as u64,
                     _ => n / 4,
                 },
-                Op::Bin(_) | Op::Un(_) | Op::RoaImplicit(_) | Op::Aspa(_) => n / 4,
+                Op::Bin(_) | Op::Un(_) | Op::RoaImplicit(_) => n / 4,
+                // 每个 AS 查一次,再加登记的那份里二分(按一个来源、一份占满 64 KB 算)
+                Op::Aspa(_) => n / 4 * (super::exec::ASPA_COST as u64 + 16),
                 _ => 0,
             };
         }

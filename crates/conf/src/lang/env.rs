@@ -1,7 +1,5 @@
 //! 执行过滤器时的输出口。要向外问的东西(接口、邻居、ROA)在 `rbird_core::FilterEnv`。
 
-use rbird_core::TableId;
-
 /// 日志类别,对应 BIRD 的 `L_INFO`(`print`)和 `L_ERR`(运行时错误,BIRD 对它限速)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogClass {
@@ -16,11 +14,6 @@ pub trait Sink: Sync {
     #[doc(hidden)]
     fn assertion(&self, _ok: bool, _line: u32, _text: &str) -> bool {
         false
-    }
-    /// 一条 ASPA 记录的上游列表。路由表还不支持 ASPA,只有测试实现它。
-    #[doc(hidden)]
-    fn aspa_providers(&self, _table: TableId, _asn: u32) -> Option<Vec<u32>> {
-        None
     }
 }
 

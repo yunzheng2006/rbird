@@ -242,6 +242,7 @@ fn bird_hash(n: &Net) -> u32 {
         Net::Vpn4(r, p) => rd(r, acc(&[p.bits()], 0) ^ len(p.plen()) as u64),
         Net::Vpn6(r, p) => rd(r, acc(&w6(p), 0) ^ len(p.plen()) as u64),
         Net::Mpls(l) => mul(*l),
+        Net::Aspa(a) => mul(*a),
     }
 }
 

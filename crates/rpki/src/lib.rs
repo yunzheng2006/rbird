@@ -46,6 +46,7 @@ pub struct RpkiConfig {
     pub max_version: u8,
     pub roa4: bool,
     pub roa6: bool,
+    pub aspa: bool,
 }
 
 impl Default for RpkiConfig {
@@ -65,6 +66,7 @@ impl Default for RpkiConfig {
             max_version: 2,
             roa4: false,
             roa6: false,
+            aspa: false,
         }
     }
 }
@@ -104,7 +106,7 @@ impl RpkiConfig {
         if self.host.is_empty() {
             return Err("IP address or hostname of cache server must be set".into());
         }
-        if !self.roa4 && !self.roa6 {
+        if !self.roa4 && !self.roa6 && !self.aspa {
             return Err("Channel not specified".into());
         }
         check_refresh(self.refresh.secs)?;
@@ -163,6 +165,7 @@ pub enum LogClass {
 pub enum Chan {
     Roa4,
     Roa6,
+    Aspa,
 }
 
 #[derive(Clone, Debug)]
@@ -177,7 +180,7 @@ pub enum Output {
     /// 主机名还有别的地址时,下次换一个。
     Spent,
     Send(SockId, Vec<u8>),
-    /// 加(有属性)或撤一条 ROA。来源编号用 0。
+    /// 加(有属性)或撤一条 ROA、ASPA。来源编号用 0。
     Route(Chan, Net, Option<Arc<RouteAttrs>>),
     /// 与 `Route` 保序。
     Channel(Chan, ChannelOp),
@@ -207,7 +210,7 @@ pub struct Rpki {
     next_sock: u64,
     connected: bool,
     rx: Vec<u8>,
-    attrs: [Arc<RouteAttrs>; 2],
+    attrs: [Arc<RouteAttrs>; 3],
 
     session_id: u16,
     /// 还没有会话号:下次要发 Reset Query。
@@ -239,8 +242,8 @@ pub struct Rpki {
 }
 
 impl Rpki {
-    /// `preference` 是两个通道的优先级(ROA4、ROA6),默认 100。
-    pub fn new(name: &str, cf: Arc<RpkiConfig>, preference: [u16; 2], debug: u32) -> Self {
+    /// `preference` 是三个通道的优先级(ROA4、ROA6、ASPA),默认 100。
+    pub fn new(name: &str, cf: Arc<RpkiConfig>, preference: [u16; 3], debug: u32) -> Self {
         let a = |p| Arc::new(RouteAttrs::new(RtsSource::Rpki, Dest::None, p));
         Rpki {
             name: name.into(),
@@ -350,7 +353,7 @@ impl Rpki {
         }
         let (cf, fatal) = (self.cf.clone(), self.fatal_at);
         // 一切从头来,只留下日志开关、套接字编号和还没取走的输出
-        let mut n = Rpki::new(&self.name, cf, [0; 2], self.debug);
+        let mut n = Rpki::new(&self.name, cf, [0; 3], self.debug);
         n.attrs = self.attrs.clone();
         n.next_sock = self.next_sock;
         n.out = std::mem::take(&mut self.out);
@@ -801,22 +804,25 @@ impl Rpki {
             } => self.end_of_data(raw, session, serial, timers),
             Pdu::CacheReset => self.go(State::NoIncrUpdate),
             Pdu::Error { code, .. } => self.rx_error(ver, code),
-            Pdu::Aspa { customer } => {
-                self.trace(
-                    D_ROUTES,
-                    format_args!("Skip AS{customer}, missing aspa channel"),
-                );
-            }
+            Pdu::Aspa {
+                add,
+                customer,
+                providers,
+            } => self.aspa(add, customer, providers),
             Pdu::RouterKey => {}
         }
     }
 
     fn channels(&self) -> impl Iterator<Item = Chan> {
-        let (a, b) = (self.cf.roa4, self.cf.roa6);
-        [(a, Chan::Roa4), (b, Chan::Roa6)]
-            .into_iter()
-            .filter(|c| c.0)
-            .map(|c| c.1)
+        let cf = &self.cf;
+        [
+            (cf.roa4, Chan::Roa4),
+            (cf.roa6, Chan::Roa6),
+            (cf.aspa, Chan::Aspa),
+        ]
+        .into_iter()
+        .filter(|c| c.0)
+        .map(|c| c.1)
     }
 
     fn cache_response(&mut self, raw: &[u8], session: u16) {
@@ -837,6 +843,29 @@ impl Rpki {
             return self.fatal(ErrorCode::Corrupt, raw, &t);
         }
         self.go(State::SyncRunning);
+    }
+
+    /// 同一个客户 AS 再来一条就是整份换掉。
+    fn aspa(&mut self, add: bool, customer: u32, providers: &[u8]) {
+        if !self.cf.aspa {
+            return self.trace(
+                D_ROUTES,
+                format_args!("Skip AS{customer}, missing aspa channel"),
+            );
+        }
+        self.last_rx_prefix = Some(self.now);
+        let a = add.then(|| {
+            let mut a = self.attrs[Chan::Aspa as usize].clone();
+            let l: Vec<u32> = pdu::asns(providers).collect();
+            Arc::make_mut(&mut a).ext.set(
+                AttrCode::ASPA_PROVIDERS,
+                AttrFlags(0),
+                AttrRef::Clist(&l),
+            );
+            a
+        });
+        self.out
+            .push_back(Output::Route(Chan::Aspa, Net::Aspa(customer), a));
     }
 
     fn prefix(&mut self, raw: &[u8], add: bool, ip: IpAddr, len: u8, max_len: u8, asn: u32) {
@@ -1027,7 +1056,7 @@ impl Rpki {
             || old.port != new.port
             || old.local_ip != new.local_ip
             || old.password != new.password
-            || (old.roa4, old.roa6) != (new.roa4, new.roa6)
+            || (old.roa4, old.roa6, old.aspa) != (new.roa4, new.roa6, new.aspa)
             || new.min_version > self.version
         {
             return Reconfigure::Restart;
@@ -1079,8 +1108,8 @@ impl Rpki {
     }
 
     /// `show protocols all` 里通道之前的部分,写行闭包收 `(应答编号, 文字)`。
-    /// 之后按次序输出 roa4、roa6 通道;没有的通道输出 `  No roa4 channel`,最后总有
-    /// `  No aspa channel`。协议处于 down 时什么都不显示。
+    /// 之后按次序输出 roa4、roa6、aspa 通道;没有的通道输出 `  No roa4 channel` 一类。
+    ///协议处于 down 时什么都不显示。
     pub fn show(&self, now: BTime, out: &mut dyn FnMut(u16, &str)) {
         if self.proto == ProtoState::Down {
             return;

@@ -120,8 +120,16 @@ pub enum Pdu<'a> {
         text: &'a [u8],
     },
     Aspa {
+        add: bool,
         customer: u32,
+        /// 提供者,每个 4 字节,网络序;不足 4 字节的零头不看。
+        providers: &'a [u8],
     },
+}
+
+/// ASPA 报文里的提供者。
+pub fn asns(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c))
 }
 
 fn u32_at(d: &[u8], at: usize) -> Option<u32> {
@@ -185,7 +193,9 @@ impl<'a> Pdu<'a> {
                 }
             }
             ASPA => Pdu::Aspa {
+                add: h[2] & 1 != 0,
                 customer: u32_at(d, 8)?,
+                providers: d.get(12..)?,
             },
             _ => return None,
         })
@@ -203,7 +213,8 @@ impl<'a> Pdu<'a> {
             Pdu::CacheReset => (CACHE_RESET, 0),
             Pdu::RouterKey => (ROUTER_KEY, 0),
             Pdu::Error { code, .. } => (ERROR, *code),
-            Pdu::Aspa { .. } => (ASPA, 0),
+            // 标志在第三个字节
+            Pdu::Aspa { add, .. } => (ASPA, (*add as u16) << 8),
         };
         let mut o = vec![ver, ty];
         o.extend_from_slice(&hdr.to_be_bytes());
@@ -243,7 +254,14 @@ impl<'a> Pdu<'a> {
                     o.push(0);
                 }
             }
-            Pdu::Aspa { customer } => o.extend_from_slice(&customer.to_be_bytes()),
+            Pdu::Aspa {
+                customer,
+                providers,
+                ..
+            } => {
+                o.extend_from_slice(&customer.to_be_bytes());
+                o.extend_from_slice(providers);
+            }
             _ => {}
         }
         let n = o.len() as u32;
@@ -303,7 +321,31 @@ impl fmt::Display for Pdu<'_> {
                 }
                 f.write_str(")")
             }
-            Pdu::Aspa { customer } => write!(f, "{customer}"),
+            Pdu::Aspa {
+                customer,
+                providers,
+                ..
+            } => {
+                let mut s = format!("{customer} transit");
+                for (i, p) in asns(providers).enumerate() {
+                    if i == 0 {
+                        s = format!("{customer} (providers");
+                    }
+                    let end = if (i + 1) * 4 + 4 > providers.len() {
+                        ')'
+                    } else {
+                        ','
+                    };
+                    s += &format!(" {p}{end}");
+                    // BIRD 的缓冲区 256 字节,写不下时末尾盖上这一句
+                    if s.len() > 255 {
+                        s.truncate(240);
+                        s += "... <too long>)";
+                        break;
+                    }
+                }
+                f.write_str(&s)
+            }
             _ => Ok(()),
         }
     }

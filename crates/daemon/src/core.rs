@@ -876,6 +876,7 @@ impl Daemon {
                         let same = |a: &_, b: &_| route_same(&old.all, a, &new.all, b);
                         let up = bfd_up(&self.static_bfd, id);
                         out = s.reconfigure(n.clone(), same, &ifaces, &up);
+                        s.warn_unlisted(&new.name);
                     }
                     (Driver::Direct(d), ProtoKind::Direct(_)) => {
                         let (a, b) = direct_prefs(new);
@@ -1774,7 +1775,11 @@ impl Daemon {
             ProtoKind::Rpki(k) => {
                 self.waiting(id, ProtoState::Start);
                 let find = |t| conf.channels.iter().find(|c| c.net_type == t);
-                let of = [find(NetType::Roa4), find(NetType::Roa6)];
+                let of = [
+                    find(NetType::Roa4),
+                    find(NetType::Roa6),
+                    find(NetType::Aspa),
+                ];
                 let m = RpkiMsg::Start {
                     proto: id,
                     name,
@@ -2143,6 +2148,7 @@ impl Daemon {
                             .request(q, Arc::new(move || mb.set_flag(F_STATIC_BFD)))
                     });
                 }
+                s.warn_unlisted(&p.name);
                 let up = bfd_up(&self.static_bfd, id);
                 s.update(&ifs, &up)
             }

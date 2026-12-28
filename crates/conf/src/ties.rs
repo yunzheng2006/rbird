@@ -31,8 +31,8 @@ pub fn static_ties(cfg: &Config) -> Vec<Tie> {
         let (ProtoKind::Static(s), Some(c)) = (&p.kind, p.channels.first()) else {
             continue;
         };
-        // ROA 表里同一前缀的几条是并存的,不选路
-        let roa = matches!(c.net_type, NetType::Roa4 | NetType::Roa6);
+        // ROA、ASPA 表里同一个键的几条是并存的,不选路
+        let roa = matches!(c.net_type, NetType::Roa4 | NetType::Roa6 | NetType::Aspa);
         if p.disabled || roa || c.in_filter == FILTER_REJECT {
             continue;
         }

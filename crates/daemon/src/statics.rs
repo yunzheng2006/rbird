@@ -20,6 +20,8 @@ struct Item {
     active: Vec<bool>,
     /// 现在发布着的去向;`None` 是没发布。
     announced: Option<Dest>,
+    /// 没写提供者的 ASPA:报过警了。
+    warned: bool,
 }
 
 pub struct Static {
@@ -54,6 +56,7 @@ fn index(routes: &[StaticRoute]) -> Vec<Item> {
                     _ => Vec::new(),
                 },
                 announced: None,
+                warned: false,
             }
         })
         .collect()
@@ -109,6 +112,19 @@ impl Static {
         if let Some(v) = vrf {
             let inside = ifaces.iter().filter(|i| i.in_vrf(v));
             self.seen.extend(inside.map(|i| i.index));
+        }
+    }
+
+    /// 没写提供者的 ASPA,每条报一次;`name` 是协议名。
+    pub fn warn_unlisted(&mut self, name: &str) {
+        for i in self.items.iter_mut().filter(|i| !i.warned) {
+            if let (Net::Aspa(a), StaticDest::None) = (i.cfg.net, &i.cfg.dest) {
+                i.warned = true;
+                crate::log!(
+                    Warn,
+                    "{name}: ASPA {a} configured with no provider list, ignoring the whole rule"
+                );
+            }
         }
     }
 
@@ -185,7 +201,9 @@ impl Static {
         let mut items = std::mem::take(&mut self.items);
         for i in &mut items {
             let dest = match &i.cfg.dest {
-                StaticDest::None => Some(Dest::None),
+                // 没写提供者的整条不算(报过警)
+                StaticDest::None if matches!(i.cfg.net, Net::Aspa(_)) => None,
+                StaticDest::None | StaticDest::Aspa(_) => Some(Dest::None),
                 StaticDest::Recursive { .. } => Some(Dest::None),
                 StaticDest::Blackhole => Some(Dest::Blackhole),
                 StaticDest::Unreachable => Some(Dest::Unreachable),
@@ -216,6 +234,10 @@ impl Static {
 
     fn attrs(&self, r: &StaticRoute, dest: Dest) -> RouteAttrs {
         let mut a = RouteAttrs::new(RtsSource::Static, dest, self.preference);
+        if let StaticDest::Aspa(p) = &r.dest {
+            a.ext
+                .set(AttrCode::ASPA_PROVIDERS, AttrFlags(0), AttrRef::Clist(p));
+        }
         if let StaticDest::Recursive { via, labels } = &r.dest {
             let table = if via.is_ipv4() {
                 self.cfg.igp_table4
@@ -252,6 +274,7 @@ impl Static {
             if let Some(o) = old.remove(&(i.cfg.net, i.index)) {
                 if same(&o.cfg, &i.cfg) {
                     i.announced = o.announced;
+                    i.warned = o.warned;
                 }
                 // 变了的:announced 留空,下面必然重发;新样子不可用时要补一条撤销
                 else if o.announced.is_some() {
@@ -295,7 +318,7 @@ impl Static {
         for i in &self.items {
             let n = i.cfg.net;
             match &i.cfg.dest {
-                StaticDest::None => out(&format!("{n}\t")),
+                StaticDest::None | StaticDest::Aspa(_) => out(&format!("{n}\t")),
                 StaticDest::Blackhole => out(&format!("{n}\tblackhole")),
                 StaticDest::Unreachable => out(&format!("{n}\tunreachable")),
                 StaticDest::Prohibit => out(&format!("{n}\tprohibited")),

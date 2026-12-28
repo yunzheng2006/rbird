@@ -1,4 +1,4 @@
-//! 语言里的 `prefix` 值。比 `rbird_core::Net` 多出路由表不支持的几种:flowspec、SADR、ASPA。
+//! 语言里的 `prefix` 值。比 `rbird_core::Net` 多出路由表不支持的几种:flowspec、SADR。
 
 use super::flow::Flow;
 use rbird_core::net::Rd;
@@ -51,6 +51,7 @@ impl NetKind {
             NetType::Roa4 => NetKind::Roa4,
             NetType::Roa6 => NetKind::Roa6,
             NetType::Mpls => NetKind::Mpls,
+            NetType::Aspa => NetKind::Aspa,
         }
     }
     /// 路由表支持的类型。
@@ -63,7 +64,8 @@ impl NetKind {
             NetKind::Roa4 => NetType::Roa4,
             NetKind::Roa6 => NetType::Roa6,
             NetKind::Mpls => NetType::Mpls,
-            NetKind::Flow4 | NetKind::Flow6 | NetKind::Ip6Sadr | NetKind::Aspa => return None,
+            NetKind::Aspa => NetType::Aspa,
+            NetKind::Flow4 | NetKind::Flow6 | NetKind::Ip6Sadr => return None,
         })
     }
 }
@@ -73,7 +75,6 @@ pub enum FNet {
     Core(Net),
     Flow(Arc<Flow>),
     Sadr { dst: Prefix6, src: Prefix6 },
-    Aspa(u32),
 }
 
 /// IPv4 / IPv6 前缀部分。
@@ -137,7 +138,6 @@ impl FNet {
             FNet::Flow(f) if f.ipv6 => NetKind::Flow6,
             FNet::Flow(_) => NetKind::Flow4,
             FNet::Sadr { .. } => NetKind::Ip6Sadr,
-            FNet::Aspa(_) => NetKind::Aspa,
         }
     }
     /// 前缀部分(`net_prefix` / `net_pxlen`);MPLS、ASPA 没有。
@@ -147,17 +147,17 @@ impl FNet {
             FNet::Core(n) => match *n {
                 Net::Ip4(p) | Net::Vpn4(_, p) | Net::Roa4 { prefix: p, .. } => Some(Px::V4(p)),
                 Net::Ip6(p) | Net::Vpn6(_, p) | Net::Roa6 { prefix: p, .. } => Some(Px::V6(p)),
-                Net::Mpls(_) => None,
+                Net::Mpls(_) | Net::Aspa(_) => None,
             },
             FNet::Flow(f) => Some(f.dst()),
             FNet::Sadr { dst, .. } => Some(Px::V6(*dst)),
-            FNet::Aspa(_) => None,
         }
     }
     pub fn plen(&self) -> u32 {
         match self.px() {
             Some(Px::V4(p)) => p.plen() as u32,
             Some(Px::V6(p)) => p.plen() as u32,
+            None if self.kind() == NetKind::Aspa => 32,
             None => 0,
         }
     }
@@ -199,7 +199,6 @@ impl FNet {
         }
         match (self, o) {
             (FNet::Core(a), FNet::Core(b)) => a.cmp(b),
-            (FNet::Aspa(a), FNet::Aspa(b)) => a.cmp(b),
             (FNet::Flow(a), FNet::Flow(b)) => a.compare(b),
             (FNet::Sadr { dst, src }, FNet::Sadr { dst: d2, src: s2 }) => {
                 dst.cmp(d2).then(src.cmp(s2))
@@ -258,7 +257,6 @@ impl fmt::Display for FNet {
                 Some(p),
             ) => write!(f, "{p}-{max_len} AS{asn}"),
             (_, Some(p)) => p.fmt(f),
-            (FNet::Aspa(a), _) => a.fmt(f),
             (FNet::Core(n), _) => n.fmt(f),
             (FNet::Sadr { .. }, None) => Ok(()),
         }

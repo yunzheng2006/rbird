@@ -192,3 +192,72 @@ fn limits_do_not_hit_sane_filters() {
     assert_eq!(run(&body, 5000, 1).0, Verdict::Accept);
     assert!(LOG.lock().unwrap().is_empty());
 }
+
+/// 每个 AS 都登记了 `n` 个提供者;路径里相邻的正好都在末尾。
+struct Aspas(Vec<u32>);
+impl AspaTable for Aspas {
+    fn providers(&self, _: u32, each: &mut dyn FnMut(&[u32])) -> bool {
+        each(&self.0);
+        true
+    }
+}
+impl FilterEnv for Aspas {
+    fn with_aspa(
+        &self,
+        _: TableId,
+        judge: &mut dyn FnMut(&dyn AspaTable) -> RoaResult,
+    ) -> RoaResult {
+        judge(self)
+    }
+    fn roa_check(&self, _: TableId, _: &Net, _: u32) -> RoaResult {
+        RoaResult::Unknown
+    }
+    fn proto_name(&self, _: ProtoId) -> Option<Arc<str>> {
+        None
+    }
+    fn iface(&self, _: IfIndex) -> Option<Arc<Iface>> {
+        None
+    }
+    fn iface_by_name(&self, _: &str) -> Option<Arc<Iface>> {
+        None
+    }
+    fn neighbor(&self, _: std::net::IpAddr, _: Option<IfIndex>, _: bool) -> Option<IfIndex> {
+        None
+    }
+}
+
+/// 属性装得下的最长路径,每个 AS 的提供者都占满一个 RTR 报文:查一次很快;放在循环里反复查,被上限截住。
+#[test]
+fn aspa_check_is_cheap_and_counted() {
+    let _one = setup();
+    // 路径 16000 个 AS 是 100000 起;提供者也是这一段
+    const N: u32 = 16_000;
+    let run = |body: &str| {
+        let cfg = parse(format!(
+            "aspa table at;\nprotocol device {{}}\nfilter t {{\n{body}\naccept;\n}}\n\
+             protocol static {{ ipv4 {{ import filter t; }}; }}"
+        ));
+        let f = rbird_filter::compile(&cfg, cfg.protos[1].channels[0].in_filter);
+        let env = Aspas((0..N).map(|i| 100_000 + i).collect());
+        let ctx = FilterCtx {
+            proto: ProtoId(1),
+            router_id: RouterId(1),
+            silent: false,
+            env: &env,
+        };
+        let mut r = route(N);
+        let t = Instant::now();
+        let v = f.run(&ctx, &mut r);
+        (v, t.elapsed())
+    };
+    let one = "if aspa_check(at, bgp_path, false) != ASPA_VALID then reject;";
+    let (v, t) = run(one);
+    println!("一次 {t:?}");
+    assert_eq!(v, Verdict::Accept);
+    assert!(t < Duration::from_millis(50), "{t:?}");
+    // 路径里有一万六千个 AS,每个再查一遍整条路径
+    let (v, t) = run(&format!("for int a in bgp_path do {{ {one} }}"));
+    println!("循环里 {t:?}");
+    assert_eq!(v, Verdict::Error, "没截住");
+    assert!(t < Duration::from_secs(3), "{t:?}");
+}

@@ -120,6 +120,11 @@ pub(crate) struct KMpls {
     label: u32,
     l: Len,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KAspa {
+    asn: u32,
+    l: Len,
+}
 fn split6(p: &Prefix6) -> [u32; 4] {
     let v = p.bits();
     [
@@ -302,6 +307,24 @@ impl Key for KMpls {
         s.h1(self.label as u64)
     }
 }
+impl Key for KAspa {
+    tagged!(l);
+    fn of(n: &Net) -> Option<Self> {
+        match n {
+            Net::Aspa(asn) => Some(Self {
+                asn: *asn,
+                l: Len(0),
+            }),
+            _ => None,
+        }
+    }
+    fn net(&self) -> Net {
+        Net::Aspa(self.asn)
+    }
+    fn hash(&self, s: &Seeds) -> u64 {
+        s.h1(self.asn as u64)
+    }
+}
 pub(crate) fn hash_net(s: &Seeds, n: &Net) -> u64 {
     fn go<K: Key>(s: &Seeds, n: &Net) -> u64 {
         K::of(n).unwrap_or_default().hash(s)
@@ -314,6 +337,7 @@ pub(crate) fn hash_net(s: &Seeds, n: &Net) -> u64 {
         Net::Vpn4(..) => go::<KVpn4>(s, n),
         Net::Vpn6(..) => go::<KVpn6>(s, n),
         Net::Mpls(_) => go::<KMpls>(s, n),
+        Net::Aspa(_) => go::<KAspa>(s, n),
     }
 }
 
@@ -395,6 +419,7 @@ pub(crate) enum NetTab {
     Vpn4(Nets<KVpn4>),
     Vpn6(Nets<KVpn6>),
     Mpls(Nets<KMpls>),
+    Aspa(Nets<KAspa>),
 }
 
 macro_rules! each {
@@ -407,6 +432,7 @@ macro_rules! each {
             NetTab::Vpn4($n) => $e,
             NetTab::Vpn6($n) => $e,
             NetTab::Mpls($n) => $e,
+            NetTab::Aspa($n) => $e,
         }
     };
 }
@@ -421,6 +447,7 @@ impl NetTab {
             NetType::Vpn4 => Self::Vpn4(Nets::new(s)),
             NetType::Vpn6 => Self::Vpn6(Nets::new(s)),
             NetType::Mpls => Self::Mpls(Nets::new(s)),
+            NetType::Aspa => Self::Aspa(Nets::new(s)),
         }
     }
     #[inline]
