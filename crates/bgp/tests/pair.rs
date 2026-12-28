@@ -1011,6 +1011,184 @@ fn connection_collision() {
     }
 }
 
+/// 主动连接已经连上、OPEN 已发出的会话,和它那条连接。
+fn dialed() -> (Session, BTime, SockId) {
+    let mut cf = config(A, E);
+    cf.gr_mode = GrMode::Able;
+    let mut s = session(A, cf);
+    let mut now = BTime(1);
+    s.start(now, iface(A, true), false);
+    s.acquired(now);
+    loop {
+        now = s.next_timeout().unwrap();
+        s.timeout(now, false);
+        while let Some(o) = s.poll() {
+            if let Output::Connect(id, _) = o {
+                s.connected(now, id, ip("192.0.2.1"));
+                s.transmit(now, id, &mut vec![], 100);
+                return (s, now, id);
+            }
+        }
+    }
+}
+fn from_peer() -> Incoming {
+    Incoming {
+        remote: ip("192.0.2.2"),
+        remote_port: 1,
+        local: ip("192.0.2.1"),
+        local_port: 179,
+        iface: IfIndex(1),
+        vrf: IfIndex(0),
+    }
+}
+/// 带平滑重启能力的 OPEN。
+fn open_gr(id: u32) -> Vec<u8> {
+    let mut caps = msg::Caps {
+        as4: Some(65551),
+        gr_aware: true,
+        gr_time: 120,
+        ..Default::default()
+    };
+    let mut af = msg::AfCaps::new(Af::IPV4);
+    (af.ready, af.gr_able) = (true, true);
+    caps.afs.push(af);
+    let mut b = vec![];
+    msg::put_open(&mut b, 65551, 90, id, Some(&mut caps));
+    message(1, &b)
+}
+
+/// 两边同时连上,该留的是对端发起的那条,而对端先在另一条上走完了 OPEN 和 KEEPALIVE:先不建立,等那条的 OPEN。
+/// 抢着建了的话,两边各放弃一条,全没了,对端按平滑重启留着的路由也跟着没了。
+#[test]
+fn the_connection_about_to_be_given_up_is_not_established() {
+    const PEER: u32 = 0x0a000002;
+    let both = || {
+        let (mut s, now, out) = dialed();
+        let Accept::Yes(inc, _) = s.accept(now, &from_peer()) else {
+            panic!()
+        };
+        s.transmit(now, inc, &mut vec![], 100);
+        s.recv(now, out, &open_gr(PEER));
+        s.recv(now, out, &message(4, &[]));
+        assert_eq!(s.state(), ProtoState::Start, "抢着建了");
+        (s, now, out, inc)
+    };
+    let up = |s: &Session| s.state() == ProtoState::Up;
+    // 对端的 OPEN 到了:留它那条
+    let (mut s, now, out, inc) = both();
+    s.recv(now, inc, &open_gr(PEER));
+    let mut d = vec![];
+    s.transmit(now, out, &mut d, 4096);
+    assert!(d.windows(3).any(|w| w == [3, 6, 7]), "{d:?}");
+    s.recv(now, inc, &message(4, &[]));
+    assert!(up(&s));
+    s.closed(now, out, 0);
+    assert!(up(&s));
+    // 对端放弃了它那条
+    let (mut s, now, _, inc) = both();
+    s.closed(now, inc, 0);
+    assert!(up(&s));
+    // 对端已经在这条上建好了,接着发别的
+    for m in [
+        message(4, &[]),
+        message(2, &[0, 0, 0, 0]),
+        message(5, &[0, 1, 0, 1]),
+    ] {
+        let (mut s, now, out, _) = both();
+        s.recv(now, out, &m);
+        assert!(up(&s), "{m:?}");
+    }
+    // 那条一直没有动静:不能一直等
+    let (mut s, mut now, ..) = both();
+    let end = now.0 + 5_000_000;
+    while !up(&s) {
+        now = s.next_timeout().unwrap();
+        assert!(now.0 < end);
+        s.timeout(now, false);
+    }
+    // 该留的就是这条,不等
+    let (mut s, now, out) = dialed();
+    let Accept::Yes(..) = s.accept(now, &from_peer()) else {
+        panic!()
+    };
+    s.recv(now, out, &open_gr(0x09000001));
+    s.recv(now, out, &message(4, &[]));
+    assert!(up(&s));
+}
+
+/// 我们连过去的那条还没等到对端的 OPEN:在对端那条上先不发 KEEPALIVE,免得它建好之后才取出我们那条、当成我们重启。
+#[test]
+fn keepalive_waits_until_the_peer_has_taken_our_connection() {
+    let sent = |s: &mut Session, now, k| {
+        let mut d = vec![];
+        s.transmit(now, k, &mut d, 4096);
+        d.windows(19)
+            .filter(|w| w[..16] == [0xff; 16] && w[18] == 4)
+            .count()
+    };
+    for peer in [0x0a000002, 0x09000001] {
+        let both = || {
+            let (mut s, now, out) = dialed();
+            let Accept::Yes(inc, _) = s.accept(now, &from_peer()) else {
+                panic!()
+            };
+            s.transmit(now, inc, &mut vec![], 100);
+            s.recv(now, inc, &open_gr(peer));
+            assert_eq!(sent(&mut s, now, inc), 0);
+            // 对端可能已经发了它的
+            s.recv(now, inc, &message(4, &[]));
+            assert_eq!((sent(&mut s, now, inc), s.state()), (0, ProtoState::Start));
+            (s, now, out, inc)
+        };
+        let up = |s: &mut Session, now, inc| {
+            assert_eq!((sent(s, now, inc), s.state()), (1, ProtoState::Up));
+        };
+        // 对端取走了、不要了
+        let (mut s, now, out, inc) = both();
+        s.closed(now, out, 0);
+        up(&mut s, now, inc);
+        // 一直没动静
+        let (mut s, mut now, _, inc) = both();
+        let end = now.0 + 5_000_000;
+        while s.state() != ProtoState::Up {
+            now = s.next_timeout().unwrap();
+            assert!(now.0 < end);
+            s.timeout(now, false);
+        }
+        up(&mut s, now, inc);
+        // 对端在我们那条上发了 OPEN:照规矩留一条
+        let (mut s, now, out, inc) = both();
+        s.recv(now, out, &open_gr(peer));
+        if peer > 0x0a000001 {
+            up(&mut s, now, inc);
+        } else {
+            assert_eq!(sent(&mut s, now, out), 1);
+            s.recv(now, out, &message(4, &[]));
+            assert_eq!(s.state(), ProtoState::Up);
+        }
+    }
+}
+
+/// 会话刚建好才轮到处理的连接,是同时互连时剩下的,不是对端重启了;过一阵再来的才是。
+#[test]
+fn a_leftover_connection_is_not_a_restart() {
+    let (mut s, mut now, out) = dialed();
+    s.recv(now, out, &open_gr(0x0a000002));
+    s.recv(now, out, &message(4, &[]));
+    assert_eq!(s.state(), ProtoState::Up);
+    now.0 += 1_000_000;
+    s.transmit(now, out, &mut vec![], 4096);
+    assert!(matches!(s.accept(now, &from_peer()), Accept::No));
+    assert_eq!(s.state(), ProtoState::Up);
+    // 顺手探一下老连接:对端真重启过的话会回 RST
+    let mut d = vec![];
+    s.transmit(now, out, &mut d, 4096);
+    assert_eq!(d, message(4, &[]));
+    now.0 += 10_000_000;
+    assert!(matches!(s.accept(now, &from_peer()), Accept::Yes(..)));
+    assert_eq!(s.state(), ProtoState::Start);
+}
+
 #[test]
 fn dynamic_neighbor() {
     let mut cf = config(A, E);

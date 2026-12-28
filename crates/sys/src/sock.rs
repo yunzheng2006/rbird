@@ -367,6 +367,24 @@ impl TcpStream {
     pub fn peer(&self) -> io::Result<(IpAddr, u16, IfIndex)> {
         sock_name(self.fd.as_raw_fd(), libc::getpeername)
     }
+    /// 对端已经关了它(还有没读的数据也算)。问不出来当作没有。
+    pub fn closed_by_peer(&self) -> bool {
+        // `struct tcp_info` 的头一个字节是状态,给一个字节的地方就只填它
+        let mut st = 0u8;
+        let mut len = 1 as libc::socklen_t;
+        // SAFETY: 缓冲和长度都在本地,内核最多写 `len` 个字节
+        let r = unsafe {
+            libc::getsockopt(
+                self.fd.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut st).cast(),
+                &mut len,
+            )
+        };
+        // TCP_CLOSE、TCP_CLOSE_WAIT
+        r == 0 && matches!(st, 7 | 8)
+    }
 }
 
 impl AsRawFd for TcpStream {

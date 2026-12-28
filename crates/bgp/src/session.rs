@@ -26,6 +26,10 @@ pub const DEFAULT_TX_CAP: usize = 200_000;
 pub const DEFAULT_LOG_RATE: u32 = 20;
 /// 取回路由时,对端不支持增强刷新就靠"多久没有新更新"判断收完了。
 const RECOVER_IDLE: i64 = 15 * SEC;
+/// 等另一条连接的 OPEN 最多等多久,见 [`Session::confirmed`]。
+const YIELD: i64 = 2 * SEC;
+/// 见 [`Session::just_up`]。
+const SETTLE: i64 = 5 * SEC;
 /// 取回最多等多久。全表对端几乎一直有更新,只看空闲会没完没了,后面排队的会话全被卡住。
 const RECOVER_MAX: i64 = 600 * SEC;
 
@@ -125,6 +129,10 @@ struct Conn {
     hold: Timer,
     keepalive: Timer,
     send_hold: Timer,
+    /// 该收的都收到了,但对端多半会留另一条:先不建立,最多等到这时,见 [`Session::confirmed`]。
+    held: Timer,
+    /// 第一条 KEEPALIVE 先压着,最多到这时,见 [`Session::rx_open`]。
+    mute: Timer,
     hold_time: u32,
     keepalive_time: u32,
     send_hold_time: u32,
@@ -177,6 +185,8 @@ impl Conn {
             hold: None,
             keepalive: None,
             send_hold: None,
+            held: None,
+            mute: None,
             hold_time: 0,
             keepalive_time: 0,
             send_hold_time: 0,
@@ -399,6 +409,8 @@ pub struct Session {
     conns: [Conn; 2],
     /// 已建立的是哪条连接。
     est: Option<usize>,
+    /// 什么时候建好的。
+    est_at: BTime,
     chans: Vec<Chan>,
     next_sock: u64,
     decide: bool,
@@ -461,6 +473,7 @@ impl Session {
             gr_recovery: false,
             conns: [Conn::new(), Conn::new()],
             est: None,
+            est_at: BTime(0),
             chans,
             next_sock: 1,
             decide: false,
@@ -646,6 +659,8 @@ impl Session {
             at(c.hold);
             at(c.keepalive);
             at(c.send_hold);
+            at(c.held);
+            at(c.mute);
         }
         for c in &self.chans {
             at(c.stale);
@@ -707,12 +722,36 @@ impl Session {
             if due(&mut self.conns[c].send_hold) {
                 self.send_hold_timeout(c);
             }
+            if due(&mut self.conns[c].mute) && self.conns[c].st == St::OpenConfirm {
+                self.conns[c].want_keepalive = true;
+                self.kick(c);
+            }
+            if due(&mut self.conns[c].held) && self.conns[c].st == St::OpenConfirm {
+                self.establish(c);
+            }
         }
         self.finish();
     }
 
     /// 每次输入之后跑一遍,相当于 BIRD 事件循环里的 `bgp_decision`。
     fn finish(&mut self) {
+        // 等着的那条没了(对端放弃了它),或者轮不到它了
+        for c in [OUT, IN] {
+            let other = self.conns[OUT + IN - c].st;
+            if self.conns[c].mute.is_some() && other != St::OpenSent {
+                self.conns[c].mute = None;
+                if self.conns[c].st == St::OpenConfirm {
+                    self.conns[c].want_keepalive = true;
+                    self.kick(c);
+                }
+            }
+            if self.conns[c].held.is_some() && other != St::OpenSent {
+                self.conns[c].held = None;
+                if self.conns[c].st == St::OpenConfirm {
+                    self.establish(c);
+                }
+            }
+        }
         while std::mem::take(&mut self.decide) {
             if self.state == ProtoState::Start
                 && self.conns[OUT].st == St::Idle
@@ -1406,6 +1445,13 @@ impl Session {
         self.trace_incoming(i, false);
     }
 
+    /// 会话刚建好。这时才轮到处理的进来的连接,是同时互连剩下的那条,不是对端重启了(官方分不出,会把刚建好的断掉):
+    /// 对端的进程真没了的话,内核会先把老连接断掉。来不及断的(整台机器没打招呼就重启),由拒掉时顺手发的那条
+    /// KEEPALIVE 探出来。
+    fn just_up(&self) -> bool {
+        self.now.0 - self.est_at.0 < SETTLE
+    }
+
     /// 接受一条进来的连接(`bgp_incoming_connection`)。
     pub fn accept(&mut self, now: BTime, i: &Incoming) -> Accept {
         self.now = now;
@@ -1422,7 +1468,12 @@ impl Session {
         }
         let mut acc =
             running && self.start_state >= Start::Connect && self.conns[IN].sock.is_none();
-        if let (Some(e), true) = (self.est, self.gr_ready) {
+        if let (Some(e), true, true) = (self.est, self.gr_ready, self.just_up()) {
+            acc = false;
+            // 万一对端真是没打招呼就重启了:在老连接上发一条,对端的内核会回 RST,马上就知道,不用等保持时间
+            self.conns[e].want_keepalive = true;
+            self.kick(e);
+        } else if let (Some(e), true) = (self.est, self.gr_ready) {
             // 对端重启后先连上来了,老连接还没断
             self.store_error(None, LastError::Misc("Graceful restart"));
             self.graceful_restart();
@@ -1610,8 +1661,41 @@ impl Session {
 
     // ── 建立 ──────────────────────────────────────────────
 
+    /// 两边同时互连时留哪一条:路由器号大的一方发起的(RFC 4271 6.8)。
+    fn preferred(&self, peer: u32) -> usize {
+        let my = self.p.router_id.0;
+        match my < peer || (my == peer && self.public_as < self.remote_as) {
+            true => IN,
+            false => OUT,
+        }
+    }
+
+    /// 双方的 OPEN 和对端的 KEEPALIVE 都到了,可以建立。
+    ///
+    /// 但该留的是另一条、而那条还在等对端的 OPEN 时,先等一等:对端的 OPEN 一到,对端就会放弃这条。抢先建了的话,
+    /// 我们放弃那条、对端放弃这条,两条都没了,还要再等一轮重连,对端按平滑重启留着的路由也跟着撤掉。
+    /// 等到以下任何一样就建立:那条关了;对端在这条上又发了别的,说明它已经建好;到了 [`YIELD`]。
+    fn confirmed(&mut self, c: usize) {
+        let k = &self.conns[c];
+        let other = OUT + IN - c;
+        let waits = k.held.is_none()
+            && self.conns[other].st == St::OpenSent
+            && (k.mute.is_some() || self.preferred(self.remote_id) == other);
+        if waits {
+            self.trace(D_EVENTS, "Waiting for the other connection");
+            self.conns[c].held = Some(BTime(self.now.0 + YIELD));
+        } else {
+            self.establish(c);
+        }
+    }
+
     /// `bgp_conn_enter_established_state`
     fn establish(&mut self, c: usize) {
+        self.conns[c].held = None;
+        if self.conns[c].mute.take().is_some() {
+            self.conns[c].want_keepalive = true;
+        }
+        self.est_at = self.now;
         self.trace(D_EVENTS, "BGP session established");
         self.stats.established += 1;
         let cf = self.cf.clone();
@@ -1897,12 +1981,17 @@ impl Session {
                 self.trace(D_PACKETS, "Got KEEPALIVE");
                 self.conns[c].hold = self.jitter(self.conns[c].hold_time);
                 match st {
-                    St::OpenConfirm => self.establish(c),
+                    St::OpenConfirm => self.confirmed(c),
                     St::Established => {}
                     _ => self.error(c, msg::Error::new(5, st.fsm_sub(), &[])),
                 }
             }
-            msg::ROUTE_REFRESH => self.rx_refresh(c, m, bad_len()),
+            msg::ROUTE_REFRESH => {
+                if self.conns[c].held.is_some() {
+                    self.establish(c);
+                }
+                self.rx_refresh(c, m, bad_len())
+            }
             t => self.error(c, msg::Error::new(1, 3, &[t])),
         }
     }
@@ -1994,9 +2083,7 @@ impl Session {
             St::Connect | St::Active => self.enter_idle(other),
             St::Idle | St::OpenSent | St::Close => {}
             st => {
-                let my = self.p.router_id.0;
-                let peer_dominant = my < o.id || (my == o.id && self.public_as < self.remote_as);
-                if st == St::OpenConfirm && peer_dominant == (c == IN) {
+                if st == St::OpenConfirm && self.preferred(o.id) == c {
                     self.trace(
                         D_EVENTS,
                         "Connection collision, giving up the other connection",
@@ -2011,6 +2098,10 @@ impl Session {
 
         let hold = self.jitter(hold_time);
         let send_hold = self.jitter(send_hold_time);
+        // 我们连过去的那条,对端可能还没从队列里取。这时在它那条上发 KEEPALIVE,它就建好了,再取出我们那条会
+        // 当成我们重启(官方这么判),把刚建好的断掉。等对端在我们那条上发了 OPEN,就知道它取过了
+        let mute = c == IN && self.conns[OUT].st == St::OpenSent;
+        let until = mute.then_some(BTime(self.now.0 + YIELD));
         let k = &mut self.conns[c];
         k.received_as = asn;
         k.hold_time = hold_time;
@@ -2019,7 +2110,8 @@ impl Session {
         k.as4 = k.local_caps.as4.is_some() && o.caps.as4.is_some();
         k.ext_messages = k.local_caps.ext_messages && o.caps.ext_messages;
         k.remote_caps = o.caps;
-        k.want_keepalive = true;
+        k.want_keepalive = !mute;
+        k.mute = until;
         k.hold = hold;
         k.send_hold = send_hold;
         self.enter(c, St::OpenConfirm);

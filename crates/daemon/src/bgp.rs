@@ -1317,6 +1317,11 @@ impl Worker {
         let Some(x) = self.sess.get_mut(&p) else {
             return;
         };
+        // 等轮到它时对端已经不要了:同时互连剩下的。会话建好了就不能拿它当对端重启
+        if x.s.state() == ProtoState::Up && a.stream.closed_by_peer() {
+            x.s.turn_away(self.now, &a.what);
+            return self.settle(p);
+        }
         match x.s.accept(self.now, &a.what) {
             Accept::Yes(id, o) => {
                 let stream = a.stream;
