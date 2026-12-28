@@ -223,7 +223,8 @@ mod tests {
         };
         let p = SchedPolicy::default();
         assert_eq!(of(p), nice());
-        let worker_nice = nice().max(0) + 3;
+        // 内核最低只到 19;本进程已经是 19 时,这一条分不出设没设
+        let worker_nice = (nice().max(0) + 3).min(19);
         assert_eq!(of(SchedPolicy { worker_nice, ..p }), worker_nice);
     }
 
