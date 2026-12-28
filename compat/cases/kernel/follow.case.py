@@ -6,6 +6,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head, link  # noqa: E402
 from ospfnet import full, settle  # noqa: E402
 
+EMPTY_OK = {
+    "都断 → 经 c,不认:单独表(bird)": "两条直连都断、剩下的不认,本来就该一条不留;别的步骤里这张表有内容",
+}
 COVERS = ["SW-005", "SW-007", "CFG-079", "FLT-014", "KRN-012"]
 MUTATE = ('if ifname != "p1" && ifname != "p2" then reject;', "")
 

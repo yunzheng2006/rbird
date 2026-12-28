@@ -7,6 +7,11 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "扫描纠正:日志": "悄悄纠正,不记告警",
+    "接口删建:日志": "悄悄补上,不记告警",
+    "停掉 k4": "剩下的是 IPv6 那条,只有标志位 flags 一栏是空的",
+}
 COVERS = ["KRN-010"]
 MUTATE = ("scan time 4;", "scan time 4; metric 77;")
 CONF = head() + """protocol direct { ipv4; }

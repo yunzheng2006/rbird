@@ -7,6 +7,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link, wait_from  # noqa: E402
 
+EMPTY_OK = {
+    "对端原样重发:计数增量": "重发的都该计入“忽略”,拒绝、过滤、接受和撤销各栏就该是 0;收到、忽略两栏是 6",
+}
 COVERS = ["BGP-024", "RIB-003", "RIB-007", "FLT-021", "FLT-026"]
 MUTATE = ("med metric off;", "med metric on;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"

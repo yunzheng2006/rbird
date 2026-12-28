@@ -7,6 +7,10 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head  # noqa: E402
 
+EMPTY_OK = {
+    "表与内核都干净": "那张表已从配置里去掉,命令报没有这个名字,内核里也该一条不剩",
+    "日志没有异常": "除两种已知的提示外不该有告警",
+}
 COVERS = ["RCF-015", "RCF-016", "RCF-017", "CMD-021", "CMD-061"]
 MUTATE = ("route 198.18.200.0/24 unreachable;", "route 198.18.201.0/24 unreachable;")
 MANY = " ".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(400000))

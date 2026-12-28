@@ -7,6 +7,14 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link, wait_from  # noqa: E402
 
+EMPTY_OK = {
+    "正常停,官方换成被测:停着时内核": "正常停要把自己写的清掉",
+    "正常停,被测换回官方:停着时内核": "正常停要把自己写的清掉",
+    "强杀,官方换成被测:静态路由被删过吗": "没变的路由换过去时不许删",
+    "强杀,被测换回官方:静态路由被删过吗": "没变的路由换过去时不许删",
+    "最后都停掉:不残留": "都停了就该是空的",
+    "别人写的还在": "路由在,只有标志位 flags 一栏是空的",
+}
 COVERS = ["KRN-018", "KRN-009"]
 MUTATE = ("metric 640;", "metric 641;")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
