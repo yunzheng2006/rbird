@@ -991,6 +991,8 @@ pub(crate) struct Shard {
     /// 正在组的这一批里最后一份属性的编号。
     last_out: u32,
     bulk: BulkPace,
+    /// 这一步完整下发送出几条。
+    fed: usize,
     mem: Arc<MemAccount>,
     env: crate::env::RibEnv,
     /// 表还没建好时收到的跟踪请求。
@@ -1100,6 +1102,7 @@ impl Shard {
             regroup: None,
             last_out: NONE,
             bulk: BulkPace::default(),
+            fed: 0,
             mem,
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
@@ -1112,7 +1115,7 @@ impl Shard {
     /// 处理取来的消息,再做一小段后台工作。必须整步跑完:末尾的记账、栅栏都在里面。
     pub fn step(&mut self, buf: &mut Taken<Tagged<Urgent>, Tagged<Msg>>) -> Next {
         self.now = BTime::now();
-        let mut work = 0;
+        let (mut work, mut got) = (0, 0);
         for u in buf.urgent.drain(..) {
             self.cause = u.waves;
             self.urgent(u.m);
@@ -1120,7 +1123,10 @@ impl Shard {
         for m in buf.main.drain(..) {
             self.cause = m.waves;
             work += match &m.m {
-                Msg::Updates { items, .. } => items.len(),
+                Msg::Updates { items, .. } => {
+                    got += items.len();
+                    items.len()
+                }
                 _ => ACCOUNT,
             };
             self.message(m.m);
@@ -1140,7 +1146,7 @@ impl Shard {
         let bulk = self.bulk.wait(slow, Instant::now);
         // 放慢时才计时
         let from = (slow > 1 && bulk.is_none() && self.has_bulk()).then(Instant::now);
-        let waiting = self.drain(bulk.is_none(), exempt);
+        let waiting = self.drain(bulk.is_none(), exempt, got);
         left += waiting.0 as u32;
         let mut lazy = waiting.1;
         for _ in 0..self.jobs.len() {
@@ -3695,41 +3701,62 @@ impl Shard {
         Some(g.blocks(o, &self.attrs, &self.clues, net_of, &mut Seen::default()))
     }
 
-    /// 给每个能收的订阅发一批。`bulk`:现在许不许做完整下发;`exempt`:写内核的不管它,总是许。返回(还有没有立即能做的, 有没有因压力缓着的)。
-    fn drain(&mut self, bulk: bool, exempt: bool) -> (bool, bool) {
-        let mut lazy = false;
+    /// 给每个能收的订阅发一批;`got` 是这一步收了几条更新,有完整下发的话再接着发到差不多一样多。
+    /// `bulk`:现在许不许做完整下发;`exempt`:写内核的不管它,总是许。返回(还有没有立即能做的, 有没有因压力缓着的)。
+    ///
+    /// 只发一批的话,有人不停地换整张表时,收的是发的八倍,完整下发大半时间在等它。多发的是所有订阅合起来算:
+    /// 对端再多,收的也不会饿着。谁都放不下了就停,不等。
+    fn drain(&mut self, bulk: bool, exempt: bool, got: usize) -> (bool, bool) {
         // 在途的每条都带着填好的属性。内存紧时只留两批:快慢另由 `BulkPace` 管,对方照样接得上
         let cut = [false, true].map(|prompt| tight(&self.rib.pressure, prompt));
-        for _ in 0..self.ready.len() {
-            let Some(id) = self.ready.pop_front() else {
-                break;
-            };
-            let Some(mut s) = self.subs.get_mut(id as usize).and_then(Option::take) else {
-                continue;
-            };
-            s.queued = false;
-            let few = cut[usize::from(s.q.prompt)];
-            if !s.q.credit(self.id, few) {
-                s.stalled = true;
+        self.fed = 0;
+        let (mut lazy, mut again) = (false, false);
+        loop {
+            let before = self.fed;
+            for _ in 0..self.ready.len() {
+                // 半路停下,下一步就从还没多发的那个接着来
+                if again && self.fed >= got {
+                    break;
+                }
+                let Some(id) = self.ready.pop_front() else {
+                    break;
+                };
+                let Some(mut s) = self.subs.get_mut(id as usize).and_then(Option::take) else {
+                    continue;
+                };
+                let feed = bulk || exempt && s.q.prompt;
+                if again && !(feed && s.feed.is_some() && !s.barred) {
+                    self.ready.push_back(id);
+                    self.subs[id as usize] = Some(s);
+                    continue;
+                }
+                s.queued = false;
+                let few = cut[usize::from(s.q.prompt)];
+                if !s.q.credit(self.id, few) {
+                    s.stalled = true;
+                    self.subs[id as usize] = Some(s);
+                    continue;
+                }
+                let mut more = self.fill(&mut s, feed);
+                // 给 ROA 快照的一次发满窗口:每步只发一批的话,进得比出得快,越落越远
+                while more && s.ch.is_none() && s.q.credit(self.id, few) {
+                    more = self.fill(&mut s, feed);
+                }
+                if more {
+                    s.queued = true;
+                    self.ready.push_back(id);
+                } else if s.feed.is_some() && !s.barred {
+                    // 只剩完整下发,而且现在不许做
+                    lazy = true;
+                    s.queued = true;
+                    self.ready.push_back(id);
+                }
                 self.subs[id as usize] = Some(s);
-                continue;
             }
-            let feed = bulk || exempt && s.q.prompt;
-            let mut more = self.fill(&mut s, feed);
-            // 给 ROA 快照的一次发满窗口:每步只发一批的话,进得比出得快,越落越远
-            while more && s.ch.is_none() && s.q.credit(self.id, few) {
-                more = self.fill(&mut s, feed);
+            if self.fed >= got || self.fed == before {
+                break;
             }
-            if more {
-                s.queued = true;
-                self.ready.push_back(id);
-            } else if s.feed.is_some() && !s.barred {
-                // 只剩完整下发,而且现在不许做
-                lazy = true;
-                s.queued = true;
-                self.ready.push_back(id);
-            }
-            self.subs[id as usize] = Some(s);
+            again = true;
         }
         // `ready` 里只剩缓着的时,不算忙
         let busy = self.ready.iter().any(|id| {
@@ -3817,6 +3844,7 @@ impl Shard {
             due.for_each(|m| m.due[REST] = base + kept);
         }
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
+            let had = b.items.len();
             let mut look = self.rib.tuning.quantum.max(max) * 2;
             let top = self.tab(s.table).nets.top();
             while at < top && b.items.len() < max && look > 0 {
@@ -3841,6 +3869,7 @@ impl Shard {
                     }
                 }
             }
+            self.fed += b.items.len() - had;
             s.feed = Some((feed, at));
             if at >= self.tab(s.table).nets.top() {
                 b.feed_end = Some(feed);
@@ -4659,7 +4688,7 @@ mod tests {
             let exempt = slow[0] > 1 && slow[1] <= 1;
             // 正歇着:只有写内核的、而且只因保守模式才歇的,照样下发
             for _ in 0..40 {
-                s.drain(false, exempt);
+                s.drain(false, exempt, 0);
             }
             let out = |q: &SubQueue| std::iter::from_fn(|| q.pop()).count();
             assert_eq!(out(&q[0]), 0);
@@ -4679,7 +4708,7 @@ mod tests {
                 }
             }
             for _ in 0..40 {
-                s2.drain(true, exempt);
+                s2.drain(true, exempt, 0);
             }
             assert_eq!(
                 [out(&q[0]), out(&q[1])],
@@ -5119,6 +5148,16 @@ mod tests {
         p: &PeerRef,
         r: Option<(&Arc<Host>, u32, u32)>,
     ) {
+        let m = bgp_msg(s, ch, k, p, r);
+        s.message(m);
+    }
+    fn bgp_msg(
+        s: &Shard,
+        ch: ChannelId,
+        k: u32,
+        p: &PeerRef,
+        r: Option<(&Arc<Host>, u32, u32)>,
+    ) -> Msg {
         let given = r.map(|(h, asn, med)| {
             let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, 100);
             a.bgp = Some(p.clone());
@@ -5150,12 +5189,12 @@ mod tests {
             raw: RawPart::None,
         }];
         let at = BTime::now();
-        s.message(Msg::Updates {
+        Msg::Updates {
             ch,
             items,
             attrs,
             at,
-        });
+        }
     }
     fn nth(k: u32) -> Net {
         Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap())
@@ -5177,6 +5216,72 @@ mod tests {
         let id = s.subs.iter().position(|x| x.is_some()).unwrap();
         (id, q)
     }
+    /// 一步里收得多,完整下发就跟着多发;几个对端合起来算,放不下的不挡别人,也不挡收。
+    #[test]
+    fn a_feed_keeps_up_with_what_comes_in() {
+        const BATCH: usize = 128;
+        // 更新一直从二号来,一直落选,不产生要发的变化
+        let busy = |s: &mut Shard, n: u32, p: &PeerRef, h: &Arc<Host>| {
+            let one = |k| Tagged::from(bgp_msg(s, CH, k, p, Some((h, 1, 1))));
+            let mut buf = Taken {
+                main: (0..n).map(one).collect(),
+                ..Taken::default()
+            };
+            s.step(&mut buf);
+        };
+        // (几个对端, 收几条, 其中一个卡住, 这一步各发几批)
+        for (peers, got, stuck, want) in [
+            (1, 0, false, vec![1]),
+            (1, 100, false, vec![1]),
+            (1, 512, false, vec![4]),
+            (1, 4000, false, vec![8]),
+            (4, 1024, false, vec![2; 4]),
+            (4, 1025, false, vec![3, 2, 2, 2]),
+            (16, 1024, false, vec![1; 16]),
+            (2, 640, true, vec![0, 5]),
+            (1, 1024, true, vec![0]),
+        ] {
+            let mut s = bgp_shard(512);
+            let (p, late) = (peer(1, false), peer(2, false));
+            let h = track(&s, 1, 1);
+            for k in 0..20_000 {
+                bgp(&mut s, k, &p, Some((&h, 1, 0)));
+            }
+            idle(&mut s);
+            let q: Vec<_> = (0..peers)
+                .map(|i| Arc::new(SubQueue::new(i, 1, 8, false)))
+                .collect();
+            for x in &q {
+                s.sub_start(x.clone(), T, ExportMode::Optimal, 1, 1);
+                // 没有通道的是 ROA 快照,一次发满窗口
+                s.subs[x.id as usize].as_mut().unwrap().ch = Some(ChannelId(9));
+            }
+            if stuck {
+                // 头一个从不取,压满为止
+                for _ in 0..10 {
+                    s.step(&mut Taken::default());
+                    for x in &q[1..] {
+                        while x.pop().is_some() {}
+                    }
+                }
+            }
+            let stood = if stuck { 8 } else { 0 };
+            busy(&mut s, got, &late, &h);
+            let mut sent: Vec<usize> = Vec::new();
+            for (i, x) in q.iter().enumerate() {
+                let v: Vec<usize> = std::iter::from_fn(|| x.pop())
+                    .map(|b| b.1.items.len())
+                    .collect();
+                assert!(v.iter().all(|n| *n == BATCH), "{v:?}");
+                sent.push(v.len() - if i == 0 { stood } else { 0 });
+            }
+            assert_eq!(sent, want, "{peers} {got} {stuck}");
+            // 收的一条没落下
+            let c = s.chans[0].as_ref().unwrap();
+            assert_eq!(c.l.sh.stats[0].imp_routes.load(Relaxed), 20_000 + got);
+        }
+    }
+
     /// 前缀排在哪条队里,没排着为 `None`。
     fn lane_of(s: &Shard, sub: usize, k: u32) -> Option<Lane> {
         let n = s.tab(T).nets.find(&nth(k))?;
