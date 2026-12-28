@@ -930,6 +930,27 @@ impl Worker {
         }
     }
 
+    /// 别的 VRF 的接收套接字开、关端口共用;返回有没有这样的套接字。
+    ///
+    /// 不同 VRF 的 BFD 用同一个端口,没绑设备的那个会挡住别人,除非绑的那一刻两边都允许。用
+    /// `SO_REUSEPORT`:内核只让同一用户的套接字共用,别的用户的进程挤不进来截报文;绑的设备不同,
+    /// 也不会被归成一组分摊报文。绑完就关,平时仍是独占。没有哪个实例写 `vrf` 时没有"别的 VRF"。
+    fn share_ports(&self, vrf: IfIndex, on: bool) -> bool {
+        let other = |x: &&Inst| x.b.config().vrf.unwrap_or_default() != vrf;
+        let mut any = false;
+        for (s, _, owner) in self.insts.iter().filter(other).flat_map(|x| &x.rx) {
+            any |= owner.is_none() && s.set_reuse_port(on).is_ok();
+        }
+        any
+    }
+
+    /// 这个 VRF 里是不是已经有实例在听这个端口。
+    fn has_rx(&self, vrf: IfIndex, af: AddrFamily, multihop: bool) -> bool {
+        let same = |x: &&Inst| x.b.config().vrf.unwrap_or_default() == vrf;
+        let mut rx = self.insts.iter().filter(same).flat_map(|x| &x.rx);
+        rx.any(|(s, mh, owner)| owner.is_none() && *mh == multihop && s.family() == af)
+    }
+
     /// 打开还没开成的套接字。设备仍不在的继续留着;别的错误记日志后放弃,与 bird 相同。
     fn reopen(&mut self, i: usize) {
         let Some(x) = self.insts.get_mut(i) else {
@@ -938,35 +959,30 @@ impl Worker {
         let c = x.b.config().clone();
         let mut errors = Vec::new();
         let vrf = c.vrf.unwrap_or_default();
-        // 别的 VRF 的实例用同一个端口。没绑设备的那个会挡住别人,除非绑的那一刻两边都允许共用;
-        // 绑完马上关掉,免得别的进程也能绑上来截走报文
-        let elsewhere = |x: &&Inst| x.b.config().vrf.unwrap_or_default() != vrf;
-        let share = |on: bool, v: &[Inst]| -> bool {
-            let rx = v.iter().filter(elsewhere).flat_map(|x| &x.rx);
-            let mut any = false;
-            for r in rx.filter(|r| r.2.is_none()) {
-                any |= r.0.set_reuse_addr(on).is_ok();
-            }
-            any
-        };
-        let shared = !x.want_rx.is_empty() && share(true, &self.insts);
-        let Some(x) = self.insts.get_mut(i) else {
-            return;
-        };
-        match device(vrf, &self.ifaces) {
-            Err(_) => {}
-            Ok(dev) => {
-                for (af, mh) in std::mem::take(&mut x.want_rx) {
-                    let s = open_rx(&self.r, &c, af, None, dev.as_deref(), mh, shared);
-                    match s.and_then(|s| s.set_reuse_addr(false).map(|()| s)) {
-                        Ok(s) => x.rx.push((s, mh, None)),
-                        Err(e) => errors.push(e),
+        // 设备不在就什么也不碰,接着等
+        if let Ok(dev) = device(vrf, &self.ifaces) {
+            let want = std::mem::take(&mut x.want_rx);
+            let shared = !want.is_empty() && self.share_ports(vrf, true);
+            for (af, mh) in want {
+                // 内核碰到头一个允许共用的就放行,不再往后看,所以同一个 VRF 里开重了要自己拦:
+                // 不带共用去绑,照样报占用
+                let share = shared && !self.has_rx(vrf, af, mh);
+                let s = open_rx(&self.r, &c, af, None, dev.as_deref(), mh, share);
+                let s = s.and_then(|s| {
+                    if share {
+                        s.set_reuse_port(false)?;
                     }
+                    Ok(s)
+                });
+                match (s, self.insts.get_mut(i)) {
+                    (Ok(s), Some(x)) => x.rx.push((s, mh, None)),
+                    (Err(e), _) => errors.push(e),
+                    _ => {}
                 }
             }
-        }
-        if shared {
-            share(false, &self.insts);
+            if shared {
+                self.share_ports(vrf, false);
+            }
         }
         let Some(x) = self.insts.get_mut(i) else {
             return;
@@ -1023,11 +1039,12 @@ fn open_rx(
             ..Default::default()
         },
         bind: bind.map(|b| b.0),
-        reuse_addr: share,
+        reuse_port: share,
         want_dst: true,
         want_ttl: !multihop,
         rcvbuf: 1 << 20,
         no_csum6: c.zero_udp6_checksum_rx,
+        ..Default::default()
     };
     let port = if multihop {
         MULTIHOP_PORT

@@ -434,6 +434,8 @@ pub struct DgramOpts {
     /// 允许别的套接字绑同一个 UDP 端口。默认不许:两边都开时,别的进程也能绑上来截走报文。
     /// BIRD 只要指定了端口就开;UDP 没有 TIME_WAIT,重启用不着它。
     pub reuse_addr: bool,
+    /// 允许同一用户的套接字绑同一个 UDP 端口(`SO_REUSEPORT`),别的用户不行。
+    pub reuse_port: bool,
 }
 
 impl DgramSocket {
@@ -449,6 +451,9 @@ impl DgramSocket {
         }
         if o.reuse_addr {
             set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        }
+        if o.reuse_port {
+            set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
         }
         bind(fd, o.bind.unwrap_or(af.unspecified()), port, o.common.scope)?;
         Ok(s)
@@ -612,9 +617,12 @@ impl DgramSocket {
         )
     }
     /// 绑好之后再开关:内核只在别人来绑的那一刻看。
-    pub fn set_reuse_addr(&self, on: bool) -> io::Result<()> {
+    pub fn set_reuse_port(&self, on: bool) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
-        set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, on.into())
+        set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, on.into())
+    }
+    pub fn family(&self) -> Af {
+        self.af
     }
     pub fn set_broadcast(&self) -> io::Result<()> {
         set_int(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BROADCAST, 1)
@@ -924,16 +932,20 @@ mod tests {
                 bind_dev: Some("lo".into()),
                 ..Default::default()
             },
-            reuse_addr: true,
+            reuse_port: true,
             ..Default::default()
         };
         let a = DgramSocket::udp(Af::V4, 0, &DgramOpts::default()).unwrap();
         let port = sock_name(a.as_raw_fd(), libc::getsockname).unwrap().1;
         assert!(DgramSocket::udp(Af::V4, port, &on_lo()).is_err());
-        a.set_reuse_addr(true).unwrap();
+        a.set_reuse_port(true).unwrap();
+        // 只开了 SO_REUSEADDR 的挤不进来
+        let mut thief = on_lo();
+        (thief.reuse_port, thief.reuse_addr) = (false, true);
+        assert!(DgramSocket::udp(Af::V4, port, &thief).is_err());
         let b = DgramSocket::udp(Af::V4, port, &on_lo()).unwrap();
-        a.set_reuse_addr(false).unwrap();
-        b.set_reuse_addr(false).unwrap();
+        a.set_reuse_port(false).unwrap();
+        b.set_reuse_port(false).unwrap();
         // 关掉之后两个都还开着,别人绑不上来
         assert!(DgramSocket::udp(Af::V4, port, &on_lo()).is_err());
         drop(a);
