@@ -25,6 +25,7 @@ mod rib;
 mod roa;
 mod shard;
 mod slab;
+mod sources;
 mod sync;
 mod tabs;
 mod trial;
@@ -42,4 +43,5 @@ pub use query::{
 };
 pub use recheck::{RecheckNow, RecheckReport};
 pub use rib::{Changed, Channel, Fence, ProtoInfo, Rib, RibConfig, RibError, MAX_SHARDS};
+pub use sources::SourceBounds;
 pub use trial::{Trial, TrialKind, TrialResult};

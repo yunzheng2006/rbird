@@ -26,7 +26,7 @@ rib.iface_event(&ev);                                       // 接口线程把�
 
 | 方法 | 作用 |
 |---|---|
-| `source(private) -> RouteSrc` | 取来源;add-path 用收到的 path id,其余传 0 |
+| `source(private) -> RouteSrc` | 取来源;add-path 用收到的 path id,其余传 0。全局编号转圈用,跳过还占着的,见 `sources.rs` |
 | `update(RouteUpdate)` | 校验、填递归下一跳、跑入方向过滤器、攒批。不阻塞 |
 | `op(ChannelOp)` | 刷新开始 / 结束、LLGR、清空;与更新保序,也受收件箱上限约束:之后 `is_blocked()` 为真就要等 `waker` 再 `flush()` |
 | `flush() -> bool` | 把攒的发出去。处理完一批报文就调一次。返回假:分片忙,先别读套接字,等 `waker` |

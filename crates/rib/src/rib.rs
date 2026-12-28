@@ -14,6 +14,7 @@ use crate::query::*;
 use crate::recheck::{Budget, RecheckNow, RecheckReport};
 use crate::roa::{RoaBuild, RoaTable};
 use crate::shard::{DropKept, Msg, Shard, Urgent};
+use crate::sources::{SourceBounds, Sources};
 use crate::sync::{lock, Mutex};
 use crate::trial::{Trial, TrialResult};
 use crate::wave::{Clock, Pending, Tagged};
@@ -65,69 +66,6 @@ impl OpsTable {
     #[inline]
     pub fn get(&self, c: ProtoClass) -> Option<&dyn RouteOps> {
         self.0.get(c as usize)?.as_deref()
-    }
-}
-
-/// 路由来源的登记:分配全局编号,没有路由用着的定期清掉。
-/// add-path 的对端可以不断换 path id,不清理会一直涨。
-#[derive(Default)]
-pub(crate) struct Sources {
-    /// (登记表, 到多少个时清理)
-    map: Mutex<(SrcMap, usize)>,
-    next: AtomicU32,
-    gen: AtomicU32,
-}
-type SrcMap = HashMap<(ProtoId, u32), SrcInfo>;
-struct SrcInfo {
-    src: RouteSrc,
-    refs: u32,
-    used: Instant,
-}
-/// 平时允许多少个闲着的来源。
-const IDLE_SOURCES: usize = 4096;
-/// 闲多久才清:还在队列里的更新要来得及用上。
-const SOURCE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
-impl Sources {
-    /// 清理过一次加一:各导入句柄据此扔掉自己的缓存。
-    pub fn generation(&self) -> u32 {
-        self.gen.load(Acquire)
-    }
-    pub fn get(&self, proto: ProtoId, private: u32) -> RouteSrc {
-        let mut guard = lock(&self.map);
-        let (g, limit) = &mut *guard;
-        let now = Instant::now();
-        if g.len() >= (*limit).max(IDLE_SOURCES) {
-            let n = g.len();
-            g.retain(|_, s| s.refs > 0 || now - s.used < SOURCE_TTL);
-            if g.len() < n {
-                self.gen.fetch_add(1, Release);
-            }
-            *limit = g.len() * 2;
-        }
-        let e = g.entry((proto, private)).or_insert_with(|| SrcInfo {
-            src: RouteSrc {
-                proto,
-                private,
-                // 编号只增不减:清理后同名来源拿到新编号,不会和旧的混
-                global: self.next.fetch_add(1, Relaxed) + 1,
-            },
-            refs: 0,
-            used: now,
-        });
-        e.used = now;
-        e.src
-    }
-    pub fn hold(&self, s: RouteSrc) {
-        if let Some(e) = lock(&self.map).0.get_mut(&(s.proto, s.private)) {
-            e.refs += 1;
-        }
-    }
-    pub fn release(&self, s: RouteSrc) {
-        if let Some(e) = lock(&self.map).0.get_mut(&(s.proto, s.private)) {
-            e.refs = e.refs.saturating_sub(1);
-            e.used = Instant::now();
-        }
     }
 }
 
@@ -707,6 +645,11 @@ impl Rib {
         if let Some(t) = self.inner.roa_table(t) {
             t.filling.store(on, Release);
         }
+    }
+    /// 只给测试用:把来源编号的范围、清理的间隔改小。
+    #[doc(hidden)]
+    pub fn set_source_bounds(&self, b: SourceBounds) {
+        self.inner.sources.set_bounds(b);
     }
     /// 收齐了,或者不再等了:还留着的都该重判了。导入方看到 [`Importer::recheck_due`] 才动手,要去叫它们。
     /// `which`:哪些通道。没有导入句柄的没人来做,这里直接收掉。
