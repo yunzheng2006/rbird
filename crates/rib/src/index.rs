@@ -53,6 +53,10 @@ impl Index {
     pub fn find(&self, h: u64, eq: impl FnMut(&u32) -> bool) -> Option<u32> {
         self.blocks[block(h)].find(h, eq).copied()
     }
+    /// 每个编号来一次。
+    pub fn each(&self, mut f: impl FnMut(u32)) {
+        self.blocks.iter().flatten().for_each(|i| f(*i));
+    }
     /// 放进去;调用者保证原来没有。`hash` 由编号算出放进来时用的那个哈希。
     pub fn insert(&mut self, h: u64, i: u32, hash: impl Fn(u32) -> u64) {
         let t = &mut self.blocks[block(h)];

@@ -12,7 +12,8 @@ use crate::neigh::{self, Ifaces};
 use crate::tx::{Queue, Write};
 use crate::update::{self, Ctx};
 use crate::util::Rng;
-use rbird_bgp_types::attr;
+use rbird_bgp_types::{aspath, attr};
+use rbird_core::flow::Pins;
 use rbird_core::*;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -332,7 +333,9 @@ impl ExportRules {
     }
     /// 同上,还没拼成路由时用。
     pub fn passes(&self, src: ProtoId, a: &RouteAttrs) -> bool {
-        preexport(&self.x, &self.cf, self.af, src, &a.ext, a.bgp.as_deref())
+        // 没通过校验的 flowspec 不往外发;自己配的不校验
+        let failed = self.af.is_flow() && a.dest == Dest::Unreachable && a.bgp.is_some();
+        !failed && preexport(&self.x, &self.cf, self.af, src, &a.ext, a.bgp.as_deref())
     }
     /// 只凭来历就能断定 [`allows`](Self::allows) 必定答假。
     pub fn never(&self, src: ProtoId, peer: Option<&PeerRef>) -> bool {
@@ -1844,7 +1847,8 @@ impl Session {
                 .and_then(|i| if v4 { i.addr4() } else { i.addr6() })
                 .map(|a| a.ip);
         }
-        self.chans[i].has_next_hop = a.is_some();
+        // flowspec 不带下一跳,这里算出来的只用来显示
+        self.chans[i].has_next_hop = a.is_some() || cc.af.is_flow();
         self.chans[i].memo = None;
         self.chans[i].group = None;
         let Some(mut addr) = a else {
@@ -2404,7 +2408,11 @@ impl Session {
     ) -> Result<Option<RouteAttrs>, u8> {
         let cf = self.cf.clone();
         let cc = &cf.channels[i];
-        let nh = update::decode_next_hop(nh).ok_or(9u8)?;
+        let flow = cc.af.is_flow();
+        let nh = match flow {
+            true => None,
+            false => Some(update::decode_next_hop(nh).ok_or(9u8)?),
+        };
         let mut ok = true;
         let mut bad = |me: &mut Self, s: String| {
             me.report(LogClass::Remote, s);
@@ -2413,12 +2421,16 @@ impl Session {
         let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::None, cc.preference);
         a.from = self.remote_ip;
         a.bgp = self.peer.clone();
-        if let Err(e) = self.resolve_next_hop(i, cc, nh, &mut a) {
-            bad(self, format!("Invalid NEXT_HOP attribute - {e}"));
-        }
         a.ext = ext.clone();
-        if a.ext.find(attr::NEXT_HOP).map(|e| e.value) != Some(nh.into()) {
-            a.ext.put_bgp(attr::NEXT_HOP, nh.into());
+        if let Some(nh) = nh {
+            if let Err(e) = self.resolve_next_hop(i, cc, nh, &mut a) {
+                bad(self, format!("Invalid NEXT_HOP attribute - {e}"));
+            }
+            if a.ext.find(attr::NEXT_HOP).map(|e| e.value) != Some(nh.into()) {
+                a.ext.put_bgp(attr::NEXT_HOP, nh.into());
+            }
+        } else {
+            a.ext.unset(attr::code(attr::NEXT_HOP));
         }
         if aigp_seen && cc.aigp != Some(true) {
             self.report(
@@ -2480,6 +2492,7 @@ impl Session {
                 via: nh.addr,
                 ll: ll.map(IpAddr::V6),
                 labels: Default::default(),
+                flow: None,
             };
             if self.recursive.as_deref() != Some(&r) {
                 self.recursive = Some(Arc::new(r));
@@ -2521,9 +2534,32 @@ impl Session {
         }
         let min = if af.is_ipv4() { 4 } else { 5 };
         let mut nets = Vec::with_capacity(d.len() / min + 1);
+        let mut pins = Pins::default();
         let mut r = Ok(());
         while !d.is_empty() {
-            match update::next_nlri(&mut d, af.is_ipv4(), add_path) {
+            let next = match af.is_flow() {
+                false => update::next_nlri(&mut d, af.is_ipv4(), add_path),
+                true => match update::next_flow(&mut d, af.is_ipv4(), add_path, attrs.is_some()) {
+                    // 撤的是谁也没在用的规则;要是在收,就是编号用完了:只丢这一条
+                    Ok(None) => {
+                        if attrs.is_some() {
+                            self.report(LogClass::Error, "Too many flowspec rules, one ignored");
+                        }
+                        continue;
+                    }
+                    Ok(Some((id, net, pin))) => {
+                        pins.extend(Some(pin));
+                        Ok((id, net))
+                    }
+                    Err(why) => {
+                        if let Some(w) = why {
+                            self.report(LogClass::Remote, format_args!("Invalid flow route: {w}"));
+                        }
+                        Err(1)
+                    }
+                },
+            };
+            match next {
                 Ok((id, net)) => nets.push((net, id)),
                 Err(e) => {
                     r = Err(e);
@@ -2539,14 +2575,94 @@ impl Session {
                 );
             }
         }
+        let cc = &self.cf.channels[i];
+        if let (Some(t), Some(a)) = (cc.base_table.filter(|_| cc.validate), &attrs) {
+            // 占着的跟着各批走,这一份到这里才放
+            self.check_flows(i, t, a, nets);
+            drop(pins);
+            return r;
+        }
         if !nets.is_empty() {
             self.out.push_back(Output::Routes(RouteBatch {
                 channel: i,
                 attrs,
                 nets,
+                pins,
             }));
         }
         r
+    }
+
+    /// flowspec 规则要校验来源(`rt_flowspec_check()`)。不用看单播表就知道的当场定下,其余的交给路由表:
+    /// 结果随单播表变。先后也照官方:没写目的前缀的不过,然后内部邻居、路径为空的通过,再看单播表。
+    ///
+    /// 已知差距(官方也这样):v6 的目的前缀带偏移时,照偏移之前补 0 的前缀去查。`dst ::/64 offset 64` 实际管着
+    /// 所有地址,只要对端给了默认路由就能通过。RFC 8956 只认偏移为 0 的。要挡住,入方向过滤器按 `net.dst` 只收
+    /// 自己的前缀。
+    ///
+    /// 同一条报文里目的前缀相同的连着的规则共用一份属性。
+    fn check_flows(
+        &mut self,
+        channel: usize,
+        table: TableId,
+        a: &Arc<RouteAttrs>,
+        nets: Vec<(Net, u32)>,
+    ) {
+        let interior = self.cf.is_interior();
+        let path = match a.get(attr::code(attr::AS_PATH)) {
+            Some(AttrRef::AsPath(p)) => p,
+            _ => &[],
+        };
+        let rule = |dst, via| Recursive {
+            table,
+            via,
+            ll: None,
+            labels: Default::default(),
+            flow: Some(Arc::new(FlowRule {
+                dst,
+                // 内部邻居给的不比这个;留着的话,对端换着填就能让同一个前缀反复算
+                asn: match interior {
+                    true => 0,
+                    false => aspath::first_regular(path).unwrap_or(0),
+                },
+                originator: a.get_u32(attr::code(attr::ORIGINATOR_ID)).unwrap_or(0),
+                from: a.from,
+                interior,
+            })),
+        };
+        let mut last: Option<(Option<Net>, RouteBatch)> = None;
+        for (net, id) in nets {
+            let dst = match net {
+                _ if !rbird_core::flow::has_dst(&net) => None,
+                Net::Flow4(p, _) => Some((Net::Ip4(p), IpAddr::V4(p.addr()))),
+                Net::Flow6(p, _) => Some((Net::Ip6(p), IpAddr::V6(p.addr()))),
+                _ => None,
+            };
+            let key = dst.map(|d| d.0);
+            if let Some((_, b)) = last.as_mut().filter(|l| l.0 == key) {
+                b.nets.push((net, id));
+                b.pins.hold(&net);
+                continue;
+            }
+            let mut a = (**a).clone();
+            match dst {
+                None => a.dest = Dest::Unreachable,
+                // 只有联盟段的也算空(`rta_as_path_is_empty()`)
+                Some(_) if interior && aspath::length(path) == 0 => {}
+                Some((dst, via)) => a.recursive = Some(Arc::new(rule(dst, via))),
+            }
+            let mut b = RouteBatch {
+                channel,
+                attrs: Some(Arc::new(a)),
+                nets: vec![(net, id)],
+                pins: Pins::default(),
+            };
+            b.pins.hold(&net);
+            if let Some((_, b)) = last.replace((key, b)) {
+                self.out.push_back(Output::Routes(b));
+            }
+        }
+        self.out.extend(last.map(|l| Output::Routes(l.1)));
     }
 
     // ── 发 ────────────────────────────────────────────────
@@ -2606,8 +2722,10 @@ impl Session {
                 k.memo = Some((r.attrs.clone(), a.clone()));
             }
         }
-        k.q.push(c.net, id, attrs);
-        self.want_update(ch);
+        k.q.change(c.net, id, attrs, c.replaces);
+        if !k.q.is_empty() {
+            self.want_update(ch);
+        }
     }
 
     fn want_update(&mut self, ch: usize) {
@@ -2655,6 +2773,7 @@ impl Session {
     fn one_event(&mut self, ch: usize, e: ExportEvent, h: &mut Handed) -> Option<ExportEvent> {
         match &e {
             ExportEvent::Route(r) if r.new.is_some() && self.room(ch) == 0 => return Some(e),
+            ExportEvent::Route(_) if self.chans[ch].q.full() => return Some(e),
             ExportEvent::Route(r) => self.announce(ch, r),
             ExportEvent::FeedBegin { initial, .. } => self.feed_begin(ch, *initial),
             ExportEvent::FeedEnd { .. } => {
@@ -3233,6 +3352,7 @@ impl Session {
                         .then_some((k.next_hop.addr, k.next_hop.ll.map(IpAddr::V6))),
                     igp_table_ip4: cc.igp_table_ip4,
                     igp_table_ip6: cc.igp_table_ip6,
+                    base_table: cc.base_table,
                     intake: k.intake,
                     tx_pending: k.q.pending(),
                 })

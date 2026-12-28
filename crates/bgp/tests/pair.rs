@@ -1487,3 +1487,165 @@ fn corrupted_stream_never_panics() {
         p.run(20);
     }
 }
+
+/// 两头只有 flow4 的会话:规则过得去、撤得掉;撤没见过的规则,全进程共用的规则表一条不多。
+#[test]
+fn flowspec_rules_come_and_go() {
+    use rbird_core::flow::*;
+    let rule = |k: u32| {
+        let mut b = Builder::default();
+        b.prefix(ty::DST, ip("198.51.100.0"), 24, 0);
+        b.ops(ty::DPORT, &[(OP_EQ, k)]);
+        b.finish(false).unwrap()
+    };
+    let mut p = pair(|c| c.channels = vec![channel(Af::FLOW4)]);
+    let ch = |net, new: Option<RouteAttrs>| RouteChange {
+        net,
+        path: None,
+        new: new.map(|a| Route {
+            net,
+            src: RouteSrc {
+                proto: ProtoId(9),
+                private: 0,
+                global: 1,
+            },
+            sender: ChannelId(9),
+            attrs: Arc::new(a),
+            lastmod: BTime(0),
+            filtered: false,
+        }),
+        replaces: false,
+        nh_group: None,
+        pin: FlowPin::of(&net),
+    };
+    let local = || RouteAttrs::new(RtsSource::Static, Dest::None, 200);
+    let (net, pin) = rule(40_001).into_net().unwrap();
+    p.n[A].s.announce(0, &ch(net, Some(local())));
+    p.run(1);
+    let got: Vec<_> = p.n[B].rib.iter().collect();
+    assert_eq!(got.len(), 1, "{:?}", p.n[B].log);
+    let ((n, _), a) = got[0];
+    assert_eq!(n, "flow4 { dst 198.51.100.0/24; dport 40001; }");
+    assert_eq!(a.dest, Dest::None);
+    assert!(a.ext.next_hop().is_none(), "flowspec 没有下一跳");
+    p.n[A].s.announce(0, &ch(net, None));
+    p.run(1);
+    assert!(p.n[B].rib.is_empty());
+    drop(pin);
+
+    // 一条报文里撤几百条谁也没在用的规则:会话不断,什么也不留下,也不报给路由表
+    let ks = 41_000..41_300u32;
+    let mut d = vec![0, 1, 133];
+    ks.clone().for_each(|k| d.extend_from_slice(rule(k).wire()));
+    let mut m = vec![0, 0];
+    m.extend_from_slice(&(d.len() as u16 + 4).to_be_bytes());
+    m.extend_from_slice(&[0x90, 15]);
+    m.extend_from_slice(&(d.len() as u16).to_be_bytes());
+    m.extend_from_slice(&d);
+    p.inject(B, 2, &m);
+    p.run(1);
+    assert!(p.is_up());
+    assert!(ks.into_iter().all(|k| rule(k).known().is_none()));
+}
+
+/// 开了校验的一方:没写目的前缀的当场不通过;其余的带上要和单播表对的几样,各前缀各带各的。
+#[test]
+fn flowspec_rules_carry_what_validation_needs() {
+    use rbird_core::flow::*;
+    let rule = |dst: Option<&str>, k: u32| {
+        let mut b = Builder::default();
+        if let Some(d) = dst {
+            b.prefix(ty::DST, ip(d), 24, 0);
+        }
+        b.ops(ty::DPORT, &[(OP_EQ, k)]);
+        b.finish(false).unwrap()
+    };
+    let mut p = pair(|c| {
+        c.channels = vec![channel(Af::FLOW4)];
+        c.channels[0].validate = true;
+        c.channels[0].base_table = Some(TableId(1));
+    });
+    let mut d = vec![0, 1, 133, 0, 0];
+    for r in [
+        rule(Some("198.51.100.0"), 42_001),
+        rule(Some("198.51.100.0"), 42_002),
+        rule(None, 42_003),
+        rule(Some("203.0.113.0"), 42_004),
+    ] {
+        d.extend_from_slice(r.wire());
+    }
+    let mut a = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1];
+    a.extend_from_slice(&64496u32.to_be_bytes());
+    a.extend_from_slice(&[0x90, 14]);
+    a.extend_from_slice(&(d.len() as u16).to_be_bytes());
+    a.extend_from_slice(&d);
+    let mut m = vec![0, 0];
+    m.extend_from_slice(&(a.len() as u16).to_be_bytes());
+    m.extend_from_slice(&a);
+    p.inject(B, 2, &m);
+    p.run(1);
+    assert!(p.is_up());
+    let from = p.n[B].rib.values().next().unwrap().from;
+    let got: Vec<_> = (42_001..42_005)
+        .map(|k| {
+            let mut all = p.n[B].rib.iter();
+            let a = all.find(|x| x.0 .0.contains(&k.to_string())).unwrap().1;
+            let r = a.recursive.as_ref();
+            (
+                r.map(|r| (r.table, (**r.flow.as_ref().unwrap()).clone())),
+                a.dest.clone(),
+            )
+        })
+        .collect();
+    let want = |s: &str| {
+        let r = FlowRule {
+            dst: Net::Ip4(Prefix4::masked(s.parse().unwrap(), 24).unwrap()),
+            asn: 64496,
+            originator: 0,
+            from,
+            interior: false,
+        };
+        (Some((TableId(1), r)), Dest::None)
+    };
+    let one = want("198.51.100.0");
+    let no = (None, Dest::Unreachable);
+    assert_eq!(got, [one.clone(), one, no, want("203.0.113.0")]);
+}
+
+/// 内部邻居、路径长度是 0 的不用看单播表;只有联盟段的长度也是 0。
+#[test]
+fn flowspec_from_inside_with_an_empty_path_is_accepted() {
+    use rbird_core::flow::*;
+    let mut p = pair(|c| {
+        (c.local_as, c.remote_as) = (64496, 64496);
+        c.confederation = 64500;
+        c.confederation_member = true;
+        c.channels = vec![channel(Af::FLOW4)];
+        c.channels[0].validate = true;
+        c.channels[0].base_table = Some(TableId(1));
+    });
+    let send = |p: &mut Pair, port: u32, path: &[u8]| {
+        let mut b = Builder::default();
+        b.prefix(ty::DST, ip("198.51.100.0"), 24, 0);
+        b.ops(ty::DPORT, &[(OP_EQ, port)]);
+        let mut d = vec![0, 1, 133, 0, 0];
+        d.extend_from_slice(b.finish(false).unwrap().wire());
+        let mut a = vec![0x40, 1, 1, 0, 0x40, 2, path.len() as u8];
+        a.extend_from_slice(path);
+        a.extend_from_slice(&[0x40, 5, 4, 0, 0, 0, 100, 0x80, 14, d.len() as u8]);
+        a.extend_from_slice(&d);
+        let mut m = vec![0, 0];
+        m.extend_from_slice(&(a.len() as u16).to_be_bytes());
+        m.extend_from_slice(&a);
+        p.inject(B, 2, &m);
+        p.run(1);
+        assert!(p.is_up());
+        let mut all = p.n[B].rib.iter();
+        let r = all.find(|x| x.0 .0.contains(&port.to_string())).unwrap().1;
+        (r.recursive.is_none(), r.dest.clone())
+    };
+    let ok = (true, Dest::None);
+    assert_eq!(send(&mut p, 43_001, &[]), ok);
+    assert_eq!(send(&mut p, 43_002, &[3, 1, 0, 0, 0xfb, 0xf1]), ok);
+    assert!(!send(&mut p, 43_003, &[2, 1, 0, 0, 0xfb, 0xf1]).0);
+}

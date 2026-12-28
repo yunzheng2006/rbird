@@ -98,6 +98,7 @@ impl SymTab for Syms<'_> {
             Value::Ip(ip) => Some((Net::host(rbird_conf::lang::net::from_v6(*ip)), true)),
             Value::Net(n) => match &**n {
                 FNet::Core(n) => Some((*n, false)),
+                FNet::Flow(f) => Some(((**f).clone().into_net()?.0, false)),
                 _ => None,
             },
             _ => None,
@@ -105,6 +106,12 @@ impl SymTab for Syms<'_> {
     }
     fn is_keyword(&self, w: &str) -> bool {
         rbird_conf::is_keyword(w)
+    }
+    /// 占不占着都行:表里有的由表占着;编号不重用,没人用的规则放手以后也查不到别的头上。
+    fn flow(&self, text: &str) -> Result<(Net, usize), String> {
+        let (f, used) = rbird_conf::cli::parse_flow(self.0, text).map_err(|e| e.msg)?;
+        let (net, _) = f.into_net().ok_or("Too many flowspec rules")?;
+        Ok((net, used))
     }
     fn filter_len(&self, text: &str) -> Result<usize, String> {
         rbird_conf::cli::parse_filter(self.0, text)
@@ -1925,7 +1932,7 @@ impl Daemon {
                 TableArg::All => {
                     // 新定义的在后;BIRD 的链表次序就是定义次序
                     tables.extend(cfg.tables.iter().map(|t| (t.id, None)));
-                    explicit = true;
+                    (named, explicit) = (false, true);
                 }
                 TableArg::Import(p, c) | TableArg::Export(p, c) => {
                     let x = live(p)?;
@@ -1952,6 +1959,9 @@ impl Daemon {
                     explicit = true;
                 }
             }
+        }
+        if a.indirect {
+            (named, explicit) = (false, false);
         }
         let up = |p: &Proto, id: ChannelId| {
             p.chans

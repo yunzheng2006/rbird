@@ -20,6 +20,7 @@ use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
+use rbird_core::flow::Pins;
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -122,6 +123,8 @@ pub(crate) enum Msg {
         items: Items,
         attrs: Gifts,
         at: BTime,
+        /// 处理完才放手:这中间进了表的,表自己占着。
+        pins: Pins,
     },
     Op {
         ch: ChannelId,
@@ -604,7 +607,7 @@ struct Sub {
     /// 待发的前缀里哪几个来源的路由改过。只有逐条导出的(`Any`)用:同前缀里没改过的要跟着重过
     /// 一遍过滤器,但不再计数。
     news: HashMap<u32, News, ahash::RandomState>,
-    /// 还没报给对方的撤销次数。只有逐条导出的(`Any`)用,别的看待发集合就够。
+    /// 还没报给对方的撤销次数:逐条导出的(`Any`),和还没送过就忘掉的规则。别的看待发集合就够。
     gone: u32,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
@@ -617,7 +620,7 @@ struct Sub {
     /// 这一轮完整下发里带着撤销:这样的批收不回来(见 `fill`),就不多压。
     pinned: bool,
     ch: Option<ChannelId>,
-    /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 用。
+    /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 和 flowspec 的表用。
     sent: PagedBits,
     /// 换过最优、已经送出但对方歇着没来取的前缀:内核里还是更早的那条,见 [`Sub::behind`]。
     /// 只会多记(取走了一部分的不去抠),下次从空的压起时清掉。
@@ -677,6 +680,30 @@ impl Sub {
         self.q.set_waiting(me, self.queued());
         Shard::enqueue(ready, self, id);
         fresh
+    }
+
+    /// 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另几条里一个前缀最多一个。`nets`:表里几个前缀。
+    fn tidy(&mut self, nets: usize) {
+        const REST: usize = Lane::Rest as usize;
+        let rest = &mut self.lines[REST];
+        if rest.q.len() <= 1024 || rest.q.len() <= 2 * nets {
+            return;
+        }
+        let mut seen = PagedBits::default();
+        let p = &self.pending;
+        // 标记记的是"取到第几个",抽掉的要扣去
+        let (base, mut at, mut kept) = (rest.popped, 0u64, 0u64);
+        let mut due = self.marks.iter_mut().peekable();
+        rest.q.retain(|n| {
+            while let Some(m) = due.next_if(|m| m.due[REST] <= base + at) {
+                m.due[REST] = base + kept;
+            }
+            at += 1;
+            let keep = p.test(*n) && seen.set(*n);
+            kept += keep as u64;
+            keep
+        });
+        due.for_each(|m| m.due[REST] = base + kept);
     }
 
     /// 不用告诉它:没送过,现在也送不出去,只计数;或者首次下发还没走到这里,轮到时自然会送,
@@ -1231,6 +1258,7 @@ impl Shard {
                 items,
                 attrs,
                 at,
+                pins: _held,
             } => {
                 self.rib
                     .pressure
@@ -3178,12 +3206,25 @@ impl Shard {
             }
         });
         let (attrs, clues, mut seen) = (&self.attrs, &self.clues, Seen::default());
+        let empty = tables[t.index()].as_ref().is_some_and(|x| {
+            let h = x.nets.head(net);
+            x.nets.is_flow() && (h == NONE || self.rtes.get(h).filtered())
+        });
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every || dead) {
             for &id in &tab.subs {
                 let Some(Some(s)) = subs.get_mut(id as usize) else {
                     continue;
                 };
+                // 规则能换个不停,每条还拖着正文:还没送过就没了的不等对方来取,当场忘掉
+                if empty && !s.sent.test(net) && s.pending.clear(net) {
+                    tab.nets.drop_ref(net);
+                    s.news.remove(&net);
+                    s.gone += 1;
+                    s.tidy(tab.nets.len());
+                    s.q.set_waiting(me, s.queued());
+                    continue;
+                }
                 let hit = match s.mode {
                     ExportMode::Optimal => {
                         let net_of = || tab.nets.net(net);
@@ -3896,6 +3937,7 @@ impl Shard {
             bar: None,
             gone: std::mem::take(&mut s.gone),
             from: None,
+            pins: Pins::default(),
         };
         // 有几条就一次要够,不逐次翻倍
         let due = match s.feed {
@@ -3930,32 +3972,14 @@ impl Shard {
                     urgent |= matches!(lane, Lane::Vital | Lane::First)
                         || it.routes.is_empty()
                         || it.net.plen() == 0;
+                    b.pins.hold(&it.net);
                     b.items.push(it);
                 }
                 self.tab_mut(s.table).nets.drop_ref(n);
                 self.reap(s.table, n);
             }
         }
-        // 前缀来回变时 `Rest` 里会留下作废的编号,别让它一直长。另几条里一个前缀最多一个
-        const REST: usize = Lane::Rest as usize;
-        let rest = &mut s.lines[REST];
-        if rest.q.len() > 1024 && rest.q.len() > 2 * self.tab(s.table).nets.len() {
-            let mut seen = PagedBits::default();
-            let p = &s.pending;
-            // 标记记的是"取到第几个",抽掉的要扣去
-            let (base, mut at, mut kept) = (rest.popped, 0u64, 0u64);
-            let mut due = s.marks.iter_mut().peekable();
-            rest.q.retain(|n| {
-                while let Some(m) = due.next_if(|m| m.due[REST] <= base + at) {
-                    m.due[REST] = base + kept;
-                }
-                at += 1;
-                let keep = p.test(*n) && seen.set(*n);
-                kept += keep as u64;
-                keep
-            });
-            due.for_each(|m| m.due[REST] = base + kept);
-        }
+        s.tidy(self.tab(s.table).nets.len());
         if let (Some((feed, mut at)), true) = (s.feed, bulk) {
             let had = b.items.len();
             let start = at;
@@ -3979,6 +4003,7 @@ impl Shard {
                             blocked.unwrap_or(Pass::Unknown),
                             &mut b.attrs,
                         );
+                        b.pins.hold(&it.net);
                         b.items.push(it);
                     }
                 }
@@ -4070,7 +4095,7 @@ impl Shard {
             }
             r = self.rtes.next(r);
         }
-        if s.mode == ExportMode::Optimal {
+        if s.mode == ExportMode::Optimal || self.tab(s.table).nets.is_flow() {
             if routes.is_empty() {
                 s.sent.clear(net);
             } else {
@@ -5037,6 +5062,7 @@ mod tests {
             items,
             attrs,
             at: BTime::now(),
+            pins: Pins::default(),
         });
     }
 
@@ -5072,6 +5098,7 @@ mod tests {
             items,
             attrs,
             at,
+            pins: Pins::default(),
         });
     }
 
@@ -5086,6 +5113,7 @@ mod tests {
                     via: std::net::Ipv4Addr::new(203, 0, 113, k).into(),
                     ll: None,
                     labels: Default::default(),
+                    flow: None,
                 });
                 let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
                 h.set_for_test(1);
@@ -5164,6 +5192,7 @@ mod tests {
                     via: std::net::Ipv4Addr::new(203, 0, 113, k).into(),
                     ll: None,
                     labels: Default::default(),
+                    flow: None,
                 });
                 let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
                 h.set_for_test(1);
@@ -5238,6 +5267,7 @@ mod tests {
             via: std::net::Ipv4Addr::new(203, 0, 113, k).into(),
             ll: None,
             labels: Default::default(),
+            flow: None,
         });
         let h = s.rib.hosts.get(&key, &s.rib.aux, Waves::default());
         h.set_metric(1, metric);
@@ -5329,6 +5359,7 @@ mod tests {
             items,
             attrs,
             at,
+            pins: Pins::default(),
         }
     }
     fn nth(k: u32) -> Net {

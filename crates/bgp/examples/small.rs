@@ -169,6 +169,7 @@ fn main() {
                     replaces: false,
                     new,
                     nh_group: None,
+                    pin: None,
                 };
                 stage(1, &mut || {
                     to.iter_mut().for_each(|p| announce(&mut p.n[A].s, &c))

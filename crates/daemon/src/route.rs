@@ -288,7 +288,10 @@ impl RouteShow {
                     if !n.routes.is_empty() {
                         self.header(&name, out);
                     }
-                    let mut head = n.net.to_string();
+                    let mut head = match rbird_core::flow::of(&n.net) {
+                        Some(f) => f.text(rbird_core::flow::ROUTE_TEXT),
+                        None => n.net.to_string(),
+                    };
                     for r in &n.routes {
                         let bad = sync
                             .as_ref()

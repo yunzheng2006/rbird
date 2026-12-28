@@ -237,8 +237,8 @@ fn bird_hash(n: &Net) -> u32 {
     let h6 = |p: &Prefix6| fold(acc(&w6(p), 0)) ^ len(p.plen());
     let rd = |r: &Rd, a: u64| fold(acc(&[r.0 as u32, (r.0 >> 32) as u32], a));
     match n {
-        Net::Ip4(p) | Net::Roa4 { prefix: p, .. } => h4(p),
-        Net::Ip6(p) | Net::Roa6 { prefix: p, .. } => h6(p),
+        Net::Ip4(p) | Net::Roa4 { prefix: p, .. } | Net::Flow4(p, _) => h4(p),
+        Net::Ip6(p) | Net::Roa6 { prefix: p, .. } | Net::Flow6(p, _) => h6(p),
         Net::Vpn4(r, p) => rd(r, acc(&[p.bits()], 0) ^ len(p.plen()) as u64),
         Net::Vpn6(r, p) => rd(r, acc(&w6(p), 0) ^ len(p.plen()) as u64),
         Net::Mpls(l) => mul(*l),

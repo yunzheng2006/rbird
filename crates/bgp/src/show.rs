@@ -96,6 +96,9 @@ pub fn show_channel(
     if let Some(t) = c.igp_table_ip6 {
         p(format!("    IGP IPv6 table: {}", table(t)));
     }
+    if let Some(t) = c.base_table {
+        p(format!("    Base table:     {}", table(t)));
+    }
 }
 
 /// `show protocols all` 里能力部分的各行,已带缩进(`bgp_show_capabilities()`)。

@@ -219,7 +219,14 @@ pub fn update_attrs(
         }
     }
 
-    let nh = next_hop(x, cc, ch, r, a0, src)?;
+    // flowspec 没有下一跳(`bgp_update_next_hop_none()`)
+    let nh = match ch.af.is_flow() {
+        true => {
+            ed.set(NEXT_HOP, Edit::Drop);
+            NextHopChoice::Keep
+        }
+        false => next_hop(x, cc, ch, r, a0, src)?,
+    };
     let local_nh = matches!(nh, NextHopChoice::Local(_));
     if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
         ed.set(NEXT_HOP, Edit::NextHop(n));

@@ -10,6 +10,7 @@ use crate::shard::{Msg, Urgent};
 use crate::slab::PagedBits;
 use crate::sync::{lock, Mutex};
 use crate::wave::Tagged;
+use rbird_core::flow::{FlowPin, Pins};
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
@@ -57,6 +58,7 @@ pub(crate) struct Batch {
     pub gone: u32,
     /// 整批都是完整下发的,从表里第几个走起;夹着别的为 `None`。还没取走就能收回,退到这里以后再发。
     pub from: Option<u32>,
+    pub pins: Pins,
 }
 
 struct QueueInner<B> {
@@ -987,6 +989,7 @@ impl Exporter {
             new,
             replaces: had,
             nh_group,
+            pin: FlowPin::of(&net),
         }));
         Some(up)
     }

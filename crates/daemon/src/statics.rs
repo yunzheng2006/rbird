@@ -250,6 +250,7 @@ impl Static {
                     via: *via,
                     ll: None,
                     labels: labels.iter().map(|l| Label(*l)).collect(),
+                    flow: None,
                 })
             });
         }

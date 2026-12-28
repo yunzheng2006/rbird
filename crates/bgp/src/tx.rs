@@ -6,7 +6,9 @@
 //! 上限(来自对端的东西不能让它无限增长):
 //! - 等着**发布**的前缀到了 `cap`,或存活桶的属性总字节到了 `attr_cap`,[`Queue::room`] 就说满了;
 //! - 桶一空就释放,所以桶数不会超过前缀数;
-//! - 撤销的个数不会超过对端已经收到的前缀数。
+//! - 撤销的个数:普通前缀不设上限(每条约 70 字节);
+//! - flowspec 的规则每条拖着正文,又能换个不停,所以管得严:没发出去过的,撤掉时直接忘掉;连正文带表项都算进
+//!   `attr_cap`,到了就连撤销也先不收([`Queue::full`]),由取的一方留着。
 //!
 //! 满了只是不再收,一条不丢:丢下就得整张表重发,而收得慢的对端重发时照样会满,于是没完没了。
 //! 路由表按批给,放不下的由取的一方按次序留着([`Session::export`](crate::Session::export)),
@@ -19,8 +21,10 @@ use crate::update::*;
 use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
 use rbird_bgp_types::util::hash;
+use rbird_core::flow::{self, flows, FlowPin};
 use rbird_core::{ExtAttrs, Net};
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 const NIL: u32 = u32::MAX;
 /// 撤销桶的编号。
@@ -59,6 +63,10 @@ pub struct Queue {
     attr_bytes: usize,
     reach: usize,
     unreach: usize,
+    /// 从没发给对端的那几格。只记 flowspec 的。
+    unsent: HashSet<u32>,
+    /// 排着的规则一共占多少字节。
+    flow_bytes: usize,
     pub cap: usize,
     pub attr_cap: usize,
 }
@@ -131,6 +139,43 @@ fn px_hash(net: &Net, id: u32) -> u64 {
     }
 }
 
+/// 没有在队列里另放一格:只有 flowspec 用得着,全表时每条多 8 字节不值得。
+fn hold(n: &Net) {
+    if let Net::Flow4(_, id) | Net::Flow6(_, id) = n {
+        flows().pin(*id);
+    }
+}
+fn release(n: &Net) {
+    if let Net::Flow4(_, id) | Net::Flow6(_, id) = n {
+        flows().unpin(*id);
+    }
+}
+/// 一条规则除了正文,在共用表和队列里还占这么多。
+const FLOW_COST: usize = 256;
+/// 排一条规则占多少;不是规则的不算。得有人占着它。
+fn flow_cost(n: &Net) -> usize {
+    match n {
+        Net::Flow4(..) | Net::Flow6(..) => FLOW_COST + flow::of(n).map_or(0, |f| f.wire().len()),
+        _ => 0,
+    }
+}
+/// 会话断了,排着的不发了。
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let one = self
+            .px_index
+            .iter()
+            .next()
+            .map(|i| self.px[*i as usize].net);
+        // 一个队列里的键都是同一类
+        if matches!(one, Some(Net::Flow4(..) | Net::Flow6(..))) {
+            self.px_index
+                .iter()
+                .for_each(|i| release(&self.px[*i as usize].net));
+        }
+    }
+}
+
 impl Queue {
     pub fn new(cap: usize) -> Self {
         Queue {
@@ -147,6 +192,8 @@ impl Queue {
             attr_cap: ATTR_CAP,
             reach: 0,
             unreach: 0,
+            unsent: HashSet::new(),
+            flow_bytes: 0,
             cap,
         }
     }
@@ -167,10 +214,17 @@ impl Queue {
     /// 队列空时必须大于 0,否则没有东西可发、也就没人再来取,会一直停着。单份属性至多 64 KB,
     /// 所以两个上限都不能调到比这还小。
     pub fn room(&self) -> usize {
-        match self.attr_bytes < self.attr_cap {
+        match self.attr_bytes + self.flow_bytes < self.attr_cap {
             true => self.cap.saturating_sub(self.reach),
             false => 0,
         }
+    }
+
+    /// 排着的规则占满了额度:撤销也先别交来。已经收下的一条不丢,发掉一些就又能收。
+    ///
+    /// 普通前缀没有这一说。
+    pub fn full(&self) -> bool {
+        self.flow_bytes > 0 && self.attr_bytes + self.flow_bytes >= self.attr_cap
     }
 
     fn unlink(&mut self, i: u32) {
@@ -276,6 +330,32 @@ impl Queue {
         self.bk_free.push(i);
     }
 
+    /// 同 [`push`](Self::push)。`had`:这一条以前交来过、没撤。规则从没发给对端的,撤掉时直接忘掉。
+    pub fn change(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, had: bool) {
+        if !matches!(net, Net::Flow4(..) | Net::Flow6(..)) {
+            return self.push(net, id, attrs);
+        }
+        let found = self.find(&net, id);
+        if let (Some(i), None) = (found, &attrs) {
+            if self.unsent.contains(&i) {
+                let b = self.px[i as usize].bucket;
+                self.forget(i);
+                self.release(b);
+                return;
+            }
+        }
+        let new = found.is_none() && !had && attrs.is_some();
+        self.push(net, id, attrs);
+        if let Some(i) = self.find(&net, id).filter(|_| new) {
+            self.unsent.insert(i);
+        }
+    }
+    fn find(&self, net: &Net, id: u32) -> Option<u32> {
+        let px = &self.px;
+        let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == *net;
+        self.px_index.find(px_hash(net, id), same).copied()
+    }
+
     /// 排一条变化。`attrs` 为 `None` 是撤销。满没满由调用者先看 [`room`](Self::room),这里总是收下。
     pub fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) {
         let h = px_hash(&net, id);
@@ -296,6 +376,9 @@ impl Queue {
                 return;
             }
             None => {
+                // 排着期间占着,取出时放手([`forget`](Self::forget))
+                hold(&net);
+                self.flow_bytes += flow_cost(&net);
                 let p = Px {
                     hash: h,
                     net,
@@ -322,17 +405,23 @@ impl Queue {
     }
 
     /// 把一个前缀从队列里去掉。不释放空桶。
-    fn forget(&mut self, i: u32) -> (Net, u32) {
+    fn forget(&mut self, i: u32) -> (Net, u32, Option<FlowPin>) {
         let Px { hash, net, id, .. } = self.px[i as usize];
         self.unlink(i);
         if let Ok(e) = self.px_index.find_entry(hash, |x| *x == i) {
             e.remove();
         }
         self.px_free.push(i);
-        (net, id)
+        if !self.unsent.is_empty() {
+            self.unsent.remove(&i);
+        }
+        self.flow_bytes -= flow_cost(&net);
+        let pin = FlowPin::of(&net);
+        release(&net);
+        (net, id, pin)
     }
 
-    fn pop(&mut self, bucket: u32) -> Option<(Net, u32)> {
+    fn pop(&mut self, bucket: u32) -> Option<(Net, u32, Option<FlowPin>)> {
         match self.bk[bucket as usize].head {
             NIL => None,
             i => Some(self.forget(i)),
@@ -340,11 +429,35 @@ impl Queue {
     }
 
     fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize) {
-        while o.len() + NLRI_MAX <= end {
-            let Some((net, id)) = self.pop(bucket) else {
+        while o.len() + NLRI_MAX <= end || w.af.is_flow() {
+            if w.af.is_flow() && !self.fits(bucket, end.saturating_sub(o.len())) {
+                break;
+            }
+            let Some((net, id, _held)) = self.pop(bucket) else {
                 break;
             };
             put_nlri(o, w.add_path.then_some(id), &net);
+        }
+    }
+    /// flowspec:排头那条放不放得下。
+    fn fits(&self, bucket: u32, room: usize) -> bool {
+        match self.bk[bucket as usize].head {
+            NIL => true,
+            i => nlri_len(&self.px[i as usize].net) <= room,
+        }
+    }
+    /// 排头那些长得空报文里也放不下的,拿出这个桶:宣告的改成撤销,对端手里可能还有同一条规则的旧属性;
+    /// 连撤销都放不下的只能丢掉,那样长的从来没发出去过。都记进 `too_long`。
+    fn drop_oversized(&mut self, bucket: u32, room: usize, too_long: &mut Vec<Net>) {
+        while !self.fits(bucket, room) {
+            let i = self.bk[bucket as usize].head;
+            too_long.push(self.px[i as usize].net);
+            if bucket == WITHDRAW {
+                self.forget(i);
+            } else {
+                self.unlink(i);
+                self.link(i, WITHDRAW);
+            }
         }
     }
 
@@ -359,6 +472,10 @@ impl Queue {
             o[at..at + 2].copy_from_slice(&(v as u16).to_be_bytes())
         };
         loop {
+            if w.af.is_flow() {
+                // 撤销的报文最空;发得出去的才撤得掉
+                self.drop_oversized(WITHDRAW, w.max_len - HEADER - 11, too_long);
+            }
             if self.bk[WITHDRAW as usize].head != NIL {
                 if mp {
                     o.extend_from_slice(&[0, 0, 0, 0, OPTIONAL | EXT_LEN, MP_UNREACH, 0, 0]);
@@ -397,6 +514,16 @@ impl Queue {
                     }
                     o[lp] = (o.len() - lp - 1) as u8;
                     o.push(0);
+                    if w.af.is_flow() {
+                        let room = (end - ab.len()).saturating_sub(o.len());
+                        self.drop_oversized(b, room, too_long);
+                        if self.bk[b as usize].head == NIL {
+                            self.bk[b as usize].attrs = attrs;
+                            self.free_bucket(b);
+                            o.truncate(start);
+                            continue;
+                        }
+                    }
                     self.put_nlris(o, b, w, end - ab.len());
                     let n = o.len() - start - 8;
                     set16(o, start + 6, n);
@@ -436,7 +563,9 @@ impl Queue {
 
     pub fn heap_bytes(&self) -> usize {
         let b: usize = self.bk.iter().map(|b| b.attrs.heap_bytes()).sum();
-        b + self.px.capacity() * std::mem::size_of::<Px>()
+        b + self.flow_bytes
+            + self.unsent.capacity() * 5
+            + self.px.capacity() * std::mem::size_of::<Px>()
             + self.bk.capacity() * std::mem::size_of::<Bucket>()
             + (self.px_index.capacity() + self.bk_index.capacity()) * 5
     }
@@ -586,5 +715,139 @@ mod tests {
         assert!(q.create(&W, &mut o, &mut long));
         assert_eq!(long, [net(1)]);
         assert_eq!(o, [0, 5, 32, 0, 0, 0, 1, 0, 0]);
+    }
+
+    fn rule(ports: u32, first: u32) -> (Net, FlowPin) {
+        use rbird_core::flow::*;
+        let mut b = Builder::default();
+        let l: Vec<_> = (0..ports).map(|i| (OP_EQ, first + i)).collect();
+        b.ops(ty::PORT, &l);
+        b.finish(false).unwrap().into_net().unwrap()
+    }
+    /// 发空队列:(宣告的, 撤销的, 说发不出去的)
+    fn drain_flows(q: &mut Queue, w: &Write) -> (Vec<Net>, Vec<Net>, Vec<Net>) {
+        let (mut r, mut u, mut long) = (vec![], vec![], vec![]);
+        loop {
+            let mut o = vec![];
+            if !q.create(w, &mut o, &mut long) {
+                return (r, u, long);
+            }
+            assert!(o.len() + HEADER <= w.max_len, "{}", o.len());
+            let ty = o[5];
+            let n = be16(&o, 6).unwrap() as usize;
+            let (mut d, l) = match ty {
+                MP_REACH => (&o[8 + 3 + 1 + 1..8 + n], &mut r),
+                MP_UNREACH => (&o[8 + 3..8 + n], &mut u),
+                t => panic!("{t}"),
+            };
+            while !d.is_empty() {
+                let (_, net, _) = next_flow(&mut d, true, w.add_path, true).unwrap().unwrap();
+                l.push(net);
+            }
+        }
+    }
+    const FLOW: Write = Write { af: Af::FLOW4, ..W };
+
+    /// 属性长得让规则装不下时改发撤销,对端不会留着这条规则的旧属性;连撤销都装不下的才丢。都要报。
+    #[test]
+    fn rules_that_do_not_fit_are_withdrawn() {
+        let mut long = ExtAttrs::default();
+        let c: Vec<u32> = (0..700).collect();
+        long.put_bgp(rbird_bgp_types::attr::COMMUNITY, AttrRef::Clist(&c));
+        // 端口都大于 255,每个 3 字节:一条约 1500 字节,一条约 4090 字节
+        let (small, _a) = rule(3, 1000);
+        let (big, _b) = rule(500, 2000);
+        let (huge, _c) = rule(1360, 3000);
+        let mut q = Queue::new(1 << 20);
+        for n in [small, big, huge] {
+            q.push(n, 0, Some(long.clone()));
+        }
+        let (r, u, mut lost) = drain_flows(&mut q, &FLOW);
+        assert_eq!((r, u), (vec![small], vec![big]));
+        lost.sort();
+        lost.dedup();
+        let mut want = vec![big, huge];
+        want.sort();
+        assert_eq!(lost, want);
+        assert!(q.is_empty());
+        // 属性短时都装得下的照发
+        q.push(big, 0, Some(attrs(1)));
+        assert_eq!(drain_flows(&mut q, &FLOW).0, [big]);
+    }
+
+    /// 对端不收,规则换个不停:没发出去过的,撤掉就忘;发过的,撤销一条不少。
+    #[test]
+    fn rules_never_sent_are_forgotten() {
+        let mut q = Queue::new(1 << 20);
+        let sent: Vec<_> = (0..10).map(|k| rule(1, 50_000 + k)).collect();
+        for (n, _) in &sent {
+            q.change(*n, 0, Some(attrs(1)), false);
+        }
+        assert_eq!(drain_flows(&mut q, &FLOW).0.len(), 10);
+        for k in 0..20_000 {
+            let (n, pin) = rule(1, 100_000 + k);
+            q.change(n, 0, Some(attrs(k % 5)), false);
+            // 换过属性也一样
+            q.change(n, 0, Some(attrs(k % 7)), true);
+            q.change(n, 0, None, true);
+            drop(pin);
+            assert!(FlowPin::of(&n).is_none());
+        }
+        assert!(q.is_empty() && q.flow_bytes == 0 && q.unsent.is_empty());
+        assert!(q.bk_index.is_empty());
+        // 发过的:撤了又加、又撤,最后仍是撤销
+        for (n, _) in &sent {
+            q.change(*n, 0, None, true);
+            q.change(*n, 0, Some(attrs(2)), false);
+            q.change(*n, 0, None, true);
+        }
+        let (r, u, _) = drain_flows(&mut q, &FLOW);
+        assert_eq!((r.len(), u.len()), (0, 10));
+        assert_eq!(q.flow_bytes, 0);
+    }
+
+    /// 正文算进额度:满了说得出来,发掉一些又能收;一条没丢。
+    #[test]
+    fn rule_text_counts() {
+        let mut q = Queue::new(1 << 20);
+        q.attr_cap = 100_000;
+        let mut n = 0;
+        while q.room() > 0 {
+            assert!(!q.full());
+            q.change(rule(300, 10_000 + n * 300).0, 0, Some(attrs(1)), false);
+            n += 1;
+        }
+        // 一条约 900 字节正文,另算表项
+        assert!((70..100).contains(&n), "{n}");
+        assert!(q.full() && q.heap_bytes() > 100_000);
+        assert!(q.create(&FLOW, &mut vec![], &mut vec![]));
+        assert!(q.room() > 0 && !q.full());
+        let (r, u, lost) = drain_flows(&mut q, &FLOW);
+        assert!(r.len() < n as usize && r.len() + 5 > n as usize);
+        assert!(u.is_empty() && lost.is_empty() && q.flow_bytes == 0);
+    }
+
+    /// 排着的规则由队列占着:别处都放手了也还发得出去,发完当场没了;会话断了丢掉的也一样。
+    #[test]
+    fn queued_rules_are_kept_until_sent() {
+        for cut in [false, true] {
+            let mut q = Queue::new(1 << 20);
+            let mut ids = vec![];
+            for k in 0..200 {
+                let (n, pin) = rule(2, 20_000 + k * 2);
+                q.push(n, 0, (k % 3 > 0).then(|| attrs(k % 5)));
+                q.push(n, 0, (k % 2 > 0).then(|| attrs(k % 7)));
+                ids.push(n);
+                drop(pin);
+            }
+            assert!(ids.iter().all(|n| FlowPin::of(n).is_some()));
+            if cut {
+                q.clear();
+            } else {
+                let (r, u, _) = drain_flows(&mut q, &FLOW);
+                assert_eq!((r.len(), u.len()), (100, 100));
+            }
+            assert!(ids.iter().all(|n| FlowPin::of(n).is_none()), "{cut}");
+        }
     }
 }

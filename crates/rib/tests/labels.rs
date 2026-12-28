@@ -102,6 +102,7 @@ fn recursive_routes_keep_their_own_labels() {
                 via: "203.0.113.1".parse().unwrap(),
                 ll: None,
                 labels: own.iter().map(|l| Label(*l)).collect(),
+                flow: None,
             }));
             a.put(AttrCode::MPLS_LABEL, AttrFlags(0), AttrRef::U32(16 + k));
             let mut w = a.clone();

@@ -277,6 +277,7 @@ impl Relay {
                     replaces: new.is_none(),
                     new,
                     nh_group: None,
+                    pin: None,
                 };
                 self.peers[p].s.announce(ch, &c);
             }

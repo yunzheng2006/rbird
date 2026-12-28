@@ -50,6 +50,8 @@ impl NetKind {
             NetType::Vpn6 => NetKind::Vpn6,
             NetType::Roa4 => NetKind::Roa4,
             NetType::Roa6 => NetKind::Roa6,
+            NetType::Flow4 => NetKind::Flow4,
+            NetType::Flow6 => NetKind::Flow6,
             NetType::Mpls => NetKind::Mpls,
             NetType::Aspa => NetKind::Aspa,
         }
@@ -65,16 +67,22 @@ impl NetKind {
             NetKind::Roa6 => NetType::Roa6,
             NetKind::Mpls => NetType::Mpls,
             NetKind::Aspa => NetType::Aspa,
-            NetKind::Flow4 | NetKind::Flow6 | NetKind::Ip6Sadr => return None,
+            NetKind::Flow4 => NetType::Flow4,
+            NetKind::Flow6 => NetType::Flow6,
+            NetKind::Ip6Sadr => return None,
         })
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FNet {
+    /// flowspec 除外:它的键里只有编号,语言里要看正文。换过来用 [`FNet::of`]。
     Core(Net),
     Flow(Arc<Flow>),
-    Sadr { dst: Prefix6, src: Prefix6 },
+    Sadr {
+        dst: Prefix6,
+        src: Prefix6,
+    },
 }
 
 /// IPv4 / IPv6 前缀部分。
@@ -131,11 +139,29 @@ pub fn fmt_rd(rd: u64) -> String {
     }
 }
 
+fn px((ip, len): (IpAddr, u8)) -> Px {
+    match ip {
+        IpAddr::V4(a) => Px::V4(Prefix4::masked(a, len).unwrap_or(Prefix4::DEFAULT)),
+        IpAddr::V6(a) => Px::V6(Prefix6::masked(a, len).unwrap_or(Prefix6::DEFAULT)),
+    }
+}
+
 impl FNet {
+    /// 路由表的键换成语言里的值。
+    #[inline]
+    pub fn of(n: Net) -> FNet {
+        match n {
+            Net::Flow4(_, id) | Net::Flow6(_, id) => match rbird_core::flow::flows().get(id) {
+                Some(f) => FNet::Flow(f),
+                None => FNet::Core(n),
+            },
+            n => FNet::Core(n),
+        }
+    }
     pub fn kind(&self) -> NetKind {
         match self {
             FNet::Core(n) => NetKind::from_core(n.net_type()),
-            FNet::Flow(f) if f.ipv6 => NetKind::Flow6,
+            FNet::Flow(f) if f.ipv6() => NetKind::Flow6,
             FNet::Flow(_) => NetKind::Flow4,
             FNet::Sadr { .. } => NetKind::Ip6Sadr,
         }
@@ -147,9 +173,9 @@ impl FNet {
             FNet::Core(n) => match *n {
                 Net::Ip4(p) | Net::Vpn4(_, p) | Net::Roa4 { prefix: p, .. } => Some(Px::V4(p)),
                 Net::Ip6(p) | Net::Vpn6(_, p) | Net::Roa6 { prefix: p, .. } => Some(Px::V6(p)),
-                Net::Mpls(_) | Net::Aspa(_) => None,
+                Net::Mpls(_) | Net::Aspa(_) | Net::Flow4(..) | Net::Flow6(..) => None,
             },
-            FNet::Flow(f) => Some(f.dst()),
+            FNet::Flow(f) => Some(px(f.dst())),
             FNet::Sadr { dst, .. } => Some(Px::V6(*dst)),
         }
     }
@@ -186,7 +212,7 @@ impl FNet {
     /// 源、目的前缀,只有 flowspec 和 SADR 有。
     pub fn src_dst(&self) -> Option<(Px, Px)> {
         match self {
-            FNet::Flow(f) => Some((f.src(), f.dst())),
+            FNet::Flow(f) => Some((px(f.src()), px(f.dst()))),
             FNet::Sadr { dst, src } => Some((Px::V6(*src), Px::V6(*dst))),
             _ => None,
         }

@@ -3,6 +3,7 @@
 //! 这些是传递用的类型;路由表内部另有紧凑的存法(见 `docs/modules/rib.md`)。
 
 use crate::attrs::RouteAttrs;
+use crate::flow::FlowPin;
 use crate::ids::{ChannelId, ProtoId};
 use crate::net::Net;
 use crate::time::BTime;
@@ -88,6 +89,8 @@ pub struct RouteChange {
     pub replaces: bool,
     /// `new` 的下一跳来自哪个共享解析结果,见 [`NhGroup`]。
     pub nh_group: Option<NhGroup>,
+    /// flowspec 的 `net` 靠它有效。
+    pub pin: Option<FlowPin>,
 }
 
 /// 同一编号的路由下一跳必然相同,而且会一起变:内核侧可以据此共用一个下一跳对象。

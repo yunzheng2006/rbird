@@ -274,6 +274,7 @@ fn main() {
         via: "203.0.113.1".parse().unwrap(),
         ll: None,
         labels: Default::default(),
+        flow: None,
     });
     if std::env::var_os("MEM").is_some() {
         return memory(shards.first().copied().unwrap_or(1), n4, n6);

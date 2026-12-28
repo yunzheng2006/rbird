@@ -14,6 +14,7 @@ use crate::rib::Inner;
 use crate::roa::RoaTable;
 use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
+use rbird_core::flow::Pins;
 use rbird_core::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::*;
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 
 /// 第一次见到的下一跳最多等这么久。等不到先当不可达,结果出来后照常更新。
 const HOST_WAIT: Duration = Duration::from_millis(500);
+/// flowspec 规则第一次校验要等单播表灌完一遍,每个通道一共只等这么久。
+const FLOW_WAIT: Duration = Duration::from_secs(2);
 /// 最近用过的属性,按哈希直接寻址。
 const CACHE: usize = 1024;
 /// 协议给的原件,按地址直接寻址。真实的更新流里相邻两条属性相同的极少,隔几十上百条再来的却很多。
@@ -73,6 +76,7 @@ pub struct Importer {
     sources: Map<u32, RouteSrc>,
     source_gen: u32,
     hosts: Map<Arc<Recursive>, Arc<Host>>,
+    flow_wait: Duration,
     /// 最近整理过的;原件的 `Arc` 留在里面,地址不会被别的属性用上。
     recent: Vec<Option<Prepared>>,
     /// 正在处理的这条在 `recent` 里的位置。
@@ -102,6 +106,8 @@ pub struct Importer {
     fresh: Vec<Net>,
     /// 同上,ASPA 的。
     fresh_aspa: Vec<AspaRec>,
+    /// 各批占着的规则,与 `batch` 对应。
+    pins: Vec<Pins>,
     round: Option<u64>,
     /// 先收下、还没往分片送的 ROA。
     ahead: Ahead,
@@ -191,6 +197,7 @@ impl Importer {
             sources: Map::default(),
             source_gen: 0,
             hosts: Map::default(),
+            flow_wait: FLOW_WAIT,
             recent: Vec::new(),
             at: 0,
             counted: [0; 2],
@@ -206,6 +213,7 @@ impl Importer {
             roa: rib.roa_sub(ch.cfg().table),
             fresh: Vec::new(),
             fresh_aspa: Vec::new(),
+            pins: vec![Pins::default(); n],
             round: None,
             ahead: Ahead::default(),
             ahead_mem: None,
@@ -422,6 +430,7 @@ impl Importer {
         if self.batch[s].is_empty() {
             self.waves[s] = self.rib.clock.now();
         }
+        self.pins[s].hold(&u.net);
         self.batch[s].push(Item {
             net: u.net,
             hash,
@@ -752,7 +761,15 @@ impl Importer {
                     h
                 }
             };
-            let s = h.state(HOST_WAIT);
+            let s = match k.flow.is_some() && !h.known() {
+                false => h.state(HOST_WAIT),
+                true => {
+                    let t = Instant::now();
+                    let s = h.state(self.flow_wait);
+                    self.flow_wait = self.flow_wait.saturating_sub(t.elapsed());
+                    s
+                }
+            };
             full = Arc::new(given.resolved(&s.dest, s.igp_metric));
             host = Some((h, s));
         }
@@ -883,6 +900,7 @@ impl Importer {
                     items,
                     attrs: std::mem::take(&mut self.given[s]),
                     at: BTime::now(),
+                    pins: std::mem::take(&mut self.pins[s]),
                 },
                 waves: std::mem::take(&mut self.waves[s]),
             },
@@ -1095,8 +1113,13 @@ fn validate(net: &Net, a: &RouteAttrs) -> Result<(), &'static str> {
     if !net.is_routable() {
         return Err("bogus route");
     }
-    let wants_dest = !matches!(net, Net::Roa4 { .. } | Net::Roa6 { .. } | Net::Aspa(_));
-    if wants_dest == (a.dest == Dest::None) {
+    let wants_dest = !matches!(
+        net,
+        Net::Roa4 { .. } | Net::Roa6 { .. } | Net::Flow4(..) | Net::Flow6(..) | Net::Aspa(_)
+    );
+    // 没通过校验的 flowspec 也进表,记成不可达
+    let failed = matches!(net, Net::Flow4(..) | Net::Flow6(..)) && a.dest == Dest::Unreachable;
+    if wants_dest == (a.dest == Dest::None) && !failed {
         return Err("route with invalid dest");
     }
     let sorted = a

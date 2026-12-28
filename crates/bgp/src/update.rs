@@ -8,6 +8,7 @@ use crate::aspath;
 use crate::attrs::*;
 use crate::config::BgpConfig;
 use rbird_bgp_types::attr::*;
+use rbird_core::flow::{flows, Flow, FlowPin};
 use rbird_core::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -209,6 +210,8 @@ impl<'a> Decoder<'_, 'a, '_> {
         }
         // 下一跳一起放进去,免得之后为它整块重建。两处都带前缀时(几乎没有)由会话分别改
         let nh = match self.u.mp_reach {
+            // RFC 8955 4:flowspec 带来的下一跳不看
+            Some((af, _, d)) if !d.is_empty() && self.u.ip_reach.is_empty() && af.is_flow() => &[],
             Some((_, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => nh,
             _ => self.u.ip_next_hop,
         };
@@ -545,8 +548,41 @@ pub fn next_nlri(d: &mut &[u8], v4: bool, add_path: bool) -> Result<(u32, Net), 
     Ok((id, net.ok_or(10u8)?))
 }
 
-/// 一条前缀连同 add-path 编号最多占多少。
+/// 取一条 flowspec 规则:(add-path 编号, 键, 替它占着的一份)。规则本身不对时带上原因。
+///
+/// `keep` 为假(撤销)时只认正在用着的,没见过的给 `Ok(None)`:不然对端光靠撤销就能把共用表灌满。
+/// `keep` 为真时 `Ok(None)` 是编号用完了,报文本身没错。
+#[allow(clippy::type_complexity)]
+pub fn next_flow(
+    d: &mut &[u8],
+    v4: bool,
+    add_path: bool,
+    keep: bool,
+) -> Result<Option<(u32, Net, FlowPin)>, Option<&'static str>> {
+    let mut id = 0;
+    if add_path {
+        id = be32(d, 0).ok_or(None)?;
+        *d = &d[4..];
+    }
+    let (f, n) = Flow::decode(d, !v4).map_err(|e| e.map(|b| b.0))?;
+    *d = &d[n..];
+    let net = match keep {
+        true => f.into_net(),
+        false => f.known(),
+    };
+    Ok(net.map(|(net, pin)| (id, net, pin)))
+}
+
+/// 一条前缀连同 add-path 编号最多占多少。flowspec 的规则另算,见 [`nlri_len`]。
 pub const NLRI_MAX: usize = 4 + 1 + 32;
+
+/// 这一条要占多少,最多。
+pub fn nlri_len(net: &Net) -> usize {
+    match net {
+        Net::Flow4(_, id) | Net::Flow6(_, id) => 4 + flows().get(*id).map_or(0, |f| f.wire().len()),
+        _ => NLRI_MAX,
+    }
+}
 
 pub fn put_nlri(o: &mut Vec<u8>, id: Option<u32>, net: &Net) {
     if let Some(id) = id {
@@ -559,6 +595,11 @@ pub fn put_nlri(o: &mut Vec<u8>, id: Option<u32>, net: &Net) {
     match net {
         Net::Ip4(p) => put(p.plen(), &p.bits().to_be_bytes()),
         Net::Ip6(p) => put(p.plen(), &p.bits().to_be_bytes()),
+        Net::Flow4(_, id) | Net::Flow6(_, id) => {
+            if let Some(f) = flows().get(*id) {
+                o.extend_from_slice(f.wire());
+            }
+        }
         // 其余类型的通道在配置阶段就被拒绝了
         _ => {}
     }

@@ -12,10 +12,16 @@ use std::sync::Arc;
 pub struct T;
 impl TableInfo for T {
     fn net_type(&self, t: TableId) -> Option<NetType> {
-        [None, Some(NetType::Ip4), Some(NetType::Ip6)]
-            .get(t.index())
-            .copied()
-            .flatten()
+        [
+            None,
+            Some(NetType::Ip4),
+            Some(NetType::Ip6),
+            Some(NetType::Flow4),
+            Some(NetType::Flow6),
+        ]
+        .get(t.index())
+        .copied()
+        .flatten()
     }
     fn sorted(&self, _: TableId) -> bool {
         false
@@ -42,7 +48,8 @@ pub fn net(s: &str) -> Net {
 }
 
 pub fn channel(af: Af) -> BgpChannelConfig {
-    let mut c = BgpChannelConfig::new(af, TableId(if af.is_ipv4() { 1 } else { 2 }));
+    let t = if af.is_ipv4() { 1 } else { 2 } + if af.is_flow() { 2 } else { 0 };
+    let mut c = BgpChannelConfig::new(af, TableId(t));
     c.import_set = true;
     c.export_set = true;
     c
@@ -266,6 +273,15 @@ impl Pair {
         }
     }
 
+    /// 往这一端塞一条现成的报文,当是对端发来的。
+    pub fn inject(&mut self, h: usize, ty: u8, body: &[u8]) {
+        let i = &mut self.n[h].inbox;
+        i.extend([0xff; 16]);
+        i.extend((body.len() as u16 + 19).to_be_bytes());
+        i.push_back(ty);
+        i.extend(body);
+    }
+
     /// 把能做的都做完,时间不动。返回有没有进展。
     pub fn step(&mut self) -> bool {
         let mut any = false;
@@ -412,6 +428,7 @@ impl Pair {
             replaces: new.is_none(),
             new,
             nh_group: None,
+            pin: None,
         }
     }
     pub fn logged(&self, h: usize, s: &str) -> bool {

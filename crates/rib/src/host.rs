@@ -4,6 +4,7 @@
 //! 可能是一份全表,整份复制既慢又占内存。这里反过来——把"有人关心的下一跳地址"告诉各分片,
 //! 分片只在覆盖这些地址的前缀变化时报告。后台线程手里只有几十到几百个前缀。
 
+use crate::flow;
 use crate::mailbox::{Mailbox, Taken, Waker};
 use crate::nets::covering;
 use crate::rib::Inner;
@@ -67,6 +68,24 @@ impl Host {
     fn put(&self, cur: &mut Option<Arc<HostState>>, s: Arc<HostState>) {
         self.version.store(s.version, Release);
         *cur = Some(s);
+    }
+    /// flowspec 校验的结果。和原来一样就什么也不做。
+    pub fn settle(&self, version: u32, dest: Dest) -> Option<Arc<HostState>> {
+        let mut g = lock(&self.cur);
+        if g.as_ref().is_some_and(|o| o.dest == dest) {
+            return None;
+        }
+        let s = Arc::new(HostState {
+            version,
+            dest,
+            igp_metric: 0,
+        });
+        self.put(&mut g, s.clone());
+        Some(s)
+    }
+    /// 有过结果没有。
+    pub fn known(&self) -> bool {
+        self.version.load(Acquire) != u32::MAX
     }
     /// `s` 还是不是当前结果。
     pub fn is(&self, s: &HostState) -> bool {
@@ -137,6 +156,8 @@ pub(crate) enum AuxMsg {
         cover: Option<Cover>,
     },
     Ifaces,
+    /// 新建了一张表,编号可能是用过的。
+    NewTable(TableId),
     /// 某张 ROA 表有新事件可取。
     Roa,
     Barrier(std::sync::mpsc::Sender<()>),
@@ -226,6 +247,8 @@ pub(crate) struct Aux {
     rib: Arc<Inner>,
     tables: HashMap<TableId, IgpTable>,
     roa: Vec<RoaBuild>,
+    /// 拿来校验 flowspec 的表。
+    flow: Vec<flow::Table>,
     /// 上次清理之后剩多少个下一跳;翻倍了再清理。
     last_hosts: usize,
     last_sweep: Instant,
@@ -239,6 +262,7 @@ impl Aux {
             rib,
             tables: HashMap::new(),
             roa: Vec::new(),
+            flow: Vec::new(),
             last_hosts: 0,
             last_sweep: Instant::now(),
             version: 0,
@@ -252,6 +276,7 @@ impl Aux {
                 .roa
                 .iter()
                 .filter_map(|r| r.deadline())
+                .chain(self.flow.iter().filter_map(|t| t.deadline()))
                 .min()
                 .map(|t| t.saturating_duration_since(Instant::now()))
                 .unwrap_or(Duration::from_secs(30));
@@ -321,6 +346,12 @@ impl Aux {
                         dirty.entry(*t).or_default().merge(&waves);
                     }
                 }
+                AuxMsg::NewTable(id) => {
+                    if let Some(i) = self.flow.iter().position(|t| t.id() == id) {
+                        let t = self.flow.swap_remove(i).renew(&self.rib);
+                        self.flow.push(t);
+                    }
+                }
                 AuxMsg::Roa => roa = true,
                 AuxMsg::Barrier(s) => barriers.push(s),
                 AuxMsg::RoaMark(s) => marks.push(s),
@@ -332,14 +363,34 @@ impl Aux {
         if roa || !self.roa.is_empty() || !marks.is_empty() {
             self.poll_roa(marks);
         }
+        self.check_flows();
         self.sweep();
         for b in barriers {
             let _ = b.send(());
         }
     }
 
+    /// flowspec 的规则:表有变化就重算,变了的广播。
+    fn check_flows(&mut self) {
+        let mut changed = Vec::new();
+        for t in &mut self.flow {
+            t.take(&self.rib);
+            t.check(&mut self.version, &mut changed);
+        }
+        if !changed.is_empty() {
+            self.broadcast(changed, Waves::default());
+        }
+    }
+
     fn register(&mut self, h: Arc<Host>, waves: Waves) {
         let (table, ip) = (h.key.table, h.key.via);
+        if h.key.flow.is_some() {
+            if !self.flow.iter().any(|t| t.id() == table) {
+                self.flow.push(flow::Table::new(&self.rib, table));
+            }
+            let t = self.flow.iter_mut().find(|t| t.id() == table);
+            return t.into_iter().for_each(|t| t.register(h.clone()));
+        }
         let t = self.tables.entry(table).or_default();
         if let Some(w) = t.watched.get_mut(&ip) {
             let done = w.missing == 0;
@@ -388,9 +439,12 @@ impl Aux {
                 changed.push((h.clone(), new));
             }
         }
-        if changed.is_empty() {
-            return;
+        if !changed.is_empty() {
+            self.broadcast(changed, waves);
         }
+    }
+
+    fn broadcast(&self, changed: Vec<(Arc<Host>, Arc<HostState>)>, waves: Waves) {
         let list: Arc<[(u32, Arc<HostState>)]> =
             changed.iter().map(|(h, s)| (h.id, s.clone())).collect();
         for s in &self.rib.shards {
@@ -429,6 +483,14 @@ impl Aux {
         if dead.is_empty() {
             return;
         }
+        let rib = &self.rib;
+        self.flow.retain_mut(|t| {
+            let empty = t.forget(|id| dead.contains(&id));
+            if empty {
+                t.stop(rib);
+            }
+            !empty
+        });
         for (&table, t) in &mut self.tables {
             let mut gone = Vec::new();
             t.watched.retain(|ip, w| {

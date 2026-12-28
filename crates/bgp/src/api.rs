@@ -3,6 +3,7 @@
 use crate::af::Af;
 use crate::config::{BfdMode, IpRange};
 use crate::msg::Caps;
+use rbird_core::flow::Pins;
 use rbird_core::*;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -114,6 +115,7 @@ pub struct RouteBatch {
     pub attrs: Option<Arc<RouteAttrs>>,
     /// 前缀和对端的 path id(没协商 add-path 时为 0),用它向路由表要 `RouteSrc`。
     pub nets: Vec<(Net, u32)>,
+    pub pins: Pins,
 }
 
 /// 会话对外的要求和通知。按产生次序处理。
@@ -325,6 +327,8 @@ pub struct BgpChannelInfo {
     /// `IGP IPv4 table:` / `IGP IPv6 table:`
     pub igp_table_ip4: Option<TableId>,
     pub igp_table_ip6: Option<TableId>,
+    /// `Base table:`
+    pub base_table: Option<TableId>,
     // 以下 BIRD 没有,给过载保护的状态命令用
     pub intake: Intake,
     pub tx_pending: (usize, usize),

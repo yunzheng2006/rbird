@@ -798,6 +798,8 @@ impl Parser<'_> {
                     import_table: false,
                     export_table: false,
                     igp_table4: None,
+                    validate: false,
+                    base_table: None,
                     igp_table6: None,
                 },
             }));
@@ -882,8 +884,10 @@ impl Parser<'_> {
             }
             "secondary" => c.secondary = self.bool()?,
             "validate" => {
-                self.bool()?;
-                return self.err("Validate option limited to flowspec channels");
+                c.validate = self.bool()?;
+                if !b.no_igp {
+                    return self.err("Validate option limited to flowspec channels");
+                }
             }
             "graceful" => {
                 self.expect_kw("restart")?;
@@ -965,8 +969,14 @@ impl Parser<'_> {
             }
             "base" => {
                 self.expect_kw("table")?;
-                self.rtable()?;
-                return self.err("Base table option limited to flowspec channels");
+                let t = self.rtable()?;
+                if !b.no_igp {
+                    return self.err("Base table option limited to flowspec channels");
+                }
+                match (kinds.get(&t), c.afi >> 16) {
+                    (Some(NetKind::Ip4), 1) | (Some(NetKind::Ip6), 2) => c.base_table = Some(t),
+                    _ => return self.err("Mismatched base table type"),
+                }
             }
             _ => {
                 self.tok = Some(super::lex::Tok::Word(w));
@@ -1201,6 +1211,25 @@ impl Parser<'_> {
         }
     }
 
+    /// `bgp_default_base_table()`
+    fn base_default(&self, chans: &[Chan], afi: u32) -> PResult<TableId> {
+        let (want, uni) = match afi >> 16 {
+            1 => (NetKind::Ip4, 1 << 16 | 1),
+            _ => (NetKind::Ip6, 2 << 16 | 1),
+        };
+        let pair = chans
+            .iter()
+            .find(|c| c.bgp.as_ref().is_some_and(|b| b.c.afi == uni));
+        let own = pair.and_then(|c| c.table);
+        match own
+            .filter(|t| self.kinds.get(t) == Some(&want))
+            .or_else(|| self.def_tables.get(&want).copied())
+        {
+            Some(t) => Ok(t),
+            None => self.err("Undefined base table"),
+        }
+    }
+
     fn bgp_channel_postconfig(
         &mut self,
         c: &BgpConfig,
@@ -1263,6 +1292,18 @@ impl Parser<'_> {
             let other = if v4 { b.c.igp_table6 } else { b.c.igp_table4 };
             if other.is_some() && !ext {
                 return self.err("Mismatched IGP table type");
+            }
+        }
+        if b.no_igp && b.c.validate && b.c.base_table.is_none() {
+            b.c.base_table = Some(self.base_default(chans, b.c.afi)?);
+        }
+        if let Some(t) = b.c.base_table.and_then(|t| self.cfg.table(t)) {
+            if !t.trie {
+                let e = format!(
+                    "Flowspec validation requires base table ({}) with trie",
+                    t.name
+                );
+                return self.err(e);
             }
         }
         let sorted = chans[i]

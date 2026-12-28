@@ -78,7 +78,7 @@ MRT 用它写文件。BMP 要的也是这些,还差发出去的 OPEN 和断开�
 | `show route` 行尾 ` (100/10) [AS64496i]` | `show::route_info(..)` |
 | `show route all` 的 BGP 属性 | `show::show_attr(&attr, out)` |
 
-`bgp_show_proto_info()` 的每一行都在 `BgpInfo` 里,只缺 TCP-AO(不支持)和 flowspec 的 `Base table`。
+`bgp_show_proto_info()` 的每一行都在 `BgpInfo` 里,只缺 TCP-AO(不支持)。
 
 ### 重配置
 
@@ -124,7 +124,7 @@ MRT 用它写文件。BMP 要的也是这些,还差发出去的 OPEN 和断开�
   - 我们连过去的那条还没收到对端的 OPEN 时,在对端那条上先不发第一条 KEEPALIVE,也是最多 2 秒:对端要是还没取出我们那条就先建好了,官方对端会把它当成我们重启。
   - 会话建好 5 秒之内进来的连接,或者轮到处理时对端已经关了的,是同时互连剩下的,拒掉,同时在老连接上发一条 KEEPALIVE:对端真是没打招呼就重启了的话,它的内核回 RST,马上断开重连;官方当成对端重启。过了 5 秒照官方的来。
   - 用例 `bgp/collide.only`,次序由自制对端控制。
-- 不支持:TCP-AO、flowspec、`disable rx`、BMP。TCP-AO 和不支持的地址族在 `finalize` 里报错。
+- 不支持:TCP-AO、`disable rx`、BMP。TCP-AO 和不支持的地址族在 `finalize` 里报错。
 - IPv4 / IPv6 组播地址族按单播同样的方式处理。带标签单播、VPN 只留了编号和名字。
 - 以对端数据为键的表用带进程随机密钥的哈希(`bgp_types::util::hash`),构造不出碰撞。
 - 被拒收的属性、坏路由的日志有限速;BIRD 没有。

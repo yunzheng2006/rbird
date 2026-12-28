@@ -311,6 +311,10 @@ pub struct BgpChannelConfig {
     pub export_table: bool,
     pub igp_table_ip4: Option<TableId>,
     pub igp_table_ip6: Option<TableId>,
+    /// flowspec 规则要校验来源,照 `base_table`。
+    pub validate: bool,
+    /// 不校验时也可以写,只是显示出来。
+    pub base_table: Option<TableId>,
 }
 
 impl BgpChannelConfig {
@@ -346,6 +350,8 @@ impl BgpChannelConfig {
             export_table: false,
             igp_table_ip4: None,
             igp_table_ip6: None,
+            validate: false,
+            base_table: None,
         }
     }
     pub(crate) fn recursive(&self) -> bool {

@@ -7,6 +7,7 @@ use super::{PResult, Parser, Symbol};
 use crate::config::*;
 use crate::lang::net::{FNet, NetKind};
 use crate::lang::value::Value;
+use rbird_core::flow::Flow;
 use rbird_core::{ChannelId, FilterId, ProtoId, RouterId, TableId};
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -796,12 +797,22 @@ impl Parser<'_> {
         if needs == matches!(dest, StaticDest::None | StaticDest::Aspa(_)) {
             return self.err("Unexpected or missing nexthop/type");
         }
-        let FNet::Core(net) = net else {
-            if !self.lenient {
-                return self.err(format!("{} routes are not supported", net.kind().label()));
+        let net = match net {
+            FNet::Core(net) => net,
+            FNet::Flow(f) => {
+                let Some((net, pin)) = Flow::clone(&f).into_net() else {
+                    return self.err("Too many flowspec rules");
+                };
+                self.cfg.flows.push(pin);
+                net
             }
-            self.pending_nets.push(net);
-            return Ok(());
+            FNet::Sadr { .. } => {
+                if !self.lenient {
+                    return self.err(format!("{} routes are not supported", net.kind().label()));
+                }
+                self.pending_nets.push(net);
+                return Ok(());
+            }
         };
         c.routes.push(StaticRoute {
             net,
@@ -1521,7 +1532,7 @@ impl Parser<'_> {
         c.igp_table4 = c.igp_table4.or(t4);
         c.igp_table6 = c.igp_table6.or(t6);
         for r in &c.routes {
-            let n = FNet::Core(r.net);
+            let n = FNet::of(r.net);
             if Some(n.kind()) != want {
                 return self.err(format!("Route {n} incompatible with channel type"));
             }

@@ -20,6 +20,14 @@ pub fn parse_filter(cfg: &Config, text: &str) -> Result<CliFilter, ConfigError> 
     parser::parse_cli_filter(cfg, text)
 }
 
+/// `flow4 { … }`、`flow6 { … }`。`text` 从关键字开始;第二项是用掉的字节数。
+pub fn parse_flow(
+    cfg: &Config,
+    text: &str,
+) -> Result<(rbird_core::flow::Flow, usize), ConfigError> {
+    parser::parse_cli_flow(cfg, text)
+}
+
 /// `eval <表达式>`:求值并按 BIRD 的格式给出文字。
 /// 运行时错误时 `msg` 以 `runtime error` 开头,后面是细节。
 ///

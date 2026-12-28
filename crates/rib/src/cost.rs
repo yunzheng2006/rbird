@@ -225,6 +225,7 @@ fn small_updates() {
         via: std::net::Ipv4Addr::new(203, 0, 113, 1).into(),
         ll: None,
         labels: Default::default(),
+        flow: None,
     });
     let mut exp: Vec<_> = core
         .iter()
@@ -356,6 +357,7 @@ fn whole_tables() {
             via: std::net::Ipv4Addr::new(203, 0, 113, 1).into(),
             ll: None,
             labels: Default::default(),
+            flow: None,
         });
         let mut a = Arc::unwrap_or_clone(attrs(p, &via, 100, k));
         a.recursive = None;

@@ -10,7 +10,7 @@ use ahash::AHashMap;
 use rbird_bfd::RequestOptions;
 use rbird_bgp::{
     Accept, BfdSpec, BgpConfig, BgpInfo, ConnectSpec, ExportRules, LogClass, Output, Reconfigure,
-    Session, SessionParams, Shutdown, SockId, Transmit, UpdateLog,
+    RouteBatch, Session, SessionParams, Shutdown, SockId, Transmit, UpdateLog,
 };
 use rbird_core::pressure::PressureLevel;
 use rbird_core::*;
@@ -27,6 +27,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub enum BgpMsg {
     Add {
@@ -133,6 +134,8 @@ struct Sess {
     internal: bool,
     /// 有 TCP 密码。
     secured: bool,
+    /// 上次等过各分片之后又收了单播路由,见 [`Worker::order`]。
+    ahead: bool,
     bfd: Option<BfdSub>,
     vrf: Option<IfIndex>,
     bfd_opts: RequestOptions,
@@ -172,6 +175,8 @@ struct Worker {
     syncs: Vec<Syncing>,
     /// 这一轮里投给路由表、还没处理的零散更新。
     owed: Owed,
+    /// 最早什么时候可以再等各分片,见 [`Worker::order`]。
+    order_next: Instant,
     /// 从导出器取事件用,反复用。
     events: Vec<ExportEvent>,
     /// 开始处理当前这件事的时刻:一件事里不必反复问时钟。
@@ -250,6 +255,7 @@ impl Pool {
                 buf: vec![0; 64 * 1024],
                 syncs: Vec::new(),
                 owed: rib.owed(),
+                order_next: Instant::now(),
                 events: Vec::new(),
                 now: BTime::now(),
             };
@@ -498,6 +504,7 @@ impl Worker {
                 self.notify(p, BgpNotice::Channels(up.collect()));
             }
             Output::Routes(b) => {
+                self.order(p, &b);
                 if let Some(c) = self.chan(p, b.channel) {
                     // 不用 add-path 时一批里都是同一个来源,只查一次
                     let mut last = None;
@@ -539,6 +546,32 @@ impl Worker {
             .and_then(|x| x.templates.first())
             .and_then(|_| self.rib.filter_env().proto_name(p))
             .map_or_else(|| "?".into(), |n| n.to_string())
+    }
+
+    /// 对端先发单播路由、再发管着它的 flowspec 规则,规则校验时那些路由要已经在表里:入方向过滤器只跑
+    /// 一次,这时判成不通过、被它拒掉,之后单播路由到了也救不回来。所以中间等各分片把前面的做完。
+    /// 分片忙的时候等不起,歇够了再等:别的会话也在这个线程上。
+    fn order(&mut self, p: ProtoId, b: &RouteBatch) {
+        let Some(x) = self.sess.get_mut(&p) else {
+            return;
+        };
+        let checked = |a: &Arc<RouteAttrs>| a.recursive.as_ref().is_some_and(|r| r.flow.is_some());
+        if !b.attrs.as_ref().is_some_and(checked) {
+            x.ahead |= matches!(b.nets.first(), Some((Net::Ip4(_) | Net::Ip6(_), _)));
+            return;
+        }
+        let now = Instant::now();
+        if !x.ahead || now < self.order_next {
+            return;
+        }
+        x.ahead = false;
+        for c in x.chans.iter_mut().flatten() {
+            c.importer.flush();
+        }
+        self.owed.hand_over();
+        self.rib.catch_up(Duration::from_millis(100));
+        let end = Instant::now();
+        self.order_next = end + (end - now) * 4;
     }
 
     fn chan(&mut self, p: ProtoId, i: usize) -> Option<&mut Chan> {
@@ -1102,6 +1135,7 @@ impl Worker {
                     rate: None,
                     internal,
                     secured,
+                    ahead: false,
                     bfd: None,
                     vrf,
                     bfd_opts: bfd,

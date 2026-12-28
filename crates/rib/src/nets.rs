@@ -3,6 +3,7 @@
 use crate::hash::Seeds;
 use crate::index::Index;
 use crate::slab::{Slab, Slot, NONE};
+use rbird_core::flow::{self, FlowId};
 use rbird_core::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -14,6 +15,11 @@ pub(crate) trait Key: Copy + Eq + Default {
     /// 前缀以外借放的计数,在键的空位里;不参与比较和哈希。
     fn tag(&self) -> u32;
     fn set_tag(&mut self, v: u32);
+    /// 键进了表、离开了表。
+    #[inline(always)]
+    fn hold(&self, _on: bool) {}
+    /// [`hold`](Self::hold) 有没有事做。
+    const HOLDS: bool = false;
 }
 
 /// 一个字节的长度,和借放在另外三个字节里的计数。
@@ -119,6 +125,17 @@ pub(crate) struct KVpn6 {
 pub(crate) struct KMpls {
     label: u32,
     l: Len,
+}
+/// flowspec 的编号已经代表内容,前缀只是带着;编号同 RD 一样拆成两个字,0 是没有。占着共用表里那条:插进来时占,删掉时放,见 [`Key::hold`]。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KFlow4 {
+    p: K4,
+    id: [u32; 2],
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct KFlow6 {
+    p: K6,
+    id: [u32; 2],
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct KAspa {
@@ -251,11 +268,11 @@ impl Key for KRoa6 {
         )
     }
 }
-fn rd2(rd: &Rd) -> [u32; 2] {
-    [(rd.0 >> 32) as u32, rd.0 as u32]
+fn split(n: u64) -> [u32; 2] {
+    [(n >> 32) as u32, n as u32]
 }
-fn rd1(rd: &[u32; 2]) -> Rd {
-    Rd((rd[0] as u64) << 32 | rd[1] as u64)
+fn join(n: &[u32; 2]) -> u64 {
+    (n[0] as u64) << 32 | n[1] as u64
 }
 macro_rules! vpn {
     ($k:ident, $p:ident, $vpn:ident, $ip:ident) => {
@@ -269,7 +286,7 @@ macro_rules! vpn {
             fn of(n: &Net) -> Option<Self> {
                 match n {
                     Net::$vpn(rd, p) => Some(Self {
-                        rd: rd2(rd),
+                        rd: split(rd.0),
                         p: $p::of(&Net::$ip(*p))?,
                     }),
                     _ => None,
@@ -277,12 +294,12 @@ macro_rules! vpn {
             }
             fn net(&self) -> Net {
                 match self.p.net() {
-                    Net::$ip(p) => Net::$vpn(rd1(&self.rd), p),
+                    Net::$ip(p) => Net::$vpn(Rd(join(&self.rd)), p),
                     n => n,
                 }
             }
             fn hash(&self, s: &Seeds) -> u64 {
-                s.h2(rd1(&self.rd).0, self.p.hash(s))
+                s.h2(join(&self.rd), self.p.hash(s))
             }
         }
     };
@@ -307,6 +324,46 @@ impl Key for KMpls {
         s.h1(self.label as u64)
     }
 }
+macro_rules! flow {
+    ($k:ident, $p:ident, $flow:ident, $ip:ident) => {
+        impl Key for $k {
+            fn tag(&self) -> u32 {
+                self.p.tag()
+            }
+            fn set_tag(&mut self, v: u32) {
+                self.p.set_tag(v)
+            }
+            fn of(n: &Net) -> Option<Self> {
+                match n {
+                    Net::$flow(p, id) => Some(Self {
+                        p: $p::of(&Net::$ip(*p))?,
+                        id: split(id.raw()),
+                    }),
+                    _ => None,
+                }
+            }
+            fn net(&self) -> Net {
+                match (self.p.net(), FlowId::from_raw(join(&self.id))) {
+                    (Net::$ip(p), Some(id)) => Net::$flow(p, id),
+                    (n, _) => n,
+                }
+            }
+            fn hash(&self, s: &Seeds) -> u64 {
+                s.h1(join(&self.id))
+            }
+            const HOLDS: bool = true;
+            fn hold(&self, on: bool) {
+                match (FlowId::from_raw(join(&self.id)), on) {
+                    (Some(id), true) => drop(flow::flows().pin(id)),
+                    (Some(id), false) => flow::flows().unpin(id),
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+flow!(KFlow4, K4, Flow4, Ip4);
+flow!(KFlow6, K6, Flow6, Ip6);
 impl Key for KAspa {
     tagged!(l);
     fn of(n: &Net) -> Option<Self> {
@@ -336,6 +393,8 @@ pub(crate) fn hash_net(s: &Seeds, n: &Net) -> u64 {
         Net::Roa6 { .. } => go::<KRoa6>(s, n),
         Net::Vpn4(..) => go::<KVpn4>(s, n),
         Net::Vpn6(..) => go::<KVpn6>(s, n),
+        Net::Flow4(..) => go::<KFlow4>(s, n),
+        Net::Flow6(..) => go::<KFlow6>(s, n),
         Net::Mpls(_) => go::<KMpls>(s, n),
         Net::Aspa(_) => go::<KAspa>(s, n),
     }
@@ -398,6 +457,7 @@ impl<K: Key> Nets<K> {
         if let Some(i) = self.idx.find(h, |&i| self.ents.get(i).key == k) {
             return Some(i);
         }
+        k.hold(true);
         let i = self.ents.insert(Ent { key: k, head: NONE });
         let (ents, seeds) = (&self.ents, &self.seeds);
         self.idx.insert(h, i, |j| ents.get(j).key.hash(seeds));
@@ -407,7 +467,16 @@ impl<K: Key> Nets<K> {
         let h = self.ents.get(i).key.hash(&self.seeds);
         let (ents, seeds) = (&self.ents, &self.seeds);
         self.idx.remove(h, i, |j| ents.get(j).key.hash(seeds));
+        self.ents.get(i).key.hold(false);
         self.ents.remove(i);
+    }
+}
+/// 整张表删掉时。
+impl<K: Key> Drop for Nets<K> {
+    fn drop(&mut self) {
+        if K::HOLDS {
+            self.idx.each(|i| self.ents.get(i).key.hold(false));
+        }
     }
 }
 
@@ -418,6 +487,8 @@ pub(crate) enum NetTab {
     Roa6(Nets<KRoa6>),
     Vpn4(Nets<KVpn4>),
     Vpn6(Nets<KVpn6>),
+    Flow4(Nets<KFlow4>),
+    Flow6(Nets<KFlow6>),
     Mpls(Nets<KMpls>),
     Aspa(Nets<KAspa>),
 }
@@ -431,6 +502,8 @@ macro_rules! each {
             NetTab::Roa6($n) => $e,
             NetTab::Vpn4($n) => $e,
             NetTab::Vpn6($n) => $e,
+            NetTab::Flow4($n) => $e,
+            NetTab::Flow6($n) => $e,
             NetTab::Mpls($n) => $e,
             NetTab::Aspa($n) => $e,
         }
@@ -438,6 +511,9 @@ macro_rules! each {
 }
 
 impl NetTab {
+    pub fn is_flow(&self) -> bool {
+        matches!(self, Self::Flow4(_) | Self::Flow6(_))
+    }
     pub fn new(t: NetType, s: Seeds) -> Self {
         match t {
             NetType::Ip4 => Self::V4(Nets::new(s)),
@@ -446,6 +522,8 @@ impl NetTab {
             NetType::Roa6 => Self::Roa6(Nets::new(s)),
             NetType::Vpn4 => Self::Vpn4(Nets::new(s)),
             NetType::Vpn6 => Self::Vpn6(Nets::new(s)),
+            NetType::Flow4 => Self::Flow4(Nets::new(s)),
+            NetType::Flow6 => Self::Flow6(Nets::new(s)),
             NetType::Mpls => Self::Mpls(Nets::new(s)),
             NetType::Aspa => Self::Aspa(Nets::new(s)),
         }
@@ -542,6 +620,8 @@ mod tests {
         assert_eq!(size_of::<Ent<KVpn4>>(), 20);
         assert_eq!(size_of::<Ent<KVpn6>>(), 32);
         assert_eq!(size_of::<Ent<KMpls>>(), 12);
+        assert_eq!(size_of::<Ent<KFlow4>>(), 20);
+        assert_eq!(size_of::<Ent<KFlow6>>(), 32);
     }
 
     #[test]

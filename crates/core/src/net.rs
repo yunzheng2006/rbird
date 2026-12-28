@@ -1,5 +1,6 @@
 //! 网络地址。显示格式与 Bird 2 的 `net_format()` 一致。
 
+use crate::flow::{self, FlowId};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -112,6 +113,8 @@ pub enum NetType {
     Vpn6 = 4,
     Roa4 = 5,
     Roa6 = 6,
+    Flow4 = 7,
+    Flow6 = 8,
     Mpls = 10,
     Aspa = 11,
 }
@@ -133,6 +136,9 @@ pub enum Net {
         max_len: u8,
         asn: u32,
     },
+    /// flowspec:目的前缀(没写的是 0/0)和规则的编号,正文见 [`crate::flow`]。
+    Flow4(Prefix4, FlowId),
+    Flow6(Prefix6, FlowId),
     Mpls(u32),
     /// 客户 AS;它的提供者在属性 `ASPA_PROVIDERS` 里。
     Aspa(u32),
@@ -147,6 +153,8 @@ impl Net {
             Net::Vpn6(..) => NetType::Vpn6,
             Net::Roa4 { .. } => NetType::Roa4,
             Net::Roa6 { .. } => NetType::Roa6,
+            Net::Flow4(..) => NetType::Flow4,
+            Net::Flow6(..) => NetType::Flow6,
             Net::Mpls(_) => NetType::Mpls,
             Net::Aspa(_) => NetType::Aspa,
         }
@@ -239,6 +247,8 @@ impl Net {
             Net::Roa6 {
                 prefix, max_len, ..
             } => ok6(prefix) && (prefix.plen()..=128).contains(max_len),
+            // 目的前缀是什么都行(`rte_validate()` 对它们不看范围)
+            Net::Flow4(..) | Net::Flow6(..) => true,
             Net::Mpls(l) => *l < 1 << 20,
             Net::Aspa(a) => *a > 0,
         }
@@ -256,8 +266,8 @@ impl Net {
     /// 前缀长度;MPLS 标签是 20,ASPA 是 32。
     pub fn plen(&self) -> u8 {
         match self {
-            Net::Ip4(p) | Net::Vpn4(_, p) => p.len,
-            Net::Ip6(p) | Net::Vpn6(_, p) => p.len,
+            Net::Ip4(p) | Net::Vpn4(_, p) | Net::Flow4(p, _) => p.len,
+            Net::Ip6(p) | Net::Vpn6(_, p) | Net::Flow6(p, _) => p.len,
             Net::Roa4 { prefix, .. } => prefix.len,
             Net::Roa6 { prefix, .. } => prefix.len,
             Net::Mpls(_) => 20,
@@ -337,6 +347,10 @@ impl fmt::Display for Net {
                 max_len,
                 asn,
             } => write!(f, "{prefix}-{max_len} AS{asn}"),
+            Net::Flow4(_, id) | Net::Flow6(_, id) => match flow::flows().get(*id) {
+                Some(x) => x.fmt(f),
+                None => f.write_str("flow (gone)"),
+            },
             Net::Mpls(l) => l.fmt(f),
             Net::Aspa(a) => a.fmt(f),
         }
@@ -409,6 +423,6 @@ mod tests {
     #[test]
     fn sizes_stay_small() {
         assert_eq!(std::mem::size_of::<Prefix4>(), 8);
-        assert!(std::mem::size_of::<Net>() <= 40);
+        assert_eq!(std::mem::size_of::<Net>(), 40);
     }
 }

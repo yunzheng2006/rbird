@@ -56,6 +56,7 @@ impl Lab {
                     via: ip.parse().unwrap(),
                     ll: None,
                     labels: Default::default(),
+                    flow: None,
                 }));
             }
             if *m != 0 {

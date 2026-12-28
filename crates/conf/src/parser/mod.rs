@@ -189,6 +189,7 @@ fn empty_config(file: &str) -> Config {
         gr_wait: 240,
         tables: Vec::new(),
         protos: Vec::new(),
+        flows: Vec::new(),
         logs: Vec::new(),
         clis: Vec::new(),
         timeformat: TimeFormats {
@@ -712,6 +713,21 @@ pub fn parse_cli_filter(cfg: &Config, text: &str) -> PResult<CliFilter> {
             id,
             used,
         })
+    })
+    .unwrap_or_else(|e| Err(plain_err(e.to_string())))
+}
+
+/// 控制口里直接写的 `flow4 { … }`、`flow6 { … }`:规则和用掉的字节数。
+pub fn parse_cli_flow(cfg: &Config, text: &str) -> PResult<(rbird_core::flow::Flow, usize)> {
+    big_stack(|| {
+        let mut p = cli_parser(cfg, text);
+        let v6 = p.kw("flow6")?;
+        if !v6 {
+            p.expect_kw("flow4")?;
+        }
+        let f = p.flow(v6)?;
+        p.peek()?;
+        Ok((f, p.lex.span.0))
     })
     .unwrap_or_else(|e| Err(plain_err(e.to_string())))
 }

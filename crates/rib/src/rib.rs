@@ -288,7 +288,7 @@ impl Inner {
         drop(tx);
         rx.iter().sum()
     }
-    fn control(&self, f: impl Fn() -> Msg) {
+    pub fn control(&self, f: impl Fn() -> Msg) {
         for s in &self.shards {
             s.push_control(Tagged {
                 m: f(),
@@ -323,7 +323,10 @@ impl Inner {
                 .check(n, |l| self.hooks.limit_hit(id, LimitDir::Export, l));
         }
     }
-    fn new_sub(&self) -> u32 {
+    pub fn free_sub(&self, id: u32) {
+        lock(&self.subs).0.push(id);
+    }
+    pub fn new_sub(&self) -> u32 {
         let mut g = lock(&self.subs);
         g.0.pop().unwrap_or_else(|| {
             g.1 += 1;
@@ -509,6 +512,9 @@ impl Rib {
         }
         let old = put(&mut g, id.index(), Some(cfg.clone()));
         self.inner.control(|| Msg::AddTable(id, cfg.clone()));
+        if old.is_none() && matches!(cfg.net_type, NetType::Ip4 | NetType::Ip6) {
+            self.inner.aux.push_urgent(AuxMsg::NewTable(id));
+        }
         if old.is_none() && matches!(cfg.net_type, NetType::Roa4 | NetType::Roa6 | NetType::Aspa) {
             let sub = self.inner.new_sub();
             let q = Arc::new(SubQueue::new(
@@ -992,6 +998,15 @@ impl Rib {
         }
     }
 
+    /// 等各分片把已经送去的都做完、闲下来,最多 `max`。分片忙时等不到,照样往下走。
+    pub fn catch_up(&self, max: Duration) {
+        let end = Instant::now() + max;
+        let (tx, rx) = channel();
+        self.inner.control(|| Msg::Barrier(tx.clone()));
+        drop(tx);
+        let left = || end.saturating_duration_since(Instant::now());
+        while rx.recv_timeout(left()).is_ok() {}
+    }
     /// 等到所有已提交的都处理完、分片都闲下来(测试、测速用)。导出方没取走的不算。
     /// 持续有更新时可能一直等下去;要有保证的见 [`fence`](Self::fence)。
     pub fn settle(&self) {

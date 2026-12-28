@@ -152,6 +152,7 @@ fn recursive_random() {
                         via: h.into(),
                         ll: None,
                         labels: Default::default(),
+                        flow: None,
                     }));
                     Arc::new(a)
                 });

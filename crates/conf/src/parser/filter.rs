@@ -3,7 +3,7 @@
 use super::lex::Tok;
 use super::{CurFn, PResult, Parser, Scope, Symbol};
 use crate::config::{FILTER_ACCEPT, FILTER_REJECT};
-use crate::lang::flow::{self, ty, Flow, Part};
+use crate::lang::flow::{self, ty, Flow};
 use crate::lang::inst::{self, BinOp, Block, Case, Ea, EaKind, Inst, PmElem, Sa, K};
 use crate::lang::net::{FNet, NetKind, Px};
 use crate::lang::ops::EC_GENERIC;
@@ -1258,11 +1258,8 @@ impl Parser<'_> {
 
     // ---- flowspec 常量 ----
 
-    fn flow(&mut self, ipv6: bool) -> PResult<Flow> {
-        let mut f = Flow {
-            ipv6,
-            parts: Vec::new(),
-        };
+    pub(super) fn flow(&mut self, ipv6: bool) -> PResult<Flow> {
+        let mut f = flow::Builder::default();
         self.expect_ch(b'{')?;
         while !self.accept_ch(b'}')? {
             let Some(w) = self.peek_kw()? else {
@@ -1295,17 +1292,39 @@ impl Parser<'_> {
                 "label" => ty::LABEL,
                 _ => return self.err(format!("syntax error, unexpected {}", w.to_uppercase())),
             };
-            let part = match t {
-                ty::DST | ty::SRC => self.flow_prefix(ipv6)?,
-                ty::TCP_FLAGS | ty::FRAGMENT => Part::Ops(self.flow_bits(t, ipv6)?),
-                _ => Part::Ops(self.flow_nums(t, ipv6)?),
-            };
+            match t {
+                ty::DST | ty::SRC => {
+                    let (px, offset) = self.flow_prefix(ipv6)?;
+                    match px {
+                        Px::V4(p) => f.prefix(t, p.addr().into(), p.plen(), 0),
+                        Px::V6(p) => f.prefix(t, p.addr().into(), p.plen(), offset),
+                    }
+                }
+                ty::TCP_FLAGS | ty::FRAGMENT => f.ops(t, &self.flow_bits(t, ipv6)?),
+                _ => f.ops(t, &self.flow_nums(t, ipv6)?),
+            }
             self.expect_ch(b';')?;
-            f.add(t, part);
         }
-        Ok(f)
+        let Some(f) = f.finish(ipv6) else {
+            return self.err("Flowspec too long");
+        };
+        let bad = match Flow::decode(f.wire(), ipv6) {
+            Err(e) => e.map(|e| e.0),
+            // 收报文时该忽略的位清掉就行,配置里写了要报错。写得出来的只有 v6 的 dont_fragment
+            Ok((g, _)) => (g != f).then_some("Invalid fragment bitmask operand"),
+        };
+        match bad {
+            Some(e) => self.err(format!("Invalid flow route: {e}")),
+            None => Ok(f),
+        }
     }
-    fn flow_prefix(&mut self, ipv6: bool) -> PResult<Part> {
+    fn flow_prefix(&mut self, ipv6: bool) -> PResult<(Px, u8)> {
+        if matches!(
+            (self.peek()?, ipv6),
+            (Tok::Ip6(_), false) | (Tok::Ip4(_), true)
+        ) {
+            return self.syntax();
+        }
         let n = self.net_any()?;
         let px = match (n.kind(), n.px()) {
             (NetKind::Ip4, Some(p)) if !ipv6 => p,
@@ -1323,18 +1342,13 @@ impl Parser<'_> {
             }
             offset = o as u8;
         }
-        // 报文里不带偏移之前的位,BIRD 存的时候就去掉了
-        let px = match px {
-            Px::V6(p) if offset > 0 => {
-                let bits = p.bits() & u128::MAX.checked_shr(offset.into()).unwrap_or(0);
-                Prefix6::masked(bits.into(), p.plen()).map_or(px, Px::V6)
-            }
-            _ => px,
-        };
-        Ok(Part::Prefix { px, offset })
+        // 报文里不带偏移之前的位,拼的时候就去掉了
+        Ok((px, offset))
     }
     fn flow_val(&mut self, t: u8, v6: bool) -> PResult<u32> {
         let v = self.expr()?;
+        // 官方看到下一个记号才查,报错的位置跟着它
+        self.peek()?;
         self.at(flow::check_value(t, v6, v))?;
         Ok(v)
     }
@@ -1361,12 +1375,16 @@ impl Parser<'_> {
                 }
                 None if logic != 0 => return self.syntax(),
                 None => loop {
-                    let a = self.flow_val(t, v6)?;
+                    let a = self.expr()?;
                     if self.accept(&Tok::DotDot)? {
-                        let b = self.flow_val(t, v6)?;
+                        let b = self.expr()?;
+                        self.peek()?;
+                        self.at(flow::check_value(t, v6, a))?;
+                        self.at(flow::check_value(t, v6, b))?;
                         v.push((flow::OP_GEQ, a));
                         v.push((flow::OP_AND | flow::OP_LEQ, b));
                     } else {
+                        self.at(flow::check_value(t, v6, a))?;
                         v.push((flow::OP_EQ, a));
                     }
                     if !self.accept_ch(b',')? {

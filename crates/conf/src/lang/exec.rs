@@ -99,7 +99,7 @@ impl Eval<'_> {
 /// 取决于前缀的提问和答案,下一条属性相同(同一块内存)的路由只重问一遍;答案全同,
 /// 执行过程就必然相同,直接沿用结果,连改过的属性也共用。见 [`super::memo`]。
 pub fn run(host: Host<'_>, id: FilterId, route: &mut Route) -> Verdict {
-    let net = FNet::Core(route.net);
+    let net = FNet::of(route.net);
     let seen = Seen::new();
     let ask = |q: &Query| q.holds(&host, &net, &seen);
     memo::with(host.prog, id, route, ask, |route, trace| {

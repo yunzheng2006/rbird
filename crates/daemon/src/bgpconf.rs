@@ -197,6 +197,8 @@ pub fn convert(
             export_table: x.export_table,
             igp_table_ip4: x.igp_table4,
             igp_table_ip6: x.igp_table6,
+            validate: x.validate,
+            base_table: x.base_table,
             ..b::BgpChannelConfig::new(af, ch.table)
         });
     }

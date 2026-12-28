@@ -14,6 +14,8 @@ impl Af {
     pub const IPV6_MC: Af = Af::new(2, 2);
     pub const IPV4_MPLS: Af = Af::new(1, 4);
     pub const IPV6_MPLS: Af = Af::new(2, 4);
+    pub const FLOW4: Af = Af::new(1, 133);
+    pub const FLOW6: Af = Af::new(2, 133);
     pub const VPN4_MPLS: Af = Af::new(1, 128);
     pub const VPN6_MPLS: Af = Af::new(2, 128);
 
@@ -34,10 +36,12 @@ impl Af {
         match (self.afi(), self.safi()) {
             (1, 129) => Some("vpn4-mc"),
             (2, 129) => Some("vpn6-mc"),
-            (1, 133) => Some("flow4"),
-            (2, 133) => Some("flow6"),
             _ => self.desc().map(|d| d.name),
         }
+    }
+    /// flowspec:没有下一跳,前缀的写法也不同。
+    pub fn is_flow(self) -> bool {
+        self.safi() == 133
     }
     /// RFC 9234 的角色只管单播。
     pub fn role_applicable(self) -> bool {
@@ -78,13 +82,15 @@ const fn d(af: Af, net: NetType, name: &'static str, mpls: bool, supported: bool
         supported,
     }
 }
-static TABLE: [AfDesc; 8] = [
+static TABLE: [AfDesc; 10] = [
     d(Af::IPV4, NetType::Ip4, "ipv4", false, true),
     d(Af::IPV4_MC, NetType::Ip4, "ipv4-mc", false, true),
     d(Af::IPV4_MPLS, NetType::Ip4, "ipv4-mpls", true, false),
     d(Af::IPV6, NetType::Ip6, "ipv6", false, true),
     d(Af::IPV6_MC, NetType::Ip6, "ipv6-mc", false, true),
     d(Af::IPV6_MPLS, NetType::Ip6, "ipv6-mpls", true, false),
+    d(Af::FLOW4, NetType::Flow4, "flow4", false, true),
+    d(Af::FLOW6, NetType::Flow6, "flow6", false, true),
     d(Af::VPN4_MPLS, NetType::Vpn4, "vpn4-mpls", true, false),
     d(Af::VPN6_MPLS, NetType::Vpn6, "vpn6-mpls", true, false),
 ];

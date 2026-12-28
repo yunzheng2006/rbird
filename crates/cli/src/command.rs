@@ -24,6 +24,10 @@ pub trait SymTab {
     fn net_const(&self, name: &str) -> Option<(Net, bool)>;
     /// `where …` / `filter …` 片段:检查并返回用掉的字节数,或错误文字。
     fn filter_len(&self, text: &str) -> Result<usize, String>;
+    /// `flow4 { … }` 一类片段:前缀和用掉的字节数。
+    fn flow(&self, _text: &str) -> Result<(Net, usize), String> {
+        Err("syntax error".into())
+    }
     /// 是不是配置语言的关键字。只影响报错里的记号名:控制口和配置共用一套词法。
     fn is_keyword(&self, _word: &str) -> bool {
         false
@@ -77,6 +81,8 @@ pub struct ShowRoute {
     pub addr: Option<Net>,
     pub addr_mode: AddrMode,
     pub tables: Vec<TableArg>,
+    /// `table` 后面又写了 `export X`、`protocol X`:空表不列,对不上的表跳过。官方是写在最后的说了算。
+    pub indirect: bool,
     /// `where …` 或 `filter …` 的原文。
     pub filter: Option<String>,
     pub verbose: bool,
@@ -577,6 +583,13 @@ impl<'a> P<'a> {
         if !host && self.eat("aspa")? {
             return Ok(Net::Aspa(self.number()?));
         }
+        if !host && matches!(self.peek_named()?.0, Tok::Word("flow4" | "flow6")) {
+            let frag = self.rest().trim_start();
+            let at = self.text.len() - frag.len();
+            let (n, used) = self.st.flow(frag)?;
+            self.pos = at + used;
+            return Ok(n);
+        }
         let (t, end) = self.scan()?;
         let ip = match t {
             Tok::Ip(ip) => ip,
@@ -588,6 +601,7 @@ impl<'a> P<'a> {
                         _ => Err("Network constant expected".into()),
                     }
                 }
+                None if host => return self.unexpected(&["IP4", "IP6", "VPN_RD", "CF_SYM_KNOWN"]),
                 None => return self.unexpected(&[]),
             },
         };
@@ -906,6 +920,7 @@ impl<'a> P<'a> {
                 if m == ExportMode::Export && self.eat("table")? {
                     let (p, c) = self.channel_arg()?;
                     r.tables.push(TableArg::Export(p, c));
+                    r.indirect = false;
                     continue;
                 }
                 let p = Self::assert_proto(self.known(&[])?)?;
@@ -918,6 +933,7 @@ impl<'a> P<'a> {
                     return Err("Export specified twice".into());
                 }
                 r.export = Some((m, p, ch));
+                r.indirect = true;
                 continue;
             }
             match w {
@@ -945,6 +961,7 @@ impl<'a> P<'a> {
                 }
                 "table" => {
                     self.pos = end;
+                    r.indirect = false;
                     if self.eat("all")? {
                         r.tables.push(TableArg::All);
                         continue;
@@ -963,6 +980,7 @@ impl<'a> P<'a> {
                     }
                     let (p, c) = self.channel_arg()?;
                     r.tables.push(TableArg::Import(p, c));
+                    r.indirect = false;
                     continue;
                 }
                 "protocol" => {
@@ -972,6 +990,7 @@ impl<'a> P<'a> {
                         return Err("Protocol specified twice".into());
                     }
                     r.protocol = Some(p);
+                    r.indirect = true;
                     continue;
                 }
                 // 前缀常量

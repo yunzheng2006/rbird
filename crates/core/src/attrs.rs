@@ -2,7 +2,7 @@
 
 use crate::ext::{AttrFlags, AttrRef, AttrValue, ExtAttr, ExtAttrs};
 use crate::ids::{IfIndex, ProtoId, RouterId, TableId};
-use crate::net::Scope;
+use crate::net::{Net, Scope};
 use crate::nexthop::{Dest, Label};
 use crate::proto::ProtoClass;
 use smallvec::SmallVec;
@@ -114,6 +114,21 @@ impl RtsSource {
     }
 }
 
+/// flowspec 规则能不能用,要和单播表对的几样(RFC 8955 第 6 节)。
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FlowRule {
+    /// 规则的目的前缀,写成单播的键。
+    pub dst: Net,
+    /// 路径里第一个正常段的第一个 AS;没有是 0。
+    pub asn: u32,
+    /// ORIGINATOR_ID,没有是 0。
+    pub originator: u32,
+    /// 从哪个邻居收到的。
+    pub from: Option<IpAddr>,
+    /// 本 AS、本联盟里的邻居。
+    pub interior: bool,
+}
+
 /// 递归下一跳:要按另一张表解析的地址。协议只填这个;解析结果由路由表写进
 /// `RouteAttrs::dest` 和 `igp_metric`。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -125,6 +140,8 @@ pub struct Recursive {
     pub ll: Option<IpAddr>,
     /// 路由自带的标签,接在解析出的标签后面(BIRD 的 `labels_orig`)。
     pub labels: SmallVec<[Label; 2]>,
+    /// 不是下一跳,是 flowspec 规则要校验的来源:照 `table` 判通不通过,`via` 只是目的前缀的地址。
+    pub flow: Option<Arc<FlowRule>>,
 }
 
 /// 路由来自哪个 BGP 会话。会话建立时新建一份,只读;跟着属性走,选路和反射就不用跨线程查会话。

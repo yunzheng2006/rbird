@@ -31,6 +31,8 @@ pub struct Config {
     pub tables: Vec<TableConfig>,
     /// 按出现顺序。
     pub protos: Vec<ProtoConfig>,
+    /// 静态路由里写的 flowspec 规则:配置还在,编号就有效。
+    pub flows: Vec<rbird_core::flow::FlowPin>,
     pub logs: Vec<LogConfig>,
     pub clis: Vec<CliConfig>,
     pub timeformat: TimeFormats,
@@ -614,6 +616,9 @@ pub struct BgpChannelConfig {
     pub export_table: bool,
     pub igp_table4: Option<TableId>,
     pub igp_table6: Option<TableId>,
+    /// flowspec 要不要照 RFC 8955 第 6 节校验,拿哪张表校验。
+    pub validate: bool,
+    pub base_table: Option<TableId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

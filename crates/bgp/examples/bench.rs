@@ -94,6 +94,7 @@ fn main() {
                     replaces: false,
                     new: Some(new),
                     nh_group: None,
+                    pin: None,
                 }
             })
             .collect();

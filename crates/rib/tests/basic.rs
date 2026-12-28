@@ -287,6 +287,7 @@ fn recursive_next_hop() {
             via: gw.parse().unwrap(),
             ll: None,
             labels: Default::default(),
+            flow: None,
         }));
         Some(a)
     };
@@ -1094,6 +1095,7 @@ fn fence_covers_whole_recursive_chain() {
             via: format!("10.{}.0.1", k - 1).parse().unwrap(),
             ll: None,
             labels: Default::default(),
+            flow: None,
         }));
         send(&mut im[k as usize], &format!("10.{k}.0.0/24"), Some(a));
     }
@@ -1322,6 +1324,7 @@ fn next_hop_changes_go_first() {
         via: "203.0.113.7".parse().unwrap(),
         ll: None,
         labels: Default::default(),
+        flow: None,
     }));
     send(&mut i, "192.0.2.0/24", Some(a));
     let mut e = chan(&rib, 3, T0, |c| c.out_filter = FilterSpec::Accept).exporter(no_waker());
@@ -1521,6 +1524,7 @@ fn a_changed_or_lost_next_hop_wakes_a_resting_consumer() {
         via: "203.0.113.7".parse().unwrap(),
         ll: None,
         labels: Default::default(),
+        flow: None,
     }));
     for k in 0..20 {
         send(&mut i, &format!("10.0.{k}.0/24"), Some(a.clone()));
@@ -1692,6 +1696,7 @@ fn add_path_counters_follow_events() {
         via: "203.0.113.7".parse().unwrap(),
         ll: None,
         labels: Default::default(),
+        flow: None,
     }));
     send(&mut im[0], "10.0.0.0/24", Some(r));
     collect(&rib, &mut e);
@@ -2504,6 +2509,7 @@ fn a_new_next_hop_after_quiet_updates_does_not_stall() {
             via: format!("203.0.113.{}", k + 1).parse().unwrap(),
             ll: None,
             labels: Default::default(),
+            flow: None,
         }));
         let t = Instant::now();
         quiet(&mut i, &mut owed, &format!("10.2.{k}.0/24"), a);

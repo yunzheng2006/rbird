@@ -194,6 +194,7 @@ fn run(seed: u64, shards: usize, tell: bool, steps: u32) -> (Vec<String>, u32) {
                         via: format!("203.0.113.{}", r.below(3)).parse().unwrap(),
                         ll: None,
                         labels: Default::default(),
+                        flow: None,
                     }));
                 }
                 let n = nth(r.below(NETS));
