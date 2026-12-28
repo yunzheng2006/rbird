@@ -103,12 +103,16 @@ def dial(local, asn, peer, v6=False):
     s.connect((peer, 179))
     caps = b"\x01\x04\x00\x01\x00\x01" + b"\x01\x04\x00\x02\x00\x01" * v6 + b"\x41\x04" + struct.pack("!I", asn)
     s.sendall(msg(1, struct.pack("!BHH", 4, 23456, 240) + socket.inet_aton(local) + bytes([len(caps) + 2, 2, len(caps)]) + caps) + msg(4))
-    got = b""
-    while got.count(b"\xff" * 16) < 2:
-        d = s.recv(4096)
-        if not d:
-            raise OSError("closed")
-        got += d
+    # 对方的 OPEN 和 KEEPALIVE,一条一条按长度读:后面可能紧跟着整张表,多读的丢了就再也收不齐
+    for _ in range(2):
+        got, want = b"", 19
+        while len(got) < want:
+            d = s.recv(want - len(got))
+            if not d:
+                raise OSError("closed")
+            got += d
+            if len(got) == 19:
+                want = struct.unpack_from("!H", got, 16)[0]
     s.settimeout(None)
     s.setblocking(False)
     return s
