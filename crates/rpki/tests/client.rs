@@ -340,65 +340,127 @@ fn silent_close_downgrades_at_once() {
     }
 }
 
-/// 收齐过之后换了一台不认识这个版本的:接连三次不出声才降,记录一直留着。
+/// 收齐过之后一直没有回音:版本不动,一条不清,每隔一个重试间隔再来;接连三次换一个地址。
 #[test]
-fn after_sync_downgrades_on_the_third() {
-    let mut h = synced(2);
+fn after_sync_never_downgrades() {
+    let mut h = synced(1);
     h.drop_conn("");
-    for n in 2..4 {
+    for n in 2..12 {
         h.run(21);
-        assert_eq!((h.connects, h.ask()), (n, 2));
-        h.drop_conn("");
-        assert_eq!(h.connects, n, "前两次照常等");
-        // 中间连不上的不算,也不清零
-        h.run(21);
-        h.drop_conn("Connection refused");
-        h.connects -= 1;
+        assert_eq!((h.connects, h.ask()), (n, 1), "没有多连");
+        if n < 7 {
+            h.drop_conn("");
+        } else {
+            // 不断也不理:等满一个重试间隔,自己断开
+            h.run(20);
+            assert_eq!(h.c.status(), "Transport-Error");
+        }
+        assert_eq!((h.connects, h.roas.len()), (n, 3), "{:?}", h.log);
     }
-    h.run(21);
-    assert_eq!((h.connects, h.ask()), (4, 2));
-    // 第三次是一直不回
-    h.run(21);
-    assert_eq!((h.connects, h.roas.len()), (5, 3), "{:?}", h.log);
-    assert_eq!(h.warned("trying version 1 now, keeping the ROAs"), 1);
-    assert_eq!(h.ask(), 1);
-    h.rx(1, &full(9));
-    assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
-    // 收齐了就留在这一版
-    h.drop_conn("");
-    h.run(21);
-    assert_eq!(h.ask(), 1);
+    assert_eq!(h.warned("trying version"), 0);
 }
 
-/// 三次之间收到过东西就重新数;哪一版都不行时回到收齐过的那一版。
+/// 收到过东西就重新数。
 #[test]
 fn after_sync_counts_from_zero_once_heard() {
     let mut h = synced(1);
-    let mute = |h: &mut H, v| {
+    let mute = |h: &mut H| {
         h.run(21);
-        assert_eq!(h.ask(), v);
+        assert_eq!(h.ask(), 1);
         h.drop_conn("");
     };
     h.drop_conn("");
-    mute(&mut h, 1);
-    mute(&mut h, 1);
+    mute(&mut h);
+    mute(&mut h);
     h.run(21);
     assert_eq!(h.ask(), 1);
     let s = h.sock.unwrap();
     h.c.recv(h.now, s, &[1]);
     h.drop_conn("");
-    mute(&mut h, 1);
-    mute(&mut h, 1);
-    let n = h.connects;
-    mute(&mut h, 1);
-    assert_eq!((h.connects, h.ask()), (n + 2, 0), "第三次降");
-    h.drop_conn("");
-    assert_eq!(h.connects, n + 2);
-    mute(&mut h, 1);
-    assert_eq!(h.connects, n + 3, "又从头数");
-    // 收到一个字节又断的一次,哪一版都不行的一次
-    assert_eq!(h.spent, 2);
+    // 收到一个字节又断的算一次
+    assert_eq!(h.spent, 1);
+    mute(&mut h);
+    mute(&mut h);
+    assert_eq!(h.spent, 1);
+    mute(&mut h);
+    assert_eq!(h.spent, 2, "接连三次没有回音,换地址");
     assert_eq!(h.roas.len(), 3);
+    // 恢复了接着用
+    h.run(21);
+    assert_eq!(h.ask(), 1);
+    h.rx(1, &full(9));
+    assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
+}
+
+/// 服务器回错误码 4,报文用版本 `v`。
+fn refuse(h: &mut H, v: u8) {
+    h.rx(
+        v,
+        &[Pdu::Error {
+            code: 4,
+            pdu: &[],
+            text: &[],
+        }],
+    );
+}
+
+/// 收齐过之后版本来回对不上:错误码 4 要降就马上降(同 BIRD);降了之后落到只认高版本的,等一个重试间隔再升回去。
+/// 从头到尾协议不重起,ROA 一条不少。BIRD 在往上那一步会重起、清空。
+#[test]
+fn version_disputes_keep_the_roas() {
+    let mut h = synced(1);
+    for round in 0..5 {
+        h.drop_conn("");
+        h.run(21);
+        assert_eq!(h.ask(), 1);
+        let n = h.connects;
+        refuse(&mut h, 0);
+        assert_eq!((h.connects, h.ask()), (n + 1, 0), "降是马上的");
+        // 一半的轮次里低版本能收齐
+        if round % 2 == 0 {
+            h.rx(
+                0,
+                &[RESP, roa(true, "192.0.2.0", 24, 24, 64496), eod(5, None)],
+            );
+            assert_eq!(h.c.status(), "Established");
+            h.drop_conn("");
+            h.run(21);
+            assert_eq!(h.ask(), 0, "收齐了就留在这一版");
+        }
+        let (n, held) = (h.connects, h.roas.len());
+        // 只认版本 1 的两种答法:回错误码 4,或者直接用版本 1 答
+        if round < 3 {
+            refuse(&mut h, 1);
+        } else {
+            h.rx(1, &[RESP]);
+            assert!(matches!(h.last(), Pdu::Error { code: 4, .. }));
+        }
+        assert_eq!((h.connects, h.roas.len()), (n, held), "升要等,不清空");
+        assert_eq!(h.c.status(), "Transport-Error");
+        h.run(19);
+        assert_eq!(h.connects, n);
+        h.run(2);
+        assert_eq!((h.connects, h.ask()), (n + 1, 1));
+        h.rx(1, &full(6 + round));
+        assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
+    }
+}
+
+/// 对方说的版本不在配置的范围里:不换,也不清空,接着等;从没收齐过的照旧重起。
+#[test]
+fn versions_out_of_range_keep_the_roas() {
+    for (min, max, says) in [(1, 1, 0), (0, 1, 2), (0, 1, 1)] {
+        let mut h = H::new(|c| (c.min_version, c.max_version) = (min, max));
+        h.connect();
+        h.rx(1, &full(1));
+        h.drop_conn("");
+        for _ in 0..3 {
+            h.run(21);
+            assert_eq!(h.ask(), 1);
+            refuse(&mut h, says);
+            assert_eq!((h.c.status(), h.roas.len()), ("Transport-Error", 1));
+        }
+    }
 }
 
 /// 哪一版都不理:一轮最多连三次,之后等重试间隔,从最高版重来。

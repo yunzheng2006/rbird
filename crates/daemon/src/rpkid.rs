@@ -1111,7 +1111,7 @@ mod tests {
         }
     }
 
-    /// 收齐过的那台不出声了:接连三次才降,降到底才换地址,记录一直在,版本回到收齐过的。
+    /// 收齐过的那台不出声了:不降版本,接连三次就换地址,记录一直在。
     #[test]
     fn a_synced_address_is_left_only_after_three() {
         let (_r, main, rib) = table();
@@ -1124,12 +1124,12 @@ mod tests {
             assert!(valid(&rib, 1), "记录不能清");
             c.asked().last().is_some_and(|x| x.0 == 1)
         });
-        let want = [(0, 2), (0, 2), (0, 2), (0, 2), (0, 1), (0, 0), (1, 2)];
+        let want = [(0, 2), (0, 2), (0, 2), (0, 2), (1, 2)];
         assert_eq!(c.asked(), want);
         // 在第二个地址上断一次:还用它,不跳回第一个
         c.cut();
-        within("重连", Duration::from_secs(5), || c.asked().len() > 7);
-        assert_eq!(c.asked()[7], (1, 2));
+        within("重连", Duration::from_secs(5), || c.asked().len() > 5);
+        assert_eq!(c.asked()[5], (1, 2));
         assert!(valid(&rib, 1));
         assert!(mb
             .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))

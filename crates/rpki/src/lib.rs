@@ -15,7 +15,7 @@ pub const MAX_PDU: usize = 65536;
 const TX_BUFFER: usize = 4096;
 /// 同样的失败隔这么久才再写一次日志。
 const REPEAT: i64 = 3600 * SEC;
-/// 收齐过之后,接连几次一个字节也没收到才怀疑是版本不对。
+/// 收齐过之后,接连几次一个字节也没收到就换一个地址。
 const MUTE_LIMIT: u8 = 3;
 /// 记着多少种写过日志的失败。
 const MAX_FAILURES: usize = 32;
@@ -234,8 +234,6 @@ pub struct Rpki {
     fed: bool,
     /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
     mute: u8,
-    /// 上次收齐用的版本。
-    good: u8,
     /// 写过日志的失败(版本、地址、原因和怎么办)和写的时刻。收齐一次就清空。
     failures: Vec<(u8, Option<IpAddr>, String, BTime)>,
 }
@@ -275,7 +273,6 @@ impl Rpki {
             heard: false,
             fed: false,
             mute: 0,
-            good: cf.max_version,
             failures: vec![],
             cf,
         }
@@ -560,36 +557,51 @@ impl Rpki {
     }
 
     /// 查询发了,一个字节也没回来。有的服务器遇到不认识的版本不报错,直接断开或不理,
-    /// 所以降一版马上再试;BIRD 会一直用原来的版本等重试间隔。
-    /// 这次起动以来收齐过的,多半只是网络断了,接连几次都这样才降:同一个地址后面可能换了一台。
+    /// 所以还没收齐过时降一版马上再试;BIRD 会一直用原来的版本等重试间隔。
+    ///
+    /// 这次起动以来收齐过的不降,同 BIRD:这一版它认识,多半只是网络或服务器一时不行。降了反而危险:
+    /// 对方不认识低版本、回个错误,协议就要重起,手里的 ROA 全清掉。
     fn ignored(&mut self, why: &str) {
         let first = self.last_update.is_none();
-        self.mute = self.mute.saturating_add(1);
-        let suspect = first || self.mute >= MUTE_LIMIT;
-        if suspect && self.version > self.cf.min_version {
+        if first && self.version > self.cf.min_version {
             let v = self.version - 1;
-            let kept = if first { "" } else { ", keeping the ROAs" };
-            self.failed(why, &format!("trying version {v} now{kept}"));
+            self.failed(why, &format!("trying version {v} now"));
             self.version = v;
-            self.need_reset = true;
-            self.serial = 0;
             self.go(State::FastReconnect);
-        } else {
+            return;
+        }
+        let n = self.next_retry();
+        self.failed(why, &n);
+        self.mute = self.mute.saturating_add(1);
+        // 这个地址哪一版都不行,或者接连几次都这样:下一轮换一个地址
+        let spent = first || self.mute >= MUTE_LIMIT;
+        if first {
+            self.version = self.cf.max_version;
+        }
+        self.go(State::Transport);
+        if spent {
+            self.mute = 0;
+            self.out.push_back(Output::Spent);
+        }
+    }
+
+    /// 手里有 ROA,哪怕只是没收齐的半份。
+    fn holding(&self) -> bool {
+        self.last_update.is_some() || self.last_rx_prefix.is_some()
+    }
+    /// 版本对不上,而手里有 ROA:断开,等一个重试间隔换成对方说的那一版再来(在配置的范围里才换),手里的留着。
+    ///
+    /// BIRD 这时重起协议,表先清空,收齐之前全是 NotFound。会碰到:同一个地址后面有几台服务器,认的版本不一样,
+    /// 先被一台降到 0,重连又落到只认 1 的那台。只在这里往上换版本,而且要等,两台来回倒也不会猛连。
+    fn disagree(&mut self, ver: u8, why: &str) {
+        let v = self.version;
+        if (self.cf.min_version..=self.cf.max_version).contains(&ver) && ver != v {
             let n = self.next_retry();
-            self.failed(why, &n);
-            if suspect {
-                // 哪一版都不行,不是版本的事:下一轮从头来
-                self.version = if first {
-                    self.cf.max_version
-                } else {
-                    self.good.clamp(self.cf.min_version, self.cf.max_version)
-                };
-                self.mute = 0;
-            }
+            self.failed(why, &format!("keeping the ROAs, {n} with version {ver}"));
+            self.version = ver;
             self.go(State::Transport);
-            if suspect {
-                self.out.push_back(Output::Spent);
-            }
+        } else {
+            self.lost(why);
         }
     }
 
@@ -728,6 +740,13 @@ impl Rpki {
                     format_args!("Downgrade session to {host}:{port} from {v} to {ver} version"),
                 );
                 self.version = ver;
+            } else if self.holding() {
+                self.send_error(
+                    ErrorCode::UnsupportedVersion,
+                    raw,
+                    "PDU with unsupported Protocol version received",
+                );
+                return self.disagree(ver, &format!("the server answered in version {ver}"));
             } else {
                 return self.fatal(
                     ErrorCode::UnsupportedVersion,
@@ -938,7 +957,6 @@ impl Rpki {
             }
         }
         self.last_update = Some(self.now);
-        self.good = self.version;
         self.fed = true;
         self.serial = serial;
         self.go(State::Established);
@@ -965,6 +983,11 @@ impl Rpki {
                     );
                     self.version = ver;
                     self.go(State::FastReconnect);
+                } else if self.holding() {
+                    self.disagree(
+                        ver,
+                        &format!("the server rejected this version and answered in version {ver}"),
+                    );
                 } else {
                     self.trace(D_PACKETS, format_args!("Got UNSUPPORTED_PROTOCOL_VER error PDU with invalid values, current version: {v}, PDU version: {ver}"));
                     self.failed(
