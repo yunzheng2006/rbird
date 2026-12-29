@@ -1288,6 +1288,12 @@ impl Daemon {
 
     fn overload_step(&mut self) {
         let mem = self.pressure.parts().0;
+        if mem == rbird_core::PressureLevel::Critical {
+            // 没分到标签、留着等的放掉:没有新路由来时,导入的一侧自己不会醒
+            for id in self.ids(|p| p.labels.is_some()) {
+                self.retry_labels(id);
+            }
+        }
         let ebgp = |c: ChannelId| self.protos.iter().any(|p| sheddable(p, c));
         let list: Vec<_> = self
             .rib

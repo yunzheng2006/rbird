@@ -121,6 +121,8 @@ pub struct Importer {
     started: Option<Instant>,
     /// 没分到标签、当作撤销了的,原样留着等 [`retry_labels`](Self::retry_labels)。没有带标签的通道时一直是空的。
     missed: BTreeMap<(Net, u32), Missed>,
+    /// 它们占多少,已经记进通道的内存账和 `Inner::missed`。
+    missed_bytes: usize,
     /// 留不下了,已经说过。
     missed_over: bool,
     /// 正在补,不是又收到一次。
@@ -133,9 +135,24 @@ struct Missed {
     label: Option<u32>,
     /// 这一轮刷新里还没重新出现过。
     stale: bool,
+    bytes: usize,
+}
+impl Missed {
+    /// 属性按各占一份算:共用的会多算,但撤掉头一条之后剩下的也不会没人管。
+    fn cost(a: &RouteAttrs) -> usize {
+        size_of::<RouteAttrs>()
+            + size_of::<(Net, u32)>()
+            + size_of::<Self>()
+            + 32
+            + a.ext.heap_bytes()
+    }
 }
 /// 每个句柄最多留这么多条没分到标签的;再多的等下次重载,和官方一样。
+///
+/// 它们没进表,接收和导入上限都数不到,而一条能带 64 KB 属性:所以另按字节封顶,一个句柄多少、全部一共多少。
 const MISSED: usize = 16 * 1024;
+const MISSED_BYTES: usize = 8 << 20;
+const MISSED_TOTAL: usize = 32 << 20;
 
 /// 重判走到了哪一遍。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,6 +255,7 @@ impl Importer {
             handed: 0,
             started: None,
             missed: BTreeMap::new(),
+            missed_bytes: 0,
             missed_over: false,
             again: false,
             rib,
@@ -386,27 +404,73 @@ impl Importer {
     }
 
     fn miss(&mut self, net: Net, private: u32, given: Arc<RouteAttrs>, label: Option<u32>) {
-        if self.missed.len() >= MISSED {
-            if !std::mem::replace(&mut self.missed_over, true) {
-                self.rib.hooks.warn(&format!(
-                    "More than {MISSED} routes without an MPLS label in channel {}, the rest will not be retried until reload",
-                    self.cfg.name
-                ));
-            }
-            return;
+        let bytes = Missed::cost(&given);
+        // 会挡住的上限:放得进表的最多这么多,等着的也不多留
+        let cap = |l: &Option<Limit>| l.filter(|l| l.action != LimitAction::Warn).map(|l| l.max);
+        let l = &self.cfg.limits;
+        let most = [cap(&l.receive), cap(&l.import)]
+            .into_iter()
+            .flatten()
+            .min();
+        // 再试一次又没分到的本来就留着,不重新排队:空出来的地方可能已经给了别的通道
+        let ok = self.again
+            || self.missed.len() < most.map_or(MISSED, |m| MISSED.min(m as usize))
+                && self.missed_bytes + bytes <= MISSED_BYTES
+                && self.rib.missed.load(Relaxed) + bytes <= MISSED_TOTAL
+                && !self.starved();
+        if !ok {
+            return self.missed_too_many();
         }
         let m = Missed {
             given,
             label,
             stale: false,
+            bytes,
         };
+        self.missed_bytes += bytes;
+        self.ch.mem.add(bytes);
+        self.rib.missed.fetch_add(bytes, Relaxed);
+        // 同一条先去掉了旧的,见 `submit`
         self.missed.insert((net, private), m);
+    }
+    fn missed_too_many(&mut self) {
+        if !std::mem::replace(&mut self.missed_over, true) {
+            self.rib.hooks.warn(&format!(
+                "Too many routes without an MPLS label in channel {}, the rest will not be retried until reload",
+                self.cfg.name
+            ));
+        }
+    }
+    /// 去掉 `gone` 说的那些。
+    fn unmiss(&mut self, mut gone: impl FnMut(&(Net, u32), &Missed) -> bool) {
+        let mut n = 0;
+        self.missed.retain(|k, m| {
+            let go = gone(k, m);
+            n += if go { m.bytes } else { 0 };
+            !go
+        });
+        self.missed_freed(n);
+    }
+    fn missed_freed(&mut self, bytes: usize) {
+        self.missed_bytes -= bytes;
+        self.ch.mem.sub(bytes);
+        self.rib.missed.fetch_sub(bytes, Relaxed);
+    }
+    fn starved(&self) -> bool {
+        self.rib.pressure.parts().0 == PressureLevel::Critical
     }
 
     /// 又有标签可分了:把没分到的再送一次,只送这些,不请对端重发,也不动上限。返回补上了几条;
     /// 之后要调 [`flush`](Self::flush)。动态段又用完时就停下,所以还回来一个标签只多试一次。
+    ///
+    /// 内存危急时改为全放掉,等下次重载。
     pub fn retry_labels(&mut self) -> usize {
         self.refresh();
+        if !self.missed.is_empty() && self.starved() {
+            self.unmiss(|_, _| true);
+            self.missed_too_many();
+            return 0;
+        }
         let (mut done, mut full) = (0, false);
         let mut from = std::ops::Bound::Unbounded;
         while let Some((k, m)) = self.missed.range((from, std::ops::Bound::Unbounded)).next() {
@@ -444,7 +508,9 @@ impl Importer {
     /// `replay` 是从 `import table` 取出来的那份属性;`shown` 表示已经提前生效过。
     fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>, shown: bool) {
         if !self.missed.is_empty() {
-            self.missed.remove(&(u.net, u.src.private));
+            if let Some(m) = self.missed.remove(&(u.net, u.src.private)) {
+                self.missed_freed(m.bytes);
+            }
         }
         let hash = self.rib.seeds.net(&u.net);
         let s = Seeds::shard(hash, self.batch.len());
@@ -974,9 +1040,9 @@ impl Importer {
 
     fn queue_op(&mut self, op: ChannelOp) {
         match op {
-            ChannelOp::Flush => self.missed.clear(),
+            ChannelOp::Flush => self.unmiss(|_, _| true),
             ChannelOp::RefreshBegin => self.missed.values_mut().for_each(|m| m.stale = true),
-            ChannelOp::RefreshEnd => self.missed.retain(|_, m| !m.stale),
+            ChannelOp::RefreshEnd => self.unmiss(|_, m| m.stale),
             _ => {}
         }
         let done = Arc::new(Countdown::new(self.batch.len()));
@@ -1192,6 +1258,7 @@ impl Importer {
 /// 句柄没了,已经提交的不能丢(里面可能有 `Flush`)。
 impl Drop for Importer {
     fn drop(&mut self) {
+        self.unmiss(|_, _| true);
         loop {
             self.count();
             for s in 0..self.batch.len() {

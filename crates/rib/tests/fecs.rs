@@ -347,6 +347,101 @@ fn a_freed_label_retries_only_what_missed_out() {
     assert_eq!(im[0].without_label(), 0);
 }
 
+/// 没分到标签、留着等的:属性再大也有字节上限,记进通道的内存账;撤掉、会话断、句柄没了、内存危急都还清。
+#[test]
+fn routes_waiting_for_a_label_are_bounded_in_bytes() {
+    use rbird_core::pressure::{Pressure, PressureLevel};
+    let mem = Arc::new(Pressure::default());
+    let log = Arc::new(Log::default());
+    let rib = Rib::new(RibConfig {
+        shards: 1,
+        pressure: mem.clone(),
+        ..RibConfig::new(log.clone())
+    });
+    rib.create_table(T0, TableConfig::new("t", NetType::Ip4))
+        .unwrap();
+    let d = domain(1);
+    let l = Lab::new(&d);
+    let open = |n: u32, most: Option<Limit>| {
+        rib.add_proto(ProtoId(n), &format!("p{n}"), ProtoClass::Static);
+        let mut cfg = ChannelConfig::new(ChannelId(n), ProtoId(n), "ipv4", T0);
+        cfg.labels = Some(l.clone());
+        cfg.limits.receive = most;
+        rib.open_channel(cfg).unwrap()
+    };
+    let used = |n: u32| {
+        let name = format!("p{n}.ipv4");
+        let all = mem.accounts();
+        all.iter().find(|a| *a.0 == name).map_or(0, |a| a.1)
+    };
+    // 每条带 60 KB 各不相同的属性;占住唯一那个标签的除外
+    let give = |i: &mut Importer, k: u32, on: bool| {
+        let mut a = route(1, 2, 0, 100);
+        let big: Vec<u32> = (0..15_000).map(|x| x + (k << 16)).collect();
+        a.ext.put(
+            AttrCode::BGP_COMMUNITY,
+            AttrFlags(0xc0),
+            AttrRef::Clist(&big),
+        );
+        let src = i.source(0);
+        i.update(RouteUpdate {
+            net: net(&format!("10.{}.{}.0/24", k >> 8, k & 255)),
+            src,
+            attrs: on.then(|| Arc::new(a)),
+        });
+    };
+    let ch: Vec<_> = (1..=6).map(|n| open(n, None)).collect();
+    let mut im: Vec<_> = ch.iter().map(|c| c.importer()).collect();
+    give(&mut im[0], 0, true);
+    im[0].flush_wait();
+    rib.settle();
+    let was = used(1);
+    for k in 1..400 {
+        give(&mut im[0], k, true);
+    }
+    let n = im[0].without_label();
+    assert!((100..=140).contains(&n), "一个句柄留了 {n} 条");
+    assert!(rib.missed_bytes() <= 8 << 20 && used(1) - was >= n * 60_000);
+    // 几个一起也有总数
+    for i in &mut im[1..] {
+        (400..800).for_each(|k| give(i, k, true));
+    }
+    let all = rib.missed_bytes();
+    assert!((31 << 20..=32 << 20).contains(&all), "一共 {all}");
+    let warned = log.warns.lock().unwrap().len();
+    assert_eq!(warned, 6, "每个通道说一次");
+    // 撤一条还一条的账
+    give(&mut im[0], 1, false);
+    assert_eq!(im[0].without_label(), n - 1);
+    assert!(rib.missed_bytes() < all);
+    im[1].op(ChannelOp::Flush);
+    assert_eq!(im[1].without_label(), 0);
+    im.truncate(3);
+    // 危急:留着的放掉,新来的也不留
+    mem.set(PressureLevel::Critical, PressureLevel::Normal);
+    for i in &mut im {
+        assert_eq!(i.retry_labels(), 0);
+        give(i, 900, true);
+        assert_eq!(i.without_label(), 0);
+    }
+    assert_eq!(rib.missed_bytes(), 0);
+    im.iter_mut().for_each(Importer::flush_wait);
+    rib.settle();
+    assert_eq!(used(1), was);
+    // 会挡住的接收上限也管着它
+    mem.set(PressureLevel::Normal, PressureLevel::Normal);
+    let action = LimitAction::Block;
+    let c = open(9, Some(Limit { max: 5, action }));
+    let mut i = c.importer();
+    (0..50).for_each(|k| give(&mut i, k, true));
+    assert_eq!(i.without_label(), 5);
+    // 上限改小了,再试又没分到:原来留着的不能因此丢掉,也不能当成补上了
+    let mut c = (*rib.channel_config(ChannelId(9)).unwrap()).clone();
+    c.limits.receive = Some(Limit { max: 2, action });
+    rib.reconfigure_channel(c, true).unwrap();
+    assert_eq!((i.retry_labels(), i.without_label()), (0, 5));
+}
+
 /// 不够分的当作撤销:原来那条也不留;腾出来之后再来就有了。
 #[test]
 fn a_route_without_a_label_is_a_withdrawal() {

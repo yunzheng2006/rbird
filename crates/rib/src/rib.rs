@@ -21,7 +21,7 @@ use crate::wave::{Clock, Pending, Tagged};
 use rbird_core::*;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -85,6 +85,8 @@ pub(crate) struct Inner {
     pub roa_new: Mutex<Vec<RoaBuild>>,
     /// 全部通道等重判的一共占多少,见 `recheck.rs`。
     pub kept: Budget,
+    /// 没分到标签、留着等的一共占多少,见 `Importer::retry_labels`。
+    pub missed: AtomicUsize,
     hasher: ahash::RandomState,
     ops: RwLock<Arc<OpsTable>>,
     ifaces: IfaceCell,
@@ -149,6 +151,7 @@ impl Inner {
                 max: cfg.tuning.max_recheck,
                 ..Default::default()
             },
+            missed: AtomicUsize::new(0),
             hasher: ahash::RandomState::new(),
             ops: RwLock::new(Arc::new(ops)),
             ifaces: IfaceCell::default(),
@@ -687,6 +690,11 @@ impl Rib {
     /// 留着的一共大约多少字节。
     pub fn recheck_bytes(&self) -> usize {
         self.inner.kept.used.load(Relaxed)
+    }
+
+    /// 没分到标签、留着等的一共大约多少字节。
+    pub fn missed_bytes(&self) -> usize {
+        self.inner.missed.load(Relaxed)
     }
 
     /// 上限到了没有(`[HIT]`):接收、导入、导出。
