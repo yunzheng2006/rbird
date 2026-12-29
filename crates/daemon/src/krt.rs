@@ -2,6 +2,7 @@
 //! 扫描在另一个线程上读,读完一批送回来。
 
 use crate::learn::{Change, Learn, ScanMsg};
+use crate::mpls::{LabelRange, Strangers};
 use crate::msg::Msg;
 use crate::settled::{Backlog, Progress};
 use ahash::AHashMap as HashMap;
@@ -13,10 +14,9 @@ use rbird_sys::krt::{
 };
 use rbird_sys::log::RateLimit;
 use rbird_sys::nl::route::{
-    parse_route, KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX, RTPROT_BIRD,
+    parse_route, Family, KAttrs, KRoute, Metric, RTAX_CC_ALGO, RTAX_MAX, RTPROT_BIRD,
 };
 use rbird_sys::nl::{Msgs, Socket, RX_BUF};
-use rbird_sys::sock::AddrFamily;
 use rbird_sys::{
     log, log_rl, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, SendError, TimerId, Token,
 };
@@ -38,6 +38,8 @@ pub enum KrtMsg {
         hurry: bool,
     },
     Debug(ProtoId, u32),
+    /// 配置里的标签段(启动、重配置各一次)。没有配过标签域就不发。
+    Labels(Vec<LabelRange>),
     /// 平滑重启恢复结束。
     GrDone,
     /// 起动时本地协议的第一批路由、下一跳都算完了。在这之前收到的 [`KrtMsg::Start`] 都先不导出。
@@ -263,6 +265,7 @@ struct Worker<K> {
     backlog: Arc<Backlog>,
     /// 清空、补缺这样的大活从什么时候起没做完。
     busy_since: Option<BTime>,
+    strangers: Strangers,
 }
 
 /// 节流计时器;其余编号是协议号。
@@ -321,6 +324,7 @@ pub fn spawn(
         started: false,
         backlog,
         busy_since: None,
+        strangers: Strangers::default(),
     };
     w.s.set_batch_time(batch);
     spawn("krt", Class::Worker, policy, warn, move || w.run())?;
@@ -443,6 +447,12 @@ pub fn kernel_attrs(a: &RouteAttrs, metric: u32) -> KAttrs {
         }
     }
     k
+}
+
+fn warn_all(v: Vec<String>) {
+    for m in v {
+        log!(Warn, "{m}");
+    }
 }
 
 fn kid(p: ProtoId) -> KrtId {
@@ -640,6 +650,25 @@ impl<K: KernelIo> Worker<K> {
                     resync = true;
                     log_rl!(RL, Err, "KRT: Netlink: {}, resyncing", text(e));
                 }
+                // 别的程序的标签路由不动;要写在日志里,不然看不出这个标签为什么没生效
+                Notice::NotOurs(net, by) => log_rl!(
+                    RL,
+                    Warn,
+                    "KRT: Kernel route {net} belongs to another program (protocol {by}), leaving it alone"
+                ),
+                Notice::Harmed(h) => {
+                    resync = true;
+                    let what = match h.restored {
+                        true => "put it back",
+                        false => "could not put it back, please check",
+                    };
+                    log!(
+                        Err,
+                        "KRT: MPLS label {} was taken over by another program (protocol {}) while we were changing it: {what}",
+                        h.label,
+                        h.protocol
+                    );
+                }
                 Notice::Left {
                     table,
                     count,
@@ -749,6 +778,9 @@ impl<K: KernelIo> Worker<K> {
                     p.exporter.stop();
                     self.slots.remove(&p.handle.slot);
                     let learn = p.learn.take();
+                    if p.cfg.family == Family::Mpls {
+                        self.strangers.forget();
+                    }
                     // 先释放导出端,主线程随后才能关通道
                     drop(p);
                     if let Some(mut l) = learn {
@@ -771,6 +803,7 @@ impl<K: KernelIo> Worker<K> {
                     x.debug = d;
                 }
             }
+            KrtMsg::Labels(v) => warn_all(self.strangers.configure(v)),
             KrtMsg::GrDone => {
                 self.protos.values_mut().for_each(|p| p.gr_wait = false);
                 self.release();
@@ -798,6 +831,9 @@ impl<K: KernelIo> Worker<K> {
                     let Some(r) = self.s.scanned(&q, r) else {
                         continue;
                     };
+                    if let Net::Mpls(l) = r.net {
+                        self.strangers.see(l, r.protocol);
+                    }
                     let Some(l) = &mut learn else { continue };
                     let what = l.known.scanned(&r);
                     if trace {
@@ -814,6 +850,13 @@ impl<K: KernelIo> Worker<K> {
                     }
                 };
                 self.s.end_scan(&q, complete);
+                if q.cfg.family == Family::Mpls {
+                    // 对方不停地换号码时,每轮扫描都有新的
+                    static RL: RateLimit = RateLimit::new();
+                    for m in self.strangers.scanned(complete) {
+                        log_rl!(RL, Warn, "{m}");
+                    }
+                }
                 if complete && self.s.notices.is_empty() {
                     self.failures = 0;
                 }
@@ -841,15 +884,14 @@ impl<K: KernelIo> Worker<K> {
                     .protos
                     .iter()
                     .filter(|(_, p)| p.learn.is_some())
-                    .map(|(id, p)| ((p.cfg.af, p.cfg.table), *id))
+                    .map(|(id, p)| ((p.cfg.family, p.cfg.table), *id))
                     .collect();
                 let mut out: HashMap<ProtoId, Vec<Change>> = HashMap::new();
                 for r in v {
-                    let af = match r.net {
-                        Net::Ip4(_) => AddrFamily::V4,
-                        _ => AddrFamily::V6,
+                    let Some(family) = Family::of(r.net.net_type()) else {
+                        continue;
                     };
-                    let Some(id) = tables.get(&(af, r.table)) else {
+                    let Some(id) = tables.get(&(family, r.table)) else {
                         continue;
                     };
                     let Some(p) = self.protos.get_mut(id) else {
@@ -1308,7 +1350,7 @@ mod tests {
                 proto: KRT,
                 name: "kernel1".into(),
                 cfg: KrtConfig {
-                    af: AddrFamily::V4,
+                    family: Family::V4,
                     table: 100,
                 },
                 metric: 32,
@@ -1338,6 +1380,7 @@ mod tests {
                 started,
                 backlog: Arc::default(),
                 busy_since: None,
+                strangers: Strangers::default(),
                 gather: Gather::new(0),
             };
             let m = KrtMsg::Start(Box::new(start));

@@ -34,6 +34,14 @@ impl b::TableInfo for Tables<'_> {
     }
 }
 
+/// 会话的第几个通道是配置里的第几个:`mpls` 通道不归会话。
+pub fn sessions(p: &c::ProtoConfig) -> Vec<usize> {
+    let all = p.channels.iter().enumerate();
+    all.filter(|(_, c)| c.mpls.is_none())
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// 配置模块已做过检查;这里再过一遍会话模块的,两边规则万一不一致时报错而不是带病运行。
 pub fn convert(
     cfg: &c::Config,
@@ -41,6 +49,7 @@ pub fn convert(
     f: &c::BgpConfig,
 ) -> Result<b::BgpConfig, String> {
     let mut o = b::BgpConfig {
+        mpls_policy: (p.channels.iter()).find_map(|c| Some(c.mpls.as_ref()?.policy as u32)),
         local_as: f.local_as,
         remote_as: f.remote_as,
         local_ip: f.local_ip,
@@ -149,7 +158,9 @@ pub fn convert(
         }),
         channels: Vec::new(),
     };
-    for ch in &p.channels {
+    // 会话只管收发路由的通道;`mpls` 通道在主线程手里,两边的下标用 [`sessions`] 换算
+    for ch in sessions(p) {
+        let ch = &p.channels[ch];
         let Some(x) = &ch.bgp else {
             return Err(format!("Channel {} not supported", ch.name));
         };

@@ -2,7 +2,8 @@
 
 use super::{link::ip, u16_at, u32_at, Attrs, Builder, Msg};
 use crate::fd::Af;
-use rbird_core::{Dest, IfIndex, Label, Net, NextHop, NextHops, Prefix4, Prefix6};
+use rbird_core::{Dest, IfIndex, Label, Net, NetType, NextHop, NextHops, Prefix4, Prefix6};
+use smallvec::SmallVec;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const RTPROT_BIRD: u8 = 12;
@@ -19,6 +20,7 @@ const RTA_MULTIPATH: u16 = 9;
 const RTA_FLOW: u16 = 11;
 const RTA_TABLE: u16 = 15;
 const RTA_VIA: u16 = 18;
+const RTA_NEWDST: u16 = 19;
 const RTA_ENCAP_TYPE: u16 = 21;
 const RTA_ENCAP: u16 = 22;
 const LWTUNNEL_ENCAP_MPLS: u16 = 1;
@@ -75,6 +77,33 @@ impl KAttrs {
     }
 }
 
+/// 内核路由表按地址族分开,同一个表号在各族里是不同的表。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Family {
+    V4,
+    V6,
+    Mpls,
+}
+
+impl Family {
+    /// 内核协议不支持的网络类型返回 `None`。
+    pub fn of(t: NetType) -> Option<Self> {
+        Some(match t {
+            NetType::Ip4 => Self::V4,
+            NetType::Ip6 => Self::V6,
+            NetType::Mpls => Self::Mpls,
+            _ => return None,
+        })
+    }
+    fn raw(self) -> u8 {
+        (match self {
+            Self::V4 => libc::AF_INET,
+            Self::V6 => libc::AF_INET6,
+            Self::Mpls => libc::AF_MPLS,
+        }) as u8
+    }
+}
+
 /// 从内核读到的一条路由。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct KRoute {
@@ -113,20 +142,39 @@ fn attr_ip(b: &mut Builder, ty: u16, a: IpAddr) {
     b.attr(ty, &o[..n]);
 }
 
-fn put_nexthop(b: &mut Builder, af: Af, n: &NextHop) {
+/// 标签栈:每个 4 字节,最后一个带栈底标志。
+fn attr_labels(b: &mut Builder, ty: u16, labels: &[Label]) {
+    let mut v = SmallVec::<[u8; 16]>::new();
+    for (i, l) in labels.iter().enumerate() {
+        let bottom = u32::from(i + 1 == labels.len()) << 8;
+        v.extend_from_slice(&((l.0 & 0xf_ffff) << 12 | bottom).to_be_bytes());
+    }
+    b.attr(ty, &v);
+}
+
+fn labels_of(v: &[u8]) -> SmallVec<[Label; 2]> {
+    let one = |c: &[u8; 4]| Label(u32::from_be_bytes(*c) >> 12);
+    v.as_chunks::<4>().0.iter().map(one).collect()
+}
+
+fn put_nexthop(b: &mut Builder, fam: Family, n: &NextHop) {
     if !n.labels.is_empty() {
-        b.attr(RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_MPLS.to_ne_bytes());
-        let at = b.open(RTA_ENCAP);
-        let mut v = Vec::with_capacity(n.labels.len() * 4);
-        for (i, l) in n.labels.iter().enumerate() {
-            let bottom = u32::from(i + 1 == n.labels.len()) << 8;
-            v.extend(((l.0 & 0xf_ffff) << 12 | bottom).to_be_bytes());
+        if fam == Family::Mpls {
+            attr_labels(b, RTA_NEWDST, &n.labels);
+        } else {
+            b.attr(RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_MPLS.to_ne_bytes());
+            let at = b.open(RTA_ENCAP);
+            attr_labels(b, RTA_DST, &n.labels);
+            b.close(at);
         }
-        b.attr(RTA_DST, &v);
-        b.close(at);
     }
     if let Some(gw) = n.gw {
-        if Af::of(gw) == af {
+        let same = match fam {
+            Family::V4 => gw.is_ipv4(),
+            Family::V6 => gw.is_ipv6(),
+            Family::Mpls => false,
+        };
+        if same {
             attr_ip(b, RTA_GATEWAY, gw);
         } else {
             let (o, len) = octets(gw);
@@ -138,13 +186,17 @@ fn put_nexthop(b: &mut Builder, af: Af, n: &NextHop) {
     }
 }
 
-/// 追加一条路由请求。不是 IPv4 / IPv6 前缀时返回 `false`,什么都不写。
+/// 追加一条路由请求。内核没有的网络类型返回 `false`,什么都不写。
+///
+/// 标签路由内核挑剔些:类型和 scope 必须总是 unicast、universe(删除时也是),不能带 metric。
 pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &KAttrs) -> bool {
-    let (af, dst, plen) = match net {
-        Net::Ip4(p) => (Af::V4, IpAddr::V4(p.addr()), p.plen()),
-        Net::Ip6(p) => (Af::V6, IpAddr::V6(p.addr()), p.plen()),
+    let (fam, dst, plen) = match net {
+        Net::Ip4(p) => (Family::V4, Ok(IpAddr::V4(p.addr())), p.plen()),
+        Net::Ip6(p) => (Family::V6, Ok(IpAddr::V6(p.addr())), p.plen()),
+        Net::Mpls(l) => (Family::Mpls, Err(Label(*l)), 20),
         _ => return false,
     };
+    let mpls = fam == Family::Mpls;
     let (ty, fl) = match op {
         Op::Add => (libc::RTM_NEWROUTE, libc::NLM_F_CREATE | libc::NLM_F_EXCL),
         Op::Replace => (libc::RTM_NEWROUTE, libc::NLM_F_CREATE | libc::NLM_F_REPLACE),
@@ -152,13 +204,16 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
     };
     let del = op == Op::Delete;
     let rtn = match a.dest {
-        _ if del => 0,
+        _ if del && !mpls => 0,
+        _ if del => libc::RTN_UNICAST,
         Dest::None | Dest::Unicast(_) => libc::RTN_UNICAST,
         Dest::Blackhole => libc::RTN_BLACKHOLE,
         Dest::Unreachable => libc::RTN_UNREACHABLE,
         Dest::Prohibit => libc::RTN_PROHIBIT,
     };
-    let scope = if del {
+    let scope = if mpls {
+        libc::RT_SCOPE_UNIVERSE
+    } else if del {
         libc::RT_SCOPE_NOWHERE
     } else {
         a.effective_scope()
@@ -174,7 +229,7 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
     b.begin(ty, (fl | libc::NLM_F_REQUEST) as u16, seq);
     let t8 = u8::try_from(table).unwrap_or(0);
     let mut h = [
-        af.raw() as u8,
+        fam.raw(),
         plen,
         0,
         0,
@@ -189,11 +244,14 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
     ];
     h[8..].copy_from_slice(&flags.to_ne_bytes());
     b.raw(&h);
-    attr_ip(b, RTA_DST, dst);
+    match dst {
+        Ok(ip) => attr_ip(b, RTA_DST, ip),
+        Err(l) => attr_labels(b, RTA_DST, &[l]),
+    }
     if table > 255 {
         b.attr_u32(RTA_TABLE, table);
     }
-    if a.metric != 0 {
+    if a.metric != 0 && !mpls {
         b.attr_u32(RTA_PRIORITY, a.metric);
     }
     if !del {
@@ -220,7 +278,7 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
         match (&a.dest, single) {
             (_, Some(n)) => {
                 b.attr_u32(RTA_OIF, n.iface.0);
-                put_nexthop(b, af, n);
+                put_nexthop(b, fam, n);
             }
             (Dest::Unicast(v), None) => {
                 let at = b.open(RTA_MULTIPATH);
@@ -229,7 +287,7 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
                     let fl = if n.onlink { RTNH_F_ONLINK } else { 0 };
                     b.raw(&[0, 0, fl, n.weight]);
                     b.raw(&n.iface.0.to_ne_bytes());
-                    put_nexthop(b, af, n);
+                    put_nexthop(b, fam, n);
                     if a.realm != 0 {
                         b.attr_u32(RTA_FLOW, a.realm);
                     }
@@ -244,7 +302,7 @@ pub fn put_route(b: &mut Builder, seq: u32, op: Op, net: &Net, table: u32, a: &K
     true
 }
 
-pub fn dump_routes(b: &mut Builder, seq: u32, af: Af, table: u32) {
+pub fn dump_routes(b: &mut Builder, seq: u32, fam: Family, table: u32) {
     b.clear();
     b.begin(
         libc::RTM_GETROUTE,
@@ -252,7 +310,7 @@ pub fn dump_routes(b: &mut Builder, seq: u32, af: Af, table: u32) {
         seq,
     );
     let t8 = u8::try_from(table).unwrap_or(0);
-    b.raw(&[af.raw() as u8, 0, 0, 0, t8, 0, 0, 0, 0, 0, 0, 0]);
+    b.raw(&[fam.raw(), 0, 0, 0, t8, 0, 0, 0, 0, 0, 0, 0]);
     if table > 255 {
         b.attr_u32(RTA_TABLE, table);
     }
@@ -263,7 +321,7 @@ pub fn dump_routes(b: &mut Builder, seq: u32, af: Af, table: u32) {
 struct Hop {
     gw: Option<IpAddr>,
     flow: Option<u32>,
-    labels: smallvec::SmallVec<[Label; 2]>,
+    labels: SmallVec<[Label; 2]>,
     encap: Option<u16>,
 }
 
@@ -281,14 +339,10 @@ impl Hop {
             RTA_ENCAP_TYPE => self.encap = Some(u16_at(v, 0)?),
             RTA_ENCAP => {
                 for (_, v) in Attrs(v).filter(|a| a.0 == RTA_DST) {
-                    self.labels = v
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| Label(u32::from_be_bytes(*c) >> 12))
-                        .collect();
+                    self.labels = labels_of(v);
                 }
             }
+            RTA_NEWDST => self.labels = labels_of(v),
             _ => {}
         }
         Some(())
@@ -323,12 +377,14 @@ pub fn parse_route(m: &Msg<'_>) -> Option<KRoute> {
     let want = match family as i32 {
         libc::AF_INET => 4,
         libc::AF_INET6 => 16,
+        libc::AF_MPLS => 0,
         _ => return None,
     };
+    let mpls = want == 0;
     if flags & RTM_F_CLONED != 0 || tos != 0 || src_len != 0 || protocol == 0 {
         return None;
     }
-    let mut dst = None;
+    let (mut dst, mut label) = (None, None);
     let mut table = u32::from(t8);
     let mut oif = 0;
     let mut a = KAttrs::new(Dest::None, 0);
@@ -336,7 +392,9 @@ pub fn parse_route(m: &Msg<'_>) -> Option<KRoute> {
     let mut multi = None;
     for (t, v) in Attrs(m.body.get(12..)?) {
         match t {
-            RTA_DST if v.len() == want => dst = ip(v),
+            // 目的是一串标签的不认识,跳过
+            RTA_DST if mpls && v.len() == 4 => label = labels_of(v).first().copied(),
+            RTA_DST if v.len() == want && !mpls => dst = ip(v),
             RTA_DST | RTA_SRC | RTA_IIF => return None,
             RTA_OIF => oif = u32_at(v, 0)?,
             RTA_PRIORITY => a.metric = u32_at(v, 0)?,
@@ -348,6 +406,7 @@ pub fn parse_route(m: &Msg<'_>) -> Option<KRoute> {
         }
     }
     let net = match (want, dst) {
+        (0, _) => Net::Mpls(label?.0),
         (4, Some(IpAddr::V4(d))) => Net::Ip4(Prefix4::new(d, plen)?),
         (4, None) => Net::Ip4(Prefix4::new(Ipv4Addr::UNSPECIFIED, plen)?),
         (16, Some(IpAddr::V6(d))) => Net::Ip6(Prefix6::new(d, plen)?),
@@ -463,6 +522,10 @@ mod tests {
         b.labels = smallvec![Label(100), Label(200)];
         let mut on = hop(Some("203.0.113.1"), 7);
         on.onlink = true;
+        let mut swap = hop(Some("192.0.2.1"), 3);
+        swap.labels = smallvec![Label(200), Label(300)];
+        let pop = hop(Some("2001:db8::1"), 4);
+        let mpls = |v| KAttrs::new(Dest::Unicast(v), 0);
         vec![
             (p4("198.51.100.0", 24), 254, full),
             (
@@ -488,6 +551,10 @@ mod tests {
                 100,
                 KAttrs::new(Dest::Unicast(smallvec![hop(Some("fe80::1"), 3)]), 32),
             ),
+            // 标签路由:换标签、弹出后转发、多路
+            (Net::Mpls(100), 254, mpls(smallvec![swap.clone()])),
+            (Net::Mpls(0xf_ffff), 254, mpls(smallvec![pop.clone()])),
+            (Net::Mpls(16), 254, mpls(smallvec![swap, pop])),
         ]
     }
 
@@ -523,6 +590,30 @@ mod tests {
         let t: Vec<u16> = Attrs(&m.body[12..]).map(|a| a.0).collect();
         assert_eq!(t, [RTA_DST, RTA_PRIORITY]);
         assert_eq!(m.body[5], RTPROT_BIRD);
+    }
+
+    #[test]
+    fn mpls_requests_are_what_the_kernel_accepts() {
+        let mut n = hop(Some("192.0.2.1"), 3);
+        n.labels = smallvec![Label(200)];
+        // 出口是直连、又带 metric:内核对标签路由两样都不收
+        for a in [
+            KAttrs::new(Dest::Unicast(smallvec![n]), 32),
+            KAttrs::new(Dest::Unicast(smallvec![hop(None, 3)]), 32),
+        ] {
+            for op in [Op::Add, Op::Replace, Op::Delete] {
+                let mut b = Builder::default();
+                assert!(put_route(&mut b, 1, op, &Net::Mpls(100), 254, &a));
+                let m = Msgs(b.bytes()).next().unwrap();
+                assert_eq!(m.body[..2], [libc::AF_MPLS as u8, 20]);
+                assert_eq!(m.body[6], libc::RT_SCOPE_UNIVERSE);
+                assert_eq!(m.body[7], libc::RTN_UNICAST);
+                let t: Vec<u16> = Attrs(&m.body[12..]).map(|a| a.0).collect();
+                assert!(!t.contains(&RTA_PRIORITY) && !t.contains(&RTA_GATEWAY));
+                let dst = Attrs(&m.body[12..]).find(|a| a.0 == RTA_DST).unwrap().1;
+                assert_eq!(dst, (100u32 << 12 | 1 << 8).to_be_bytes());
+            }
+        }
     }
 
     #[test]

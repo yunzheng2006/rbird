@@ -211,11 +211,13 @@ impl<'a> Decoder<'_, 'a, '_> {
         // 下一跳一起放进去,免得之后为它整块重建。两处都带前缀时(几乎没有)由会话分别改
         let nh = match self.u.mp_reach {
             // RFC 8955 4:flowspec 带来的下一跳不看
-            Some((af, _, d)) if !d.is_empty() && self.u.ip_reach.is_empty() && af.is_flow() => &[],
-            Some((_, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => nh,
-            _ => self.u.ip_next_hop,
+            Some((af, _, d)) if !d.is_empty() && self.u.ip_reach.is_empty() && af.is_flow() => None,
+            Some((af, nh, d)) if !d.is_empty() && self.u.ip_reach.is_empty() => {
+                crate::labeled::decode_next_hop(af, nh)
+            }
+            _ => decode_next_hop(self.u.ip_next_hop),
         };
-        if let Some(nh) = decode_next_hop(nh) {
+        if let Some(nh) = nh {
             let to = &mut self.s.to;
             to.push(code(NEXT_HOP), flags(NEXT_HOP, 0), nh.into());
         }

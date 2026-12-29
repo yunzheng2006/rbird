@@ -21,6 +21,7 @@ use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
 use rbird_core::flow::Pins;
+use rbird_core::mpls::Labels;
 use rbird_core::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -972,6 +973,7 @@ pub(crate) struct Shard {
     now: BTime,
     /// 见过要整组看的属性([`RouteOps::needs_recalculate`])。见过就一直算有。
     grouped: bool,
+    labels: LabelCount,
     tables: Vec<Option<Table>>,
     /// 按编号取。编号由使用者定,可能很稀疏(pipe 的对端一侧带着高位标志),所以装箱,
     /// 需要逐个看的时候走 `live`。
@@ -1033,6 +1035,24 @@ pub(crate) struct Shard {
     barriers: Vec<std::sync::mpsc::Sender<()>>,
     /// 因下一跳变化重算过多少个前缀,测试用来确认只碰了相关的。
     pub recomputed: u64,
+}
+
+/// 这个分片里通道分的标签各用着几条,键是(通道, 标签)。没有带标签的通道时一直是空的。
+///
+/// 送来一条就欠一次,表里一条都不用了才一起还([`Shard::return_labels`])。只在路由放进、放掉这两处数,
+/// 所以拒收、去重、过期改写、清空各条路不必各自记着还。
+#[derive(Default)]
+struct LabelCount {
+    /// 见过带标签的通道没有;没见过就什么都不查。
+    on: bool,
+    of: HashMap<(u32, u32), LabelUse>,
+    /// 这一步里动过的,末尾看看要不要还。
+    look: Vec<(u32, u32)>,
+}
+#[derive(Default)]
+struct LabelUse {
+    live: u32,
+    owed: u32,
 }
 
 /// `materialize` 的缓存项。
@@ -1110,6 +1130,7 @@ impl Shard {
             seeds: seeds.clone(),
             now: BTime::now(),
             grouped: false,
+            labels: LabelCount::default(),
             tables: Vec::new(),
             chans: Vec::new(),
             live: Vec::new(),
@@ -1227,6 +1248,7 @@ impl Shard {
             self.accounted = self.now;
             self.account();
         }
+        self.return_labels();
         if left > 0 || self.nhu.is_some() {
             Next::Busy
         } else if lazy {
@@ -1266,6 +1288,9 @@ impl Shard {
                 self.given.clear();
                 self.given
                     .extend(attrs.into_iter().map(|g| (Some(g), NONE)));
+                if self.labels.on && self.labels_of(ch).is_some() {
+                    self.owe(ch, &items);
+                }
                 let mut items = items.into_iter();
                 while !items.as_slice().is_empty() {
                     // 先成批查一遍:几次内存缺失叠在一起等,比一条一条等快
@@ -1333,6 +1358,7 @@ impl Shard {
             Msg::AddChannel(sh, lim) => {
                 let cfg = sh.cfg();
                 let id = sh.id;
+                self.labels.on |= cfg.labels.is_some();
                 let raw = match self.tables.get(cfg.table.index()) {
                     Some(Some(t)) if cfg.import_table || sh.recheck.on() => {
                         Some(Raw::new(t, &self.seeds, !cfg.import_table))
@@ -1394,6 +1420,8 @@ impl Shard {
                     }
                 }
                 self.live.retain(|c| *c != ch);
+                // 协议手里的标签跟着通道一起没了,不用一个个还
+                self.labels.of.retain(|k, _| k.0 != ch.0);
                 if let Some(c) = slot(&mut self.chans, ch.index()).take() {
                     c.l.sh.mem.sub(c.reported);
                     c.l.sh.stats[self.id].reset();
@@ -2710,6 +2738,7 @@ impl Shard {
             }
             _ => 0,
         };
+        self.count_label(ch, attr, true);
         let r = self
             .rtes
             .insert(Rte::new(attr, s, self.now, epoch, filtered));
@@ -2725,6 +2754,8 @@ impl Shard {
         if id >= WIDE {
             self.wide.remove(&r);
         }
+        let ch = self.srcs.ents.get(id).sender;
+        self.count_label(ch, e.attr, false);
         if let Some(s) = self.srcs.release(id) {
             self.rib.sources.release(s.src);
             self.sub_bytes(s.sender, std::mem::size_of::<Rte>());
@@ -2753,6 +2784,72 @@ impl Shard {
         if let Some(Some(c)) = self.chans.get_mut(ch.index()) {
             c.bytes = c.bytes.saturating_sub(n);
         }
+    }
+
+    fn labels_of(&self, ch: ChannelId) -> Option<&Arc<dyn Labels>> {
+        self.chans.get(ch.index())?.as_ref()?.l.cfg.labels.as_ref()
+    }
+    /// 送来的这些里带着通道刚分的标签的,各欠一次。放不放得进表都一样。
+    fn owe(&mut self, ch: ChannelId, items: &Items) {
+        for i in items {
+            if let ItemKind::Route { at, .. } = i.kind {
+                let g = self.given.get(at as usize).and_then(|g| g.0.as_ref());
+                if let Some(l) = g.and_then(|g| g.attrs.held_label()) {
+                    let c = self.labels.of.entry((ch.0, l)).or_default();
+                    c.owed += 1;
+                    self.labels.look.push((ch.0, l));
+                }
+            }
+        }
+    }
+    /// 一条路由放进来(或者放掉)时数它的标签。
+    #[inline]
+    fn count_label(&mut self, ch: ChannelId, attr: u32, add: bool) {
+        if self.labels.on {
+            self.count_label_on(ch, attr, add);
+        }
+    }
+    #[cold]
+    fn count_label_on(&mut self, ch: ChannelId, attr: u32, add: bool) {
+        if self.labels_of(ch).is_none() {
+            return;
+        }
+        let Some(l) = self.attrs.arc(attr).held_label() else {
+            return;
+        };
+        let c = self.labels.of.entry((ch.0, l)).or_default();
+        if add {
+            c.live += 1;
+        } else {
+            c.live = c.live.saturating_sub(1);
+            if c.live == 0 {
+                self.labels.look.push((ch.0, l));
+            }
+        }
+    }
+    /// 表里一条都不用的标签,欠着的一次还清。一步的末尾调:同一步里换来换去的不必还了又要。
+    fn return_labels(&mut self) {
+        if self.labels.look.is_empty() {
+            return;
+        }
+        let mut look = std::mem::take(&mut self.labels.look);
+        look.sort_unstable();
+        look.dedup();
+        let mut back: Vec<(u32, u32)> = Vec::new();
+        for (k, (ch, l)) in look.iter().enumerate() {
+            if let Some(c) = self.labels.of.get(&(*ch, *l)).filter(|c| c.live == 0) {
+                back.push((*l, c.owed));
+                self.labels.of.remove(&(*ch, *l));
+            }
+            if look.get(k + 1).is_none_or(|n| n.0 != *ch) && !back.is_empty() {
+                if let Some(x) = self.labels_of(ChannelId(*ch)) {
+                    x.give_back(&back);
+                }
+                back.clear();
+            }
+        }
+        look.clear();
+        self.labels.look = look;
     }
 
     /// 前缀空了、又没有待发的,就回收。

@@ -23,6 +23,7 @@ mod limits;
 mod listen;
 mod locks;
 mod logging;
+mod mpls;
 mod mrt;
 mod msg;
 mod ospfd;
@@ -35,6 +36,7 @@ mod settled;
 mod statics;
 mod txn;
 mod versions;
+mod vpn;
 
 use crate::core::{Daemon, Parts};
 use rbird_core::{Pressure, ProtoClass};
@@ -355,6 +357,7 @@ fn assemble(
     }
     let rib = Arc::new(Rib::new(rc));
     rib.register_ops(ProtoClass::Bgp, Arc::new(rbird_bgp::types::select::BgpOps));
+    rib.register_ops(ProtoClass::L3vpn, Arc::new(vpn::VpnOps));
 
     let mut m = rbird_sys::iface::Monitor::new()?;
     m.rescan()?;
@@ -396,6 +399,7 @@ fn assemble(
         hub,
         ospf,
         rpki,
+        policy,
         clients,
         cfg,
         ifaces,

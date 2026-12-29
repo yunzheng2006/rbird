@@ -16,6 +16,7 @@
 use crate::af::Af;
 use crate::attrs::Nh;
 use crate::config::LlnhFormat;
+use crate::labeled::{put_vpn_next_hop, SentLabels, Shape};
 use crate::update::*;
 use hashbrown::HashTable;
 use rbird_bgp_types::attr::{EXT_LEN, MP_REACH, MP_UNREACH, OPTIONAL};
@@ -52,6 +53,9 @@ struct Bucket {
 
 pub struct Queue {
     px: Vec<Px>,
+    /// 带标签的地址族才有,与 `px` 对应。标签跟着前缀,不进桶:每个前缀一个标签时,仍共用一份属性、
+    /// 装进同一条报文。
+    labels: Vec<SentLabels>,
     px_free: Vec<u32>,
     px_index: HashTable<u32>,
     bk: Vec<Bucket>,
@@ -74,6 +78,8 @@ pub struct Queue {
 #[derive(Clone, Copy, Debug)]
 pub struct Write {
     pub af: Af,
+    /// `Shape::of(af)`:带标签单播和 VPN 才有。
+    pub shape: Option<Shape>,
     pub as4: bool,
     pub add_path: bool,
     pub ext_next_hop: bool,
@@ -130,6 +136,7 @@ fn empty_bucket(attrs: ExtAttrs, hash: u64) -> Bucket {
     }
 }
 /// 常见的两种先拼成整数再算,不用逐个字段喂给哈希器。
+#[inline(always)]
 fn px_hash(net: &Net, id: u32) -> u64 {
     match net {
         Net::Ip4(p) => hash(&(u64::from(p.bits()) << 8 | u64::from(p.plen()), id)),
@@ -179,6 +186,7 @@ impl Queue {
     pub fn new(cap: usize) -> Self {
         Queue {
             px: vec![],
+            labels: vec![],
             px_free: vec![],
             px_index: HashTable::new(),
             bk: vec![empty_bucket(ExtAttrs::default(), 0)],
@@ -332,7 +340,38 @@ impl Queue {
     /// 排一条变化。`attrs` 为 `None` 是撤销。满没满由调用者先看 [`room`](Self::room),这里总是收下。
     ///
     /// `had`:这一条以前交来过、没撤,对端可能有。从没发给对端的,撤掉时直接忘掉,所以排着的撤销不会超过对端已有的。
-    pub fn change(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, had: bool) {
+    /// `l`:带标签的地址族这一条的标签,别的给空的。标签不算属性,只换标签也照排。
+    pub fn change(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, l: SentLabels, had: bool) {
+        if l.is_none() && self.labels.is_empty() {
+            self.queue(net, id, attrs, had);
+        } else {
+            self.queue_labeled(net, id, attrs, l, had);
+        }
+    }
+    /// 每次入队都写标签,没有也要:格子会重用,留着上一条的就发错了。
+    /// 空出来的格子不清,下次用到时盖掉。
+    #[cold]
+    fn queue_labeled(
+        &mut self,
+        net: Net,
+        id: u32,
+        attrs: Option<ExtAttrs>,
+        l: SentLabels,
+        had: bool,
+    ) {
+        self.queue(net, id, attrs, had);
+        // 再找一遍是哪一格:不让不带标签的那条路为此多做一步。没发过就撤掉的不排,找不到
+        let px = &self.px;
+        let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == net;
+        let at = self.px_index.find(px_hash(&net, id), same);
+        if let Some(i) = at.map(|i| *i as usize) {
+            if self.labels.len() <= i {
+                self.labels.resize(i + 1, None);
+            }
+            self.labels[i] = l;
+        }
+    }
+    fn queue(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, had: bool) {
         let h = px_hash(&net, id);
         let px = &self.px;
         let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == net;
@@ -409,7 +448,37 @@ impl Queue {
         }
     }
 
+    #[cold]
+    fn put_labeled(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, s: Shape, end: usize) {
+        loop {
+            let i = self.bk[bucket as usize].head;
+            if i == NIL {
+                break;
+            }
+            let n = self.labels.get(i as usize);
+            let n = n.and_then(Option::as_ref).map_or(0, |l| l.len());
+            if o.len() + s.max_len(n) > end {
+                break;
+            }
+            let l = self.labels.get_mut(i as usize).and_then(Option::take);
+            // 撤销时标签栏的内容没有意义
+            let l = l.filter(|_| bucket != WITHDRAW);
+            let (net, id, _held) = self.forget(i);
+            // 放不下的在入队之前就挡掉了
+            let ok = s.put(
+                o,
+                w.add_path.then_some(id),
+                l.as_ref().map_or(&[], |l| &l[..]),
+                &net,
+            );
+            debug_assert!(ok, "{net}");
+        }
+    }
+
     fn put_nlris(&mut self, o: &mut Vec<u8>, bucket: u32, w: &Write, end: usize) {
+        if let Some(shape) = w.shape {
+            return self.put_labeled(o, bucket, w, shape, end);
+        }
         while o.len() + NLRI_MAX <= end || w.af.is_flow() {
             if w.af.is_flow() && !self.fits(bucket, end.saturating_sub(o.len())) {
                 break;
@@ -491,7 +560,10 @@ impl Queue {
                     let lp = o.len();
                     o.push(0);
                     if let Some(nh) = nh {
-                        put_next_hop(o, w.af.is_ipv4(), nh, w.llnh);
+                        match w.shape {
+                            Some(s) if s.vpn => put_vpn_next_hop(o, s.v4, nh, w.llnh),
+                            _ => put_next_hop(o, w.af.is_ipv4(), nh, w.llnh),
+                        }
                     }
                     o[lp] = (o.len() - lp - 1) as u8;
                     o.push(0);
@@ -546,6 +618,7 @@ impl Queue {
         let b: usize = self.bk.iter().map(|b| b.attrs.heap_bytes()).sum();
         b + self.flow_bytes
             + self.px.capacity() * std::mem::size_of::<Px>()
+            + self.labels.capacity() * std::mem::size_of::<SentLabels>()
             + self.bk.capacity() * std::mem::size_of::<Bucket>()
             + (self.px_index.capacity() + self.bk_index.capacity()) * 5
     }
@@ -563,7 +636,7 @@ impl Queue {
 #[cfg(test)]
 impl Queue {
     fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) {
-        self.change(net, id, attrs, true);
+        self.change(net, id, attrs, None, true);
     }
 }
 
@@ -583,12 +656,17 @@ mod tests {
     }
     const W: Write = Write {
         af: Af::IPV4,
+        shape: None,
         as4: true,
         add_path: false,
         ext_next_hop: false,
         llnh: LlnhFormat::Native,
         max_len: 4096,
     };
+    /// 不带标签。
+    fn no() -> SentLabels {
+        None
+    }
     fn drain(q: &mut Queue, w: &Write) -> (Vec<Net>, Vec<Net>) {
         let (mut r, mut u) = (vec![], vec![]);
         loop {
@@ -768,15 +846,15 @@ mod tests {
         let mut q = Queue::new(1 << 20);
         let sent: Vec<_> = (0..10).map(|k| rule(1, 50_000 + k)).collect();
         for (n, _) in &sent {
-            q.change(*n, 0, Some(attrs(1)), false);
+            q.change(*n, 0, Some(attrs(1)), no(), false);
         }
         assert_eq!(drain_flows(&mut q, &FLOW).0.len(), 10);
         for k in 0..20_000 {
             let (n, pin) = rule(1, 100_000 + k);
-            q.change(n, 0, Some(attrs(k % 5)), false);
+            q.change(n, 0, Some(attrs(k % 5)), no(), false);
             // 换过属性也一样
-            q.change(n, 0, Some(attrs(k % 7)), true);
-            q.change(n, 0, None, true);
+            q.change(n, 0, Some(attrs(k % 7)), no(), true);
+            q.change(n, 0, None, no(), true);
             drop(pin);
             assert!(FlowPin::of(&n).is_none());
         }
@@ -784,9 +862,9 @@ mod tests {
         assert!(q.bk_index.is_empty());
         // 发过的:撤了又加、又撤,最后仍是撤销
         for (n, _) in &sent {
-            q.change(*n, 0, None, true);
-            q.change(*n, 0, Some(attrs(2)), false);
-            q.change(*n, 0, None, true);
+            q.change(*n, 0, None, no(), true);
+            q.change(*n, 0, Some(attrs(2)), no(), false);
+            q.change(*n, 0, None, no(), true);
         }
         let (r, u, _) = drain_flows(&mut q, &FLOW);
         assert_eq!((r.len(), u.len()), (0, 10));
@@ -843,11 +921,11 @@ mod tests {
                 let had = want.contains_key(&k);
                 if had && rnd(3) > 0 {
                     want.remove(&k);
-                    q.change(k.0, k.1, None, true);
+                    q.change(k.0, k.1, None, no(), true);
                 } else {
                     let m = rnd(4);
                     want.insert(k, m);
-                    q.change(k.0, k.1, Some(attrs(m)), had);
+                    q.change(k.0, k.1, Some(attrs(m)), no(), had);
                 }
                 assert!(
                     q.pending().1 <= peer.len(),
@@ -872,7 +950,13 @@ mod tests {
         let mut n = 0;
         while q.room() > 0 {
             assert!(!q.full());
-            q.change(rule(300, 10_000 + n * 300).0, 0, Some(attrs(1)), false);
+            q.change(
+                rule(300, 10_000 + n * 300).0,
+                0,
+                Some(attrs(1)),
+                no(),
+                false,
+            );
             n += 1;
         }
         // 一条约 900 字节正文,另算表项
@@ -907,5 +991,106 @@ mod tests {
             }
             assert!(ids.iter().all(|n| FlowPin::of(n).is_none()), "{cut}");
         }
+    }
+
+    const L: Write = Write {
+        af: Af::IPV4_MPLS,
+        shape: Some(Shape {
+            v4: true,
+            mpls: true,
+            vpn: false,
+        }),
+        add_path: true,
+        ..W
+    };
+    /// 发空,逐条列出 (前缀, 路径编号, 标签);撤销的标签是 `None`。没给标签的,标签栏写的是 0
+    /// (会话总会给:没有就给隐式空标签)。
+    fn wire(q: &mut Queue) -> Vec<(Net, u32, Option<Vec<u32>>)> {
+        let mut got = vec![];
+        let mut o = vec![];
+        while q.create(&L, &mut o, &mut vec![]) {
+            assert_eq!(be16(&o, 0), Some(0));
+            let mut d = &o[4..];
+            while !d.is_empty() {
+                let ext = d[0] & EXT_LEN != 0;
+                let (n, at) = match ext {
+                    true => (be16(d, 2).unwrap() as usize, 4),
+                    false => (d[2] as usize, 3),
+                };
+                let (code, mut v) = (d[1], &d[at..at + n]);
+                d = &d[at + n..];
+                let reach = code == MP_REACH;
+                if !reach && code != MP_UNREACH {
+                    continue;
+                }
+                v = &v[if reach { 5 + v[3] as usize } else { 3 }..];
+                while !v.is_empty() {
+                    let mut l = crate::labeled::Labels::new();
+                    let (id, n) = L.shape.unwrap().next(&mut v, true, reach, &mut l).unwrap();
+                    got.push((n, id, reach.then(|| l.to_vec())));
+                }
+            }
+            o.clear();
+        }
+        got
+    }
+    fn hop(med: u32) -> ExtAttrs {
+        let mut a = attrs(med);
+        let nh = AttrRef::NextHop("192.0.2.1".parse().unwrap(), None);
+        a.put_bgp(rbird_bgp_types::attr::NEXT_HOP, nh);
+        a
+    }
+    fn l(x: &[u32]) -> SentLabels {
+        Some(std::sync::Arc::new(x.into()))
+    }
+
+    /// 没发过就撤掉的空出一格,下一条用到它:不能带着上一条的标签。
+    #[test]
+    fn a_reused_slot_has_no_old_label() {
+        let mut q = Queue::new(1 << 20);
+        q.change(net(1), 0, Some(hop(1)), l(&[1000, 2000]), false);
+        q.change(net(1), 0, None, no(), true);
+        assert!(q.is_empty());
+        q.change(net(2), 0, Some(hop(1)), no(), false);
+        q.change(net(3), 0, Some(hop(1)), l(&[77]), false);
+        assert_eq!(q.px.len(), 2, "没用到空出来的那格,没测到");
+        let want = [(net(2), 0, Some(vec![0])), (net(3), 0, Some(vec![77]))];
+        assert_eq!(wire(&mut q), want);
+    }
+    /// 排着的时候从带标签改成不带。
+    #[test]
+    fn a_label_taken_away_while_queued() {
+        let mut q = Queue::new(1 << 20);
+        q.change(net(1), 0, Some(hop(1)), l(&[1000]), false);
+        q.change(net(1), 0, Some(hop(1)), no(), true);
+        assert_eq!(wire(&mut q), [(net(1), 0, Some(vec![0]))]);
+    }
+    /// 属性没变、只换了标签:发过的要重发,还排着的发新的那个。
+    #[test]
+    fn a_new_label_alone_is_sent_again() {
+        let mut q = Queue::new(1 << 20);
+        q.change(net(1), 0, Some(hop(1)), l(&[1000]), false);
+        assert_eq!(wire(&mut q), [(net(1), 0, Some(vec![1000]))]);
+        q.change(net(1), 0, Some(hop(1)), l(&[1001]), true);
+        assert_eq!(wire(&mut q), [(net(1), 0, Some(vec![1001]))]);
+        q.change(net(1), 0, Some(hop(1)), l(&[1002]), true);
+        q.change(net(1), 0, Some(hop(1)), l(&[1003]), true);
+        assert_eq!(wire(&mut q), [(net(1), 0, Some(vec![1003]))]);
+    }
+    /// 同一前缀两条路径、属性一样、标签不同:各发各的;撤一条不碍另一条。
+    #[test]
+    fn paths_keep_their_own_labels() {
+        let mut q = Queue::new(1 << 20);
+        q.change(net(1), 1, Some(hop(1)), l(&[1000]), false);
+        q.change(net(1), 2, Some(hop(1)), l(&[2000, 3]), false);
+        let want = [
+            (net(1), 1, Some(vec![1000])),
+            (net(1), 2, Some(vec![2000, 3])),
+        ];
+        assert_eq!(wire(&mut q), want);
+        q.change(net(1), 2, Some(hop(1)), l(&[2001]), true);
+        q.change(net(1), 1, None, no(), true);
+        let want = [(net(1), 1, None), (net(1), 2, Some(vec![2001]))];
+        assert_eq!(wire(&mut q), want);
     }
 }

@@ -59,6 +59,8 @@ pub enum BgpMsg {
     Reload(ProtoId, Vec<(bool, bool)>),
     /// 过载:限制或放开一个通道收路由。
     Limit(ProtoId, usize, Act),
+    /// 又有标签可分了:补没分到的那几条。
+    Labels(ProtoId),
     Ifaces(Snapshot),
     Info(ProtoId, Sender<(BgpInfo, String)>),
     Status(Vec<ProtoId>, Sender<Vec<(ProtoId, String)>>),
@@ -1227,6 +1229,16 @@ impl Worker {
                 }
             }
             BgpMsg::Limit(p, i, a) => self.limit(p, i, a),
+            BgpMsg::Labels(p) => {
+                for c in
+                    (self.sess.get_mut(&p).into_iter()).flat_map(|x| x.chans.iter_mut().flatten())
+                {
+                    // 送不完的留在句柄里,分片有空位时唤醒标志会叫
+                    if c.importer.retry_labels() > 0 {
+                        c.importer.flush();
+                    }
+                }
+            }
             BgpMsg::Reload(p, what) => {
                 for (i, (import, export)) in what.into_iter().enumerate() {
                     if import {

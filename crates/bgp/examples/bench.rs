@@ -155,14 +155,16 @@ fn parts(changes: &[RouteChange]) {
         .iter()
         .map(|c| {
             let r = &c.new.as_ref().unwrap().attrs;
-            update_attrs(&x, &cf, &cf.channels[0], &ch, r, None, &mut b).unwrap()
+            update_attrs(&x, &cf, &cf.channels[0], &ch, r, None, &mut b)
+                .unwrap()
+                .ext
         })
         .collect();
     rate("    其中改属性", t, ROUTES, 0);
     let mut q = Queue::new(1 << 20);
     let t = Instant::now();
     for (c, a) in changes.iter().zip(v) {
-        q.change(c.net, 0, Some(a), false);
+        q.change(c.net, 0, Some(a), Default::default(), false);
     }
     rate("    其中入队", t, ROUTES, 0);
 }

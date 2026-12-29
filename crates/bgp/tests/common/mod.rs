@@ -18,6 +18,8 @@ impl TableInfo for T {
             Some(NetType::Ip6),
             Some(NetType::Flow4),
             Some(NetType::Flow6),
+            Some(NetType::Vpn4),
+            Some(NetType::Vpn6),
         ]
         .get(t.index())
         .copied()
@@ -48,8 +50,14 @@ pub fn net(s: &str) -> Net {
 }
 
 pub fn channel(af: Af) -> BgpChannelConfig {
-    let t = if af.is_ipv4() { 1 } else { 2 } + if af.is_flow() { 2 } else { 0 };
-    let mut c = BgpChannelConfig::new(af, TableId(t));
+    // 单播 1、2,flow 3、4,VPN 5、6
+    let kind = if af.is_flow() {
+        2
+    } else {
+        4 * (af.safi() == 128) as u32
+    };
+    let t = if af.is_ipv4() { 1 } else { 2 };
+    let mut c = BgpChannelConfig::new(af, TableId(t + kind));
     c.import_set = true;
     c.export_set = true;
     c
@@ -394,7 +402,17 @@ impl Pair {
 
     /// 从 `h` 发布一条(当作来自静态协议)。
     pub fn announce(&mut self, h: usize, ch: usize, n: &str, r: Option<RouteAttrs>, path: u32) {
-        let c = self.change(h, ch, n, r, path);
+        self.announce_net(h, ch, net(n), r, path);
+    }
+    pub fn announce_net(
+        &mut self,
+        h: usize,
+        ch: usize,
+        net: Net,
+        r: Option<RouteAttrs>,
+        path: u32,
+    ) {
+        let c = self.change_net(h, ch, net, r, path);
         self.n[h].s.announce(ch, &c);
         self.drain(h);
     }
@@ -407,12 +425,21 @@ impl Pair {
         r: Option<RouteAttrs>,
         path: u32,
     ) -> RouteChange {
+        self.change_net(h, ch, net(n), r, path)
+    }
+    fn change_net(
+        &self,
+        h: usize,
+        ch: usize,
+        net: Net,
+        r: Option<RouteAttrs>,
+        path: u32,
+    ) -> RouteChange {
         let src = RouteSrc {
             proto: ProtoId(99),
             private: path,
             global: path + 1,
         };
-        let net = net(n);
         let new = r.map(|a| Route {
             net,
             src,

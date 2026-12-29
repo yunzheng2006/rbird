@@ -411,6 +411,7 @@ impl ExtAttrs {
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
     }
+    #[inline]
     pub fn get(&self, code: AttrCode) -> Option<AttrRef<'_>> {
         self.entry(code).map(|e| e.value)
     }
@@ -436,6 +437,7 @@ impl ExtAttrs {
         }
         out
     }
+    #[inline]
     pub fn entry(&self, code: AttrCode) -> Option<ExtAttr<'_>> {
         self.find(code).and_then(|r| r.decode())
     }
@@ -523,7 +525,12 @@ impl ExtAttrs {
     /// - 原来就有这个属性(包括先 `unset` 再赋值)→ 沿用原来的 `ORIGINATED`;原来没有 → 置位。
     ///   否则改一下收到的团体,发出去就会多一个 PARTIAL 位。
     /// - 总是置 `FRESH`,赋相同的值也算。
+    ///
+    /// 标签的两个编号不收,写了也不留([`RouteAttrs`](crate::RouteAttrs) 上另有位置);下面几个同样。
     pub fn set(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        if code.is_mpls() {
+            return;
+        }
         self.replace(code, |out, prev| {
             push_item(out, code, set_flags(flags, prev), v)
         })
@@ -533,7 +540,7 @@ impl ExtAttrs {
     /// [`unset`](Self::unset)(标志不看)。编号要互不相同,次序随意;结果与逐个调用按位相同。
     pub fn edit(&self, edits: &[(AttrCode, AttrFlags, Option<AttrRef<'_>>)]) -> Self {
         let mut ord: SmallVec<[&(AttrCode, AttrFlags, Option<AttrRef<'_>>); 12]> =
-            edits.iter().collect();
+            edits.iter().filter(|e| !e.0.is_mpls()).collect();
         ord.sort_unstable_by_key(|e| e.0);
         debug_assert!(ord.is_sorted_by(|a, b| a.0 < b.0), "编号重复");
         let w = self.words();
@@ -569,6 +576,9 @@ impl ExtAttrs {
     /// **协议**放属性:解码收到的报文、协议内部改写。标志照 `flags` 写;
     /// 已经有的属性沿用原来的 `ORIGINATED`(同样出自 `ea_do_prune()`)。
     pub fn put(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        if code.is_mpls() {
+            return;
+        }
         self.replace(code, |out, prev| {
             let f = match prev {
                 Some(p) if p.contains(AttrFlags::ORIGINATED) => flags.with(AttrFlags::ORIGINATED),
@@ -630,6 +640,9 @@ impl ExtBuilder {
     }
     /// 顺序随意;同一编号放多次时以最后一次为准。
     pub fn push(&mut self, code: AttrCode, flags: AttrFlags, v: AttrRef<'_>) {
+        if code.is_mpls() {
+            return;
+        }
         let start = self.buf.len() as u32;
         push_item(&mut self.buf, code, flags, v);
         self.idx.push((code.0, start, self.buf.len() as u32));
@@ -677,10 +690,33 @@ mod tests {
         b.finish()
     }
 
+    /// 标签的编号从哪个口子都放不进来,同一次里别的照放。
+    #[test]
+    fn label_codes_never_get_in() {
+        for c in [AttrCode::MPLS_LABEL, AttrCode::BGP_MPLS_LABEL_STACK] {
+            let v = AttrRef::U32(7);
+            let mut e = ExtAttrs::default();
+            e.set(c, OT, v);
+            e.put(c, OT, v);
+            e.unset(c);
+            assert_eq!(e, ExtAttrs::default());
+            let e = e.edit(&[(c, OT, Some(v)), (C, OT, Some(v)), (c, OT, None)]);
+            assert_eq!(e.iter().map(|x| x.code).collect::<Vec<_>>(), [C]);
+            let mut b = ExtBuilder::new();
+            b.push(c, OT, v);
+            b.push(C, OT, v);
+            assert_eq!(b.finish().iter().map(|x| x.code).collect::<Vec<_>>(), [C]);
+        }
+        // 线路上能收到的 256 种都撞不到
+        for t in 0..=255u16 {
+            assert!(!AttrCode(4 << 8 | t).is_mpls());
+        }
+    }
+
     /// 几种取法结果一致:逐个取、一次取好几项、只取整数、整个走一遍。
     #[test]
     fn lookups_agree() {
-        let codes = [1u16, 2, 3, 4, 5, 8, 16, 32, 0x100, 0x203].map(AttrCode);
+        let codes = [0u16, 2, 3, 4, 5, 8, 16, 32, 0x100, 0x203].map(AttrCode);
         for mask in 0u32..1 << codes.len() {
             let mut e = ExtAttrs::default();
             for (i, c) in codes.iter().enumerate().filter(|x| mask >> x.0 & 1 == 1) {
@@ -744,7 +780,7 @@ mod tests {
         let mut one_by_one = ExtAttrs::default();
         let mut b = ExtBuilder::new();
         for (i, v) in vals.iter().enumerate().rev() {
-            let code = AttrCode(i as u16);
+            let code = AttrCode(0x300 + i as u16);
             one_by_one.put(code, OT, v.as_ref());
             b.push(code, OT, AttrRef::U32(0));
             b.push(code, OT, v.as_ref());
@@ -752,18 +788,18 @@ mod tests {
         assert_eq!(b.finish(), one_by_one);
         // 按编号顺着放走的是另一条路,结果一样;空的也一样
         for (i, v) in vals.iter().enumerate() {
-            b.push(AttrCode(i as u16), OT, v.as_ref());
+            b.push(AttrCode(0x300 + i as u16), OT, v.as_ref());
         }
         assert_eq!(b.finish(), one_by_one);
         assert_eq!(b.finish(), ExtAttrs::default());
         for (i, v) in vals.iter().enumerate() {
-            let e = one_by_one.entry(AttrCode(i as u16)).unwrap();
+            let e = one_by_one.entry(AttrCode(0x300 + i as u16)).unwrap();
             assert_eq!(&e.value.to_value(), v);
             assert_eq!(e.flags, OT);
         }
         assert!(one_by_one
             .iter()
-            .map(|e| e.code.0 as usize)
+            .map(|e| e.code.0 as usize - 0x300)
             .eq(0..vals.len()));
     }
 
@@ -824,7 +860,7 @@ mod tests {
             };
             let mut base = ExtAttrs::default();
             for _ in 0..rnd(10) {
-                let c = AttrCode(rnd(8) as u16);
+                let c = AttrCode(rnd(8) as u16 + 2);
                 let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);
                 let v = value(rnd(4), rnd(9) as usize);
                 match rnd(4) {
@@ -836,7 +872,7 @@ mod tests {
             markers += base.raw().any(|r| r.kind == K_UNSET) as u32;
             let mut edits: Vec<(AttrCode, AttrFlags, Option<AttrRef<'_>>)> = vec![];
             for _ in 0..rnd(7) {
-                let c = AttrCode(rnd(8) as u16);
+                let c = AttrCode(rnd(8) as u16 + 2);
                 if edits.iter().all(|e| e.0 != c) {
                     let v = value(rnd(4), rnd(9) as usize);
                     let f = AttrFlags((rnd(4) << 8 | rnd(4) << 6) as u16);

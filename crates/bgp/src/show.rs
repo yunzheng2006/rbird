@@ -219,8 +219,13 @@ pub fn route_info(a: &RouteAttrs, dest: &Dest, igp_metric: u32, suppressed: bool
 /// `show route all` 里一个 BGP 属性(`ea_show` 加 `bgp_get_attr`)。
 /// 列表放不下一行时按 BIRD 的断点折行。不是 BGP 属性返回假。
 pub fn show_attr(e: &ExtAttr<'_>, out: &mut dyn FnMut(u16, &str)) -> bool {
-    let Some(id) = attr::id(e.code) else {
-        return false;
+    let id = match e.code {
+        // 标签栈存在自己的编号下(254 是线路上能写的号),名字照 BIRD 的
+        AttrCode::BGP_MPLS_LABEL_STACK => attr::MPLS_LABEL_STACK,
+        c => match attr::id(c) {
+            Some(id) => id,
+            None => return false,
+        },
     };
     let mut head = match attr::known(id) {
         Some((n, _)) => format!("BGP.{n}: "),
@@ -228,6 +233,10 @@ pub fn show_attr(e: &ExtAttr<'_>, out: &mut dyn FnMut(u16, &str)) -> bool {
         None => format!("BGP.{id:02x}: "),
     };
     match (e.value, id) {
+        (AttrRef::Clist(l), attr::MPLS_LABEL_STACK) => {
+            let l: Vec<_> = l.iter().map(u32::to_string).collect();
+            head += &l.join("/");
+        }
         (AttrRef::Clist(l), attr::CLUSTER_LIST) => {
             let size = LINE - head.len();
             let (s, more) =

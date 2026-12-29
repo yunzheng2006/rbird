@@ -2,6 +2,7 @@
 //!
 //! 解析只用安全的切片操作,任何输入都不会 panic;多字节整数是本机字节序。
 
+pub mod label;
 pub mod link;
 pub mod route;
 
@@ -30,6 +31,8 @@ pub struct Msg<'a> {
     pub ty: u16,
     pub flags: u16,
     pub seq: u32,
+    /// 谁发起的(套接字的端口),内核自己的是 0。
+    pub pid: u32,
     pub body: &'a [u8],
 }
 
@@ -53,6 +56,7 @@ impl<'a> Iterator for Msgs<'a> {
             ty: u16_at(self.0, 4)?,
             flags: u16_at(self.0, 6)?,
             seq: u32_at(self.0, 8)?,
+            pid: u32_at(self.0, 12)?,
             body,
         };
         self.0 = self.0.get(align(len)..).unwrap_or(&[]);
@@ -206,6 +210,31 @@ impl Socket {
             &v,
         )
         .or_else(|_| set_int(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, v))
+    }
+
+    /// 订阅一组通知;编号大于 31 的也行。
+    pub fn join(&self, group: u32) -> io::Result<()> {
+        let g = group as libc::c_int;
+        set_int(
+            self.fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_ADD_MEMBERSHIP,
+            g,
+        )
+    }
+    /// 内核给这个套接字的端口号。
+    pub fn port(&self) -> io::Result<u32> {
+        // SAFETY: 全零是合法的 `sockaddr_nl`,由内核填写;长度与类型相符。
+        unsafe {
+            let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+            let mut n = std::mem::size_of_val(&sa) as libc::socklen_t;
+            cvt(libc::getsockname(
+                self.fd.as_raw_fd(),
+                (&mut sa as *mut libc::sockaddr_nl).cast(),
+                &mut n,
+            ))?;
+            Ok(sa.nl_pid)
+        }
     }
 
     pub fn send(&self, b: &[u8]) -> io::Result<()> {

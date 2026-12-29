@@ -100,6 +100,7 @@ pub enum Driver {
     Ospf,
     Bfd,
     Rpki,
+    Vpn,
     /// 正在写文件时是叫停的标志。
     Mrt(Option<Arc<std::sync::atomic::AtomicBool>>),
 }
@@ -132,6 +133,8 @@ pub struct Proto {
     pub mrtdump: u32,
     pub since: BTime,
     pub chans: Vec<Chan>,
+    /// 有 `mpls` 通道、又起来了才有。
+    pub labels: Option<Arc<crate::mpls::ProtoLabels>>,
     pub driver: Driver,
     pub down: Option<Down>,
     /// 等停下来换配置;`Some(None)` 是停下来就删除。
@@ -173,6 +176,7 @@ impl Proto {
             Driver::Ospf => ProtoClass::Ospf,
             Driver::Bfd => ProtoClass::Bfd,
             Driver::Rpki => ProtoClass::Rpki,
+            Driver::Vpn => ProtoClass::L3vpn,
             Driver::Mrt(_) => ProtoClass::Mrt,
         }
     }

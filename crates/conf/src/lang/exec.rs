@@ -1174,8 +1174,28 @@ impl<'a> State<'a> {
                 (code, wire_flags(code), v)
             })
             .collect();
+        if edits.iter().any(|e| e.0.is_mpls()) {
+            edit_labels(a, &edits);
+            return Some(new);
+        }
         a.ext = route.attrs.ext.edit(&edits);
         Some(new)
+    }
+}
+
+/// 改的里面有标签。标签不在扩展属性块里;别的没改就不动那一块,几千条标签不同的路由才能一直共用它。
+#[cold]
+fn edit_labels(a: &mut RouteAttrs, edits: &[(AttrCode, AttrFlags, Option<AttrRef<'_>>)]) {
+    let (own, rest): (SmallVec<[_; 4]>, SmallVec<[_; 4]>) =
+        edits.iter().copied().partition(|e| e.0.is_mpls());
+    for (code, flags, v) in own {
+        match v {
+            Some(v) => a.put(code, flags, v),
+            None => a.unset(code),
+        }
+    }
+    if !rest.is_empty() {
+        a.ext = a.ext.edit(&rest);
     }
 }
 

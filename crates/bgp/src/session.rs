@@ -7,6 +7,7 @@ use crate::api::*;
 use crate::attrs::*;
 use crate::config::*;
 use crate::export::{self, never, preexport, ExportChan, ExportCtx};
+use crate::labeled::{self, Labels, Shape, IMPLICIT_NULL};
 use crate::msg::{self, Caps, GRF_FORWARDING, GRF_RESTART};
 use crate::neigh::{self, Ifaces};
 use crate::tx::{Queue, Write};
@@ -262,7 +263,7 @@ struct Chan {
     resent: bool,
     /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
     /// 结果还取决于会话和配置,这些一变就要清掉。
-    memo: Option<(Arc<RouteAttrs>, ExtAttrs)>,
+    memo: Option<(Arc<RouteAttrs>, export::Out)>,
     /// 属于哪个参数组:同组的会话共用改好的属性。和 `memo` 同时作废。
     group: Option<export::Group>,
 }
@@ -315,6 +316,9 @@ impl Chan {
         self.feed_again = false;
     }
 }
+
+/// 下一跳上最多挂几个标签(`MPLS_MAX_LABEL_STACK`)。
+const MAX_STACK: usize = 8;
 
 const OUT: usize = 0;
 const IN: usize = 1;
@@ -2283,9 +2287,9 @@ impl Session {
                     self.check_seen(c, b, af, &a);
                 }
                 if !x.unreach.is_empty() {
-                    self.nlri(crate::af::Af::IPV4, x.unreach, None, false)?;
+                    self.nlri(crate::af::Af::IPV4, x.unreach, None, false, false)?;
                 }
-                return self.nlri(af, x.nlri, Some(a), false);
+                return self.nlri(af, x.nlri, Some(a), false, true);
             }
         }
         let (u, quiet) = self.decode(c, b);
@@ -2339,10 +2343,10 @@ impl Session {
         }
         use crate::af::Af;
         if !u.ip_unreach.is_empty() {
-            self.nlri(Af::IPV4, u.ip_unreach, None, false)?;
+            self.nlri(Af::IPV4, u.ip_unreach, None, false, false)?;
         }
         if let Some((af, d)) = u.mp_unreach.filter(|x| !x.1.is_empty()) {
-            self.nlri(af, d, None, false)?;
+            self.nlri(af, d, None, false, false)?;
         }
         let mut werr = u.err_withdraw;
         if !u.ip_reach.is_empty() {
@@ -2393,7 +2397,7 @@ impl Session {
                 self.seen.put(af, a.clone());
             }
         }
-        self.nlri(af, d, a, *werr)
+        self.nlri(af, d, a, *werr, true)
     }
 
     /// 组成交给路由表的属性(`decode_next_hop` 与 `bgp_finish_attrs`)。
@@ -2411,7 +2415,7 @@ impl Session {
         let flow = cc.af.is_flow();
         let nh = match flow {
             true => None,
-            false => Some(update::decode_next_hop(nh).ok_or(9u8)?),
+            false => Some(labeled::decode_next_hop(cc.af, nh).ok_or(9u8)?),
         };
         let mut ok = true;
         let mut bad = |me: &mut Self, s: String| {
@@ -2454,6 +2458,9 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+        if let (true, Some(p)) = (Shape::of(cc.af).is_some_and(|s| s.mpls), cf.mpls_policy) {
+            a.put(AttrCode::MPLS_POLICY, AttrFlags::NONE, AttrRef::U32(p));
         }
         Ok(ok.then_some(a))
     }
@@ -2521,6 +2528,7 @@ impl Session {
         mut d: &[u8],
         attrs: Option<Arc<RouteAttrs>>,
         report: bool,
+        reach: bool,
     ) -> Result<(), u8> {
         let Some(i) = self.channel(af) else {
             self.bad_af(af);
@@ -2531,6 +2539,9 @@ impl Session {
         if ch.intake == Intake::Recovering && !self.enhanced_refresh {
             ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE).min(ch.recover_by));
             ch.resent = true;
+        }
+        if let Some(s) = Shape::of(af) {
+            return self.labeled_nlri(i, s, d, attrs, report, reach);
         }
         let min = if af.is_ipv4() { 4 } else { 5 };
         let mut nets = Vec::with_capacity(d.len() / min + 1);
@@ -2665,6 +2676,86 @@ impl Session {
         self.out.extend(last.map(|l| Output::Routes(l.1)));
     }
 
+    /// 带标签单播和 VPN 的前缀:标签写在每条前缀里,所以相邻、标签相同的才共用一份属性。
+    fn labeled_nlri(
+        &mut self,
+        i: usize,
+        s: Shape,
+        mut d: &[u8],
+        attrs: Option<Arc<RouteAttrs>>,
+        report: bool,
+        reach: bool,
+    ) -> Result<(), u8> {
+        let add_path = self.chans[i].add_path_rx;
+        let (mut labels, mut last) = (Labels::new(), Labels::new());
+        let mut nets: Vec<(Net, u32)> = vec![];
+        let mut now: Option<Arc<RouteAttrs>> = None;
+        let mut r = Ok(());
+        let send = |me: &mut Self, nets: &mut Vec<_>, attrs: &Option<Arc<RouteAttrs>>| {
+            if !nets.is_empty() {
+                me.out.push_back(Output::Routes(RouteBatch {
+                    channel: i,
+                    attrs: attrs.clone(),
+                    nets: std::mem::take(nets),
+                    pins: Pins::default(),
+                }));
+            }
+        };
+        while !d.is_empty() {
+            let (id, net) = match s.next(&mut d, add_path, reach, &mut labels) {
+                Ok(x) => x,
+                Err(e) => {
+                    r = Err(e);
+                    break;
+                }
+            };
+            if report {
+                self.report(
+                    LogClass::Remote,
+                    format_args!("Invalid route {net} withdrawn"),
+                );
+            }
+            if let (Some(a), true) = (&attrs, now.is_none() || labels != last) {
+                send(self, &mut nets, &now);
+                now = Some(if s.mpls {
+                    self.with_labels(a, &labels)
+                } else {
+                    a.clone()
+                });
+                last.clone_from(&labels);
+            }
+            nets.push((net, id));
+        }
+        send(self, &mut nets, &now);
+        r
+    }
+
+    /// 把前缀里的标签放进属性和下一跳(`bgp_apply_mpls_labels`)。
+    /// 扩展属性块仍是同一份:对端可以在一条更新里塞几千个不同标签,再带一块最大的属性。
+    fn with_labels(&mut self, a: &RouteAttrs, l: &[u32]) -> Arc<RouteAttrs> {
+        let mut a = a.clone();
+        a.set_stack(l);
+        // 只有一个隐式空标签等于没有标签
+        let l = if l == [IMPLICIT_NULL.0] { &[] } else { l };
+        let hop = || l.iter().map(|l| Label(*l)).collect();
+        if l.len() > MAX_STACK {
+            // 字面如此:BIRD 的格式串写错了,打不出个数
+            self.report(LogClass::Remote, "Too many MPLS labels ($u)");
+            (a.dest, a.recursive) = (Dest::Unreachable, None);
+        } else if let Some(r) = &a.recursive {
+            if !l.is_empty() {
+                let mut r = Recursive::clone(r);
+                r.labels = hop();
+                a.recursive = Some(Arc::new(r));
+            }
+        } else if let Dest::Unicast(n) = &mut a.dest {
+            for n in n {
+                n.labels = hop();
+            }
+        }
+        Arc::new(a)
+    }
+
     // ── 发 ────────────────────────────────────────────────
 
     /// 过滤器之前的检查(`bgp_preexport`),给路由表的 `ExportPolicy` 用。
@@ -2708,6 +2799,16 @@ impl Session {
                 }
             }
         });
+        let mut attrs = attrs;
+        // 带标签的地址族才有
+        if let Some(l) = attrs.as_ref().and_then(|a| a.labels.as_deref()) {
+            // 长度字节只有一个,标签多了放不下;和前缀长度有关,所以不能在改属性时查
+            let n = l.len();
+            if !Shape::of(cc.af).is_none_or(|s| s.fits(n, &c.net)) {
+                why = Some(format!("Malformed MPLS stack - too many labels ({n})"));
+                attrs = None;
+            }
+        }
         if let Some(e) = why {
             self.report(LogClass::Error, e);
             self.report(
@@ -2718,11 +2819,16 @@ impl Session {
         let k = &mut self.chans[ch];
         k.group = group;
         if let (Some(r), Some(a)) = (&c.new, &attrs) {
-            if !k.memo.as_ref().is_some_and(|m| m.1.ptr_eq(a)) {
+            if !k
+                .memo
+                .as_ref()
+                .is_some_and(|m| m.1.ext.ptr_eq(&a.ext) && m.1.labels == a.labels)
+            {
                 k.memo = Some((r.attrs.clone(), a.clone()));
             }
         }
-        k.q.change(c.net, id, attrs, c.replaces);
+        let (ext, labels) = attrs.map_or((None, None), |a| (Some(a.ext), a.labels));
+        k.q.change(c.net, id, ext, labels, c.replaces);
         if !k.q.is_empty() {
             self.want_update(ch);
         }
@@ -2989,6 +3095,7 @@ impl Session {
         }
         let w = Write {
             af: cc.af,
+            shape: Shape::of(cc.af),
             as4: self.conns[c].as4,
             add_path: k.add_path_tx,
             ext_next_hop: k.ext_next_hop,
@@ -3178,6 +3285,11 @@ impl Session {
         o.require_hostname = n.require_hostname;
         o.require_gr = n.require_gr;
         o.require_llgr = n.require_llgr;
+        // 换策略只要重新导入带标签的地址族;`mpls` 通道增减才要重启
+        let relabel = o.mpls_policy != n.mpls_policy;
+        if o.mpls_policy.is_some() && n.mpls_policy.is_some() {
+            o.mpls_policy = n.mpls_policy;
+        }
         o.channels = n.channels.clone();
         if o != n || old.channels.len() != n.channels.len() {
             return Reconfigure::Restart;
@@ -3214,7 +3326,8 @@ impl Session {
                 || a.next_hop_prefer != b.next_hop_prefer
                 || a.aigp != b.aigp
                 || a.cost != b.cost
-                || a.preference != b.preference;
+                || a.preference != b.preference
+                || (relabel && Shape::of(b.af).is_some_and(|s| s.mpls));
             if import && up && ch.active && !self.route_refresh {
                 return Reconfigure::Restart;
             }

@@ -5,6 +5,7 @@ use crate::aspath;
 use crate::attrs::*;
 use crate::community as com;
 use crate::config::*;
+use crate::labeled::{Labels, SentLabels, Shape, IMPLICIT_NULL};
 use rbird_bgp_types::attr::{self, *};
 use rbird_core::*;
 use smallvec::SmallVec;
@@ -168,6 +169,13 @@ impl<'a> Old<'a> {
     }
 }
 
+/// 改好的属性。标签单放:它写在每条前缀里,标签不同的前缀仍共用一份属性。
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Out {
+    pub ext: ExtAttrs,
+    pub labels: SentLabels,
+}
+
 /// 算出要发的属性。`Err` 是写日志的原因,此时这条路由改为撤销。
 /// `out` 只是可以反复用的缓冲。
 #[allow(clippy::too_many_arguments)]
@@ -179,7 +187,8 @@ pub fn update_attrs(
     r: &RouteAttrs,
     src: Option<&BgpPeer>,
     out: &mut ExtBuilder,
-) -> Result<ExtAttrs, String> {
+) -> Result<Out, String> {
+    // 标签不在这里面,见 `RouteAttrs::stack`
     let a0 = &Old(r.ext.iter().collect());
     let internal = cf.is_internal();
     let interior = cf.is_interior();
@@ -228,6 +237,11 @@ pub fn update_attrs(
         false => next_hop(x, cc, ch, r, a0, src)?,
     };
     let local_nh = matches!(nh, NextHopChoice::Local(_));
+    let mpls = Shape::of(ch.af).is_some_and(|s| s.mpls);
+    let labels = match mpls || r.mpls().is_some() {
+        true => sent_labels(&nh, mpls, r)?,
+        false => None,
+    };
     if let NextHopChoice::Local(n) | NextHopChoice::Gateway(n) = nh {
         ed.set(NEXT_HOP, Edit::NextHop(n));
     }
@@ -354,7 +368,41 @@ pub fn update_attrs(
             value,
         })?;
     }
-    Ok(w.out.finish())
+    let ext = w.out.finish();
+    if let Some(l) = &labels {
+        if !mpls {
+            return Err("Unexpected MPLS stack".into());
+        }
+        if let Some(l) = l.iter().find(|l| **l > 0xf_ffff) {
+            return Err(format!("Malformed MPLS stack - invalid label ({l})"));
+        }
+    }
+    Ok(Out { ext, labels })
+}
+
+/// 发出去带什么标签;`mpls`:这个地址族带不带。
+#[cold]
+fn sent_labels(nh: &NextHopChoice, mpls: bool, r: &RouteAttrs) -> Result<SentLabels, String> {
+    let mut l = Labels::new();
+    // 标签跟着下一跳走:指向网关就用那条路上的,指向自己就用本机分配的
+    match (nh, &r.dest) {
+        (NextHopChoice::Local(_) | NextHopChoice::Gateway(_), _) if !mpls => {}
+        (NextHopChoice::Local(_), _) => l.extend(r.label()),
+        (NextHopChoice::Gateway(_), Dest::Unicast(n)) => {
+            l.extend(n[0].labels.iter().map(|l| l.0));
+        }
+        (NextHopChoice::Gateway(_), _) => {}
+        _ => {
+            l.extend_from_slice(r.stack());
+            if mpls && l.is_empty() {
+                return Err("Missing MPLS stack".into());
+            }
+        }
+    }
+    if mpls && l.is_empty() {
+        l.push(IMPLICIT_NULL.0);
+    }
+    Ok((!l.is_empty()).then(|| Arc::new(l)))
 }
 
 /// 参数组:[`update_attrs`] 用到的会话参数全都相同的一组会话。编号不重复使用。
@@ -380,7 +428,7 @@ const SHARED_BYTES: usize = 2048;
 struct Done {
     group: Group,
     input: Arc<RouteAttrs>,
-    out: ExtAttrs,
+    out: Out,
     next_hop: Option<Nh>,
 }
 
@@ -460,7 +508,7 @@ pub fn shared(
     ch: &ExportChan,
     r: &Arc<RouteAttrs>,
     build: &mut ExtBuilder,
-) -> Result<ExtAttrs, String> {
+) -> Result<Out, String> {
     let h = (Arc::as_ptr(r) as usize as u64 >> 4 ^ (g.0 as u64) << 44)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let at = (h >> 32) as usize % SHARED;
@@ -478,13 +526,13 @@ pub fn shared(
         return Ok(a);
     }
     let out = update_attrs(x, cf, cc, ch, r, r.bgp.as_deref(), build)?;
-    if out.heap_bytes().max(r.ext.heap_bytes()) > SHARED_BYTES {
+    if out.ext.heap_bytes().max(r.ext.heap_bytes()) > SHARED_BYTES {
         return Ok(out);
     }
     let d = Done {
         group: g,
         input: r.clone(),
-        next_hop: out.next_hop(),
+        next_hop: out.ext.next_hop(),
         out: out.clone(),
     };
     SHARED_ATTRS.with_borrow_mut(|s| {
@@ -682,7 +730,7 @@ mod tests {
             &mut ExtBuilder::new(),
         )
         .unwrap();
-        aspath::format(a.path().unwrap())
+        aspath::format(a.ext.path().unwrap())
     }
 
     /// 众所周知的团体对各种会话的作用,对照 `bgp_preexport()`。
@@ -897,7 +945,7 @@ mod tests {
             a.ext.put_bgp(COMMUNITY, AttrRef::Clist(&l));
             let a = Arc::new(a);
             let mut get = || shared(g, &x, &cf, &cf.channels[0], &ch, &a, &mut b).unwrap();
-            assert_eq!(get().ptr_eq(&get()), kept);
+            assert_eq!(get().ext.ptr_eq(&get().ext), kept);
             assert_eq!(Arc::strong_count(&a), 1 + kept as usize);
         }
     }
@@ -943,7 +991,9 @@ mod tests {
         );
         let (r, mut w) = (Arc::new(r), ExtBuilder::new());
         let mut get = |s: &(Group, ExportCtx, BgpConfig, ExportChan)| {
-            shared(s.0, &s.1, &s.2, &s.2.channels[0], &s.3, &r, &mut w).unwrap()
+            shared(s.0, &s.1, &s.2, &s.2.channels[0], &s.3, &r, &mut w)
+                .unwrap()
+                .ext
         };
         assert!(get(&a).ptr_eq(&get(&b)));
     }

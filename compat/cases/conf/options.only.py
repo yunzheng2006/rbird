@@ -28,7 +28,6 @@ i = lambda x, v="v2": ospf(v, iopt=x)
 st = lambda x: "protocol static s { ipv4; %s }" % x
 # 官方支持、rbird 还不支持的:必须报错。补上一项就从这里挪走
 REFUSED = {
-    'mpls 通道': fam("ipv4 mpls { import all; export none; };"),
     'babel': "protocol babel { ipv4 { import all; export all; }; interface \"eth0\" { type wired; }; }",
     'rip': "protocol rip { ipv4 { import all; export all; }; interface \"eth0\"; }",
     'radv': "protocol radv { interface \"eth0\" { prefix 2001:db8::/64; }; }",
@@ -196,6 +195,7 @@ SAME = [
     o("rfc5838 no", "v3"),
     "vpn4 table v4;",
     "mpls table m;",
+    fam("ipv4 mpls { import all; export none; };"),
     o("graceful restart time 50"),
     ar('stub'),
     ar('nssa'),

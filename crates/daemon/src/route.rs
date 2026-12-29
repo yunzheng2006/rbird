@@ -288,16 +288,25 @@ impl RouteShow {
                     if !n.routes.is_empty() {
                         self.header(&name, out);
                     }
-                    let mut head = match rbird_core::flow::of(&n.net) {
+                    let plain = match rbird_core::flow::of(&n.net) {
                         Some(f) => f.text(rbird_core::flow::ROUTE_TEXT),
                         None => n.net.to_string(),
                     };
-                    for r in &n.routes {
+                    let (mut head, mut last) = (plain.clone(), None);
+                    for (k, r) in n.routes.iter().enumerate() {
+                        let label = r.route.attrs.label();
+                        if k == 0 || label != last {
+                            head = match label {
+                                Some(l) => format!("{plain} mpls {l}"),
+                                None => plain.clone(),
+                            };
+                        }
+                        last = label;
                         let bad = sync
                             .as_ref()
                             .is_some_and(|(_, s)| r.best && s.is_unsynced(&n.net));
                         self.route(&head, r, bad, time, out);
-                        // 同一前缀只有第一条写前缀
+                        // 同一前缀只有第一条写前缀,标签变了再写一次
                         head.clear();
                     }
                     left = left.saturating_sub(1);
@@ -417,7 +426,7 @@ impl RouteShow {
             1008,
             format!("\tType: {} {}", a.source.as_str(), a.scope.as_str()),
         ));
-        for e in a.ext.iter() {
+        for e in a.attrs() {
             let bgp = rbird_bgp::show::show_attr(&e, &mut |c, t| out.push(Line(c, t.to_string())));
             if bgp {
                 continue;
@@ -457,6 +466,10 @@ fn info(a: &RouteAttrs, pflags: u8) -> String {
         RtsSource::Static => match a.get_u32(AttrCode::IGP_METRIC) {
             Some(m) => format!(" ({}/{m})", a.preference),
             None => format!(" ({})", a.preference),
+        },
+        RtsSource::L3vpn => match crate::vpn::metric(a, a.igp_metric) {
+            m if m < IGP_METRIC_UNKNOWN => format!(" ({}/{m})", a.preference),
+            _ => format!(" ({}/?)", a.preference),
         },
         _ => format!(" ({})", a.preference),
     }

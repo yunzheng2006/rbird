@@ -6,9 +6,11 @@
 //! BIRD 是单线程,扫描和写入天然不交错;这里会交错:扫描看到的可能是写入之前的样子。
 //! 所以扫描期间改过的条目做上标记,不参加本轮对账。
 
-use crate::fd::Af;
 use crate::ledger::{Cursor, Ledger, DIRTY, SEEN, SYNCED};
-use crate::nl::route::{dump_routes, parse_route, put_route, KAttrs, KRoute, Op, RTPROT_BIRD};
+use crate::nl::label::{Harm, Watch};
+use crate::nl::route::{
+    dump_routes, parse_route, put_route, Family, KAttrs, KRoute, Op, RTPROT_BIRD,
+};
 use crate::nl::{Builder, Msgs, Socket, RX_BUF};
 // 每条变化都要查几次,标准库的太慢。属性的内容来自外部路由,所以不能用固定种子的;这个每次启动随机取
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
@@ -25,7 +27,7 @@ pub struct KrtId(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KrtConfig {
-    pub af: Af,
+    pub family: Family,
     pub table: u32,
 }
 
@@ -112,11 +114,31 @@ struct Table {
     status: Arc<SyncStatus>,
     /// 这一轮扫到的、不该在内核里的(前缀、metric)。扫完再删:内核按地址次序吐,照着这个次序删最慢。
     stale: Vec<(Net, u32)>,
+    /// 我们也要、但被别的程序占着的标签:谁写的,哪一轮见到的。让着它们,不再一遍遍地试;放掉了下一轮就补上。
+    yielded: HashMap<u32, (u8, u64)>,
 }
 
 /// 一批请求交给内核,返回出错的 `(序号, errno)`。成功的不返回。
 pub trait KernelIo {
     fn exec(&mut self, b: &Builder) -> io::Result<Vec<(u32, i32)>>;
+    /// 这几个标签现在各是谁写的(协议号),没有是 `None`。改、删标签路由之前问。
+    fn owners(&mut self, _labels: &[u32]) -> io::Result<Vec<Option<u8>>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// 从上次 [`owners`](Self::owners) 到现在误动了别人哪几条,都已照原样写回。`ENOBUFS`:说不准有没有。
+    fn make_good(&mut self) -> io::Result<Vec<Harm>> {
+        Ok(Vec::new())
+    }
+}
+
+/// 要改、要删的标签路由,攒着,动手前先问归属。
+struct LabelOp {
+    who: Who,
+    op: Op,
+    net: Net,
+    label: u32,
+    table: u32,
+    attrs: KAttrs,
 }
 
 /// 要请扫描线程做的事。
@@ -141,6 +163,10 @@ pub enum Notice {
     Overrun,
     /// 一整批没送成,要重新对账。
     Io(i32),
+    /// 要改、要删的标签,现在内核里那条不是我们写的(协议号):没动它。
+    NotOurs(Net, u8),
+    /// 改、删标签路由时误动了别人刚写的一条,见 [`Harm`]。
+    Harmed(Harm),
     /// 该删的没删掉,要重新对账:留在内核里的旧路由会把流量带进黑洞。
     Stuck(Net, i32),
     /// 注销一张表时重试到上限还有这么多条删不掉,只能留在内核里。
@@ -236,6 +262,8 @@ pub struct Syncer<K> {
     attrs: Interner,
     batch: Builder,
     slots: Vec<Who>,
+    /// 等着问归属的,见 [`push`](Self::push);和 `batch` 里的标签路由不会同时有。
+    labels: Vec<LabelOp>,
     /// 清空时没删成的(序号),以及最近一次的错误号。
     clear_bad: Vec<usize>,
     clear_errno: i32,
@@ -360,6 +388,8 @@ const FILL_LOOK: usize = if cfg!(test) { 50 } else { 32 * 1024 };
 const BATCH_BYTES: usize = 48 * 1024;
 const BATCH_MSGS: usize = 512;
 const BATCH_MIN: usize = 16;
+/// 标签路由的改和删,一次问几条、动几条。
+const LABEL_GROUP: usize = 16;
 
 impl<K: KernelIo> Syncer<K> {
     pub fn new(io: K) -> Self {
@@ -369,6 +399,7 @@ impl<K: KernelIo> Syncer<K> {
             attrs: Interner::default(),
             batch: Builder::with_capacity(BATCH_BYTES + 4096),
             slots: Vec::with_capacity(BATCH_MSGS),
+            labels: Vec::new(),
             clear_bad: Vec::new(),
             clear_errno: 0,
             clear_ok: 0,
@@ -398,6 +429,7 @@ impl<K: KernelIo> Syncer<K> {
                 initialized: false,
                 scanning: false,
                 stale: Vec::new(),
+                yielded: HashMap::new(),
                 epoch: 0,
                 status: status.clone(),
             },
@@ -688,7 +720,7 @@ impl<K: KernelIo> Syncer<K> {
         let (live, table) = (t.initialized || there(), t.cfg.table);
         let old = match &new {
             None => t.routes.take(&net),
-            Some(_) if !matches!(net, Net::Ip4(_) | Net::Ip6(_)) => return,
+            Some(_) if Family::of(net.net_type()).is_none() => return,
             Some(a) => {
                 // 正扫着:这一轮看到的可能是写之前的样子
                 let f = if live && t.scanning { DIRTY } else { 0 };
@@ -736,18 +768,135 @@ impl<K: KernelIo> Syncer<K> {
     }
 
     fn push(&mut self, who: Who, op: Op, net: &Net, table: u32, a: &KAttrs) {
+        if let Net::Mpls(label) = *net {
+            // 同一个标签的几次改动要按次序:两边不能都攒着
+            if op != Op::Add {
+                if !self.batch.is_empty() {
+                    self.send();
+                }
+                self.labels.push(LabelOp {
+                    who,
+                    op,
+                    net: *net,
+                    label,
+                    table,
+                    attrs: a.clone(),
+                });
+                if self.labels.len() >= self.batch_msgs {
+                    self.flush();
+                }
+                return;
+            }
+            if !self.labels.is_empty() {
+                self.flush();
+            }
+        }
+        self.put(who, op, net, table, a);
+    }
+
+    fn put(&mut self, who: Who, op: Op, net: &Net, table: u32, a: &KAttrs) {
         let seq = self.base_seq.wrapping_add(self.slots.len() as u32);
         if put_route(&mut self.batch, seq, op, net, table, a) {
             self.slots.push(who);
         }
         if self.batch.len() >= BATCH_BYTES || self.slots.len() >= self.batch_msgs {
-            self.flush();
+            self.send();
         }
     }
 
     /// 把攒着的发出去。处理完一轮消息就调一次。返回假:整批没送成,或者不知道哪些成了;
     /// 账目已经记成"没同步"并留了通知,调用者只需安排重新对账。
     pub fn flush(&mut self) -> bool {
+        let ok = self.labels.is_empty() || self.flush_labels();
+        self.send() && ok
+    }
+
+    /// 标签路由的改和删:归属在内核里问过、是自己的才动。
+    fn flush_labels(&mut self) -> bool {
+        let ops = std::mem::take(&mut self.labels);
+        // 切小:别人能插进来的空档,是从问到动完这一组的工夫
+        let mut ok = true;
+        for v in ops.chunks(LABEL_GROUP) {
+            ok &= self.flush_group(v);
+        }
+        ok
+    }
+
+    fn flush_group(&mut self, ops: &[LabelOp]) -> bool {
+        let labels: Vec<u32> = ops.iter().map(|o| o.label).collect();
+        let (cpu, _) = thread_cpu();
+        let owners = self.io.owners(&labels);
+        self.spent += thread_cpu().0 - cpu;
+        let owners = match owners {
+            Ok(v) => v,
+            Err(e) => {
+                // 说不准是谁的就不动,由通知安排重新对账
+                let e = e.raw_os_error().unwrap_or(libc::EIO);
+                self.notices.push(Notice::Io(e));
+                for o in ops {
+                    self.settle(&o.who, None, Some(e));
+                }
+                return false;
+            }
+        };
+        let mut ok = true;
+        // 这一批里自己先删掉的,后面再写就是新增
+        let mut now: HashMap<u32, Option<u8>> = labels.into_iter().zip(owners).collect();
+        for o in ops {
+            let owner = now.get(&o.label).copied().flatten();
+            let op = match (owner, o.op) {
+                (Some(RTPROT_BIRD), op) => op,
+                (None, Op::Delete) => {
+                    self.settle(&o.who, Some(libc::ESRCH), None);
+                    continue;
+                }
+                (None, _) => Op::Add,
+                (Some(p), op) => {
+                    self.notices.push(Notice::NotOurs(o.net, p));
+                    let e = match op {
+                        // 我们的那条反正不在了
+                        Op::Delete => libc::ESRCH,
+                        _ => libc::EEXIST,
+                    };
+                    self.settle(&o.who, Some(e), None);
+                    continue;
+                }
+            };
+            now.insert(o.label, (op != Op::Delete).then_some(RTPROT_BIRD));
+            self.put(o.who, op, &o.net, o.table, &o.attrs);
+        }
+        ok &= self.send();
+        let (cpu, _) = thread_cpu();
+        let harm = self.io.make_good();
+        self.spent += thread_cpu().0 - cpu;
+        match harm {
+            Ok(v) => {
+                for h in v {
+                    // 写回了别人的,我们那条就不在内核里了
+                    let net = Net::Mpls(h.label);
+                    for t in self.tables.values_mut() {
+                        if t.cfg.family == Family::Mpls && t.routes.get(&net).is_some() {
+                            let f = t.routes.get(&net).map_or(0, |e| e.1);
+                            t.routes.mark(&net, f & !SYNCED);
+                            t.status.lock().insert(net);
+                        }
+                    }
+                    self.notices.push(Notice::Harmed(h));
+                }
+            }
+            // 不知道有没有误动
+            Err(e) => {
+                self.notices.push(match e.raw_os_error() {
+                    Some(libc::ENOBUFS) => Notice::Overrun,
+                    e => Notice::Io(e.unwrap_or(libc::EIO)),
+                });
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn send(&mut self) -> bool {
         if self.batch.is_empty() {
             return true;
         }
@@ -783,51 +932,55 @@ impl<K: KernelIo> Syncer<K> {
             .map(|(s, e)| (s.wrapping_sub(base), e))
             .collect();
         for (i, who) in slots.iter().enumerate() {
-            let err = bad.get(&(i as u32)).copied();
-            match who {
-                Who::Route(id, net) => {
-                    let Some(t) = self.tables.get_mut(id) else {
-                        continue;
-                    };
-                    let Some((_, f)) = t.routes.get(net) else {
-                        continue;
-                    };
-                    let ok = err.is_none() && lost.is_none();
-                    t.routes
-                        .mark(net, if ok { f | SYNCED } else { f & !SYNCED });
-                    let mut f = t.status.lock();
-                    let mut first = false;
-                    if !ok {
-                        first = f.insert(*net);
-                    } else if !f.is_empty() {
-                        f.remove(net);
-                    }
-                    drop(f);
-                    self.notices.extend(err.map(|e| match e {
-                        libc::EEXIST if first => Notice::Taken(*net),
-                        e => Notice::Failed(*net, e),
-                    }));
-                }
-                // 本来就没有(被别人删了、随接口一起没了)正是想要的结果
-                Who::Delete(net) => {
-                    if let Some(e) = err.filter(|e| *e != libc::ESRCH) {
-                        self.notices.push(Notice::Stuck(*net, e));
-                    }
-                }
-                Who::Clear(k) => {
-                    let e = lost.or(err.filter(|e| *e != libc::ESRCH));
-                    if let Some(e) = e {
-                        self.clear_errno = e;
-                        self.clear_bad.push(*k);
-                    } else if err.is_none() {
-                        self.clear_ok += 1;
-                    }
-                }
-            }
+            self.settle(who, bad.get(&(i as u32)).copied(), lost);
         }
         self.slots = slots;
         self.slots.clear();
         lost.is_none()
+    }
+
+    /// 一条的结果记到账上。`err`:内核拒了它;`lost`:整批没送成,不知道成没成。
+    fn settle(&mut self, who: &Who, err: Option<i32>, lost: Option<i32>) {
+        match who {
+            Who::Route(id, net) => {
+                let Some(t) = self.tables.get_mut(id) else {
+                    return;
+                };
+                let Some((_, f)) = t.routes.get(net) else {
+                    return;
+                };
+                let ok = err.is_none() && lost.is_none();
+                t.routes
+                    .mark(net, if ok { f | SYNCED } else { f & !SYNCED });
+                let mut f = t.status.lock();
+                let mut first = false;
+                if !ok {
+                    first = f.insert(*net);
+                } else if !f.is_empty() {
+                    f.remove(net);
+                }
+                drop(f);
+                self.notices.extend(err.map(|e| match e {
+                    libc::EEXIST if first => Notice::Taken(*net),
+                    e => Notice::Failed(*net, e),
+                }));
+            }
+            // 本来就没有(被别人删了、随接口一起没了)正是想要的结果
+            Who::Delete(net) => {
+                if let Some(e) = err.filter(|e| *e != libc::ESRCH) {
+                    self.notices.push(Notice::Stuck(*net, e));
+                }
+            }
+            Who::Clear(k) => {
+                let e = lost.or(err.filter(|e| *e != libc::ESRCH));
+                if let Some(e) = e {
+                    self.clear_errno = e;
+                    self.clear_bad.push(*k);
+                } else if err.is_none() {
+                    self.clear_ok += 1;
+                }
+            }
+        }
     }
 
     /// 完整下发已收齐,可以对账了。调用者随后安排一次扫描。
@@ -864,6 +1017,9 @@ impl<K: KernelIo> Syncer<K> {
     /// 扫描线程送来的一条路由。不是我们写的(`learn` 用)原样返回。
     pub fn scanned(&mut self, req: &ScanRequest, r: KRoute) -> Option<KRoute> {
         if r.protocol != RTPROT_BIRD {
+            if let Net::Mpls(l) = r.net {
+                self.yield_to(req, l, r.protocol);
+            }
             return Some(r);
         }
         let t = self.tables.get_mut(&req.id)?;
@@ -905,6 +1061,26 @@ impl<K: KernelIo> Syncer<K> {
         None
     }
 
+    /// 扫到别人的一条标签路由。我们也要这个标签的话就让着,头一次见到时留个通知。
+    fn yield_to(&mut self, req: &ScanRequest, label: u32, by: u8) {
+        let net = Net::Mpls(label);
+        let Some(t) = self.tables.get_mut(&req.id) else {
+            return;
+        };
+        if t.epoch != req.epoch || !t.scanning || !t.ready {
+            return;
+        }
+        let Some((_, f)) = t.routes.get(&net) else {
+            return;
+        };
+        t.routes.mark(&net, (f | SEEN) & !SYNCED);
+        t.status.lock().insert(net);
+        let old = t.yielded.insert(label, (by, t.epoch));
+        if old.is_none_or(|o| o.0 != by) {
+            self.notices.push(Notice::NotOurs(net, by));
+        }
+    }
+
     /// 扫描结束。`complete` 为假(中途出错)时不补缺,等下一轮。
     pub fn end_scan(&mut self, req: &ScanRequest, complete: bool) {
         let Some(t) = self.tables.get_mut(&req.id) else {
@@ -924,6 +1100,8 @@ impl<K: KernelIo> Syncer<K> {
             self.flush();
             return;
         }
+        let now = t.epoch;
+        t.yielded.retain(|_, y| y.1 == now);
         // 没见到、这一轮也没写过的就是缺的:标上,分步补。其余的标记都清掉
         let mut missing = 0;
         t.routes.remark(|f| {
@@ -1073,14 +1251,17 @@ fn can_replace(net: &Net, new: &KAttrs, old: &KAttrs) -> bool {
     }
     match net {
         Net::Ip4(_) => true,
+        // 标签路由也一样:换成不可达的,内核不收,旧的要先删掉
         _ => new.dest.next_hops().first().is_some_and(|n| n.gw.is_some()),
     }
 }
 
-/// IPv6 不带 metric 时内核填 1024。
+/// IPv6 不带 metric 时内核填 1024;标签路由没有 metric,配置里写了也不起作用。
 fn kernel_metric(net: &Net, m: u32) -> u32 {
     match net {
         Net::Ip6(_) if m == 0 => 1024,
+        // 标签路由没有 metric
+        Net::Mpls(_) => 0,
         _ => m,
     }
 }
@@ -1109,18 +1290,20 @@ fn same_dest(a: &Dest, b: &Dest) -> bool {
 }
 
 fn same_route(net: &Net, a: &KAttrs, b: &KAttrs) -> bool {
-    // IPv6 没有 scope 和 realm
-    let v6 = matches!(net, Net::Ip6(_));
+    // 只有 IPv4 有 scope 和 realm
+    let v4 = matches!(net, Net::Ip4(_));
     same_dest(&a.dest, &b.dest)
         && a.prefsrc == b.prefsrc
         && a.metrics == b.metrics
-        && (v6 || (a.realm == b.realm && a.effective_scope() == b.effective_scope()))
+        && (!v4 || (a.realm == b.realm && a.effective_scope() == b.effective_scope()))
 }
 
 /// 写内核用的套接字。
 pub struct NetlinkIo {
     sock: Socket,
     buf: Vec<u8>,
+    /// 头一次要改标签路由时才开。
+    watch: Option<Watch>,
 }
 
 impl NetlinkIo {
@@ -1131,11 +1314,25 @@ impl NetlinkIo {
         Ok(Self {
             sock,
             buf: vec![0; RX_BUF],
+            watch: None,
         })
     }
 }
 
 impl KernelIo for NetlinkIo {
+    fn owners(&mut self, labels: &[u32]) -> io::Result<Vec<Option<u8>>> {
+        let w = match &mut self.watch {
+            Some(w) => w,
+            None => self.watch.insert(Watch::new(&self.sock)?),
+        };
+        w.owners(labels)
+    }
+    fn make_good(&mut self) -> io::Result<Vec<Harm>> {
+        match &mut self.watch {
+            Some(w) => w.make_good(&self.sock),
+            None => Ok(Vec::new()),
+        }
+    }
     /// 请求不带 `NLM_F_ACK`:内核在 `send` 返回之前就处理完整批,只有失败的才留下应答。
     fn exec(&mut self, b: &Builder) -> io::Result<Vec<(u32, i32)>> {
         self.sock.send(b.bytes())?;
@@ -1171,13 +1368,17 @@ pub fn scan(
     mut f: impl FnMut(Vec<KRoute>),
 ) -> io::Result<bool> {
     let mut b = Builder::default();
-    dump_routes(&mut b, seq, req.cfg.af, req.cfg.table);
+    dump_routes(&mut b, seq, req.cfg.family, req.cfg.table);
     let mut v = Vec::with_capacity(batch);
     let mut complete = true;
     let r = sock.dump(&b, seq, buf, |m| {
         complete &= m.flags & libc::NLM_F_DUMP_INTR as u16 == 0;
-        // 内核不支持按表过滤时会给出全部
-        if let Some(r) = parse_route(&m).filter(|r| r.table == req.cfg.table) {
+        // 内核不支持按表过滤时会给出全部。没加载 mpls 模块时,问标签路由它答的是所有地址族的路由:
+        // 不看地址族就会把别的表里自己写的当成残留删掉
+        let ours = |r: &KRoute| {
+            r.table == req.cfg.table && Family::of(r.net.net_type()) == Some(req.cfg.family)
+        };
+        if let Some(r) = parse_route(&m).filter(ours) {
             v.push(r);
             if v.len() >= batch {
                 f(std::mem::replace(&mut v, Vec::with_capacity(batch)));
@@ -1212,6 +1413,12 @@ mod tests {
         broken: VecDeque<(i32, usize)>,
         /// 这条路由还要失败几次。
         flaky: BTreeMap<Net, (i32, u32)>,
+        /// 问过归属之后、动手之前,别人写进来的。
+        sneak: Vec<KRoute>,
+        /// 被我们误动的别人的。
+        harmed: Vec<KRoute>,
+        /// 问归属时出错。
+        mute: bool,
     }
     #[derive(Clone, Default)]
     struct Io(Rc<RefCell<Fake>>);
@@ -1219,6 +1426,9 @@ mod tests {
     impl KernelIo for Io {
         fn exec(&mut self, b: &Builder) -> io::Result<Vec<(u32, i32)>> {
             let mut k = self.0.borrow_mut();
+            for r in std::mem::take(&mut k.sneak) {
+                k.routes.insert((r.net, 0), r);
+            }
             let mut errs = Vec::new();
             let broken = k.broken.pop_front();
             for (i, m) in Msgs(b.bytes()).enumerate() {
@@ -1251,12 +1461,18 @@ mod tests {
                     _ if k.refuse == Some(r.net) => libc::EINVAL,
                     Op::Delete if !has => libc::ESRCH,
                     Op::Delete => {
-                        k.routes.remove(&key);
+                        let old = k.routes.remove(&key);
+                        let theirs = old.filter(|o| o.protocol != RTPROT_BIRD);
+                        k.harmed
+                            .extend(theirs.filter(|o| matches!(o.net, Net::Mpls(_))));
                         0
                     }
                     Op::Add if has => libc::EEXIST,
                     _ => {
-                        k.routes.insert(key, KRoute { new: true, ..r });
+                        let old = k.routes.insert(key, KRoute { new: true, ..r });
+                        let theirs = old.filter(|o| o.protocol != RTPROT_BIRD);
+                        k.harmed
+                            .extend(theirs.filter(|o| matches!(o.net, Net::Mpls(_))));
                         0
                     }
                 };
@@ -1271,6 +1487,29 @@ mod tests {
                 return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
             }
             Ok(errs)
+        }
+        fn owners(&mut self, labels: &[u32]) -> io::Result<Vec<Option<u8>>> {
+            let k = self.0.borrow();
+            if k.mute {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let one = |l: &u32| k.routes.get(&(Net::Mpls(*l), 0)).map(|r| r.protocol);
+            Ok(labels.iter().map(one).collect())
+        }
+        fn make_good(&mut self) -> io::Result<Vec<Harm>> {
+            let mut k = self.0.borrow_mut();
+            let mut out = Vec::new();
+            for r in std::mem::take(&mut k.harmed) {
+                let Net::Mpls(label) = r.net else { continue };
+                let protocol = r.protocol;
+                k.routes.insert((r.net, 0), r);
+                out.push(Harm {
+                    label,
+                    protocol,
+                    restored: true,
+                });
+            }
+            Ok(out)
         }
     }
 
@@ -1301,7 +1540,7 @@ mod tests {
                 .add(
                     ID,
                     KrtConfig {
-                        af: Af::V4,
+                        family: Family::V4,
                         table: 100,
                     },
                 )
@@ -1386,6 +1625,99 @@ mod tests {
         let left = r.dump();
         assert!(left.len() == 1 && left[0].protocol == 4);
         assert!(r.s.attrs.index.is_empty());
+    }
+
+    /// 标签路由在内核里没有 metric:协议配了 metric 也不能每次扫描都当成不一致。
+    #[test]
+    fn label_routes_ignore_the_metric() {
+        let mut r = Rig::new();
+        let f = Family::Mpls;
+        r.s.add(
+            KrtId(2),
+            KrtConfig {
+                family: f,
+                table: 254,
+            },
+        )
+        .unwrap();
+        r.s.feed_end(KrtId(2));
+        let label = |l, a: &KAttrs, protocol| KRoute {
+            new: true,
+            net: Net::Mpls(l),
+            table: 254,
+            protocol,
+            attrs: a.clone(),
+        };
+        let q = r.s.begin_scan(KrtId(2)).unwrap();
+        assert_eq!(q.cfg.family, f);
+        // 上次留下的一条,别的程序的一条
+        let left = label(100, &via(1, 0), RTPROT_BIRD);
+        r.k.borrow_mut().routes.insert((left.net, 0), left.clone());
+        r.s.scanned(&q, left);
+        r.s.scanned(&q, label(700, &via(1, 0), 4));
+        r.s.end_scan(&q, true);
+        r.finish();
+        assert_eq!(r.take_ops(), [(Op::Delete, Net::Mpls(100))]);
+        r.s.set(KrtId(2), Net::Mpls(101), Some(via(1, 32)));
+        r.s.flush();
+        assert_eq!(r.take_ops().len(), 1);
+        for _ in 0..2 {
+            let q = r.s.begin_scan(KrtId(2)).unwrap();
+            r.s.scanned(&q, label(101, &via(1, 0), RTPROT_BIRD));
+            r.s.end_scan(&q, true);
+            r.finish();
+        }
+        assert!(r.take_ops().is_empty());
+    }
+
+    /// 我们也要的标签被别人占着:提醒一次,不再去试;放掉之后下一轮补上。
+    #[test]
+    fn a_taken_label_is_yielded_until_it_is_free() {
+        let mut r = Rig::new();
+        let cfg = KrtConfig {
+            family: Family::Mpls,
+            table: 254,
+        };
+        r.s.add(KrtId(2), cfg).unwrap();
+        r.s.feed_end(KrtId(2));
+        let theirs = KRoute {
+            new: true,
+            net: Net::Mpls(100),
+            table: 254,
+            protocol: 3,
+            attrs: (*via(1, 0)).clone(),
+        };
+        r.k.borrow_mut()
+            .routes
+            .insert((theirs.net, 0), theirs.clone());
+        r.s.set(KrtId(2), Net::Mpls(100), Some(via(2, 0)));
+        let mut told = 0;
+        for _ in 0..4 {
+            let q = r.s.begin_scan(KrtId(2)).unwrap();
+            r.s.scanned(&q, theirs.clone());
+            r.s.end_scan(&q, true);
+            r.finish();
+            told += (r.s.notices.drain(..))
+                .filter(|n| *n == Notice::NotOurs(theirs.net, 3))
+                .count();
+            assert!(r.take_ops().is_empty(), "不该去试");
+        }
+        assert_eq!(told, 1);
+        assert_eq!(r.k.borrow().routes[&(theirs.net, 0)], theirs);
+        r.k.borrow_mut().routes.clear();
+        let q = r.s.begin_scan(KrtId(2)).unwrap();
+        r.s.end_scan(&q, true);
+        r.finish();
+        assert_eq!(r.take_ops(), [(Op::Add, theirs.net)]);
+    }
+
+    /// 内核只收有下一跳的标签路由,换成不可达时替换会失败、旧的还在转发,所以要先删。
+    #[test]
+    fn a_label_that_became_unreachable_is_deleted_first() {
+        let old = via(1, 0);
+        let lost = KAttrs::new(Dest::Unreachable, 0);
+        assert!(can_replace(&Net::Mpls(100), &via(2, 7), &old));
+        assert!(!can_replace(&Net::Mpls(100), &lost, &old));
     }
 
     #[test]
@@ -1510,11 +1842,20 @@ mod tests {
     fn second_owner_of_a_kernel_table_is_refused() {
         let mut r = Rig::new();
         let c = KrtConfig {
-            af: Af::V4,
+            family: Family::V4,
             table: 100,
         };
         assert_eq!(r.s.add(KrtId(2), c).err(), Some(ID));
-        assert!(r.s.add(KrtId(2), KrtConfig { af: Af::V6, ..c }).is_ok());
+        assert!(r
+            .s
+            .add(
+                KrtId(2),
+                KrtConfig {
+                    family: Family::V6,
+                    ..c
+                }
+            )
+            .is_ok());
     }
 
     /// 补缺途中不停地改、撤、加:改过的立刻写进内核,之后补到那里不能用旧样子盖回去,撤掉的不能又
@@ -1725,6 +2066,161 @@ mod tests {
             r.sync();
             assert_eq!(r.dump().len(), 1, "写过,隔 {gap} 轮");
         }
+    }
+
+    fn label_rig() -> Rig {
+        let mut r = Rig::new();
+        r.s.remove(ID, false);
+        r.finish();
+        let c = KrtConfig {
+            family: Family::Mpls,
+            table: 100,
+        };
+        r.st = r.s.add(ID, c).unwrap();
+        r.s.feed_end(ID);
+        r.sync();
+        r
+    }
+    fn theirs(l: u32, gw: u8) -> KRoute {
+        KRoute {
+            new: true,
+            net: Net::Mpls(l),
+            table: 100,
+            protocol: 3,
+            attrs: (*via(gw, 0)).clone(),
+        }
+    }
+
+    /// 别人的标签路由:同一个标签我们写不进去,也绝不改、不删;停协议、清残留、重启接手都一样。
+    #[test]
+    fn labels_of_others_are_never_touched() {
+        let mut r = label_rig();
+        let l = Net::Mpls(100);
+        r.k.borrow_mut().routes.insert((l, 0), theirs(100, 9));
+        r.s.set(ID, l, Some(via(1, 0)));
+        r.s.set(ID, Net::Mpls(101), Some(via(1, 0)));
+        r.s.flush();
+        assert!(r.s.notices.contains(&Notice::Taken(l)) && r.st.is_unsynced(&l));
+        // 自己的被别人整个换掉了(`ip route replace`),之后我们改它、撤它
+        let ours = Net::Mpls(101);
+        r.k.borrow_mut().routes.insert((ours, 0), theirs(101, 8));
+        r.s.set(ID, ours, Some(via(2, 0)));
+        r.s.flush();
+        assert!(r.s.notices.contains(&Notice::NotOurs(ours, 3)));
+        r.s.set(ID, l, Some(via(3, 0)));
+        r.s.set(ID, l, None);
+        r.s.flush();
+        r.sync();
+        r.s.remove(ID, true);
+        r.finish();
+        let want = vec![theirs(100, 9), theirs(101, 8)];
+        assert_eq!(r.dump(), want);
+        // 归属问不出来时不动
+        let mut r = label_rig();
+        r.s.set(ID, l, Some(via(1, 0)));
+        r.s.flush();
+        r.k.borrow_mut().mute = true;
+        r.s.set(ID, l, None);
+        assert!(!r.s.flush() && r.dump().len() == 1);
+        r.k.borrow_mut().mute = false;
+        r.sync();
+        assert!(r.dump().is_empty());
+    }
+
+    /// 问过之后、动手之前,别人正好换掉同一个标签:照原样写回,记下来;我们那条算没写进去。
+    #[test]
+    fn a_label_taken_in_between_is_given_back() {
+        for gone in [false, true] {
+            let mut r = label_rig();
+            let l = Net::Mpls(100);
+            r.s.set(ID, l, Some(via(1, 0)));
+            r.s.flush();
+            assert!(!r.st.is_unsynced(&l));
+            r.k.borrow_mut().sneak.push(theirs(100, 9));
+            r.s.set(ID, l, (!gone).then(|| via(2, 0)));
+            r.s.flush();
+            assert_eq!(r.dump(), vec![theirs(100, 9)]);
+            let h = Harm {
+                label: 100,
+                protocol: 3,
+                restored: true,
+            };
+            assert!(r.s.notices.contains(&Notice::Harmed(h)));
+            assert_eq!(r.st.is_unsynced(&l), !gone);
+            r.sync();
+            assert_eq!(r.dump(), vec![theirs(100, 9)]);
+        }
+    }
+
+    /// 几方抢同一批标签,随便怎么交错:别人写的一条不丢、不变;没人占的都是我们该有的样子。
+    #[test]
+    fn labels_survive_any_interleaving() {
+        let (mut raced, mut kept) = (0, 0);
+        for seed in 1..=300u64 {
+            let mut rng = crate::nl::testutil::Rng(seed);
+            let mut r = label_rig();
+            let mut want: BTreeMap<Net, Dest> = BTreeMap::new();
+            let mut other: BTreeMap<Net, KRoute> = BTreeMap::new();
+            for _ in 0..80 {
+                let l = 100 + rng.below(12) as u32;
+                let gw = rng.below(200) as u8 + 1;
+                match rng.below(8) {
+                    0..=2 => {
+                        want.insert(Net::Mpls(l), via(gw, 0).dest.clone());
+                        r.s.set(ID, Net::Mpls(l), Some(via(gw, 0)));
+                    }
+                    3 => {
+                        want.remove(&Net::Mpls(l));
+                        r.s.set(ID, Net::Mpls(l), None);
+                    }
+                    4 => {
+                        // 攒着的先落地,这样换掉的时刻才说得清
+                        r.s.flush();
+                        other.insert(Net::Mpls(l), theirs(l, gw));
+                        let mut k = r.k.borrow_mut();
+                        k.routes.insert((Net::Mpls(l), 0), theirs(l, gw));
+                    }
+                    5 => {
+                        r.s.flush();
+                        if other.remove(&Net::Mpls(l)).is_some() {
+                            r.k.borrow_mut().routes.remove(&(Net::Mpls(l), 0));
+                        }
+                    }
+                    6 => {
+                        // 正好插在问和动之间
+                        r.s.flush();
+                        if let Some(w) = want.get_mut(&Net::Mpls(l)) {
+                            w.clone_from(&via(7, 0).dest);
+                            other.insert(Net::Mpls(l), theirs(l, gw));
+                            r.k.borrow_mut().sneak.push(theirs(l, gw));
+                            r.s.set(ID, Net::Mpls(l), Some(via(7, 0)));
+                            r.s.flush();
+                            // 没有动手的话,别人那条是随后写的
+                            let mut k = r.k.borrow_mut();
+                            for x in std::mem::take(&mut k.sneak) {
+                                k.routes.insert((x.net, 0), x);
+                            }
+                            raced += 1;
+                        }
+                    }
+                    _ => r.sync(),
+                }
+            }
+            r.sync();
+            r.sync();
+            let k = r.k.borrow();
+            for (n, x) in &other {
+                assert_eq!(k.routes.get(&(*n, 0)), Some(x), "种子 {seed}");
+                kept += 1;
+            }
+            for (n, d) in want.iter().filter(|x| !other.contains_key(x.0)) {
+                let got = k.routes.get(&(*n, 0)).map(|x| (&x.attrs.dest, x.protocol));
+                assert_eq!(got, Some((d, RTPROT_BIRD)), "种子 {seed}");
+            }
+            let extra = |n: &Net| !other.contains_key(n) && !want.contains_key(n);
+            assert!(!k.routes.keys().any(|k| extra(&k.0)), "种子 {seed}");
+        }
+        assert!(raced > 500 && kept > 500, "{raced} {kept}");
     }
 
     /// 随机操作序列:不论何时扫描、扫描看到的是新是旧,最后内核必须与期望一致。

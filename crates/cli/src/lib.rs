@@ -5,7 +5,7 @@ pub mod command;
 pub mod fmt;
 pub mod session;
 
-pub use command::{parse, Command, SymClass, SymTab};
+pub use command::{parse, Command, MplsSym, SymClass, SymTab};
 pub use session::Session;
 
 /// 对外报的版本。上层系统按它判断是不是需要的那个 BIRD。

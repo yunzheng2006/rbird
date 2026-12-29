@@ -15,6 +15,7 @@ use crate::learn::Learn;
 use crate::limits::Limits;
 use crate::listen::Listeners;
 use crate::locks::lock_key;
+use crate::mpls::ProtoLabels;
 use crate::msg::{BgpNotice, Msg};
 use crate::ospfd::OspfMsg;
 use crate::overload::{Act, Control, Report};
@@ -22,6 +23,7 @@ use crate::proto::*;
 use crate::rpkid::RpkiMsg;
 use crate::statics::{Announce, Static};
 use crate::txn::Txn;
+use crate::vpn::{Rules, VpnMsg, VpnPolicy};
 use rbird_bgp::{SessionParams, Shutdown};
 use rbird_conf::diff::{proto_diff, route_same, ProtoDiff};
 use rbird_conf::{Config, KrtLearn, ProtoKind, Vrf};
@@ -29,8 +31,8 @@ use rbird_core::*;
 use rbird_rib::{FilterSpec, Limit, LimitAction, LimitDir, Limits as RibLimits, Rib};
 use rbird_sys::iface::{IfaceNotice, Preferred, Snapshot};
 use rbird_sys::krt::{KrtConfig, SyncStatus};
+use rbird_sys::nl::route::Family;
 use rbird_sys::signal::{Signal, Signals};
-use rbird_sys::sock::AddrFamily;
 use rbird_sys::{log, Event, Lane, Mailbox, Reactor, TimerId, Token};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -85,8 +87,12 @@ pub const T_LIMIT: TimerId = TimerId(2);
 pub const T_GR: TimerId = TimerId(3);
 pub const T_LOAD: TimerId = TimerId(5);
 pub const T_PLAN: TimerId = TimerId(6);
-/// 主线程唯一的标志位:静态路由要的 BFD 会话有变化。
+/// 主线程的标志位。静态路由要的 BFD 会话有变化。
 const F_STATIC_BFD: u32 = 0;
+/// 有 MPLS 标签还回来,或标签路由送不进去的时候过去了。
+const F_LABELS: u32 = 1;
+/// L3VPN 四条通道的次序,与 [`crate::vpn`] 约定的一致:对面是下标异或 2。
+const SIDES: [NetType; 4] = [NetType::Ip4, NetType::Ip6, NetType::Vpn4, NetType::Vpn6];
 pub const T_SETTLE: TimerId = TimerId(7);
 pub const T_WAIT: TimerId = TimerId(8);
 pub const T_QUERY: TimerId = TimerId(4);
@@ -114,11 +120,15 @@ pub struct Daemon {
     pub hub: Arc<BfdHub>,
     pub ospf: Mailbox<OspfMsg>,
     pub rpki: Mailbox<RpkiMsg>,
+    /// 头一个 L3VPN 协议起来时才建线程。
+    vpn: Option<Mailbox<VpnMsg>>,
+    policy: rbird_sys::thread::SchedPolicy,
     pub listeners: Listeners,
     pub locks: crate::locks::Locks,
     /// 静态路由下一跳要的 BFD 会话。
     static_bfd: HashMap<(ProtoId, IpAddr, IfIndex), BfdSub>,
     pub clients: Clients,
+    pub domains: crate::mpls::Domains,
 
     pub cfg: Arc<Config>,
     pub old: Option<(Arc<Config>, Reconf)>,
@@ -202,6 +212,7 @@ pub struct Parts {
     pub hub: Arc<BfdHub>,
     pub ospf: Mailbox<OspfMsg>,
     pub rpki: Mailbox<RpkiMsg>,
+    pub policy: rbird_sys::thread::SchedPolicy,
     pub clients: Clients,
     pub cfg: Config,
     pub ifaces: Snapshot,
@@ -278,7 +289,12 @@ pub fn check_protocols(c: &Config) -> Result<(), String> {
             }
             _ => {}
         }
-        if p.channels.iter().any(|c| c.mpls.is_some()) {
+        // 其余协议的 mpls 通道还没接上
+        let done = matches!(
+            p.kind,
+            ProtoKind::Static(_) | ProtoKind::Kernel(_) | ProtoKind::Bgp(_) | ProtoKind::L3vpn(_)
+        );
+        if !done && p.channels.iter().any(|c| c.mpls.is_some()) {
             return bad("MPLS channels are not supported yet");
         }
     }
@@ -306,6 +322,37 @@ pub fn filter(c: &Config, id: FilterId) -> FilterSpec {
         rbird_conf::FILTER_REJECT => FilterSpec::Reject,
         id => FilterSpec::Filter(rbird_filter::compile(c, id)),
     }
+}
+
+/// 收路由的通道从协议手里要标签;`mpls` 通道自己放的就是标签路由。
+fn channel_labels(
+    l: &Option<Arc<ProtoLabels>>,
+    c: &rbird_conf::ChannelConfig,
+) -> Option<Arc<dyn rbird_core::mpls::Labels>> {
+    let l = l.as_ref().filter(|_| c.mpls.is_none())?;
+    Some(l.clone())
+}
+
+/// 带标签的地址族:`mpls` 通道要重来时,重来的是它们(`bgp_reload_routes`)。
+fn labeled(c: &rbird_conf::ChannelConfig) -> bool {
+    let af = c.bgp.as_ref().map(|b| rbird_bgp::types::af::Af(b.afi));
+    af.and_then(|a| a.desc()).is_some_and(|d| d.mpls)
+}
+
+/// BGP 会话管的那些通道。
+fn session_channels(
+    p: &Conf,
+    l: &Option<Arc<ProtoLabels>>,
+    rid: RouterId,
+) -> Vec<rbird_rib::ChannelConfig> {
+    let one = |i: usize| {
+        let c = &p.channels[i];
+        let mut o = rib_channel(p, c, rid);
+        // 不带标签的地址族也给:过滤器可以自己写 `mpls_policy`
+        o.labels = channel_labels(l, c);
+        o
+    };
+    crate::bgpconf::sessions(p).into_iter().map(one).collect()
 }
 
 fn rib_channel(p: &Conf, c: &rbird_conf::ChannelConfig, rid: RouterId) -> rbird_rib::ChannelConfig {
@@ -370,10 +417,13 @@ impl Daemon {
             hub: p.hub,
             ospf: p.ospf,
             rpki: p.rpki,
+            vpn: None,
+            policy: p.policy,
             static_bfd: HashMap::new(),
             listeners: Listeners::default(),
             locks: Default::default(),
             clients: p.clients,
+            domains: Default::default(),
             cfg: Arc::new(p.cfg),
             old: None,
             future: None,
@@ -420,6 +470,7 @@ impl Daemon {
         self.rib.set_starting(true);
         self.commit_mrtdump(&cfg);
         self.commit_tables(&cfg);
+        self.commit_labels(&cfg);
         for i in 0..cfg.protos.len() {
             self.add_proto(Conf::new(&cfg, i));
         }
@@ -678,6 +729,7 @@ impl Daemon {
         self.router_id = rid;
         self.commit_tables(&c);
         self.commit_mrtdump(&c);
+        self.commit_labels(&c);
         self.commit_protos(&c, how);
         self.drain();
         for (id, c) in std::mem::take(&mut self.refeed) {
@@ -689,6 +741,38 @@ impl Daemon {
             Outcome::Progress
         } else {
             Outcome::Done
+        }
+    }
+
+    /// 又有标签了:只补没分到的那几条。不重载,也不动上限的状态。
+    fn retry_labels(&mut self, id: ProtoId) {
+        if self
+            .proto(id)
+            .is_some_and(|p| matches!(p.driver, Driver::Bgp))
+        {
+            return self.bgp.send(id, BgpMsg::Labels(id));
+        }
+        if self
+            .proto(id)
+            .is_some_and(|p| matches!(p.driver, Driver::Vpn))
+        {
+            return self.send_vpn(VpnMsg::Labels(id));
+        }
+        let chans = self.proto(id).into_iter().flat_map(|p| &mut p.chans);
+        for i in chans.filter_map(|c| c.importer.as_mut()) {
+            if i.retry_labels() > 0 {
+                i.flush_wait();
+            }
+        }
+    }
+
+    fn commit_labels(&mut self, c: &Config) {
+        let had = !self.domains.ranges().is_empty();
+        self.domains.commit(c);
+        let v = self.domains.ranges();
+        // 没用过标签的配置,一条消息都不多发
+        if had || !v.is_empty() {
+            let _ = self.krt.send_wait(Lane::Control, KrtMsg::Labels(v));
         }
     }
 
@@ -809,11 +893,7 @@ impl Daemon {
                     return false;
                 };
                 let (tx, rx) = channel();
-                let channels = new
-                    .channels
-                    .iter()
-                    .map(|c| rib_channel(new, c, rid))
-                    .collect();
+                let channels = session_channels(new, &p.labels, rid);
                 self.bgp.send(
                     id,
                     BgpMsg::Reconfigure {
@@ -830,15 +910,28 @@ impl Daemon {
                     p.conf = old;
                     return false;
                 };
+                // `mpls` 通道不归会话:过滤器、上限在这里换
+                for c in new.channels.iter().filter(|c| c.mpls.is_some()) {
+                    if !(p.chans.iter()).any(|x| x.id == c.id && x.importer.is_some()) {
+                        continue;
+                    }
+                    if let Err(e) = (self.rib).reconfigure_channel(rib_channel(new, c, rid), true) {
+                        log!(Info, "Cannot reconfigure channel {name}.{}: {e}", c.name);
+                        p.conf = old;
+                        return false;
+                    }
+                }
                 // 掩码可能被 `mrtdump` 命令改过,换配置就回到配置里的
                 self.bgp.send(id, BgpMsg::Tap(id, tap));
-                for (r, n) in reload.iter_mut().zip(needs) {
-                    *r = (r.0 || n.0, r.1 || n.1);
+                for (i, n) in crate::bgpconf::sessions(new).into_iter().zip(needs) {
+                    if let Some(r) = reload.get_mut(i) {
+                        *r = (r.0 || n.0, r.1 || n.1);
+                    }
                 }
             }
-            (Driver::Ospf | Driver::Bfd | Driver::Rpki, _) => {
+            (Driver::Ospf | Driver::Bfd | Driver::Rpki | Driver::Vpn, _) => {
                 let debug = new.debug;
-                let ok = self.reconfigure_remote(id, new, rid);
+                let ok = self.reconfigure_remote(id, new, &old, rid);
                 if !ok {
                     if let Some(p) = self.proto(id) {
                         p.conf = old;
@@ -862,8 +955,9 @@ impl Daemon {
                         .iter()
                         .any(|x| x.id == c.id && x.state == ChannelState::Up)
                     {
-                        if let Err(e) = self.rib.reconfigure_channel(rib_channel(new, c, rid), true)
-                        {
+                        let mut cfg = rib_channel(new, c, rid);
+                        cfg.labels = channel_labels(&p.labels, c);
+                        if let Err(e) = self.rib.reconfigure_channel(cfg, true) {
                             log!(Info, "Cannot reconfigure channel {name}.{}: {e}", c.name);
                             p.conf = old;
                             return false;
@@ -873,6 +967,7 @@ impl Daemon {
                 match (d, k) {
                     (Driver::Static(s), ProtoKind::Static(n)) => {
                         s.preference = new.main_channel().map_or(200, |c| c.preference);
+                        s.label_policy = label_policy(new);
                         let same = |a: &_, b: &_| route_same(&old.all, a, &new.all, b);
                         let up = bfd_up(&self.static_bfd, id);
                         out = s.reconfigure(n.clone(), same, &ifaces, &up);
@@ -916,6 +1011,13 @@ impl Daemon {
         // 上限的状态已经从头算了,通道没开时显示用的记号也跟着清;现在还超着的,回调随后就到
         for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
             (c.hit, c.early) = ([false; 3], [false; 3]);
+        }
+        for (c, r) in new.channels.iter().zip(&mut reload) {
+            let labels = self.proto(id).and_then(|p| p.labels.clone());
+            let range = c.mpls.as_ref().and_then(|m| self.domains.find(m));
+            if let (Some(l), Some((_, range))) = (labels, range) {
+                r.0 |= l.reconfigure(range);
+            }
         }
         let is_pipe = matches!(new.kind, ProtoKind::Pipe(_));
         let changed: Vec<_> = new
@@ -979,7 +1081,7 @@ impl Daemon {
     }
 
     /// 在别的线程里跑的协议换配置。返回假:要重启,什么都没改。
-    fn reconfigure_remote(&mut self, id: ProtoId, new: &Conf, rid: RouterId) -> bool {
+    fn reconfigure_remote(&mut self, id: ProtoId, new: &Conf, old: &Conf, rid: RouterId) -> bool {
         let (tx, rx) = channel();
         match &new.kind {
             ProtoKind::Ospf(_) => {
@@ -1000,6 +1102,35 @@ impl Daemon {
                     Some(c) => self.hub.reconfigure(id, c),
                     None => false,
                 }
+            }
+            ProtoKind::L3vpn(k) => {
+                let labels = self.proto(id).and_then(|p| p.labels.clone());
+                for c in &new.channels {
+                    let cfg = match c.mpls {
+                        Some(_) => rib_channel(new, c, rid),
+                        None => self.vpn_channel(new, k, c, &labels, rid),
+                    };
+                    if let Err(e) = self.rib.reconfigure_channel(cfg, true) {
+                        log!(
+                            Info,
+                            "Cannot reconfigure channel {}.{}: {e}",
+                            new.name,
+                            c.name
+                        );
+                        return false;
+                    }
+                }
+                let ProtoKind::L3vpn(was) = &old.kind else {
+                    return false;
+                };
+                self.send_vpn(VpnMsg::Rules(id, self.vpn_rules(new, k)));
+                // 收进目标变了,VPN 表重来;送出目标、标签策略变了,IP 表重来
+                let vpn = was.import_target != k.import_target;
+                let ip = was.export_target != k.export_target;
+                if vpn || ip {
+                    self.send_vpn(VpnMsg::Refeed(id, [ip, ip, vpn, vpn]));
+                }
+                true
             }
             ProtoKind::Rpki(k) => {
                 let m = RpkiMsg::Reconfigure(id, Box::new(crate::rpkid::config(new, k)), tx);
@@ -1055,7 +1186,17 @@ impl Daemon {
         }
         let mut out = Vec::new();
         match &mut p.driver {
-            Driver::Bgp => self.bgp.send(id, BgpMsg::Reload(id, what.to_vec())),
+            Driver::Bgp => {
+                let real = crate::bgpconf::sessions(&p.conf);
+                // `mpls` 通道要重来,就是收路由的那些都重来
+                let all = (p.conf.channels.iter().zip(what)).any(|(c, w)| c.mpls.is_some() && w.0);
+                let one = |i: usize| {
+                    let w = what.get(i).copied().unwrap_or_default();
+                    (w.0 || all && labeled(&p.conf.channels[i]), w.1)
+                };
+                let v = real.into_iter().map(one).collect();
+                self.bgp.send(id, BgpMsg::Reload(id, v));
+            }
             Driver::Pipe => self.rib.reload_pipe(id, any_in, any_out),
             Driver::Ospf => {
                 let m = OspfMsg::Reload {
@@ -1064,6 +1205,23 @@ impl Daemon {
                     export: any_out,
                 };
                 self.send_ospf(m);
+            }
+            Driver::Vpn => {
+                // 入方向重来,就是对面重新送一遍;标签都是从 IP 表来的那些分的
+                let mut v = [false; 4];
+                for (c, w) in p.conf.channels.iter().zip(what) {
+                    match SIDES.iter().position(|t| *t == c.net_type) {
+                        Some(i) => {
+                            v[i] |= w.1;
+                            v[i ^ 2] |= w.0;
+                        }
+                        None => {
+                            v[0] |= w.0;
+                            v[1] |= w.0;
+                        }
+                    }
+                }
+                self.send_vpn(VpnMsg::Refeed(id, v));
             }
             Driver::Static(s) if any_in => {
                 let up = bfd_up(&self.static_bfd, id);
@@ -1130,17 +1288,7 @@ impl Daemon {
 
     fn overload_step(&mut self) {
         let mem = self.pressure.parts().0;
-        let ebgp = |c: ChannelId| {
-            self.protos.iter().any(|p| {
-                let ProtoKind::Bgp(b) = &p.conf.kind else {
-                    return false;
-                };
-                b.local_as != b.remote_as
-                    && p.chans
-                        .iter()
-                        .any(|x| x.id == c && x.state == ChannelState::Up && !x.rate_only)
-            })
-        };
+        let ebgp = |c: ChannelId| self.protos.iter().any(|p| sheddable(p, c));
         let list: Vec<_> = self
             .rib
             .channels_by_memory()
@@ -1176,13 +1324,15 @@ impl Daemon {
         let of = |c: ChannelId| lost.iter().find(|x| x.0 == c).map_or(0, |x| x.1);
         for a in self.overload.step(BTime::now(), mem, &list, of) {
             let (Act::Close(c) | Act::Shed(c) | Act::Reopen(c)) = a;
-            let found = self.protos.iter().find_map(|p| {
-                let i = p.chans.iter().position(|x| x.id == c)?;
-                Some((p.id, i))
-            });
-            if let Some((id, i)) = found {
+            let found = self
+                .protos
+                .iter()
+                .find_map(|p| Some((p.id, session_index(p, c)?)));
+            match found {
                 // 日志由会话写
-                self.bgp.send(id, BgpMsg::Limit(id, i, a));
+                Some((id, i)) => self.bgp.send(id, BgpMsg::Limit(id, i, a)),
+                // 没有会话替它做、也就没人答复:不记着,免得一直等它
+                None => self.overload.gone(c),
             }
         }
         if self.overload.busy() || self.losses.any() {
@@ -1344,13 +1494,14 @@ impl Daemon {
                 let (a, b) = direct_prefs(&c);
                 Driver::Direct(Direct::new(d.clone(), a, b))
             }
-            ProtoKind::Static(s) => Driver::Static(Static::new(s.clone(), main)),
+            ProtoKind::Static(s) => Driver::Static(Static::new(s.clone(), main, label_policy(&c))),
             ProtoKind::Kernel(_) => Driver::Kernel(None),
             ProtoKind::Pipe(_) => Driver::Pipe,
             ProtoKind::Bgp(_) => Driver::Bgp,
             ProtoKind::Ospf(_) => Driver::Ospf,
             ProtoKind::Bfd(_) => Driver::Bfd,
             ProtoKind::Rpki(_) => Driver::Rpki,
+            ProtoKind::L3vpn(_) => Driver::Vpn,
             ProtoKind::Mrt(_) => Driver::Mrt(None),
             // 其余类型在 `check_supported` 已经拒绝
             _ => Driver::Device,
@@ -1366,6 +1517,7 @@ impl Daemon {
             debug: c.debug,
             mrtdump: c.mrtdump,
             since: BTime::now(),
+            labels: None,
             chans: chan_ids(&c)
                 .map(|id| Chan {
                     id,
@@ -1383,6 +1535,7 @@ impl Daemon {
                             | Driver::Bgp
                             | Driver::Ospf
                             | Driver::Kernel(_)
+                            | Driver::Vpn
                     ),
                     rate_only: false,
                     hit: [false; 3],
@@ -1686,11 +1839,8 @@ impl Daemon {
                 }
             }
             ProtoKind::Bgp(b) => {
-                let channels = conf
-                    .channels
-                    .iter()
-                    .map(|c| rib_channel(&conf, c, rid))
-                    .collect();
+                let labels = self.open_mpls(id, &conf);
+                let channels = session_channels(&conf, &labels, rid);
                 // 设备可能在建会话之后才出现,或者删掉重建换了编号
                 let vrf = self.vrf(&conf.vrf);
                 if let Some(at) = self.protos.iter().position(|p| p.id == id && p.vrf != vrf) {
@@ -1703,8 +1853,8 @@ impl Daemon {
                 self.set_state(id, ProtoState::Start);
                 if let Some(p) = self.proto(id) {
                     p.waiting = true;
-                    for c in &mut p.chans {
-                        c.gr_lock = lock;
+                    for i in crate::bgpconf::sessions(&conf) {
+                        p.chans[i].gr_lock = lock;
                     }
                 }
                 self.bgp.send(
@@ -1791,6 +1941,7 @@ impl Daemon {
                 };
                 let _ = self.rpki.send_wait(Lane::Control, m);
             }
+            ProtoKind::L3vpn(k) => self.start_vpn(id, &conf, k, rid),
         }
     }
 
@@ -1864,9 +2015,13 @@ impl Daemon {
             for c in &mut p.chans {
                 c.gr_lock = false;
             }
+            let vpn = matches!(p.driver, Driver::Vpn);
             if !std::mem::take(&mut p.stopping) {
                 // 没叫它停:起不来(原因已经写进日志)。不能马上再起,否则一直空转
                 p.disabled = true;
+            }
+            if vpn {
+                self.close_mpls(id);
             }
             self.igp_flushing(id);
             self.set_state(id, ProtoState::Down);
@@ -1913,9 +2068,21 @@ impl Daemon {
 
     /// 给 static / direct 开通道。
     fn open_local(&mut self, id: ProtoId, conf: &Conf) {
+        let labels = self.proto_labels(conf);
+        if let Some(p) = self.proto(id) {
+            p.labels = labels.clone();
+        }
         for c in &conf.channels {
-            match self.rib.open_channel(rib_channel(conf, c, self.router_id)) {
+            let mut cfg = rib_channel(conf, c, self.router_id);
+            cfg.labels = channel_labels(&labels, c);
+            match self.rib.open_channel(cfg) {
                 Ok(h) => {
+                    if let (Some(l), true) = (&labels, c.mpls.is_some()) {
+                        let mb = self.r.mailbox();
+                        let mut i = h.importer();
+                        i.set_waker(Arc::new(move || mb.set_flag(F_LABELS)));
+                        l.attach(Some(i));
+                    }
                     if let Some(x) = self.proto(id).and_then(|p| p.chan(c.id)) {
                         x.importer = Some(h.importer());
                         x.state = ChannelState::Up;
@@ -1924,6 +2091,151 @@ impl Daemon {
                 Err(e) => log!(Err, "{}.{}: Cannot open channel: {e}", conf.name, c.name),
             }
         }
+    }
+
+    fn send_vpn(&self, m: VpnMsg) {
+        if let Some(v) = &self.vpn {
+            if v.send_wait(Lane::Control, m).is_err() {
+                log!(Bug, "L3VPN thread is gone");
+            }
+        }
+    }
+
+    /// 搬路由时要改的,都从配置来。
+    fn vpn_rules(&self, conf: &Conf, k: &rbird_conf::L3vpnConfig) -> Rules {
+        let pref = |t| conf.channels.iter().find(|c| c.net_type == t);
+        Rules {
+            rd: k.rd,
+            // 写成范围的,官方只取下界
+            export: k.export_target.iter().map(|t| t.from).collect(),
+            policy: label_policy(conf).unwrap_or(0),
+            vrf: self.vrf(&conf.vrf).flatten(),
+            preference: SIDES.map(|t| pref(t).map_or(0, |c| c.preference)),
+        }
+    }
+
+    /// L3VPN 的一条通道在路由表里的参数。
+    fn vpn_channel(
+        &self,
+        conf: &Conf,
+        k: &rbird_conf::L3vpnConfig,
+        c: &rbird_conf::ChannelConfig,
+        labels: &Option<Arc<ProtoLabels>>,
+        rid: RouterId,
+    ) -> rbird_rib::ChannelConfig {
+        let mut o = rib_channel(conf, c, rid);
+        o.labels = channel_labels(labels, c);
+        let vpn = matches!(c.net_type, NetType::Vpn4 | NetType::Vpn6);
+        o.policy = Arc::new(VpnPolicy {
+            proto: conf.id,
+            import: vpn.then(|| k.import_target.clone()),
+        });
+        o
+    }
+
+    fn start_vpn(&mut self, id: ProtoId, conf: &Conf, k: &rbird_conf::L3vpnConfig, rid: RouterId) {
+        if self.vpn.is_none() {
+            match crate::vpn::spawn(self.r.mailbox(), self.ifaces.clone(), self.policy) {
+                Ok(v) => self.vpn = Some(v),
+                Err(e) => {
+                    log!(Err, "{}: Cannot start a thread: {e}", conf.name);
+                    return;
+                }
+            }
+        }
+        let labels = self.open_mpls(id, conf);
+        let mut channels = [None, None, None, None];
+        for (at, t) in channels.iter_mut().zip(SIDES) {
+            let Some(c) = conf.channels.iter().find(|c| c.net_type == t) else {
+                continue;
+            };
+            let cfg = self.vpn_channel(conf, k, c, &labels, rid);
+            match self.rib.open_channel(cfg) {
+                Ok(h) => *at = Some(h),
+                Err(e) => log!(Err, "{}.{}: Cannot open channel: {e}", conf.name, c.name),
+            }
+        }
+        let rules = self.vpn_rules(conf, k);
+        self.all_channels(id, ChannelState::Up);
+        if let Some(p) = self.proto(id) {
+            p.waiting = true;
+            // `mpls` 通道不往外送
+            for (x, c) in p.chans.iter_mut().zip(&conf.channels) {
+                x.feeding &= c.mpls.is_none();
+            }
+        }
+        self.set_state(id, ProtoState::Up);
+        self.send_vpn(VpnMsg::Start(Box::new(crate::vpn::Start {
+            proto: id,
+            channels,
+            rules,
+        })));
+        self.warn_roa(id, |_| true);
+    }
+
+    /// 会话的第 `i` 个通道。
+    fn session_chan(&mut self, id: ProtoId, i: usize) -> Option<&mut Chan> {
+        let p = self.proto(id)?;
+        let at = *crate::bgpconf::sessions(&p.conf).get(i)?;
+        p.chans.get_mut(at)
+    }
+
+    /// BGP 的 `mpls` 通道:协议起来时就在表里开好,会话一收到路由就能分标签。
+    fn open_mpls(&mut self, id: ProtoId, conf: &Conf) -> Option<Arc<ProtoLabels>> {
+        let labels = self.proto_labels(conf)?;
+        let (c, _) = mpls_channel(conf)?;
+        let h = match self.rib.open_channel(rib_channel(conf, c, self.router_id)) {
+            Ok(h) => h,
+            Err(e) => {
+                log!(Err, "{}.{}: Cannot open channel: {e}", conf.name, c.name);
+                return None;
+            }
+        };
+        let mb = self.r.mailbox();
+        let mut i = h.importer();
+        i.set_waker(Arc::new(move || mb.set_flag(F_LABELS)));
+        labels.attach(Some(i));
+        let p = self.proto(id)?;
+        p.labels = Some(labels.clone());
+        if let Some(x) = p.chan(c.id) {
+            x.importer = Some(h.importer());
+            x.open = true;
+        }
+        Some(labels)
+    }
+
+    /// 会话停了:标签路由一起清掉。标签等路由表里的路由都没了再还。
+    fn close_mpls(&mut self, id: ProtoId) {
+        let Some(p) = self.proto(id) else { return };
+        if let Some(l) = p.labels.take() {
+            l.attach(None);
+        }
+        for i in p.chans.iter_mut().filter_map(|c| c.importer.take()) {
+            let mut i = i;
+            i.op(ChannelOp::Flush);
+            i.flush_wait();
+        }
+    }
+
+    /// 有 `mpls` 通道的协议才有:它手里的标签。
+    fn proto_labels(&self, conf: &Conf) -> Option<Arc<ProtoLabels>> {
+        let (_, m) = mpls_channel(conf)?;
+        let range = self.domains.find(m)?;
+        let mb = self.r.mailbox();
+        Some(Arc::new(ProtoLabels::new(
+            conf.name.clone(),
+            match conf.kind {
+                ProtoKind::Bgp(_) => RtsSource::Bgp,
+                ProtoKind::L3vpn(_) => RtsSource::L3vpn,
+                _ => RtsSource::Static,
+            },
+            range,
+            match conf.kind {
+                ProtoKind::L3vpn(_) => self.vrf(&conf.vrf).flatten(),
+                _ => None,
+            },
+            move || mb.set_flag(F_LABELS),
+        )))
     }
 
     fn start_kernel(
@@ -1957,16 +2269,12 @@ impl Daemon {
         };
         let handle = crate::krt::Handle::new(slot as u32);
         let (tx, rx) = channel();
-        let af = if c.net_type == NetType::Ip4 {
-            AddrFamily::V4
-        } else {
-            AddrFamily::V6
-        };
+        let family = Family::of(c.net_type).unwrap_or(Family::V4);
         let m = KrtMsg::Start(Box::new(Start {
             proto: id,
             name: name.clone(),
             cfg: KrtConfig {
-                af,
+                family,
                 table: k.table_id,
             },
             metric: k.metric,
@@ -2036,7 +2344,7 @@ impl Daemon {
                 self.set_state(id, ProtoState::Stop);
                 return;
             }
-            Driver::Ospf | Driver::Bfd | Driver::Rpki => {
+            Driver::Ospf | Driver::Bfd | Driver::Rpki | Driver::Vpn => {
                 if p.stopping {
                     return;
                 }
@@ -2048,6 +2356,7 @@ impl Daemon {
                         hold: self.shutting_down,
                     }),
                     Driver::Bfd => self.hub.stop(id),
+                    Driver::Vpn => self.send_vpn(VpnMsg::Stop(id)),
                     _ => {
                         let _ = self.rpki.send_wait(Lane::Control, RpkiMsg::Stop(id));
                     }
@@ -2077,6 +2386,10 @@ impl Daemon {
                 }
             }
             Driver::Static(_) | Driver::Direct(_) => {
+                // 标签路由由 `mpls` 通道统一清空;标签等路由表里的路由都没了再还
+                if let Some(l) = p.labels.take() {
+                    l.attach(None);
+                }
                 for c in &mut p.chans {
                     if let Some(mut i) = c.importer.take() {
                         c.state = ChannelState::Flushing;
@@ -2263,10 +2576,13 @@ impl Daemon {
         let _ = self
             .rpki
             .send_wait(Lane::Control, RpkiMsg::Ifaces(s.clone()));
+        self.send_vpn(VpnMsg::Ifaces(s.clone()));
         // `vrf` 的设备出现了,或者删掉重建换了编号:这几种协议的套接字绑在旧编号上,只能重来
         let moved = self.ids(|p| {
-            matches!(p.driver, Driver::Ospf | Driver::Bfd | Driver::Rpki)
-                && matches!(p.conf.vrf, Vrf::Iface(_))
+            matches!(
+                p.driver,
+                Driver::Ospf | Driver::Bfd | Driver::Rpki | Driver::Vpn
+            ) && matches!(p.conf.vrf, Vrf::Iface(_))
                 && p.state != ProtoState::Down
                 && p.vrf != self.vrf(&p.conf.vrf)
         });
@@ -2298,6 +2614,7 @@ impl Daemon {
                 let what = match &e {
                     Event::Msg(m) => m.name(),
                     Event::Timer(_) => "timer",
+                    Event::Flag(F_LABELS) => "MPLS labels",
                     Event::Flag(_) => "BFD state",
                     Event::Io { .. } => "socket",
                 };
@@ -2312,8 +2629,18 @@ impl Daemon {
                         readable,
                         writable,
                     } => self.client_io(token, readable, writable),
+                    Event::Flag(F_LABELS) => {
+                        for l in self.protos.iter().filter_map(|p| p.labels.as_ref()) {
+                            l.pump();
+                        }
+                        // 先全收下再看:一个协议放掉的,另一个可能正缺
+                        let again = |p: &Proto| p.labels.as_ref().is_some_and(|l| l.retry());
+                        for id in self.ids(again) {
+                            self.retry_labels(id);
+                        }
+                    }
+                    // 静态路由的 BFD 会话变了
                     Event::Flag(_) => {
-                        // 只有一个标志:静态路由的 BFD 会话变了
                         let changed: HashSet<ProtoId> = self
                             .static_bfd
                             .iter()
@@ -2592,7 +2919,16 @@ impl Daemon {
                         }
                     }
                 }
+                if s == ProtoState::Up {
+                    // `mpls` 通道跟着协议走,不跟着哪个地址族
+                    for c in self.proto(id).iter_mut().flat_map(|p| &mut p.chans) {
+                        if c.importer.is_some() {
+                            c.state = ChannelState::Up;
+                        }
+                    }
+                }
                 if s == ProtoState::Down {
+                    self.close_mpls(id);
                     for next in self.locks.release(id) {
                         self.bgp.send(next, BgpMsg::Acquired(next));
                     }
@@ -2615,7 +2951,11 @@ impl Daemon {
             BgpNotice::Channels(up) => {
                 let mut opened = Vec::new();
                 if let Some(p) = self.proto(id) {
-                    for (c, o) in p.chans.iter_mut().zip(up).filter(|x| x.1.active) {
+                    let real = crate::bgpconf::sessions(&p.conf);
+                    for (i, o) in real.into_iter().zip(up).filter(|x| x.1.active) {
+                        let Some(c) = p.chans.get_mut(i) else {
+                            continue;
+                        };
                         c.state = ChannelState::Up;
                         c.feeding = true;
                         c.open = true;
@@ -2637,13 +2977,13 @@ impl Daemon {
                 }
             }
             BgpNotice::Recovered(i) => {
-                if let Some(c) = self.proto(id).and_then(|p| p.chans.get(i)).map(|c| c.id) {
+                if let Some(c) = self.session_chan(id, i).map(|c| c.id) {
                     self.overload.recovered(BTime::now(), c);
                     self.after(T_LOAD, 1_000_000);
                 }
             }
             BgpNotice::ShedRefused(i) => {
-                if let Some(c) = self.proto(id).and_then(|p| p.chans.get_mut(i)) {
+                if let Some(c) = self.session_chan(id, i) {
                     c.rate_only = true;
                     let c = c.id;
                     self.overload.gone(c);
@@ -2679,7 +3019,7 @@ impl Daemon {
             }
             BgpNotice::Spawn(a) => self.spawn_child(id, a),
             BgpNotice::GrUnlock(c) => {
-                if let Some(x) = self.proto(id).and_then(|p| p.chans.get_mut(c)) {
+                if let Some(x) = self.session_chan(id, c) {
                     x.gr_lock = false;
                 }
                 self.gr_check();
@@ -2925,6 +3265,22 @@ fn bfd_up(
     }
 }
 
+/// 会话里的第几个通道;`mpls` 通道不归会话,没有。
+fn session_index(p: &Proto, c: ChannelId) -> Option<usize> {
+    let i = p.chans.iter().position(|x| x.id == c)?;
+    let all = crate::bgpconf::sessions(&p.conf);
+    all.iter().position(|k| *k == i)
+}
+
+/// 内存危急时可以限制的:开着的、没拒绝过的 eBGP 会话通道。
+fn sheddable(p: &Proto, c: ChannelId) -> bool {
+    let ProtoKind::Bgp(b) = &p.conf.kind else {
+        return false;
+    };
+    let on = |x: &Chan| x.id == c && x.state == ChannelState::Up && !x.rate_only;
+    b.local_as != b.remote_as && p.chans.iter().any(on) && session_index(p, c).is_some()
+}
+
 /// 有没有开着的通道入方向要重来、却又重来不了(`channel_reconfigure` 返回 0 的那种情形)。
 pub fn needs_restart(chans: &[Chan], imports: &[bool]) -> bool {
     chans
@@ -2938,6 +3294,19 @@ fn bfd_options(b: &rbird_conf::BgpConfig) -> rbird_bfd::RequestOptions {
         .as_ref()
         .map(rbird_bfd::from_conf::request_options)
         .unwrap_or_default()
+}
+
+/// 放标签路由的 `mpls` 通道(`p->mpls_channel`)。协议只有这一个通道时它是主通道,放的是协议自己的
+/// 路由,不分配标签。
+fn mpls_channel(c: &Conf) -> Option<(&rbird_conf::ChannelConfig, &rbird_conf::MplsChannelConfig)> {
+    let main = c.net_type == Some(NetType::Mpls);
+    let mut v = c.channels.iter().filter(|_| !main);
+    v.find_map(|c| Some((c, c.mpls.as_ref()?)))
+}
+
+/// 静态路由没写标签时用的策略(`static_announce_rte` 里的 `mc->label_policy`)。
+fn label_policy(c: &Conf) -> Option<u32> {
+    Some(mpls_channel(c)?.1.policy as u32)
 }
 
 fn plain(change: Change) -> Announce {

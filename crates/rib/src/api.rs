@@ -1,5 +1,6 @@
 //! 对外的配置、回调和统计类型。
 
+use rbird_core::mpls::Labels;
 use rbird_core::*;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
@@ -204,6 +205,8 @@ pub struct ChannelConfig {
     /// `export table`:存一份过滤后宣告出去的路由;算出来和上次一样就不再发。
     pub export_table: bool,
     pub policy: Arc<dyn ExportPolicy>,
+    /// 协议有 `mpls` 通道时才有:收下的路由要分标签,没了要还。通道开着时不能换。
+    pub labels: Option<Arc<dyn Labels>>,
     /// `debug { routes, filters }`:逐条调 [`RibHooks::trace`]。
     pub trace_routes: bool,
     pub trace_filters: bool,
@@ -226,6 +229,7 @@ impl ChannelConfig {
             recheck: false,
             export_table: false,
             policy: Arc::new(NoPolicy),
+            labels: None,
             trace_routes: false,
             trace_filters: false,
         }

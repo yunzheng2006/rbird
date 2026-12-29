@@ -15,8 +15,9 @@ use crate::roa::RoaTable;
 use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
 use crate::wave::{Tagged, Waves};
 use rbird_core::flow::Pins;
+use rbird_core::mpls::LabelError;
 use rbird_core::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::Ordering::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -118,7 +119,23 @@ pub struct Importer {
     handed: u64,
     /// 整理好了、分片还没全收下的,最晚什么时候该接着送。
     started: Option<Instant>,
+    /// 没分到标签、当作撤销了的,原样留着等 [`retry_labels`](Self::retry_labels)。没有带标签的通道时一直是空的。
+    missed: BTreeMap<(Net, u32), Missed>,
+    /// 留不下了,已经说过。
+    missed_over: bool,
+    /// 正在补,不是又收到一次。
+    again: bool,
 }
+
+struct Missed {
+    given: Arc<RouteAttrs>,
+    /// 等的是哪一个写死的标签;`None` 是动态段用完了。
+    label: Option<u32>,
+    /// 这一轮刷新里还没重新出现过。
+    stale: bool,
+}
+/// 每个句柄最多留这么多条没分到标签的;再多的等下次重载,和官方一样。
+const MISSED: usize = 16 * 1024;
 
 /// 重判走到了哪一遍。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,6 +237,9 @@ impl Importer {
             taken: 0,
             handed: 0,
             started: None,
+            missed: BTreeMap::new(),
+            missed_over: false,
+            again: false,
             rib,
             ch,
         }
@@ -365,8 +385,67 @@ impl Importer {
             && self.ch.intake.get() == Intake::Open
     }
 
+    fn miss(&mut self, net: Net, private: u32, given: Arc<RouteAttrs>, label: Option<u32>) {
+        if self.missed.len() >= MISSED {
+            if !std::mem::replace(&mut self.missed_over, true) {
+                self.rib.hooks.warn(&format!(
+                    "More than {MISSED} routes without an MPLS label in channel {}, the rest will not be retried until reload",
+                    self.cfg.name
+                ));
+            }
+            return;
+        }
+        let m = Missed {
+            given,
+            label,
+            stale: false,
+        };
+        self.missed.insert((net, private), m);
+    }
+
+    /// 又有标签可分了:把没分到的再送一次,只送这些,不请对端重发,也不动上限。返回补上了几条;
+    /// 之后要调 [`flush`](Self::flush)。动态段又用完时就停下,所以还回来一个标签只多试一次。
+    pub fn retry_labels(&mut self) -> usize {
+        self.refresh();
+        let (mut done, mut full) = (0, false);
+        let mut from = std::ops::Bound::Unbounded;
+        while let Some((k, m)) = self.missed.range((from, std::ops::Bound::Unbounded)).next() {
+            let (k, given, label) = (*k, m.given.clone(), m.label);
+            let stale = m.stale;
+            from = std::ops::Bound::Excluded(k);
+            if full && label.is_none() {
+                continue;
+            }
+            let u = RouteUpdate {
+                net: k.0,
+                src: self.source(k.1),
+                attrs: Some(given),
+            };
+            self.again = true;
+            self.submit(u, None, false);
+            self.again = false;
+            match self.missed.get_mut(&k) {
+                None => done += 1,
+                Some(m) => {
+                    m.stale = stale;
+                    full |= m.label.is_none();
+                }
+            }
+        }
+        self.missed_over &= !self.missed.is_empty();
+        done
+    }
+
+    /// 有几条没分到标签、留着等的。
+    pub fn without_label(&self) -> usize {
+        self.missed.len()
+    }
+
     /// `replay` 是从 `import table` 取出来的那份属性;`shown` 表示已经提前生效过。
     fn submit(&mut self, u: RouteUpdate, replay: Option<Arc<RouteAttrs>>, shown: bool) {
+        if !self.missed.is_empty() {
+            self.missed.remove(&(u.net, u.src.private));
+        }
         let hash = self.rib.seeds.net(&u.net);
         let s = Seeds::shard(hash, self.batch.len());
         let (mut rejected, mut raw) = (false, RawPart::None);
@@ -377,7 +456,8 @@ impl Importer {
             }
             Some(a) => {
                 // 重判不是又收到一次
-                self.counted[0] += (replay.is_none() || self.recheck.is_none()) as u32;
+                let counts = !self.again && (replay.is_none() || self.recheck.is_none());
+                self.counted[0] += counts as u32;
                 let k = self.route(s, u.net, u.src, a, &mut rejected);
                 let unsure = self.env.take_unsure();
                 // 被过滤掉、只是留着看的不算
@@ -689,6 +769,42 @@ impl Importer {
                 return ItemKind::Drop;
             }
         }
+        if let Some(l) = self.cfg.labels.clone().filter(|_| ok) {
+            let now = full.as_ref().unwrap_or(&p.full);
+            match l.assign(&net, src.private, now, self.again) {
+                Ok(None) => {}
+                // 原因已经记了日志
+                Err(e) => {
+                    let label = match e {
+                        LabelError::Full(_) => None,
+                        LabelError::Static(n) => Some(n),
+                        LabelError::Policy(_) => return ItemKind::Drop,
+                    };
+                    let given = p.given.clone();
+                    self.miss(net, src.private, given, label);
+                    return ItemKind::Drop;
+                }
+                Ok(Some(x)) => {
+                    // 标签多半一条一个,不进两个缓存:留在里面的话,表里没了也显得还在用
+                    let mut a = (**now).clone();
+                    x.apply(&mut a);
+                    let host = p.host.as_ref().map(|h| h.0.clone());
+                    let host = host.filter(|_| a.recursive.is_some());
+                    if host.is_some() {
+                        strip(&mut a);
+                    } else {
+                        a.recursive = None;
+                    }
+                    a.ext.normalize();
+                    let hash = self.rib.attr_hash(&a);
+                    let at = put(&mut self.given[shard], &Arc::new(a), hash, host.as_ref());
+                    return ItemKind::Route {
+                        at,
+                        filtered: false,
+                    };
+                }
+            }
+        }
         let Some(full) = full else {
             return ItemKind::Route {
                 at: self.as_given(shard),
@@ -857,6 +973,12 @@ impl Importer {
     }
 
     fn queue_op(&mut self, op: ChannelOp) {
+        match op {
+            ChannelOp::Flush => self.missed.clear(),
+            ChannelOp::RefreshBegin => self.missed.values_mut().for_each(|m| m.stale = true),
+            ChannelOp::RefreshEnd => self.missed.retain(|_, m| !m.stale),
+            _ => {}
+        }
         let done = Arc::new(Countdown::new(self.batch.len()));
         let ch = self.ch.id;
         self.queue_all(|| match op {

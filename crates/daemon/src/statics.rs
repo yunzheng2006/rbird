@@ -32,6 +32,8 @@ pub struct Static {
     /// 起来之后在这个 VRF 里见过的接口。
     seen: HashSet<IfIndex>,
     pub preference: u16,
+    /// 有 `mpls` 通道时,它的标签策略。
+    pub label_policy: Option<u32>,
     items: Vec<Item>,
 }
 
@@ -63,13 +65,14 @@ fn index(routes: &[StaticRoute]) -> Vec<Item> {
 }
 
 impl Static {
-    pub fn new(cfg: StaticConfig, preference: u16) -> Self {
+    pub fn new(cfg: StaticConfig, preference: u16, label_policy: Option<u32>) -> Self {
         Self {
             items: index(&cfg.routes),
             cfg,
             vrf: None,
             seen: HashSet::new(),
             preference,
+            label_policy,
         }
     }
 
@@ -254,6 +257,16 @@ impl Static {
                 })
             });
         }
+        if let Some(p) = self.label_policy {
+            let mut set = |c, v| a.ext.set(c, AttrFlags::default(), AttrRef::U32(v));
+            match r.mpls_label {
+                Some(l) => {
+                    set(AttrCode::MPLS_POLICY, mpls::LabelPolicy::Static as u32);
+                    a.set_label(Some(l));
+                }
+                None => set(AttrCode::MPLS_POLICY, p),
+            }
+        }
         a
     }
 
@@ -417,7 +430,7 @@ mod tests {
                 StaticDest::Nexthops(vec![via("192.0.2.9"), dev.clone()]),
             ),
         ]);
-        let mut s = Static::new(c, 200);
+        let mut s = Static::new(c, 200, None);
         let a = iface(1, "a", "192.0.2.1", 24);
         let b = iface(2, "b", "198.51.100.1", 30);
         assert_eq!(
@@ -462,6 +475,7 @@ mod tests {
                 route("203.0.113.128/25", hops(named)),
             ]),
             200,
+            None,
         );
         let a = iface(1, "a", "192.0.2.1", 24);
         let mut b = (*iface(2, "b", "192.0.2.5", 28)).clone();
@@ -499,6 +513,7 @@ mod tests {
         let mut s = Static::new(
             cfg(vec![route("203.0.113.0/24", StaticDest::Nexthops(vec![h]))]),
             200,
+            None,
         );
         let a = [iface(1, "a", "192.0.2.1", 24)];
         assert!(s.update(&a, NO).is_empty());
@@ -515,6 +530,7 @@ mod tests {
         let mut s = Static::new(
             cfg(vec![r("10.0.0.0/8"), r("10.0.0.0/8"), r("11.0.0.0/8")]),
             200,
+            None,
         );
         assert_eq!(s.update(&[], NO).len(), 3);
         let same = |a: &StaticRoute, b: &StaticRoute| a == b;
@@ -550,6 +566,7 @@ mod tests {
                 StaticDest::Nexthops(vec![h]),
             )]),
             200,
+            None,
         );
         assert_eq!(
             s.invalid(),

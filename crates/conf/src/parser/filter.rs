@@ -1198,6 +1198,44 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// 路由目标:一个,或方括号里的一串。排好序,重配置时才好比较。
+    pub(super) fn targets(&mut self) -> PResult<Vec<crate::TargetRange>> {
+        let mut v = Vec::new();
+        let many = self.accept_ch(b'[')?;
+        loop {
+            self.expect_ch(b'(')?;
+            let Some(kind) = self.ec_kind()? else {
+                return self.syntax();
+            };
+            self.expect_ch(b',')?;
+            let k = self.term()?;
+            let key = self.cnum(k)?;
+            self.expect_ch(b',')?;
+            let c = self.comp()?;
+            self.expect_ch(b')')?;
+            self.ec_item(kind, key, c, &mut v)?;
+            if !many || !self.accept_ch(b',')? {
+                break;
+            }
+        }
+        if many {
+            self.expect_ch(b']')?;
+        }
+        let mut out = Vec::with_capacity(v.len());
+        for (a, b) in v {
+            let (Value::Ec(from), Value::Ec(to)) = (a, b) else {
+                return self.syntax();
+            };
+            // 高 16 位是类型:0x?002 是路由目标,`?` 为 AS、IP、四字节 AS
+            if !matches!((from >> 48) as u16, 0x0002 | 0x0102 | 0x0202) {
+                return self.err("Extended community is not route target");
+            }
+            out.push(crate::TargetRange { from, to });
+        }
+        out.sort_by_key(|t| (t.from, t.to));
+        Ok(out)
+    }
+
     /// `[=` 之后。
     fn path_mask(&mut self) -> PResult<Inst> {
         let mut v = Vec::new();
