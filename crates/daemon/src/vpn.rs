@@ -160,12 +160,45 @@ struct Side {
     slot: usize,
 }
 
+/// VPN 表里的 RD,每个一个来源:同一前缀从几个 RD 来的是几条不同的路由。
+///
+/// RD 由对端写,换来换去没有尽头,所以一条路由都不剩的要去掉,编号留给下一个用。
+#[derive(Default)]
+struct Rds {
+    /// 编号,还有几条路由。
+    of: HashMap<Rd, (u32, u32)>,
+    free: Vec<u32>,
+    last: u32,
+}
+
+impl Rds {
+    /// 这个 RD 的一条路由变了:原来有没有(`had`)、现在有没有(`has`)。返回来源编号。
+    ///
+    /// 编号马上可以再给别的 RD:撤销已经排在前面,同一条通道里次序不乱。
+    fn note(&mut self, rd: Rd, had: bool, has: bool) -> u32 {
+        let (free, last) = (&mut self.free, &mut self.last);
+        let (id, live) = self.of.entry(rd).or_insert_with(|| {
+            let id = free.pop().unwrap_or_else(|| {
+                *last += 1;
+                *last
+            });
+            (id, 0)
+        });
+        let id = *id;
+        *live = (*live + u32::from(has)).saturating_sub(u32::from(had));
+        if *live == 0 {
+            self.of.remove(&rd);
+            self.free.push(id);
+        }
+        id
+    }
+}
+
 struct Inst {
     proto: ProtoId,
     sides: [Option<Side>; 4],
     rules: Rules,
-    /// 每个 RD 一个来源:同一前缀从几个 RD 来的是几条不同的路由。
-    rds: HashMap<Rd, u32>,
+    rds: Rds,
     /// 上一条改过的属性:一批前缀常常共用一份。
     last: [Option<(Arc<RouteAttrs>, Arc<RouteAttrs>)>; 4],
 }
@@ -318,7 +351,7 @@ impl Worker {
             proto: s.proto,
             sides,
             rules: s.rules,
-            rds: HashMap::new(),
+            rds: Rds::default(),
             last: Default::default(),
         });
         self.pump(s.proto);
@@ -366,8 +399,7 @@ impl Worker {
                 };
                 let private = match c.net {
                     Net::Vpn4(rd, _) | Net::Vpn6(rd, _) => {
-                        let n = rds.len() as u32 + 1;
-                        *rds.entry(rd).or_insert(n)
+                        rds.note(rd, c.replaces, c.new.is_some())
                     }
                     _ => 0,
                 };
@@ -400,6 +432,109 @@ mod tests {
     use super::*;
 
     const RD: Rd = Rd(0x0000_fbf4_0000_0001);
+
+    /// 对端一直换 RD:没有路由的不留;还有路由的编号不变,也不会给别人。
+    #[test]
+    fn route_distinguishers_without_routes_are_forgotten() {
+        let mut r = Rds::default();
+        let keep = r.note(RD, false, true);
+        assert_eq!(r.note(RD, false, true), keep);
+        for n in 0..10_000 {
+            let rd = Rd(RD.0 + 1 + n);
+            let id = r.note(rd, false, true);
+            assert_ne!(id, keep);
+            // 换属性不改条数
+            assert_eq!(r.note(rd, true, true), id);
+            assert_eq!(r.note(rd, true, false), id);
+        }
+        assert_eq!((r.of.len(), r.free.len(), r.last), (1, 1, 2));
+        // 同时在的编号各不相同
+        let ids: Vec<u32> = (0..100).map(|n| r.note(Rd(n), false, true)).collect();
+        let all: std::collections::HashSet<_> = ids.iter().chain([&keep]).collect();
+        assert_eq!(all.len(), 101);
+        // 两条里撤一条还在,撤完才没
+        assert_eq!(r.note(RD, true, false), keep);
+        assert!(r.of.contains_key(&RD));
+        r.note(RD, true, false);
+        assert!(!r.of.contains_key(&RD));
+    }
+
+    /// 条数靠导出端说的"原来有没有":重发、换属性、换过滤结果都不能多数少数。
+    #[test]
+    fn route_distinguishers_are_counted_right_across_refeeds() {
+        use rbird_rib::*;
+        let (_r, main) = Reactor::<Msg>::new(ReactorSize::default()).unwrap();
+        let mut c = RibConfig::new(Arc::new(crate::msg::Hooks(main)));
+        c.shards = 2;
+        let rib = Rib::new(c);
+        let t = TableId(1);
+        rib.create_table(t, TableConfig::new("vpntab4", NetType::Vpn4))
+            .unwrap();
+        rib.add_proto(ProtoId(1), "bgp1", ProtoClass::Bgp);
+        rib.add_proto(ProtoId(2), "l3vpn1", ProtoClass::L3vpn);
+        let c = ChannelConfig::new(ChannelId(1), ProtoId(1), "vpn4", t);
+        let mut i = rib.open_channel(c).unwrap().importer();
+        let mut c = ChannelConfig::new(ChannelId(2), ProtoId(2), "vpn4", t);
+        c.out_filter = FilterSpec::Accept;
+        c.policy = Arc::new(VpnPolicy {
+            proto: ProtoId(2),
+            import: Some(vec![TargetRange { from: RT, to: RT }]),
+        });
+        let mut e = rib.open_channel(c).unwrap().exporter(Arc::new(|| ()));
+        e.start();
+        let src = i.source(0);
+        // `rt`:带哪个收进目标;0 是撤销
+        let mut give = |rd: u64, n: u8, rt: u64, pref: u16| {
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, pref);
+            let l = [rt];
+            let l = AttrRef::Eclist(EcSlice::Plain(&l));
+            a.put(AttrCode::BGP_EXT_COMMUNITY, AttrFlags(0xc0), l);
+            i.update(RouteUpdate {
+                net: Net::Vpn4(Rd(rd), Prefix4::new([198, 51, 100, n].into(), 32).unwrap()),
+                src,
+                attrs: (rt != 0).then(|| Arc::new(a)),
+            });
+            i.flush_wait();
+        };
+        let mut rds = Rds::default();
+        let mut take = |e: &mut Exporter| {
+            rib.settle();
+            let mut ev = vec![];
+            while e.poll(256, &mut ev) || !ev.is_empty() {
+                for x in ev.drain(..) {
+                    if let ExportEvent::Route(c) = x {
+                        let Net::Vpn4(rd, _) = c.net else { panic!() };
+                        rds.note(rd, c.replaces, c.new.is_some());
+                    }
+                }
+                rib.settle();
+            }
+            let mut v: Vec<_> = rds.of.iter().map(|(rd, x)| (rd.0, x.1)).collect();
+            v.sort_unstable();
+            v
+        };
+        for n in 0..3 {
+            give(7, n, RT, 100);
+        }
+        give(8, 0, RT, 100);
+        assert_eq!(take(&mut e), [(7, 3), (8, 1)]);
+        for _ in 0..2 {
+            e.refeed();
+            assert_eq!(take(&mut e), [(7, 3), (8, 1)], "重发多数了");
+        }
+        // 换属性;换成不收的目标算没了;再换回来
+        give(7, 0, RT, 101);
+        give(7, 1, RT + 1, 100);
+        assert_eq!(take(&mut e), [(7, 2), (8, 1)]);
+        e.refeed();
+        give(7, 1, RT, 100);
+        assert_eq!(take(&mut e), [(7, 3), (8, 1)]);
+        for n in 0..3 {
+            give(7, n, 0, 0);
+        }
+        give(8, 0, 0, 0);
+        assert_eq!(take(&mut e), []);
+    }
     const RT: u64 = 0x0002_fbf4_0000_0007;
 
     fn rules(vrf: Option<u32>) -> Rules {
