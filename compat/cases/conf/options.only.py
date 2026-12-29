@@ -33,9 +33,7 @@ REFUSED = {
     'rip': "protocol rip { ipv4 { import all; export all; }; interface \"eth0\"; }",
     'radv': "protocol radv { interface \"eth0\" { prefix 2001:db8::/64; }; }",
     'aggregator': "ipv4 table t2; protocol aggregator { table t2; peer table master4; aggregate on net, bgp_med; merge by { accept; }; export all; }",
-    'OSPF 本机平滑重启': o("graceful restart yes"),
     'sadr 表': "ipv6 sadr table sd;",
-    'aspa 表': "aspa table as1;",
     'TCP-AO': b("authentication ao; keys { key { send id 1; recv id 1; secret \"x\"; algorithm hmac sha1; }; }"),
     'OSPF 虚链路': "protocol ospf v2 o { ipv4 { import all; export none; }; area 0 { interface \"eth1\"; }; area 1 { interface \"eth0\"; virtual link 192.0.2.9 { hello 5; }; }; }",
     'perf': 'protocol perf p { ipv4; exp from 5; exp to 6; repeat 1; }',
@@ -52,6 +50,12 @@ NOOP = {
     "gc period": "ipv4 table g { gc period 5 s; };",
 }
 SAME = [
+    o("graceful restart yes"),
+    "aspa table as1;",
+    "aspa table as1; protocol static { aspa { table as1; }; route aspa 64500 providers 64501, 64502; }",
+    "flow4 table f; flow6 table g;",
+    fam("flow4 { table f; import all; export none; base table tt; validate; };").replace("protocol bgp", "ipv4 table tt { trie yes; }; flow4 table f; protocol bgp"),
+    "roa4 table r4; protocol rpki { roa4 { table r4; }; remote \"192.0.2.9\" port 22; transport ssh { bird private key \"/x\"; remote public key \"/y\"; user \"u\"; }; }",
     "protocol mrt { table \"master4\"; filename \"/tmp/x\"; period 300; }",
     "protocol bgp b { local as 64500; neighbor range 192.0.2.0/24 as 64501; ipv4 { import all; export none; }; }",
     'mrtdump "/tmp/x"; mrtdump protocols all;',

@@ -11,6 +11,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import head, link  # noqa: E402
 
+EMPTY_OK = {"没按新 ROA 判的": "列的是超时还没判完的那几遍,一遍都不该有;每遍都先等会话建立、再等条数变成该有的数"}
 COVERS = ["RPKI-010"]
 MUTATE = ("= ROA_INVALID then reject", "= ROA_VALID then reject")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1; error forget time 1;"

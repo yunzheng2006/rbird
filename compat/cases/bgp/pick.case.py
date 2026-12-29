@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 from wirelib import attr, upd  # noqa: E402
 
+EMPTY_OK = {"断过的会话": "只记对端(被测)主动断开的;一条都不该断,最后那步是造报文的自己关的,不算"}
 COVERS = ["BGP-024", "RIB-003", "RIB-018"]
 MUTATE = ("deterministic med on;", "deterministic med off;")
 MODES = ["", "deterministic med on;", "med metric on; igp metric off;", "prefer older on;", "path metric off;"]
