@@ -32,6 +32,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]
 lto = "thin"
-codegen-units = 4
+# 不分块:分块时别处加几行代码,热路径的内联就跟着变,同一份源码能差出 1% 到 2% 的指令
+codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
