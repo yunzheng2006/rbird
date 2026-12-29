@@ -82,3 +82,67 @@ fn a_stuck_reader_does_not_keep_rules_that_came_and_went() {
         assert!(flows().size().0 <= 200, "{}", flows().size().0);
     }
 }
+
+/// 普通前缀也一样:读的一方堵着,别人不停换新前缀再撤,表里不攒下空着的前缀。
+#[test]
+fn a_stuck_reader_does_not_keep_prefixes_that_came_and_went() {
+    for mode in [ExportMode::Optimal, ExportMode::Any, ExportMode::Accepted] {
+        let (rib, _) = rib(2, Tuning::default());
+        let mut t = TableConfig::new("t6", NetType::Ip6);
+        t.sorted = mode == ExportMode::Accepted;
+        rib.create_table(T, t).unwrap();
+        let open = |id: u32| {
+            rib.add_proto(ProtoId(id), &format!("p{id}"), ProtoClass::Bgp);
+            let mut c = ChannelConfig::new(ChannelId(id), ProtoId(id), "ipv6", T);
+            c.mode = mode;
+            c.out_filter = FilterSpec::Accept;
+            rib.open_channel(c).unwrap()
+        };
+        let mut i = open(1).importer();
+        let mut e = open(2).exporter(no_waker());
+        e.start();
+        let nth = |k: u32| {
+            let a = (0x2001_0db8_u128 << 96) | (u128::from(k) << 64);
+            Net::Ip6(Prefix6::masked(a.into(), 64).unwrap())
+        };
+        let put = |i: &mut Importer, r: std::ops::Range<u32>, on: bool| {
+            let src = i.source(0);
+            for k in r {
+                let attrs = on.then(|| Arc::new(attrs(100, "2001:db8:ffff::1")));
+                i.update(RouteUpdate {
+                    net: nth(k),
+                    src,
+                    attrs,
+                });
+            }
+            i.flush_wait();
+        };
+        let size = || {
+            rib.settle();
+            rib.held_nets(T)
+        };
+        let mut p = Peer::default();
+        put(&mut i, 0..200, true);
+        p.apply(collect(&rib, &mut e));
+        put(&mut i, 1_000..21_000, true);
+        size();
+        put(&mut i, 1_000..21_000, false);
+        let full = size();
+        for round in 1..=40u32 {
+            let r = round * 100_000..round * 100_000 + 5_000;
+            put(&mut i, r.clone(), true);
+            size();
+            put(&mut i, r, false);
+        }
+        let now = size();
+        println!("{mode:?}:塞满时 {full} 个前缀,又来去二十万个之后 {now} 个");
+        assert!(now <= full + 100, "{mode:?} {full} {now}");
+        put(&mut i, 0..100, false);
+        put(&mut i, 500..520, true);
+        p.apply(collect(&rib, &mut e));
+        let got: Vec<_> = p.have.keys().map(|k| k.0).collect();
+        let want: Vec<_> = (100..200).chain(500..520).map(nth).collect();
+        assert_eq!(got, want, "{mode:?}");
+        assert_eq!(size(), 120);
+    }
+}

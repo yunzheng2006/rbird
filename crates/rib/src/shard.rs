@@ -607,7 +607,7 @@ struct Sub {
     /// 待发的前缀里哪几个来源的路由改过。只有逐条导出的(`Any`)用:同前缀里没改过的要跟着重过
     /// 一遍过滤器,但不再计数。
     news: HashMap<u32, News, ahash::RandomState>,
-    /// 还没报给对方的撤销次数:逐条导出的(`Any`),和还没送过就忘掉的规则。别的看待发集合就够。
+    /// 还没报给对方的撤销次数:逐条导出的(`Any`),和还没送过就忘掉的。别的看待发集合就够。
     gone: u32,
     /// (下发编号, 走到哪)
     feed: Option<(u32, u32)>,
@@ -620,7 +620,7 @@ struct Sub {
     /// 这一轮完整下发里带着撤销:这样的批收不回来(见 `fill`),就不多压。
     pinned: bool,
     ch: Option<ChannelId>,
-    /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。只有 `Optimal` 和 flowspec 的表用。
+    /// 送过去、之后没有撤掉的前缀(对方过滤之后宣告没宣告,这里不知道)。
     sent: PagedBits,
     /// 换过最优、已经送出但对方歇着没来取的前缀:内核里还是更早的那条,见 [`Sub::behind`]。
     /// 只会多记(取走了一部分的不去抠),下次从空的压起时清掉。
@@ -3206,17 +3206,19 @@ impl Shard {
             }
         });
         let (attrs, clues, mut seen) = (&self.attrs, &self.clues, Seen::default());
-        let empty = tables[t.index()].as_ref().is_some_and(|x| {
-            let h = x.nets.head(net);
-            x.nets.is_flow() && (h == NONE || self.rtes.get(h).filtered())
-        });
+        let empty = nb == NONE
+            && ob != NONE
+            && tables[t.index()].as_ref().is_some_and(|x| {
+                let h = x.nets.head(net);
+                h == NONE || self.rtes.get(h).filtered()
+            });
         let tab = tables[t.index()].as_mut();
         if let Some(tab) = tab.filter(|_| best_moved || every || dead) {
             for &id in &tab.subs {
                 let Some(Some(s)) = subs.get_mut(id as usize) else {
                     continue;
                 };
-                // 规则能换个不停,每条还拖着正文:还没送过就没了的不等对方来取,当场忘掉
+                // 还没送过就没了的,当场忘掉:对方堵着时别人不停换新前缀,留着就没有顶
                 if empty && !s.sent.test(net) && s.pending.clear(net) {
                     tab.nets.drop_ref(net);
                     s.news.remove(&net);
@@ -4095,12 +4097,10 @@ impl Shard {
             }
             r = self.rtes.next(r);
         }
-        if s.mode == ExportMode::Optimal || self.tab(s.table).nets.is_flow() {
-            if routes.is_empty() {
-                s.sent.clear(net);
-            } else {
-                s.sent.set(net);
-            }
+        if routes.is_empty() {
+            s.sent.clear(net);
+        } else {
+            s.sent.set(net);
         }
         NetState {
             id: net,

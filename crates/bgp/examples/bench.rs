@@ -162,7 +162,7 @@ fn parts(changes: &[RouteChange]) {
     let mut q = Queue::new(1 << 20);
     let t = Instant::now();
     for (c, a) in changes.iter().zip(v) {
-        q.push(c.net, 0, Some(a));
+        q.change(c.net, 0, Some(a), false);
     }
     rate("    其中入队", t, ROUTES, 0);
 }

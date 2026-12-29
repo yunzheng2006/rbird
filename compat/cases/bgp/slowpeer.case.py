@@ -14,6 +14,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
+EMPTY_OK = {
+    "最后的表:缺、旧版、多出来的": "全 0 就是通过",
+    "20 条路径:最后的表:缺、旧版、多出来的": "全 0 就是通过",
+}
 COVERS = ["BGP-054"]
 MUTATE = ("export filter out;", "export where net != 1.2.3.0/24;")
 N = 1000000

@@ -16,20 +16,26 @@ from rawbgp import msg  # noqa: E402
 COVERS = []
 MUTATE = ("export all; # 给停住的", "export none; # 给停住的")
 T = "connect delay time 1; connect retry time 1; error wait time 1, 1;"
-MANY, EACH, LAG = 300_000, 30, 20
+MANY, EACH, LAG = (300_000, 30, 20) if os.environ.get("KIND", "flow") == "flow" else (2_000_000, 200, 20)
 OLD, LAST = 200, 50
 # 停着的时候最多涨这么多:发送队列 32 MB、收发缓冲,另留些给分配器
 FLAT_MB = 40
 
 
+KIND = os.environ.get("KIND", "flow")
+
+
 def rule(k):
+    if KIND == "v6":
+        return b"\x40" + struct.pack("!II", 0x20010db8, k)
     """目的地址各不相同,后面拖三十个端口:一条约百字节。"""
     body = b"\x01\x20" + struct.pack("!I", 0x0a000000 + k) + b"\x05" + b"".join(struct.pack("!BH", 0x91 if i == 29 else 0x11, 1000 + i) for i in range(30))
     return bytes([len(body)]) + body
 
 
 def upd(ks, on):
-    d = b"\0\1\x85" + (b"\0\0" if on else b"") + b"".join(map(rule, ks))
+    fam = {"flow": (b"\0\1\x85", b"\0\0"), "v6": (b"\0\2\1", b"\x10" + socket.inet_pton(socket.AF_INET6, "2001:db8:ffff::6") + b"\0")}[KIND]
+    d = fam[0] + (fam[1] if on else b"") + b"".join(map(rule, ks))
     a = (bytes.fromhex("40010100" + "40020602010000fbf6") if on else b"") + struct.pack("!BBH", 0x90, 14 if on else 15, len(d)) + d
     return msg(2, b"\0\0" + struct.pack("!H", len(a)) + a)
 
@@ -37,7 +43,7 @@ def upd(ks, on):
 def flood(out, go):
     """先发 OLD 条;看到 go 文件之后开始换。结束时只剩下旧的后一半和最后 LAST 条。"""
     s = socket.create_connection(("192.0.2.5", 179), 20, ("192.0.2.6", 0))
-    caps = bytes.fromhex("010400010085" + "41040000fbf6")
+    caps = bytes.fromhex({"flow": "010400010085", "v6": "010400020001"}[KIND] + "41040000fbf6")
     s.sendall(msg(1, struct.pack("!BHH4sBBB", 4, 64502, 240, socket.inet_aton("192.0.2.6"), len(caps) + 2, 2, len(caps)) + caps) + msg(4, b""))
     s.recv(65536)
     say = lambda x: open(out + ".new", "w").write(str(x)) and os.replace(out + ".new", out)
@@ -64,6 +70,10 @@ def flood(out, go):
         s.sendall(msg(4, b""))
 
 
+def fam(x):
+    return x if KIND == "flow" else x.replace("flow4 table f4;", "").replace("flow4 { table f4;", "ipv6 {")
+
+
 DUT = head(1) + f"""flow4 table f4;
 protocol bgp slow {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; hold time 240; send hold time 900; {T}
   flow4 {{ table f4; import none; export all; # 给停住的
@@ -81,14 +91,14 @@ def run(t):
     import lab
 
     a, b, c = t.lab.node("a"), t.lab.node("b"), t.lab.node("c")
-    link(a, b, "eth0", "eth0", ["192.0.2.1/30"], ["192.0.2.2/30"])
-    link(a, c, "eth1", "eth0", ["192.0.2.5/30"], ["192.0.2.6/30"])
-    d, p = t.dut(a, DUT), t.peer(b, PEER)
+    link(a, b, "eth0", "eth0", ["192.0.2.1/30", "2001:db8:fffe::1/64"], ["192.0.2.2/30", "2001:db8:fffe::2/64"])
+    link(a, c, "eth1", "eth0", ["192.0.2.5/30", "2001:db8:ffff::5/64"], ["192.0.2.6/30", "2001:db8:ffff::6/64"])
+    d, p = t.dut(a, fam(DUT)), t.peer(b, fam(PEER))
     out, go = f"{c.dir}/at", f"{c.dir}/go"
     lab.wait_until("等对端", lambda: "Established" in d("show protocols slow").text, 30)
-    c.ask(op="spawn", argv=["python3", "-B", os.path.abspath(__file__), out, go], cwd="/", output=f"{c.dir}/err")
+    c.ask(op="spawn", argv=["env", f"KIND={KIND}", "python3", "-B", os.path.abspath(__file__), out, go], cwd="/", output=f"{c.dir}/err")
     at = lambda: int(open(out).read() or 0) if os.path.exists(out) else -1
-    rules = lambda x: sorted(y.split("}")[0] for y in x("show route table f4").text.split("\n") if y.startswith("flow4 {"))
+    rules = lambda x: sorted(y.split("}")[0].split(" unicast")[0].strip() for y in x("show route table " + ("f4" if KIND == "flow" else "master6")).text.split("\n") if y.startswith(("flow4 {", "2001:")))
     lab.wait_until("旧规则都到了", lambda: len(rules(d)) == OLD, 30)
     if not t.mutate:
         lab.wait_until("旧规则都发了", lambda: len(rules(p)) == OLD, 30)

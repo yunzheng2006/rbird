@@ -424,6 +424,11 @@ pub struct Rib {
 }
 
 impl Rib {
+    /// 只给测试用:表里占着多少个前缀,含路由已经没了、只因为有人还没取走而留着的。
+    #[doc(hidden)]
+    pub fn held_nets(&self, t: TableId) -> u64 {
+        self.inner.table_len(t, Store::Table)
+    }
     pub fn new(cfg: RibConfig) -> Self {
         let inner = Inner::build(cfg);
         let n = inner.shards.len();

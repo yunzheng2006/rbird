@@ -511,9 +511,6 @@ macro_rules! each {
 }
 
 impl NetTab {
-    pub fn is_flow(&self) -> bool {
-        matches!(self, Self::Flow4(_) | Self::Flow6(_))
-    }
     pub fn new(t: NetType, s: Seeds) -> Self {
         match t {
             NetType::Ip4 => Self::V4(Nets::new(s)),

@@ -6,9 +6,8 @@
 //! 上限(来自对端的东西不能让它无限增长):
 //! - 等着**发布**的前缀到了 `cap`,或存活桶的属性总字节到了 `attr_cap`,[`Queue::room`] 就说满了;
 //! - 桶一空就释放,所以桶数不会超过前缀数;
-//! - 撤销的个数:普通前缀不设上限(每条约 70 字节);
-//! - flowspec 的规则每条拖着正文,又能换个不停,所以管得严:没发出去过的,撤掉时直接忘掉;连正文带表项都算进
-//!   `attr_cap`,到了就连撤销也先不收([`Queue::full`]),由取的一方留着。
+//! - 没发出去过的,撤掉时直接忘掉,所以撤销的个数不会超过对端已经收到的前缀数;
+//! - flowspec 的规则每条拖着正文,连正文带表项都算进 `attr_cap`,到了就连撤销也先不收([`Queue::full`]),由取的一方留着。
 //!
 //! 满了只是不再收,一条不丢:丢下就得整张表重发,而收得慢的对端重发时照样会满,于是没完没了。
 //! 路由表按批给,放不下的由取的一方按次序留着([`Session::export`](crate::Session::export)),
@@ -24,17 +23,19 @@ use rbird_bgp_types::util::hash;
 use rbird_core::flow::{self, flows, FlowPin};
 use rbird_core::{ExtAttrs, Net};
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 const NIL: u32 = u32::MAX;
 /// 撤销桶的编号。
 const WITHDRAW: u32 = 0;
+/// [`Px::bucket`] 的最高位:从没发给对端。撤掉时直接忘掉,不用发撤销。
+const UNSENT: u32 = 1 << 31;
 
 struct Px {
     /// 存着,取出时不用重算。
     hash: u64,
     net: Net,
     id: u32,
+    /// 在哪个桶,外加 [`UNSENT`]。
     bucket: u32,
     prev: u32,
     next: u32,
@@ -63,8 +64,6 @@ pub struct Queue {
     attr_bytes: usize,
     reach: usize,
     unreach: usize,
-    /// 从没发给对端的那几格。只记 flowspec 的。
-    unsent: HashSet<u32>,
     /// 排着的规则一共占多少字节。
     flow_bytes: usize,
     pub cap: usize,
@@ -192,7 +191,6 @@ impl Queue {
             attr_cap: ATTR_CAP,
             reach: 0,
             unreach: 0,
-            unsent: HashSet::new(),
             flow_bytes: 0,
             cap,
         }
@@ -231,6 +229,7 @@ impl Queue {
         let Px {
             bucket, prev, next, ..
         } = self.px[i as usize];
+        let bucket = bucket & !UNSENT;
         match prev {
             NIL => self.bk[bucket as usize].head = next,
             p => self.px[p as usize].next = next,
@@ -274,7 +273,7 @@ impl Queue {
     fn link(&mut self, i: u32, bucket: u32) {
         let tail = std::mem::replace(&mut self.bk[bucket as usize].tail, i);
         let p = &mut self.px[i as usize];
-        (p.bucket, p.prev, p.next) = (bucket, tail, NIL);
+        (p.bucket, p.prev, p.next) = (p.bucket & UNSENT | bucket, tail, NIL);
         match tail {
             NIL => self.bk[bucket as usize].head = i,
             t => self.px[t as usize].next = i,
@@ -330,38 +329,23 @@ impl Queue {
         self.bk_free.push(i);
     }
 
-    /// 同 [`push`](Self::push)。`had`:这一条以前交来过、没撤。规则从没发给对端的,撤掉时直接忘掉。
-    pub fn change(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, had: bool) {
-        if !matches!(net, Net::Flow4(..) | Net::Flow6(..)) {
-            return self.push(net, id, attrs);
-        }
-        let found = self.find(&net, id);
-        if let (Some(i), None) = (found, &attrs) {
-            if self.unsent.contains(&i) {
-                let b = self.px[i as usize].bucket;
-                self.forget(i);
-                self.release(b);
-                return;
-            }
-        }
-        let new = found.is_none() && !had && attrs.is_some();
-        self.push(net, id, attrs);
-        if let Some(i) = self.find(&net, id).filter(|_| new) {
-            self.unsent.insert(i);
-        }
-    }
-    fn find(&self, net: &Net, id: u32) -> Option<u32> {
-        let px = &self.px;
-        let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == *net;
-        self.px_index.find(px_hash(net, id), same).copied()
-    }
-
     /// 排一条变化。`attrs` 为 `None` 是撤销。满没满由调用者先看 [`room`](Self::room),这里总是收下。
-    pub fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) {
+    ///
+    /// `had`:这一条以前交来过、没撤,对端可能有。从没发给对端的,撤掉时直接忘掉,所以排着的撤销不会超过对端已有的。
+    pub fn change(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>, had: bool) {
         let h = px_hash(&net, id);
         let px = &self.px;
         let same = |i: &u32| px[*i as usize].id == id && px[*i as usize].net == net;
         let found = self.px_index.find(h, same).copied();
+        if let (Some(i), None) = (found, &attrs) {
+            let old = self.px[i as usize].bucket;
+            if old & UNSENT != 0 {
+                self.forget(i);
+                self.release(old & !UNSENT);
+                return;
+            }
+        }
+        let unsent = if had || attrs.is_none() { 0 } else { UNSENT };
         let b = match attrs {
             None => WITHDRAW,
             Some(a) => self.bucket(a),
@@ -369,7 +353,7 @@ impl Queue {
         let i = match found {
             Some(i) => {
                 // 换到同一个桶时也要挪到队尾,和 BIRD 一致
-                let old = self.px[i as usize].bucket;
+                let old = self.px[i as usize].bucket & !UNSENT;
                 self.unlink(i);
                 self.link(i, b);
                 self.release(old);
@@ -383,7 +367,7 @@ impl Queue {
                     hash: h,
                     net,
                     id,
-                    bucket: b,
+                    bucket: unsent,
                     prev: NIL,
                     next: NIL,
                 };
@@ -412,9 +396,6 @@ impl Queue {
             e.remove();
         }
         self.px_free.push(i);
-        if !self.unsent.is_empty() {
-            self.unsent.remove(&i);
-        }
         self.flow_bytes -= flow_cost(&net);
         let pin = FlowPin::of(&net);
         release(&net);
@@ -564,7 +545,6 @@ impl Queue {
     pub fn heap_bytes(&self) -> usize {
         let b: usize = self.bk.iter().map(|b| b.attrs.heap_bytes()).sum();
         b + self.flow_bytes
-            + self.unsent.capacity() * 5
             + self.px.capacity() * std::mem::size_of::<Px>()
             + self.bk.capacity() * std::mem::size_of::<Bucket>()
             + (self.px_index.capacity() + self.bk_index.capacity()) * 5
@@ -577,6 +557,13 @@ impl Queue {
             *self = Queue::new(self.cap);
             self.attr_cap = attr_cap;
         }
+    }
+}
+
+#[cfg(test)]
+impl Queue {
+    fn push(&mut self, net: Net, id: u32, attrs: Option<ExtAttrs>) {
+        self.change(net, id, attrs, true);
     }
 }
 
@@ -793,7 +780,7 @@ mod tests {
             drop(pin);
             assert!(FlowPin::of(&n).is_none());
         }
-        assert!(q.is_empty() && q.flow_bytes == 0 && q.unsent.is_empty());
+        assert!(q.is_empty() && q.flow_bytes == 0);
         assert!(q.bk_index.is_empty());
         // 发过的:撤了又加、又撤,最后仍是撤销
         for (n, _) in &sent {
@@ -804,6 +791,77 @@ mod tests {
         let (r, u, _) = drain_flows(&mut q, &FLOW);
         assert_eq!((r.len(), u.len()), (0, 10));
         assert_eq!(q.flow_bytes, 0);
+    }
+
+    /// 随机地加、改、撤、发:对端最后和该有的一样;每条撤销撤的都是对端有的;排着的撤销不超过对端有的条数。
+    #[test]
+    fn withdrawals_never_exceed_what_the_peer_has() {
+        use std::collections::BTreeMap;
+        let w = Write {
+            add_path: true,
+            ..W
+        };
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 33) as u32 % n
+        };
+        for round in 0..30 {
+            let mut q = Queue::new(1 << 20);
+            // (该有的, 对端有的):值是 MED
+            let (mut want, mut peer) = (BTreeMap::new(), BTreeMap::<(Net, u32), u32>::new());
+            let send = |q: &mut Queue, peer: &mut BTreeMap<(Net, u32), u32>| -> bool {
+                let mut o = vec![];
+                if !q.create(&w, &mut o, &mut vec![]) {
+                    return false;
+                }
+                let wl = be16(&o, 0).unwrap() as usize;
+                let al = be16(&o, 2 + wl).unwrap() as usize;
+                let mut d = &o[2..2 + wl];
+                while !d.is_empty() {
+                    let (id, n) = next_nlri(&mut d, true, true).unwrap();
+                    assert!(peer.remove(&(n, id)).is_some(), "撤了对端没有的 {n}");
+                }
+                let mut d = &o[4 + wl + al..];
+                // 只带 MED 一个属性,值在末尾四个字节
+                let med = (al > 0).then(|| be32(&o, 4 + wl + al - 4).unwrap());
+                while !d.is_empty() {
+                    let (id, n) = next_nlri(&mut d, true, true).unwrap();
+                    peer.insert((n, id), med.unwrap());
+                }
+                true
+            };
+            for _ in 0..4000 {
+                // 一半的轮次里前缀很多、几乎不重复:来了又走的不能攒下
+                let many = if round % 2 == 0 { 40 } else { 1 << 24 };
+                let k = match want.len() {
+                    n if n > 0 && rnd(2) == 0 => *want.keys().nth(rnd(n as u32) as usize).unwrap(),
+                    _ => (net(1 + rnd(many)), rnd(3)),
+                };
+                let had = want.contains_key(&k);
+                if had && rnd(3) > 0 {
+                    want.remove(&k);
+                    q.change(k.0, k.1, None, true);
+                } else {
+                    let m = rnd(4);
+                    want.insert(k, m);
+                    q.change(k.0, k.1, Some(attrs(m)), had);
+                }
+                assert!(
+                    q.pending().1 <= peer.len(),
+                    "{:?} {}",
+                    q.pending(),
+                    peer.len()
+                );
+                if rnd(60) == 0 {
+                    send(&mut q, &mut peer);
+                }
+            }
+            while send(&mut q, &mut peer) {}
+            assert_eq!(peer, want, "{round}");
+        }
     }
 
     /// 正文算进额度:满了说得出来,发掉一些又能收;一条没丢。
