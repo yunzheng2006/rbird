@@ -1143,7 +1143,15 @@ impl Importer {
         self.take_effect();
         loop {
             match self.step(owed.as_deref_mut()) {
-                Sent::All => return true,
+                Sent::All => {
+                    // 自己的送完了,给它们分的标签还堵着也算堵:不然同一个前缀反复变,那边一直往上攒
+                    let l = self.cfg.labels.as_ref();
+                    if l.is_some_and(|l| l.behind(self.waker.as_ref())) {
+                        self.blocked = true;
+                        return false;
+                    }
+                    return true;
+                }
                 Sent::Stuck => return false,
                 Sent::Some => {}
             }

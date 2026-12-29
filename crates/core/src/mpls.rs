@@ -383,6 +383,11 @@ pub trait Labels: Send + Sync {
     ) -> Result<Option<Assigned>, LabelError>;
     /// 带标签的路由没了,在分片线程上调,攒一批调一次:标签,还几次。不会等。
     fn give_back(&self, labels: &[(u32, u64)]);
+    /// 标签路由走的是另一条队列,分片忙时在那里攒着。返回真:还有没送出去的,先别再读对端的数据;
+    /// 送空后叫一次 `wake`,没给的自己过一会儿再问。
+    fn behind(&self, _wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+        false
+    }
 }
 
 /// 定不下来:这条路由不能要(当作撤销),原因要写进日志。

@@ -442,6 +442,61 @@ fn routes_waiting_for_a_label_are_bounded_in_bytes() {
     assert_eq!((i.retry_labels(), i.without_label()), (0, 5));
 }
 
+/// 标签路由那边堵着:自己的都送出去了也算堵,放开后叫醒;没给唤醒函数的一直等到放开。
+#[test]
+fn a_stuck_label_queue_blocks_the_import() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    #[derive(Default)]
+    struct Stuck(AtomicBool, Mutex<Option<Waker>>);
+    impl Labels for Stuck {
+        fn assign(
+            &self,
+            _: &Net,
+            _: PathId,
+            _: &RouteAttrs,
+            _: bool,
+        ) -> Result<Option<Assigned>, LabelError> {
+            Ok(None)
+        }
+        fn give_back(&self, _: &[(u32, u64)]) {}
+        fn behind(&self, w: Option<&Waker>) -> bool {
+            *self.1.lock().unwrap() = w.cloned();
+            self.0.load(SeqCst)
+        }
+    }
+    let (rib, _) = rib(1, Tuning::default());
+    rib.create_table(T0, TableConfig::new("t", NetType::Ip4))
+        .unwrap();
+    rib.add_proto(ProtoId(1), "p", ProtoClass::Static);
+    let s = Arc::new(Stuck::default());
+    let mut cfg = ChannelConfig::new(CH, ProtoId(1), "ipv4", T0);
+    cfg.labels = Some(s.clone());
+    let ch = rib.open_channel(cfg).unwrap();
+    let mut i = ch.importer();
+    let woken = Arc::new(AtomicU32::new(0));
+    let w = woken.clone();
+    i.set_waker(Arc::new(move || {
+        w.fetch_add(1, SeqCst);
+    }));
+    assert!(i.flush() && !i.is_blocked());
+    s.0.store(true, SeqCst);
+    let src = i.source(0);
+    i.update(RouteUpdate {
+        net: net("10.0.0.0/24"),
+        src,
+        attrs: Some(Arc::new(route(1, 0, 0, 100))),
+    });
+    assert!(!i.flush() && i.is_blocked());
+    // 路由本身不等
+    rib.settle();
+    assert_eq!(dump(&rib, T0).len(), 1);
+    let wake = s.1.lock().unwrap().clone().unwrap();
+    s.0.store(false, SeqCst);
+    wake();
+    assert_eq!(woken.load(SeqCst), 1);
+    assert!(i.flush() && !i.is_blocked());
+}
+
 /// 不够分的当作撤销:原来那条也不留;腾出来之后再来就有了。
 #[test]
 fn a_route_without_a_label_is_a_withdrawal() {

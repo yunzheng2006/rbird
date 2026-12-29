@@ -7,7 +7,7 @@ use rbird_conf::{Config, MplsDomain};
 use rbird_core::mpls::{Assigned, Domain, FecMap, LabelError, LabelRoute, Labels, PathId};
 use rbird_core::mpls::{RangeId, RangeSpec, Returns};
 use rbird_core::*;
-use rbird_rib::Importer;
+use rbird_rib::{Importer, Waker};
 use rbird_sys::log;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -182,14 +182,16 @@ struct Inner {
     /// `mpls` 通道没开着时没有:照样分配标签,只是标签路由没处放。
     importer: Option<Importer>,
     out: Vec<LabelRoute>,
+    /// 等标签路由送完再接着读的,见 [`Labels::behind`]。
+    waiting: Vec<Waker>,
 }
 
 impl Inner {
-    /// 送出攒下的标签路由。路由表忙时留在导入端,由它的 `waker` 叫醒再送。
-    fn push(&mut self, source: RtsSource) {
+    /// 送出攒下的标签路由。路由表忙时留在导入端,由它的 `waker` 叫醒再送。返回真:都送出去了。
+    fn push(&mut self, source: RtsSource) -> bool {
         let Some(i) = &mut self.importer else {
             self.out.clear();
-            return;
+            return true;
         };
         if !self.out.is_empty() {
             let src = i.source(0);
@@ -204,7 +206,7 @@ impl Inner {
                 i.update(RouteUpdate { net, src, attrs });
             }
         }
-        i.flush();
+        i.flush()
     }
 }
 
@@ -226,6 +228,7 @@ impl ProtoLabels {
                 map: FecMap::new(domain, range, vrf),
                 importer: None,
                 out: Vec::new(),
+                waiting: Vec::new(),
             }),
             back: Returns::new(Box::new(move || wake())),
             _bell: bell,
@@ -239,6 +242,8 @@ impl ProtoLabels {
     /// `mpls` 通道开了(或关了)。
     pub fn attach(&self, importer: Option<Importer>) {
         self.lock().importer = importer;
+        // 原来那个堵着的不用等了
+        self.pump();
     }
 
     /// 换配置。返回真:标签段换了(哪怕名字没变),要让协议的路由重新来一遍。
@@ -256,7 +261,12 @@ impl ProtoLabels {
         let mut s = self.lock();
         let Inner { map, out, .. } = &mut *s;
         map.collect(&self.back, out);
-        s.push(self.source);
+        let go = match s.push(self.source) {
+            true => std::mem::take(&mut s.waiting),
+            false => Vec::new(),
+        };
+        drop(s);
+        go.iter().for_each(|w| w());
     }
 }
 
@@ -283,6 +293,17 @@ impl Labels for ProtoLabels {
     fn give_back(&self, labels: &[(u32, u64)]) {
         self.back.give(labels.iter().copied());
     }
+    fn behind(&self, wake: Option<&Waker>) -> bool {
+        let mut s = self.lock();
+        if s.push(self.source) {
+            return false;
+        }
+        // 导入端堵住时已经留了话,分片有空位就有人来 `pump`
+        if let Some(w) = wake.filter(|w| !s.waiting.iter().any(|x| Arc::ptr_eq(x, w))) {
+            s.waiting.push(w.clone());
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +321,104 @@ mod tests {
     fn round(s: &mut Strangers, v: &[u32]) -> Vec<String> {
         v.iter().for_each(|l| s.see(*l, 3));
         s.scanned(true)
+    }
+
+    /// 收标签路由的分片停住了:同一个前缀反复换下一跳,攒到一定数目就说堵着,放开以后叫醒,最后表里是末一次的。
+    #[test]
+    fn label_routes_hold_back_the_reader() {
+        use rbird_core::mpls::LabelPolicy;
+        use rbird_rib::*;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Stop(Mutex<Option<mpsc::Receiver<()>>>);
+        impl RibHooks for Stop {
+            fn warn(&self, _: &str) {}
+            fn limit_hit(&self, _: ChannelId, _: LimitDir, _: Limit) {}
+            fn trace(&self, _: &Trace<'_>) {
+                let go = self.0.lock().unwrap().take();
+                if let Some(go) = go {
+                    go.recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+            }
+            fn flushed(&self, _: ChannelId) {}
+            fn roa_changed(&self, _: TableId) {}
+        }
+        let (go, wait) = mpsc::channel();
+        let mut c = RibConfig::new(Arc::new(Stop(Mutex::new(Some(wait)))));
+        (c.shards, c.tuning.inbox_limit) = (1, 256);
+        let rib = Rib::new(c);
+        let t = TableId(1);
+        rib.create_table(t, TableConfig::new("mtab", NetType::Mpls))
+            .unwrap();
+        rib.add_proto(ProtoId(1), "bgp1", ProtoClass::Bgp);
+        let mut cfg = ChannelConfig::new(ChannelId(1), ProtoId(1), "mpls", t);
+        cfg.trace_routes = true;
+        let ch = rib.open_channel(cfg).unwrap();
+
+        let spec = |name: &str, start, length| RangeSpec {
+            name: name.into(),
+            start,
+            length,
+        };
+        let d = [spec("static", 16, 984), spec("dynamic", 1000, 100)];
+        let d = Arc::new(Domain::new("d".into(), &d));
+        let id = d.range_id(1).unwrap();
+        let l = ProtoLabels::new("bgp1".into(), RtsSource::Bgp, (d, id), None, || ());
+        let room = Arc::new(AtomicU32::new(0));
+        let mut i = ch.importer();
+        let r = room.clone();
+        i.set_waker(Arc::new(move || {
+            r.fetch_add(1, SeqCst);
+        }));
+        l.attach(Some(i));
+
+        let net = Net::Ip4(Prefix4::new([198, 51, 100, 0].into(), 24).unwrap());
+        let give = |k: u32| {
+            let gw = [192, 0, 2, 1 + (k % 200) as u8];
+            let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::via(gw.into(), IfIndex(1)), 100);
+            let p = AttrRef::U32(LabelPolicy::Prefix as u32);
+            a.put(AttrCode::MPLS_POLICY, AttrFlags::NONE, p);
+            l.assign(&net, 0, &a, false).unwrap().unwrap();
+        };
+        let woken = Arc::new(AtomicU32::new(0));
+        let w = woken.clone();
+        let wake: Waker = Arc::new(move || {
+            w.fetch_add(1, SeqCst);
+        });
+        // 会话的读法:没堵就再读一批
+        let mut n = 0;
+        while !l.behind(Some(&wake)) && n < 100_000 {
+            (n..n + 50).for_each(give);
+            n += 50;
+        }
+        assert!((200..2_000).contains(&n), "攒了 {n} 条才停");
+        assert!(l.behind(Some(&wake)));
+        l.pump();
+        assert_eq!(woken.load(SeqCst), 0, "还堵着就叫醒了");
+        go.send(()).unwrap();
+        let t0 = std::time::Instant::now();
+        while room.load(SeqCst) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(20), "没人说有空位");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rib.settle();
+        l.pump();
+        assert_eq!(woken.load(SeqCst), 1, "叫一次就够");
+        assert!(!l.behind(Some(&wake)));
+        rib.settle();
+        let last = rib.query(Query::all(t)).unwrap().next().unwrap();
+        let gw = [192, 0, 2, 1 + ((n - 1) % 200) as u8];
+        assert_eq!(
+            last.routes[0].route.attrs.dest,
+            Dest::via(gw.into(), IfIndex(1))
+        );
+        // 通道关了,等着的也要放开
+        l.lock().waiting.push(wake.clone());
+        l.attach(None);
+        assert_eq!(woken.load(SeqCst), 2);
+        assert!(!l.behind(Some(&wake)));
     }
 
     #[test]
