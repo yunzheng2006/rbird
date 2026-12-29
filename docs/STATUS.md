@@ -288,7 +288,7 @@
 | 5 下一跳对象、MPLS | 未开始 |
 
 daemon 已能启动并应答控制口:配置、接口、静态与直连、内核同步、BGP、pipe、过滤器、重配置、配置提交与回退。
-还不支持的:MPLS;OSPF 的虚链路;RPKI 的 SSH 传输。配置里出现会报错并拒绝启动。
+还不支持的:MPLS;OSPF 的虚链路。配置里出现会报错并拒绝启动。
 已知的小差异(不影响路由):**首次下发途中**,更新、撤销的累计次数可以与官方不同。官方对途中到来的变化先单独通知一次、
 下发时再过一遍;rbird 按前缀合并,通常少记,偶尔多记 1。稳定后的现存条数(imported / exported / preferred / filtered)
 必须完全相同,上限的判定不受影响(用例 `smoke/limitfeed`)。
@@ -314,5 +314,4 @@ daemon 已能启动并应答控制口:配置、接口、静态与直连、内核
 | TCP-AO(`authentication ao`、`keys`) | 6 | 会话侧的钥匙选择与轮换、重配置;套接字选项;`show protocols all` 的 TCP-AO 几行 | bgp、sys、conf |
 | flowspec(`flow4` / `flow6`) | 6 | 规则编解码与校验、`validate`、`base table`;新的表类型和过滤器类型 | bgp、core、rib、filter |
 | VPN 组播地址族(`vpn4 multicast` 等) | 6 | 与 VPN 单播相同,不带标签 | bgp |
-| RPKI 的 SSH 传输 | 6 | 选一个许可证相容的 SSH 实现;用户、私钥、服务器公钥核对 | rpki、sys、conf |
 | BGP `disable rx` | 6 | 只用来模拟故障 | bgp、conf |

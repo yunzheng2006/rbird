@@ -13,6 +13,7 @@ pub mod pressure;
 pub mod process;
 pub mod signal;
 pub mod sock;
+pub mod ssh;
 pub mod thread;
 
 pub use event::{

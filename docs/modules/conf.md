@@ -101,7 +101,7 @@ BIRD 遍历路径时每步要从头数段(`as_path_walk`),段很多时是平方�
 - `show symbols` 的次序:符号很多、BIRD 的哈希表扩容过之后,同一个桶里的先后不保证相同。
 
 不支持,遇到会报错并给出行号:rip、babel、radv、perf、bmp、l3vpn、aggregator 协议,
-flowspec / SADR 的表和通道(这些类型的字面量和运算在过滤器里可用),RPKI 的 SSH 传输。
+flowspec / SADR 的表和通道(这些类型的字面量和运算在过滤器里可用)。
 
 ## 测试
 

@@ -317,6 +317,20 @@ impl TcpStream {
         Ok(Self { fd, af })
     }
 
+    /// 一对连着的本地套接字:给使用者的一头不阻塞,另一头阻塞,留给替它搬数据的线程。
+    pub fn pair() -> io::Result<(Self, OwnedFd)> {
+        let mut v = [-1; 2];
+        let ty = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        // SAFETY: `v` 放得下两个描述符。
+        cvt(unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, v.as_mut_ptr()) })?;
+        let (fd, other) = (own(v[0])?, own(v[1])?);
+        set_nonblocking(&fd)?;
+        Ok((Self { fd, af: Af::V4 }, other))
+    }
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+
     /// 取出并清掉挂起的错误。
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         let e = get_int(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;

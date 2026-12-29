@@ -40,7 +40,6 @@ REFUSED = {
     'flow4 会话': fam("flow4 { table f; import all; export none; };").replace("protocol bgp", "flow4 table f; protocol bgp"),
     'TCP-AO': b("authentication ao; keys { key { send id 1; recv id 1; secret \"x\"; algorithm hmac sha1; }; }"),
     'OSPF 虚链路': "protocol ospf v2 o { ipv4 { import all; export none; }; area 0 { interface \"eth1\"; }; area 1 { interface \"eth0\"; virtual link 192.0.2.9 { hello 5; }; }; }",
-    'RPKI SSH': "roa4 table r4; protocol rpki { roa4 { table r4; }; remote \"192.0.2.9\" port 22; transport ssh { bird private key \"/x\"; remote public key \"/y\"; user \"u\"; }; }",
     'perf': 'protocol perf p { ipv4; exp from 5; exp to 6; repeat 1; }',
 }
 # 解析了、但没有任何模块使用的设置:要么真的实现,要么报错,要么在标准错误里点名说明不起作用

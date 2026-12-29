@@ -194,11 +194,29 @@ pub fn wanted(l: Level) -> bool {
     WANTED.load(Ordering::Relaxed) & l.bit() != 0
 }
 
+/// 控制字符写成 `\xNN`(制表符除外):日志里常有对端给的文字(SSH 库的报错、关闭说明、报文正文),夹着换行就能
+/// 伪造出一整行。只在这里做一次,各处不用自己记着。
+fn one_line(s: String) -> String {
+    use fmt::Write;
+    let bad = |c: char| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.contains(bad) {
+        return s;
+    }
+    let mut o = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match bad(c) {
+            true => drop(write!(o, "\\x{:02x}", c as u32)),
+            false => o.push(c),
+        }
+    }
+    o
+}
+
 pub fn write(l: Level, args: fmt::Arguments<'_>) {
     if !wanted(l) {
         return;
     }
-    let msg = args.to_string();
+    let msg = one_line(args.to_string());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -399,6 +417,16 @@ mod tests {
     fn fraction_specifiers() {
         let t = format_time("%3f|%6f|%f|%%f", 1_000_000 * 86_400 * 400 + 12_345);
         assert_eq!(t, "012|012345|012345|%f");
+    }
+
+    #[test]
+    fn foreign_text_cannot_start_a_line() {
+        let s = |x: &str| one_line(x.into());
+        assert_eq!(s("普通\t的 \"text\""), "普通\t的 \"text\"");
+        assert_eq!(
+            s("bye\r\n2026-01-01 <FATAL> x\u{1b}[2J\u{7f}\u{85}\0"),
+            "bye\\x0d\\x0a2026-01-01 <FATAL> x\\x1b[2J\\x7f\\x85\\x00"
+        );
     }
 
     #[test]

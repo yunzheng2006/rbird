@@ -1384,19 +1384,48 @@ impl Parser<'_> {
         }
         Ok(v)
     }
+    fn rpki_ssh(&mut self, p: &mut Raw) -> PResult<()> {
+        let Kind::Rpki(r) = &mut p.kind else {
+            return self.syntax();
+        };
+        let mut c = RpkiSsh::default();
+        let mut user = None;
+        self.expect_ch(b'{')?;
+        while !self.accept_ch(b'}')? {
+            if self.kw("bird")? {
+                self.kws(&["private", "key"])?;
+                c.private_key = Some(self.text()?.to_string());
+            } else if self.kw("remote")? {
+                self.kws(&["public", "key"])?;
+                c.remote_key = Some(self.text()?.to_string());
+            } else {
+                self.expect_kw("user")?;
+                user = Some(self.text()?.to_string());
+            }
+            self.expect_ch(b';')?;
+        }
+        let Some(user) = user else {
+            return self.err("User must be set");
+        };
+        c.user = user;
+        r.c.ssh = Some(c);
+        Ok(())
+    }
     fn rpki_transport(&mut self, p: &mut Raw) -> PResult<()> {
         let Kind::Rpki(r) = &mut p.kind else {
             return self.syntax();
         };
-        if self.kw("ssh")? {
-            // 官方在没有 libssh 的构建里报的就是这一句
-            return self.err("This build doesn't support SSH");
+        let ssh = self.kw("ssh")?;
+        if !ssh {
+            self.expect_kw("tcp")?;
         }
-        self.expect_kw("tcp")?;
         if r.tcp {
             return self.err("At the most one transport per protocol allowed");
         }
         r.tcp = true;
+        if ssh {
+            return self.rpki_ssh(p);
+        }
         let mut md5 = false;
         if self.accept_ch(b'{')? {
             while !self.accept_ch(b'}')? {
@@ -1577,7 +1606,8 @@ impl Parser<'_> {
                 return self.err("IP address or hostname of cache server must be set");
             };
             r.c.hostname = h;
-            r.c.port = r.port.filter(|p| *p != 0).unwrap_or(323);
+            let usual = if r.c.ssh.is_some() { 22 } else { 323 };
+            r.c.port = r.port.filter(|p| *p != 0).unwrap_or(usual);
         }
         if no_channel {
             return self.err("Channel not specified");
@@ -1594,6 +1624,7 @@ fn rpki_defaults() -> RpkiRaw {
             port: 323,
             local_ip: None,
             password: None,
+            ssh: None,
             retry: 600,
             refresh: 3600,
             expire: 7200,

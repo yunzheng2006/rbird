@@ -19,6 +19,8 @@ struct H {
     spent: usize,
     /// 标过几次旧。
     marks: usize,
+    /// 现在这条连上了。
+    connected: bool,
 }
 
 impl H {
@@ -43,6 +45,7 @@ impl H {
             connects: 0,
             spent: 0,
             marks: 0,
+            connected: false,
         };
         h.c.start(h.now);
         h.drain();
@@ -60,6 +63,7 @@ impl H {
                 }
                 Output::Connect(s) => {
                     self.sock = Some(s);
+                    self.connected = false;
                     self.connects += 1;
                 }
                 Output::Close(s) => {
@@ -96,6 +100,7 @@ impl H {
     }
     fn connect(&mut self) {
         let s = self.sock.unwrap();
+        self.connected = true;
         self.c.connected(self.now, s);
         self.drain();
     }
@@ -408,6 +413,9 @@ impl H {
             .iter()
             .filter(|l| l.contains("RTR server") && l.contains(s))
             .count()
+    }
+    fn said(&self, s: &str) -> usize {
+        self.log.iter().filter(|l| l.contains(s)).count()
     }
 }
 fn full(serial: u32) -> [Pdu<'static>; 3] {
@@ -941,4 +949,307 @@ fn garbage_never_panics_or_grows() {
         }
         h.run(3000);
     }
+}
+
+/// 运行中改 SSH 的几样:都当场重连,记录一条不丢地留到收齐。换了核对服务器的依据,从头要一遍,新的没提到的清掉;
+/// 只换登录用的,服务器还是核对过的那个,接着增量。正断着的时候改也一样,不清空。
+#[test]
+fn reconfigure_ssh() {
+    type F = fn(&mut Ssh);
+    let base = Ssh {
+        user: "a".into(),
+        private_key: Some("/k".into()),
+        known_hosts: Some("/h".into()),
+    };
+    // 改哪样,要不要从头要,手里的算不算没核过
+    let cases: [(F, bool, bool); 5] = [
+        (|s| s.known_hosts = Some("/h2".into()), true, true),
+        (|s| s.known_hosts = None, true, false),
+        (|s| s.user = "b".into(), false, false),
+        (|s| s.private_key = None, false, false),
+        (
+            |s| (s.user, s.known_hosts) = ("b".into(), Some("/h2".into())),
+            true,
+            true,
+        ),
+    ];
+    for (f, full_again, doubt) in cases {
+        for lost in [false, true] {
+            let mut h = H::new(|c| c.ssh = Some(base.clone()));
+            h.connect();
+            let t = Some([100, 20, 900]);
+            h.rx(
+                h_version(&h),
+                &[
+                    RESP,
+                    roa(true, "192.0.2.0", 24, 24, 64496),
+                    roa(true, "198.51.100.0", 24, 25, 64497),
+                    eod(1, t),
+                ],
+            );
+            assert_eq!(h.roas.len(), 2);
+            if lost {
+                h.drop_conn("");
+            }
+            let (n, mut cf) = (h.connects, (**h.c.config()).clone());
+            f(cf.ssh.as_mut().unwrap());
+            assert_eq!(h.c.reconfigure(h.now, cf.into()), Reconfigure::Applied);
+            h.drain();
+            assert_eq!((h.connects, h.roas.len()), (n + 1, 2), "当场重连,不清空");
+            assert_eq!(h.c.remark(h.now).is_empty(), !doubt, "看得出没核过");
+            h.connect();
+            // 断过的本来就从头要
+            let all = full_again || lost;
+            assert_eq!(h.last() == Pdu::ResetQuery, all, "{lost}");
+            assert_eq!(h.roas.len(), 2, "收齐之前都在");
+            if all {
+                h.rx(h_version(&h), &full(1));
+                assert_eq!(h.roas.len(), 1, "新的没提到的清掉");
+            } else {
+                h.rx(h_version(&h), &[RESP, eod(1, t)]);
+                assert_eq!(h.roas.len(), 2);
+            }
+            assert_eq!((h.c.status(), &*h.c.remark(h.now)), ("Established", ""));
+        }
+    }
+    // 换地址、换传输方式:重启协议,记录先清空再收,同 BIRD
+    for f in [
+        (|c| c.port = 2222) as fn(&mut RpkiConfig),
+        |c| c.host = "192.0.2.99".into(),
+        |c| c.ssh = None,
+    ] {
+        let mut h = H::new(|c| c.ssh = Some(base.clone()));
+        h.connect();
+        let mut cf = (**h.c.config()).clone();
+        f(&mut cf);
+        assert_eq!(h.c.reconfigure(h.now, cf.into()), Reconfigure::Restart);
+    }
+}
+/// 还没收齐过、只有半份时换了核对的依据:没有到期的时候,不能留着,重起协议清掉。只换登录用的不用。
+#[test]
+fn half_a_copy_does_not_outlive_its_trust() {
+    for (hosts, lost) in [(true, false), (true, true), (false, true)] {
+        let mut h = H::new(|c| {
+            c.ssh = Some(Ssh {
+                user: "a".into(),
+                private_key: None,
+                known_hosts: Some("/h".into()),
+            })
+        });
+        h.connect();
+        h.rx(
+            h_version(&h),
+            &[RESP, roa(true, "192.0.2.0", 24, 24, 64496)],
+        );
+        assert_eq!(h.roas.len(), 1);
+        if lost {
+            h.drop_conn("");
+        }
+        let mut cf = (**h.c.config()).clone();
+        let s = cf.ssh.as_mut().unwrap();
+        if hosts {
+            s.known_hosts = Some("/h2".into());
+        } else {
+            s.user = "b".into();
+        }
+        let want = match hosts {
+            true => Reconfigure::Restart,
+            false => Reconfigure::Applied,
+        };
+        assert_eq!(h.c.reconfigure(h.now, cf.into()), want);
+    }
+}
+
+fn ssh(hosts: Option<&str>) -> Option<Ssh> {
+    Some(Ssh {
+        user: "a".into(),
+        private_key: None,
+        known_hosts: hosts.map(Into::into),
+    })
+}
+/// 照 `from` 收齐 3 条,服务器给的过期时间是 `expire`;再改成 `to`。
+fn retrusted(from: Option<&str>, to: Option<&str>, expire: u32) -> H {
+    let mut h = H::new(|c| c.ssh = ssh(from));
+    h.connect();
+    h.rx(h_version(&h), &three(expire));
+    trust(&mut h, to);
+    h
+}
+fn trust(h: &mut H, to: Option<&str>) {
+    let mut cf = (**h.c.config()).clone();
+    cf.ssh = ssh(to);
+    assert_eq!(h.c.reconfigure(h.now, cf.into()), Reconfigure::Applied);
+    h.drain();
+}
+fn three(expire: u32) -> [Pdu<'static>; 5] {
+    [
+        RESP,
+        roa(true, "192.0.2.0", 24, 24, 64496),
+        roa(true, "198.51.100.0", 24, 25, 64497),
+        roa(true, "203.0.113.0", 24, 24, 64498),
+        eod(1, Some([100, 20, expire])),
+    ]
+}
+/// 一直连不上,过 `secs` 秒。连接一开就报失败。
+fn refused(h: &mut H, secs: i64, why: &str) {
+    let end = h.now.0 + secs * SEC;
+    while h.now.0 < end {
+        if h.sock.is_some() {
+            h.drop_conn(why);
+        }
+        let next = h.c.next_timeout().map_or(end, |t| t.0).min(end);
+        h.run((next - h.now.0 + SEC - 1) / SEC);
+    }
+}
+
+/// 换了公钥,新的一直核不过:旧的只留 10 分钟,不看服务器给的 `expire`;更短的 `expire` 照旧先到。
+#[test]
+fn distrusted_roas_last_ten_minutes() {
+    for from in [None, Some("/h")] {
+        let mut h = retrusted(from, Some("/h2"), 172800);
+        assert_eq!(h.said("for 600 s at most"), 1);
+        assert_eq!(h.c.remark(h.now), " (ROAs not confirmed, 600 s left)");
+        refused(&mut h, 599, "bad key");
+        assert_eq!(h.roas.len(), 3);
+        assert_eq!(h.c.remark(h.now), " (ROAs not confirmed, 1 s left)");
+        assert_eq!(h.said("removing the ROAs"), 0);
+        refused(&mut h, 1, "bad key");
+        assert!(h.roas.is_empty(), "到点清空");
+        assert_eq!(h.said("removing the ROAs"), 1);
+        assert_eq!(h.c.remark(h.now), "");
+        refused(&mut h, 3000, "bad key");
+        assert_eq!(h.said("removing the ROAs"), 1, "只清一次");
+    }
+    // 收齐 50 秒后才换,`expire` 先到
+    let mut h = retrusted(Some("/h"), Some("/h"), 600);
+    h.run(50);
+    trust(&mut h, Some("/h2"));
+    assert_eq!(h.c.remark(h.now), " (ROAs not confirmed, 550 s left)");
+    refused(&mut h, 549, "bad key");
+    assert_eq!(h.roas.len(), 3);
+    refused(&mut h, 1, "bad key");
+    assert_eq!((h.roas.len(), h.said("removing the ROAs")), (0, 0));
+    let mut h = retrusted(Some("/h"), Some("/h2"), 172800);
+    refused(&mut h, 300, "bad key");
+    // 改来改去不重新计时
+    trust(&mut h, Some("/h3"));
+    trust(&mut h, Some("/h"));
+    assert_eq!(h.c.remark(h.now), " (ROAs not confirmed, 300 s left)");
+    refused(&mut h, 300, "bad key");
+    assert!(h.roas.is_empty());
+}
+
+/// 到点之前核过了就一条不少,哪怕到点时还在收;收齐以后照旧按 `expire`。收到一半又断了的,到点就清。
+#[test]
+fn trusted_again_in_time() {
+    for cut in [false, true] {
+        let mut h = retrusted(None, Some("/h2"), 172800);
+        refused(&mut h, 575, "bad key");
+        while h.sock.is_none() {
+            h.run(1);
+        }
+        assert!(h.now.0 < 600 * SEC, "{}", h.now.0);
+        h.connect();
+        let v = h_version(&h);
+        let all = three(172800);
+        h.rx(v, &all[..2]);
+        for _ in 0..30 {
+            h.run(1);
+            h.rx(v, &all[1..2]);
+        }
+        assert_eq!(h.roas.len(), 3, "已经核过,正在收");
+        assert!(!h.c.remark(h.now).is_empty());
+        if cut {
+            h.drop_conn("");
+            h.run(2);
+            assert!(h.roas.is_empty());
+            continue;
+        }
+        h.rx(v, &all[2..]);
+        assert_eq!((h.roas.len(), &*h.c.remark(h.now)), (3, ""));
+        h.drop_conn("");
+        refused(&mut h, 172700, "no route");
+        assert_eq!(h.roas.len(), 3, "按 expire 留");
+        refused(&mut h, 200, "no route");
+        assert!(h.roas.is_empty());
+        assert_eq!(h.said("removing the ROAs"), 0);
+    }
+}
+
+/// 换了公钥之后核对通过了,却一直收不齐:旧的不能跟着一直留。`act` 每秒叫一次,返回清空时离换公钥几秒。
+/// 清空以后从头问、收得全。
+fn never_done(act: fn(&mut H, &mut bool)) -> i64 {
+    let mut h = retrusted(Some("/h"), Some("/h2"), 172800);
+    let (at, mut asked) = (h.now.0, false);
+    while !h.roas.is_empty() && h.now.0 < at + 5000 * SEC {
+        if h.sock.is_some() && !h.connected {
+            h.connect();
+            asked = true;
+        }
+        act(&mut h, &mut asked);
+        h.run(1);
+    }
+    let took = (h.now.0 - at) / SEC;
+    assert_eq!(h.said("removing the ROAs"), 1);
+    assert_eq!(h.c.remark(h.now), "");
+    // 清了照常从头收新的
+    while h.sock.is_none() {
+        h.run(1);
+    }
+    h.connect();
+    assert_eq!(h.last(), Pdu::ResetQuery);
+    h.rx(h_version(&h), &three(172800));
+    assert_eq!((h.c.status(), h.roas.len()), ("Established", 3));
+    took
+}
+/// 核过之后一直答"没有数据":不往前走,到点就清。
+#[test]
+fn a_trusted_server_without_data_buys_no_time() {
+    let took = never_done(|h, _| {
+        if h.last() == Pdu::ResetQuery && h.sock.is_some() && h.c.status() == "Sync-Start" {
+            let v = h_version(h);
+            h.rx(
+                v,
+                &[Pdu::Error {
+                    code: 2,
+                    pdu: &[],
+                    text: b"",
+                }],
+            );
+        }
+    });
+    assert!((600..=601).contains(&took), "{took}");
+}
+/// 核过之后不出声、又不断开:最多再等一小会儿。
+#[test]
+fn a_silent_trusted_server_buys_ten_seconds() {
+    let took = never_done(|_, _| {});
+    assert!((600..=611).contains(&took), "{took}");
+}
+/// 核过之后一直慢慢发、总也发不完:到硬上限就清。
+#[test]
+fn a_dripping_trusted_server_hits_the_hard_limit() {
+    let took = never_done(|h, asked| {
+        if h.sock.is_none() {
+            return;
+        }
+        let v = h_version(h);
+        if std::mem::take(asked) {
+            h.rx(v, &[RESP]);
+        }
+        h.rx(v, &[roa(true, "192.0.2.0", 24, 24, 64496)]);
+    });
+    assert!((900..=901).contains(&took), "{took}");
+}
+
+/// 新公钥一直核不过:同一个原因只写一次日志,换了原因再写。
+#[test]
+fn ssh_failures_are_logged_once() {
+    let mut h = retrusted(Some("/h"), Some("/h2"), 172800);
+    refused(&mut h, 300, "bad key");
+    refused(&mut h, 290, "no file");
+    assert_eq!((h.warned("bad key"), h.warned("no file")), (1, 1));
+}
+fn h_version(h: &H) -> u8 {
+    h.sent.last().unwrap()[0]
 }

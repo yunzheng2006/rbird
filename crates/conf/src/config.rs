@@ -832,6 +832,7 @@ pub struct RpkiConfig {
     pub port: u16,
     pub local_ip: Option<IpAddr>,
     pub password: Option<Secret>,
+    pub ssh: Option<RpkiSsh>,
     pub retry: u32,
     pub refresh: u32,
     pub expire: u32,
@@ -841,6 +842,15 @@ pub struct RpkiConfig {
     pub ignore_max_length: bool,
     pub min_version: u8,
     pub max_version: u8,
+}
+
+/// `transport ssh`
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct RpkiSsh {
+    pub user: String,
+    pub private_key: Option<String>,
+    /// `remote public key`:known_hosts 格式的文件。
+    pub remote_key: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]

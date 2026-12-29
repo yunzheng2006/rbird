@@ -17,6 +17,13 @@ const TX_BUFFER: usize = 4096;
 const REPEAT: i64 = 3600 * SEC;
 /// 收齐过之后,接连几次一个字节也没收到就换一个地址。
 const MUTE_LIMIT: u8 = 3;
+/// 换了核对服务器的依据以后,照旧依据收的 ROA 最多再留几秒。留着是为了不让过滤一下子放空,
+/// 但不能让已经不被信任的服务器决定留多久:`expire` 可能就是它给的,最多两天。
+const DOUBT_LIMIT: u32 = 600;
+/// 到点时核过的服务器正在发,再等它几秒。加起来是硬上限,收没收完都清:不然它一直不发完,旧的就一直留着。
+const DOUBT_MORE: u32 = 300;
+/// 到点时刚问过、还没收到记录的,只再等这么几秒。
+const DOUBT_GRACE: u32 = 10;
 /// 记着多少种写过日志的失败。
 const MAX_FAILURES: usize = 32;
 
@@ -27,7 +34,15 @@ pub struct Interval {
     pub keep: bool,
 }
 
-/// 协议块的配置。默认值与 `config.Y` 相同。SSH 传输没实现,配置阶段必须报错。
+/// `transport ssh`。两个文件都可以不写。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ssh {
+    pub user: String,
+    pub private_key: Option<String>,
+    pub known_hosts: Option<String>,
+}
+
+/// 协议块的配置。默认值与 `config.Y` 相同。
 #[derive(Clone, PartialEq, Debug)]
 pub struct RpkiConfig {
     /// `remote` 后面写的地址或主机名,原样显示。
@@ -38,6 +53,8 @@ pub struct RpkiConfig {
     pub local_ip: Option<IpAddr>,
     /// `authentication md5` 的密码。
     pub password: Option<Secret>,
+    /// 走 SSH;隧道由系统侧架,这里收发的还是 RTR 报文。
+    pub ssh: Option<Ssh>,
     pub refresh: Interval,
     pub retry: Interval,
     pub expire: Interval,
@@ -58,6 +75,7 @@ impl Default for RpkiConfig {
             port: 323,
             local_ip: None,
             password: None,
+            ssh: None,
             refresh: i(3600),
             retry: i(600),
             expire: i(7200),
@@ -242,6 +260,10 @@ pub struct Rpki {
     fed: bool,
     /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
     mute: u8,
+    /// 换过核对服务器的依据,手里的还是照旧依据收的:留到这时为止。收齐一次就不用管了。
+    doubt: Option<BTime>,
+    /// 什么时候看该不该清。
+    t_doubt: Option<BTime>,
     /// 写过日志的失败(版本、地址、原因和怎么办)和写的时刻。收齐一次就清空。
     failures: Vec<(u8, Option<IpAddr>, String, BTime)>,
 }
@@ -281,6 +303,8 @@ impl Rpki {
             heard: false,
             fed: false,
             mute: 0,
+            doubt: None,
+            t_doubt: None,
             failures: vec![],
             cf,
         }
@@ -322,7 +346,9 @@ impl Rpki {
     fn failed(&mut self, why: &str, next: &str) {
         let (now, v, ip) = (self.now, self.version, self.peer);
         let what = format!("{why}; {next}");
-        self.failures.retain(|f| now.0 - f.3 .0 < REPEAT);
+        // 走 SSH 的只在原因变了时写,不按小时重复:钥匙不对要等人来改,状态在 `show protocols` 里看得到
+        let once = self.cf.ssh.is_some();
+        self.failures.retain(|f| once || now.0 - f.3 .0 < REPEAT);
         if self
             .failures
             .iter()
@@ -384,6 +410,7 @@ impl Rpki {
         self.t_retry = None;
         self.t_expire = None;
         self.t_open = None;
+        (self.doubt, self.t_doubt) = (None, None);
         self.set_proto(ProtoState::Down);
     }
 
@@ -624,10 +651,32 @@ impl Rpki {
     }
 
     pub fn next_timeout(&self) -> Option<BTime> {
-        [self.t_refresh, self.t_retry, self.t_expire, self.t_open]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.t_refresh,
+            self.t_retry,
+            self.t_expire,
+            self.t_open,
+            self.t_doubt,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// 照旧依据收的 ROA 留到 `end` 为止。到点了还能不能再等等,能的话下次什么时候看。
+    ///
+    /// 只等真的在发的。连着而不往前走的不等:服务器可能一直答"没有数据",或者一声不吭又不断开。
+    fn spare(&self, end: BTime) -> Option<BTime> {
+        let late = self.now.0 - end.0;
+        let recent = self
+            .last_rx_prefix
+            .is_some_and(|t| self.now.0 - t.0 < i64::from(DOUBT_GRACE) * SEC);
+        let limit = match self.state {
+            State::SyncRunning if recent => DOUBT_MORE,
+            State::SyncStart | State::SyncRunning => DOUBT_GRACE,
+            _ => return None,
+        };
+        (self.connected && late < i64::from(limit) * SEC).then_some(BTime(self.now.0 + SEC))
     }
 
     /// 计时到点。`rx_pending`:套接字里还有没读的数据。
@@ -654,6 +703,16 @@ impl Rpki {
                 return;
             }
             self.schedule_expire();
+        }
+        if due(&mut self.t_doubt) {
+            if let Some(more) = self.doubt.and_then(|t| self.spare(t)) {
+                self.t_doubt = Some(more);
+            } else {
+                self.warn("removing the ROAs received under the previous remote public key setting: no server that passed the new check sent a complete set in time");
+                // 重起协议,序号一起作废,接着从头收
+                self.stop();
+                return;
+            }
         }
         if due(&mut self.t_refresh) {
             match self.state {
@@ -742,7 +801,10 @@ impl Rpki {
         let (ver, ty) = (raw[0], raw[1]);
         if ver != self.version && ty != pdu::ERROR && self.need_reset && ty != pdu::SERIAL_NOTIFY {
             if self.last_update.is_none() && ver < self.version && ver >= self.cf.min_version {
-                let (host, port, v) = (self.cf.host.clone(), self.cf.port, self.version);
+                let (mut host, port, v) = (self.cf.host.clone(), self.cf.port, self.version);
+                if let Some(s) = &self.cf.ssh {
+                    host = format!("{}@{host}", s.user);
+                }
                 self.trace(
                     D_EVENTS,
                     format_args!("Downgrade session to {host}:{port} from {v} to {ver} version"),
@@ -990,6 +1052,10 @@ impl Rpki {
                     .push_back(Output::Channel(c, ChannelOp::RefreshEnd));
             }
         }
+        self.t_doubt = None;
+        if self.doubt.take().is_some() {
+            self.info("ROAs confirmed by a server that passed the new check");
+        }
         self.last_update = Some(self.now);
         self.fed = true;
         self.serial = serial;
@@ -1061,6 +1127,7 @@ impl Rpki {
             || old.port != new.port
             || old.local_ip != new.local_ip
             || old.password != new.password
+            || old.ssh.is_some() != new.ssh.is_some()
             || (old.roa4, old.roa6, old.aspa) != (new.roa4, new.roa6, new.aspa)
             || new.min_version > self.version
         {
@@ -1068,10 +1135,22 @@ impl Rpki {
         }
         let lower = new.max_version < self.version;
         let reset = lower || old.ignore_max_length != new.ignore_max_length;
+        // 换了核对服务器的依据:手里的是照旧依据收的,重连以后从头要一遍,新的没提到的清掉。收齐之前旧的留着
+        let trust = |c: &RpkiConfig| c.ssh.as_ref().map(|s| s.known_hosts.clone());
         let timers = (old.refresh, old.retry, old.expire) != (new.refresh, new.retry, new.expire);
-        if (reset || timers) && self.state != State::Established {
+        if (reset || timers || self.state == State::Down) && self.state != State::Established {
             return Reconfigure::Restart;
         }
+        // 只有没收齐过的半份,又是照旧依据收的:它没有到期的时候,新依据一直核不过就会一直留着。清掉重来
+        if trust(&old) != trust(&new) && self.last_update.is_none() && self.last_rx_prefix.is_some()
+        {
+            return Reconfigure::Restart;
+        }
+        // 正断着时改钥匙也不重启协议:重启会先清空记录,BIRD 就是这样。马上照新的去连,手里的留到收齐
+        let (reset, timers) = (
+            reset || trust(&old) != trust(&new),
+            timers || old.ssh != new.ssh,
+        );
         if lower {
             self.version = new.max_version;
         }
@@ -1084,7 +1163,20 @@ impl Rpki {
                 *cur = n.secs;
             }
         }
+        // 改成不核对的不算:手里的是核对过的服务器给的。之前就没核过的接着算,再改一次也不重新计时
+        let checked = new.ssh.as_ref().is_some_and(|s| s.known_hosts.is_some());
+        let changed = trust(&old) != trust(&new) && checked && self.last_update.is_some();
         self.cf = new;
+        if changed {
+            if self.doubt.is_none() {
+                self.doubt = self.after(DOUBT_LIMIT);
+                self.t_doubt = self.doubt;
+            }
+            let left = self.doubt_left(now).unwrap_or(0);
+            self.warn(format_args!(
+                "remote public key setting changed: ROAs already received are kept until the server passes the new check, for {left} s at most"
+            ));
+        }
         if timers {
             if reset {
                 self.need_reset = true;
@@ -1112,6 +1204,26 @@ impl Rpki {
         }
     }
 
+    /// 照旧依据收的 ROA 最多还能留几秒;`expire` 先到的按它。
+    fn doubt_left(&self, now: BTime) -> Option<i64> {
+        // 过了点还没清,是在等它收完,最多到硬上限
+        let end = match self.doubt?.0 {
+            end if end > now.0 => end,
+            end => end + i64::from(DOUBT_MORE) * SEC,
+        };
+        let expire = self
+            .last_update
+            .map_or(end, |t| t.0 + self.expire as i64 * SEC);
+        Some(((end.min(expire) - now.0) / SEC).max(0))
+    }
+
+    /// 跟在 [`status`](Self::status) 后面的话。
+    pub fn remark(&self, now: BTime) -> String {
+        self.doubt_left(now).map_or_else(String::new, |s| {
+            format!(" (ROAs not confirmed, {s} s left)")
+        })
+    }
+
     /// `show protocols all` 里通道之前的部分,写行闭包收 `(应答编号, 文字)`。
     /// 之后按次序输出 roa4、roa6、aspa 通道;没有的通道输出 `  No roa4 channel` 一类。
     ///协议处于 down 时什么都不显示。
@@ -1122,11 +1234,17 @@ impl Rpki {
         let secs = |us: i64| format!("{}.{:03}", us / SEC, us / 1000 % 1000);
         let mut p = |s: String| out(1006, &s);
         p(format!("  Cache server:     {}", self.cf.host));
-        if self.cf.port != 323 {
+        let usual = if self.cf.ssh.is_some() { 22 } else { 323 };
+        if self.cf.port != usual {
             p(format!("  Cache port:       {}", self.cf.port));
         }
         p(format!("  Status:           {}", self.state.as_str()));
-        let t = if self.cf.password.is_some() {
+        if let Some(s) = self.doubt_left(now) {
+            p(format!("  ROAs:             received under the previous remote public key setting, not confirmed, {s} s left"));
+        }
+        let t = if self.cf.ssh.is_some() {
+            "SSHv2"
+        } else if self.cf.password.is_some() {
             "TCP-MD5"
         } else {
             "Unprotected over TCP"

@@ -9,6 +9,7 @@ use rbird_rpki::{Chan as Which, LogClass, Output, Reconfigure, Rpki, RpkiConfig,
 use rbird_sys::iface::Snapshot;
 use rbird_sys::log::{write, Level};
 use rbird_sys::sock::{ConnectOpts, SockOpts, TcpStream};
+use rbird_sys::ssh::{tunnel, SshConfig};
 use rbird_sys::thread::{spawn as spawn_thread, Class, SchedPolicy};
 use rbird_sys::{log, Event, Interest, Lane, Mailbox, Reactor, ReactorSize, TimerId, Token};
 use std::collections::VecDeque;
@@ -41,6 +42,8 @@ pub enum RpkiMsg {
     Sync(Sender<()>, BTime),
     /// 主机名解析完了。内部用。
     Resolved(u32, SockId, Result<Vec<IpAddr>, String>),
+    /// SSH 隧道架好了,或者没架成。内部用。
+    Tunnel(u32, u64, Result<(), String>),
 }
 
 /// 换算配置。
@@ -53,6 +56,11 @@ pub fn config(p: &rbird_conf::ProtoConfig, c: &rbird_conf::RpkiConfig) -> RpkiCo
         port: c.port,
         local_ip: c.local_ip,
         password: c.password.as_ref().map(|p| Secret::new(p.0.clone())),
+        ssh: c.ssh.as_ref().map(|s| rbird_rpki::Ssh {
+            user: s.user.clone(),
+            private_key: s.private_key.clone(),
+            known_hosts: s.remote_key.clone(),
+        }),
         refresh: i(c.refresh, c.keep_refresh),
         retry: i(c.retry, c.keep_retry),
         expire: i(c.expire, c.keep_expire),
@@ -91,6 +99,8 @@ struct Conn {
     stream: TcpStream,
     token: u64,
     connecting: bool,
+    /// TCP 连上了,在等 SSH 隧道;这期间 `connecting` 仍为真。
+    tunnel: bool,
     /// 正在写的那个报文剩下的,一定写完,不能半截换掉;和等在后面的最新一个。
     ///
     /// 来源可以只发不收,还不停地逼我们回请求。都留着没有上限,停读又会和正堵着往这边写的来源两头卡住。
@@ -158,6 +168,10 @@ struct Inst {
     warned: bool,
     /// 起动以来头一次收齐。
     loaded: Loaded,
+    /// 没写公钥的告警是照哪份配置写的:一份配置只写一次。
+    open_door: Option<Arc<rbird_rpki::RpkiConfig>>,
+    /// SSH 隧道的名额按它算,各实例各算各的。
+    tunnels: Arc<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -539,7 +553,7 @@ impl Worker {
         c.send();
         let want = Interest {
             read: !c.connecting && !x.full,
-            write: c.connecting || !c.now.is_empty(),
+            write: c.connecting && !c.tunnel || !c.now.is_empty(),
         };
         if want != c.interest && self.r.modify(&c.stream, Token(c.token), want).is_ok() {
             c.interest = want;
@@ -622,6 +636,7 @@ impl Worker {
             stream,
             token,
             connecting: true,
+            tunnel: false,
             now: Vec::new(),
             next: None,
             deaf: false,
@@ -642,6 +657,9 @@ impl Worker {
         x.more = false;
         let Some(c) = x.conn.as_mut() else { return };
         let id = c.id;
+        if c.tunnel {
+            return;
+        }
         if c.connecting {
             let err = match c.stream.take_error() {
                 Ok(None) if writable => None,
@@ -649,6 +667,15 @@ impl Worker {
                 Ok(Some(e)) | Err(e) => Some(rbird_sys::process::strerror(&e)),
             };
             match err {
+                None if x.p.config().ssh.is_some() => {
+                    if let Err(e) = self.dig(i) {
+                        if let Some(x) = self.insts.get_mut(i) {
+                            x.conn = None;
+                        }
+                        let e = rbird_sys::process::strerror(&e);
+                        self.advance(i, id, Some(e));
+                    }
+                }
                 None => {
                     c.connecting = false;
                     x.p.connected(now, id);
@@ -687,6 +714,76 @@ impl Worker {
         }
         // 读满这么多次时可能正好读空了,那样就不会再有可读的来叫醒
         x.more = x.conn.as_ref().is_some_and(|c| c.stream.readable());
+    }
+
+    /// TCP 连上了:在上面架 SSH 隧道。握手在另一个线程里,这里不等。
+    fn dig(&mut self, i: usize) -> io::Result<()> {
+        let Some(x) = self.insts.get_mut(i) else {
+            return Ok(());
+        };
+        let cfg = x.p.config().clone();
+        let (Some(s), Some(c)) = (&cfg.ssh, x.conn.take()) else {
+            return Ok(());
+        };
+        let told = x.open_door.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cfg));
+        if s.known_hosts.is_none() && !told {
+            x.open_door = Some(cfg.clone());
+            let (n, h, p) = (&x.name, &cfg.host, cfg.port);
+            log!(Warn, "{n}: SSH Identity {}@{h}:{p}: No remote public key configured, the server is not verified", s.user);
+        }
+        self.r.deregister(&c.stream)?;
+        self.next += 1;
+        let (token, serial, mb) = (self.next, x.serial, self.r.mailbox());
+        let done = move |r| {
+            let _ = mb.send_wait(Lane::Control, RpkiMsg::Tunnel(serial, token, r));
+        };
+        let conf = SshConfig {
+            user: s.user.clone(),
+            private_key: s.private_key.clone(),
+            known_hosts: s.known_hosts.clone(),
+        };
+        let stream = tunnel(&x.tunnels, c.stream, cfg.host.clone(), cfg.port, conf, done)?;
+        let interest = Interest {
+            read: false,
+            write: false,
+        };
+        self.r.register(&stream, Token(token), interest)?;
+        x.conn = Some(Conn {
+            stream,
+            token,
+            tunnel: true,
+            interest,
+            ..c
+        });
+        Ok(())
+    }
+
+    fn tunnelled(&mut self, serial: u32, token: u64, r: Result<(), String>) {
+        // 这期间可能已经停了、重连了
+        let Some(i) = self.insts.iter().position(|x| x.serial == serial) else {
+            return;
+        };
+        let Some(x) = self.insts.get_mut(i) else {
+            return;
+        };
+        let Some(c) = x.conn.as_mut().filter(|c| c.token == token) else {
+            return;
+        };
+        let id = c.id;
+        match r {
+            Ok(()) => {
+                (c.connecting, c.tunnel) = (false, false);
+                x.p.connected(BTime::now(), id);
+            }
+            Err(e) => {
+                x.conn = None;
+                let user = x.p.config().ssh.as_ref().map_or("", |s| &s.user);
+                // 日志由 `Rpki::closed` 写:原因变了才写
+                let e = format!("SSH as {user}: {e}");
+                self.advance(i, id, Some(e));
+            }
+        }
+        self.settle(i);
     }
 
     fn msg(&mut self, m: RpkiMsg) {
@@ -733,6 +830,8 @@ impl Worker {
                     waiting: [false; 3],
                     warned: false,
                     loaded: Loaded::No,
+                    open_door: None,
+                    tunnels: Arc::default(),
                 });
             }
             RpkiMsg::Stop(proto) => {
@@ -784,10 +883,11 @@ impl Worker {
             RpkiMsg::Status(v, reply) => {
                 let one = |p: ProtoId| {
                     let x = self.at(p).and_then(|i| self.insts.get(i))?;
-                    Some((p, x.p.status().to_string()))
+                    Some((p, format!("{}{}", x.p.status(), x.p.remark(BTime::now()))))
                 };
                 let _ = reply.send(v.into_iter().filter_map(one).collect());
             }
+            RpkiMsg::Tunnel(serial, token, r) => self.tunnelled(serial, token, r),
             RpkiMsg::Resolved(serial, id, r) => {
                 let Some(i) = self.insts.iter().position(|x| x.serial == serial) else {
                     return;
@@ -1232,6 +1332,7 @@ mod tests {
                 stream,
                 token: 1,
                 connecting: false,
+                tunnel: false,
                 now: Vec::new(),
                 next: None,
                 deaf: false,
@@ -1252,6 +1353,8 @@ mod tests {
             waiting: [false; 3],
             warned: false,
             loaded: Loaded::No,
+            open_door: None,
+            tunnels: Arc::default(),
         };
         (x, l.accept().unwrap().0)
     }
