@@ -94,6 +94,11 @@ pub fn check_expire(s: u32) -> Result<(), &'static str> {
     }
 }
 
+/// 定时器到点时这一轮还没收完,又有一阵没收到记录:等的是那 10 秒,不是整个 `secs`。
+fn unfinished(timer: &str, secs: u32) -> String {
+    format!("update still unfinished when the {timer} timer ({secs} s) ran out")
+}
+
 impl RpkiConfig {
     /// `rpki_check_config()` 与 `rpki_postconfig()`。
     pub fn check(&self) -> Result<(), String> {
@@ -661,7 +666,7 @@ impl Rpki {
                             "Sync takes more time than refresh interval {r}s, resetting connection"
                         ),
                     );
-                    self.lost(&format!("no data for {r} s"));
+                    self.lost(&unfinished("refresh", r));
                 }
                 _ => {}
             }
@@ -681,7 +686,7 @@ impl Rpki {
                             self.failed(&format!("cannot connect: no answer for {r} s"), &n);
                             self.go(State::Transport);
                         } else if self.heard {
-                            self.lost(&format!("no data for {r} s"));
+                            self.lost(&unfinished("retry", r));
                         } else {
                             self.ignored(&format!("no reply for {r} s"));
                         }

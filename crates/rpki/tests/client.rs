@@ -292,6 +292,27 @@ fn periodic_refresh_and_expiry() {
     assert!(h.log.iter().any(|l| l.contains("All ROAs expired")));
 }
 
+/// 临到刷新时间才来通知,服务器还没答就到点了:照 BIRD 断开重连,日志不能说成整段时间没数据。
+#[test]
+fn notify_just_before_the_refresh_timer() {
+    let mut h = synced(1);
+    h.run(99);
+    let n = Pdu::SerialNotify {
+        session: 7,
+        serial: 5,
+    };
+    h.rx(1, &[n]);
+    h.run(2);
+    assert!(h
+        .log
+        .iter()
+        .any(|l| l.contains("update still unfinished when the refresh timer (100 s) ran out")));
+    assert_eq!(h.roas.len(), 3);
+    h.run(21);
+    h.connect();
+    assert_eq!(h.last(), Pdu::ResetQuery);
+}
+
 #[test]
 fn reconnect_does_full_sync_and_prunes() {
     let mut h = synced(1);
