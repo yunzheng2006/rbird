@@ -382,7 +382,7 @@ pub trait Labels: Send + Sync {
         again: bool,
     ) -> Result<Option<Assigned>, LabelError>;
     /// 带标签的路由没了,在分片线程上调,攒一批调一次:标签,还几次。不会等。
-    fn give_back(&self, labels: &[(u32, u32)]);
+    fn give_back(&self, labels: &[(u32, u64)]);
 }
 
 /// 定不下来:这条路由不能要(当作撤销),原因要写进日志。
@@ -426,8 +426,11 @@ struct Fec {
     /// `None`:换了配置,标签不在新的段里了。用它的路由重新来过之前先留着。
     key: Option<Key>,
     range: RangeId,
-    /// 用它的路由数:每次定标签加一,分片还回来减一。
-    users: u32,
+    /// 定了多少次、还没还的:每次定标签加一,分片还回来减去。
+    ///
+    /// 不是路由数。分片等这个标签一条都不用了才一起还,一直有路由用着的(整个 VRF 共用、按下一跳共用的)
+    /// 只加不减,对端反复更新几十亿次就过了 32 位:绕回去以后,一个分片还的就会把别的分片还在用的放掉。
+    users: u64,
     announced: bool,
 }
 
@@ -437,7 +440,7 @@ struct Fec {
 /// 导入的一侧看不到后几种,所以只由分片来还;也因此不必另记"每条路由用哪个标签"。
 /// 攒着由协议线程取走,最多占标签个数那么多。
 pub struct Returns {
-    pending: Mutex<HashMap<u32, u32>>,
+    pending: Mutex<HashMap<u32, u64>>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -456,7 +459,7 @@ impl Returns {
         }
     }
     /// 还一批:标签,还几次。
-    pub fn give(&self, labels: impl IntoIterator<Item = (u32, u32)>) {
+    pub fn give(&self, labels: impl IntoIterator<Item = (u32, u64)>) {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let was = p.is_empty();
         for (l, n) in labels {
@@ -468,7 +471,7 @@ impl Returns {
             (self.wake)();
         }
     }
-    fn take(&self) -> HashMap<u32, u32> {
+    fn take(&self) -> HashMap<u32, u64> {
         std::mem::take(&mut self.pending.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -670,7 +673,7 @@ impl FecMap {
         Some(())
     }
 
-    fn unuse(&mut self, label: u32, n: u32, out: &mut Vec<LabelRoute>) {
+    fn unuse(&mut self, label: u32, n: u64, out: &mut Vec<LabelRoute>) {
         let Some(f) = self.fecs.get_mut(&label) else {
             return;
         };
@@ -868,6 +871,29 @@ mod tests {
         m.collect(&back, &mut out);
         assert_eq!((moves(&mut out), labels(&d)[1]), (vec![-1000], (0, 0)));
         assert_eq!(woken.load(Relaxed), 2);
+    }
+
+    /// 一直有路由用着的标签,定的次数只加不减,过了 32 位也不能算错。
+    #[test]
+    fn a_label_outlives_four_billion_updates() {
+        let (d, mut out) = (domain(), vec![]);
+        let mut m = FecMap::new(d.clone(), d.range_id(1).unwrap(), None);
+        let back = Returns::new(Box::new(|| ()));
+        let one = |m: &mut FecMap, out: &mut _| m.assign(&net(1), 0, &route(1, 3, 0), out);
+        one(&mut m, &mut out).unwrap();
+        m.fecs.get_mut(&1000).unwrap().users = u32::MAX as _;
+        one(&mut m, &mut out).unwrap();
+        out.clear();
+        // 一个分片还了它那一份,别的分片还用着
+        back.give([(1000, 1)]);
+        m.collect(&back, &mut out);
+        assert_eq!((moves(&mut out), labels(&d)[1]), (vec![], (1, 1000)));
+        // 攒着没取的也一样
+        back.give([(1000, u32::MAX as _)]);
+        m.fecs.get_mut(&1000).unwrap().users += 1;
+        back.give([(1000, 1)]);
+        m.collect(&back, &mut out);
+        assert_eq!((moves(&mut out), labels(&d)[1]), (vec![-1000], (0, 0)));
     }
 
     #[test]

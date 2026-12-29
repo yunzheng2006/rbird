@@ -1052,7 +1052,8 @@ struct LabelCount {
 #[derive(Default)]
 struct LabelUse {
     live: u32,
-    owed: u32,
+    /// 送来过多少次、还没还的。一直用着就只加不减,所以是 64 位。
+    owed: u64,
 }
 
 /// `materialize` 的缓存项。
@@ -2835,7 +2836,7 @@ impl Shard {
         let mut look = std::mem::take(&mut self.labels.look);
         look.sort_unstable();
         look.dedup();
-        let mut back: Vec<(u32, u32)> = Vec::new();
+        let mut back: Vec<(u32, u64)> = Vec::new();
         for (k, (ch, l)) in look.iter().enumerate() {
             if let Some(c) = self.labels.of.get(&(*ch, *l)).filter(|c| c.live == 0) {
                 back.push((*l, c.owed));
@@ -6057,6 +6058,76 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// 标签一直有路由用着,送来的次数只加不减:过了 32 位,最后也要一次不差地还清。
+    #[test]
+    fn owed_labels_are_counted_past_32_bits() {
+        #[derive(Default)]
+        struct Back(std::sync::Mutex<Vec<(u32, u64)>>);
+        impl Labels for Back {
+            fn assign(
+                &self,
+                _: &Net,
+                _: u32,
+                _: &RouteAttrs,
+                _: bool,
+            ) -> Result<Option<rbird_core::mpls::Assigned>, rbird_core::mpls::LabelError>
+            {
+                Ok(None)
+            }
+            fn give_back(&self, l: &[(u32, u64)]) {
+                self.0.lock().unwrap().extend_from_slice(l);
+            }
+        }
+        const LAB: ChannelId = ChannelId(1);
+        let (mut s, back) = (single(64), Arc::new(Back::default()));
+        let mut cfg = ChannelConfig::new(LAB, ProtoId(0), "ipv4", T);
+        cfg.labels = Some(back.clone());
+        let sh = ChannelShared::new(cfg, ProtoClass::Static, 1, 1, Arc::default());
+        let sh = Arc::new(sh);
+        let lim = sh.limits();
+        s.message(Msg::AddChannel(sh, lim));
+        let send = |s: &mut Shard, pref: Option<u16>| {
+            let attrs: Gifts = (pref.into_iter())
+                .map(|p| {
+                    let mut a = RouteAttrs::new(RtsSource::Static, Dest::Blackhole, p);
+                    a.hold_label(1000);
+                    Given {
+                        attrs: Arc::new(a),
+                        hash: p as u32,
+                        host: None,
+                    }
+                })
+                .collect();
+            let kind = route_or_not(&attrs);
+            s.message(Msg::Updates {
+                ch: LAB,
+                items: smallvec![Item {
+                    net: nth(0),
+                    hash: s.rib.seeds.net(&nth(0)),
+                    src: RouteSrc {
+                        proto: ProtoId(0),
+                        private: 0,
+                        global: 1,
+                    },
+                    class: ProtoClass::Static,
+                    kind,
+                    rejected: false,
+                    raw: RawPart::None,
+                }],
+                attrs,
+                at: BTime::now(),
+                pins: Pins::default(),
+            });
+            idle(s);
+        };
+        send(&mut s, Some(100));
+        s.labels.of.get_mut(&(LAB.0, 1000)).unwrap().owed = u32::MAX as _;
+        send(&mut s, Some(101));
+        assert!(back.0.lock().unwrap().is_empty());
+        send(&mut s, None);
+        assert_eq!(*back.0.lock().unwrap(), [(1000, 1 << 32)]);
     }
 
     /// 会话断开,成批切到备份:一条都不排在平常那条队里。

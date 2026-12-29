@@ -280,7 +280,7 @@ impl Labels for ProtoLabels {
         }
         got
     }
-    fn give_back(&self, labels: &[(u32, u32)]) {
+    fn give_back(&self, labels: &[(u32, u64)]) {
         self.back.give(labels.iter().copied());
     }
 }

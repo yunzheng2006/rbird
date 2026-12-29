@@ -75,8 +75,8 @@ impl Labels for Lab {
         self.n.lock().unwrap()[0] += u64::from(matches!(got, Ok(Some(_))));
         got
     }
-    fn give_back(&self, labels: &[(u32, u32)]) {
-        let n: u64 = labels.iter().map(|x| u64::from(x.1)).sum();
+    fn give_back(&self, labels: &[(u32, u64)]) {
+        let n: u64 = labels.iter().map(|x| x.1).sum();
         assert!(labels.iter().all(|x| x.1 > 0), "空还");
         let mut c = self.n.lock().unwrap();
         c[1] += n;
