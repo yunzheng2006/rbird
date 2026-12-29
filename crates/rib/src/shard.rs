@@ -2183,10 +2183,10 @@ impl Shard {
         }
         if count_rx {
             if new != NONE && old == NONE {
-                let n = l.lim.receive.count.fetch_add(1, Relaxed);
+                let n = l.lim.receive.add();
                 let hit = |x| self.rib.hooks.limit_hit(ch, LimitDir::Receive, x);
                 // 原来缺着的已经数过了,不算新的
-                if !self.again && l.lim.receive.check(n, hit) {
+                if !self.again && l.lim.receive.check_added(n, hit) {
                     l.lim.receive.count.fetch_sub(1, Relaxed);
                     inc(&st.imp_updates_ignored);
                     self.free_rte(new);
@@ -2976,9 +2976,9 @@ impl Shard {
 
         if count_rx {
             if old == NONE {
-                let n = lim.receive.count.fetch_add(1, Relaxed);
+                let n = lim.receive.add();
                 // 原来缺着的已经数过了,不算新的
-                if !self.again && lim.receive.check(n, |l| warn(LimitDir::Receive, l)) {
+                if !self.again && lim.receive.check_added(n, |l| warn(LimitDir::Receive, l)) {
                     lim.receive.count.fetch_sub(1, Relaxed);
                     inc(&st.imp_updates_ignored);
                     if cfg.trace_filters {
@@ -2994,8 +2994,8 @@ impl Shard {
         let mut limited = false;
         if count_imp {
             if !old_ok && new_ok {
-                let n = lim.import.count.fetch_add(1, Relaxed);
-                if lim.import.check(n, |l| warn(LimitDir::Import, l)) {
+                let n = lim.import.add();
+                if lim.import.check_added(n, |l| warn(LimitDir::Import, l)) {
                     lim.import.count.fetch_sub(1, Relaxed);
                     inc(&st.imp_updates_ignored);
                     if cfg.trace_filters {

@@ -48,6 +48,13 @@ pub(crate) struct LimitCell {
     word: AtomicU64,
 }
 
+/// 刚数进去的一条:之前有几条,数之前到过上限没有。
+#[derive(Clone, Copy)]
+pub(crate) struct Added {
+    n: u32,
+    quiet: bool,
+}
+
 impl LimitCell {
     fn new(l: Option<Limit>) -> Self {
         Self {
@@ -65,9 +72,26 @@ impl LimitCell {
         self.word.fetch_and(!STATE, Relaxed);
     }
 
+    /// 数进一条。
+    pub fn add(&self) -> Added {
+        // 先看状态再数,次序不能反,见 `check_added`
+        let quiet = self.word.load(Acquire) & STATE == INITIAL;
+        let n = self.count.fetch_add(1, Relaxed);
+        Added { n, quiet }
+    }
+    /// 数进去的这一条过不过,同 [`check`](Self::check)。
+    ///
+    /// 几个分片一起数,正好顶到上限的那条可能比后数的判得晚:后数的已经改了状态、通知过,它再通知一次就重了。
+    /// 数之前状态还没变的,是同一次顶到上限,只由改状态的那一个通知。状态已经变过才数的,是降下去又顶到,照旧通知。
+    pub fn check_added(&self, a: Added, notify: impl FnOnce(Limit)) -> bool {
+        self.judge(a.n, a.quiet, notify)
+    }
     /// 已有 `count` 条,又要加一条(`channel_notify_limit()`)。返回真表示挡住。
     /// `notify` 在需要通知外面时调:状态第一次变化,或者 `warn` 动作每次正好顶到上限。
     pub fn check(&self, count: u32, notify: impl FnOnce(Limit)) -> bool {
+        self.judge(count, false, notify)
+    }
+    fn judge(&self, count: u32, quiet: bool, notify: impl FnOnce(Limit)) -> bool {
         let mut w = self.word.load(Relaxed);
         loop {
             if w & STATE == BLOCKED {
@@ -81,9 +105,9 @@ impl LimitCell {
                 _ => BLOCKED,
             };
             let new = w & !STATE | next;
-            match self.word.compare_exchange_weak(w, new, Relaxed, Relaxed) {
+            match self.word.compare_exchange_weak(w, new, Release, Relaxed) {
                 Ok(_) => {
-                    if w & STATE == INITIAL || count == l.max {
+                    if w & STATE == INITIAL || (count == l.max && !quiet) {
                         notify(l);
                     }
                     return next == BLOCKED;
@@ -238,6 +262,31 @@ mod tests {
         let c = LimitCell::new(None);
         assert!(!c.check(u32::MAX, hit) && !c.hit());
         assert_eq!(n.get(), 4);
+    }
+
+    /// 两个分片同时顶到上限,后数的先判:只通知一次。降下去再顶到,照样再通知。
+    #[test]
+    fn crossing_the_limit_together_warns_once() {
+        for late_first in [false, true] {
+            let n = Cell::new(0);
+            let hit = |_| n.set(n.get() + 1);
+            let max = 2;
+            let action = LimitAction::Warn;
+            let c = LimitCell::new(Some(Limit { max, action }));
+            for _ in 0..2 {
+                assert!(!c.check_added(c.add(), hit));
+            }
+            assert_eq!(n.get(), 0);
+            let (at, over) = (c.add(), c.add());
+            let order = if late_first { [over, at] } else { [at, over] };
+            for a in order {
+                assert!(!c.check_added(a, hit));
+            }
+            assert_eq!(n.get(), 1, "{late_first}");
+            c.count.fetch_sub(2, Relaxed);
+            assert!(!c.check_added(c.add(), hit));
+            assert_eq!(n.get(), 2);
+        }
     }
 
     #[test]
