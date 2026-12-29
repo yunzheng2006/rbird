@@ -13,9 +13,14 @@ use rbird_bfd::ifs::*;
 use rbird_bfd::util::Level;
 use rbird_core::time::BTime;
 use rbird_core::RouterId;
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+/// 给同一个邻居的数据库应答,一口气最多发多少字节左右(最大的报文两个),再发要隔多少微秒。
+/// 缺省的收包缓冲装得下两个最大的;合每秒 12 MB,平常的库(几十 KB 以内)一口气发完,不用等。
+const REPLY_BURST: usize = 120 << 10;
+const REPLY_GAP: i64 = 10_000;
 const P_HELLO: u8 = 1;
 const P_DBDES: u8 = 2;
 const P_LSREQ: u8 = 3;
@@ -31,8 +36,6 @@ const DBDES3_OPTS: u32 = OPT_V6 | OPT_E | OPT_R | OPT_AF | OPT_L_V3 | OPT_AT;
 
 /// 认证尾部最长多少:v3 的尾部头 16 字节加认证码。
 const TAIL: usize = 16 + MAX_MAC;
-/// 一个报文的缓冲最多占多少。
-const PKT_MAX: usize = 65535 + TAIL;
 
 /// 延迟确认最多攒这么多就先发一批,免得队列随输入增长。
 const MAX_ACKS: usize = 1024;
@@ -1424,67 +1427,127 @@ impl Ospf {
         (b, n)
     }
 
-    /// 对方来要、或者拿着旧版本时,把库里的给它。
+    /// 对方来要、或者拿着旧版本时,把库里的给它。这里只记下要哪几条,轮到它时才做报文,见 [`next_reply`](Self::next_reply)。
     ///
-    /// 整批报文处理完才开始发,而一个 64 KB 的报文能要五千多条、每条都可以是同一条 64 KB 的 LSA,
-    /// 照单全答就先攒出三百多兆。所以同一批里同一条只答一次,而且总量有上限,见 [`Limits`]。
-    /// 到上限剩下的不答:对方没收到,过一个重传间隔会再要。
-    fn send_reply(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
-        let Some(iface) = self.neighs.get(&id).map(|n| n.iface) else {
-            return;
-        };
-        // 库里换了新版本的算没答过
-        let version = |e: &Entry| (e.hdr.sn, e.hdr.checksum, e.maxage());
-        let mut todo = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
+    /// 一个 64 KB 的报文能要五千多条、每条都可以是同一条 64 KB 的 LSA,做好了再排就先攒出三百多兆。
+    /// 排着的同一条只记一次;总数也有上限,见 [`Limits::reply_total`],到了剩下的不答:对方没收到,过一个重传间隔会再要。
+    pub(crate) fn send_reply(&mut self, id: NeighId, l: &[LsaId], now: BTime) {
+        let at = self.turns.iter().position(|t| t.0 == id);
+        let mut have = at.map_or(0, |i| self.turns[i].1.len());
+        let mut add = VecDeque::new();
+        let mut refused = 0u64;
         for x in l {
-            let e = self.db.get(*x);
-            if self.answered.get(&(id, e.key)) == Some(&version(e)) || !seen.insert(x.0) {
+            let k = self.db.get(*x).key;
+            if self.owed.contains(&(id, k)) {
                 self.out_stats.repeated += 1;
-            } else {
-                todo.push(*x);
+                continue;
             }
+            // 合计快满时,自己占的不得多于还空着的:几个邻居占满也总剩一截,正常邻居照样能同步
+            let free = self
+                .limits
+                .reply_total
+                .saturating_sub(self.owed.len() * REPLY_COST);
+            if (have + 1) * REPLY_COST > free {
+                refused += 1;
+                continue;
+            }
+            self.owed.insert((id, k));
+            add.push_back(k);
+            have += 1;
         }
-        let lim = self.limits;
-        let whole = self.db.bytes + self.db.len() * HDR;
-        let most = (REPLY_DB * whole).clamp(lim.reply_min, lim.reply_max);
-        let name = self.neigh_name(id);
-        let mut s = 0;
-        while s < todo.len() {
-            let have = self.reply_bytes.get(&id).copied().unwrap_or(0);
-            // 按最大的报文留位置,放进去之后也不超。合计快满时,自己占的不得多于还空着的:
-            // 几个邻居把合计占满也总剩一截,正常邻居照样能同步。有边界:坏邻居每多一个,剩的约减半,
-            // 越往后补得越慢;十一个同时占满时就装不下一个最大的报文了,后来的一条都拿不到
-            let free = lim.reply_total.saturating_sub(self.reply_total);
-            if have + PKT_MAX > most.min(free) {
-                let n = todo.len() - s;
-                self.out_stats.dropped += n as u64;
-                self.warn_pkt(now, Level::Warn, || {
-                    format!("Too much data pending, {n} LSAs not sent to nbr {name}")
-                });
-                return;
+        if refused > 0 {
+            self.out_stats.dropped += refused;
+            let name = self.neigh_name(id);
+            self.warn_pkt(now, Level::Warn, || {
+                format!("Too much data pending, {refused} LSAs not sent to nbr {name}")
+            });
+        }
+        let o = &mut self.out_stats;
+        o.neigh_peak = o.neigh_peak.max(have * REPLY_COST);
+        o.reply_peak = o.reply_peak.max(self.owed.len() * REPLY_COST);
+        match at.and_then(|i| self.turns.get_mut(i)) {
+            Some(t) => t.1.extend(add),
+            None if add.is_empty() => {}
+            None => self.turns.push_back((id, add)),
+        }
+    }
+
+    /// 几个邻居轮着来,一家一个报文,放进 `out`。一个也没有了返回假。
+    ///
+    /// 发的是此刻库里的版本;已经不在库里的跳过,对方还要的话会再来问,那时照规范当坏请求处理。认证的序号、密钥也用此刻的:
+    /// 早做好的报文,序号会被中间插进来的泛洪超过,对方当成重放丢掉。
+    ///
+    /// `paced`:同一个邻居 [`REPLY_GAP`] 里只发 [`REPLY_BURST`] 左右,到了先跳过它;全都到了的,记下何时接着发。
+    /// 大报文一口气发几十个,对方来不及取,收包缓冲只装得下两三个,其余全丢,每个重传间隔才多收到三条。
+    pub(crate) fn next_reply(&mut self, now: BTime, paced: bool) -> bool {
+        let (mut skipped, mut wait) = (0, None);
+        self.reply_at = None;
+        while skipped < self.turns.len() {
+            let Some((id, mut q)) = self.turns.pop_front() else {
+                break;
+            };
+            let here = |n: &&Neigh| n.state >= NState::Exchange;
+            let Some(iface) = self.neighs.get(&id).filter(here).map(|n| n.iface) else {
+                // 邻接已经从头来过,那时要的不作数
+                for k in q {
+                    self.owed.remove(&(id, k));
+                }
+                continue;
+            };
+            let burst = self.neighs.get(&id).map_or((now, 0), |n| n.reply_burst);
+            let next = BTime(burst.0 .0 + REPLY_GAP);
+            let mut burst = if next <= now { (now, 0) } else { burst };
+            if paced && burst.1 >= REPLY_BURST {
+                wait = Some(wait.map_or(next, |w: BTime| w.min(next)));
+                self.turns.push_back((id, q));
+                skipped += 1;
+                continue;
             }
-            let (b, c) = self.lsupd(iface, &todo[s..], now);
-            let before = self.out_bytes;
+            let max = self.max_packet(iface);
+            let (mut l, mut len) = (Vec::new(), 0);
+            while let Some(k) = q.pop_front() {
+                let Some(x) = self.db.find(&k) else {
+                    self.owed.remove(&(id, k));
+                    continue;
+                };
+                let n = HDR + self.db.get(x).body.as_ref().map_or(0, |b| b.len());
+                if !l.is_empty() && len + n > max {
+                    q.push_front(k);
+                    break;
+                }
+                len += n;
+                l.push((k, x));
+            }
+            let ids: Vec<LsaId> = l.iter().map(|x| x.1).collect();
+            let (b, c) = self.lsupd(iface, &ids, now);
+            // 一条都装不下的是头一条太大,已经报过,跳过它
+            for (n, (k, _)) in l.into_iter().enumerate().rev() {
+                if n < c.max(1) {
+                    self.owed.remove(&(id, k));
+                } else {
+                    q.push_front(k);
+                }
+            }
+            if !q.is_empty() {
+                self.turns.push_back((id, q));
+            }
+            let had = self.out.len();
             if c > 0 {
+                let name = self.neigh_name(id);
                 self.trace_pkt(|| format!("LSUPD packet sent to nbr {name}"));
                 self.send_to_neigh(id, &b, now);
             }
+            burst.1 += b.len();
             self.done(b);
-            let sent = self.out_bytes - before;
-            if sent > 0 {
-                let n = have + sent;
-                self.reply_bytes.insert(id, n);
-                self.reply_total += sent;
-                self.out_stats.reply_peak = self.out_stats.reply_peak.max(self.reply_total);
-                self.out_stats.neigh_peak = self.out_stats.neigh_peak.max(n);
-                for x in todo.iter().skip(s).take(c) {
-                    let e = self.db.get(*x);
-                    self.answered.insert((id, e.key), version(e));
+            if self.out.len() > had {
+                if let Some(n) = self.neighs.get_mut(&id) {
+                    n.reply_burst = burst;
                 }
+                return true;
             }
-            s += c.max(1);
         }
+        self.reply_at = wait;
+        false
     }
 
     fn send_lsupd(&mut self, id: NeighId, l: &[LsaId], now: BTime) {

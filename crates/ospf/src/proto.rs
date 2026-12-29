@@ -71,13 +71,13 @@ pub struct Stats {
 pub struct OutStats {
     /// 待发报文占的内存,最多到过多少字节(按缓冲的容量算)。
     pub peak: usize,
-    /// 其中给同一个邻居的数据库应答,最多到过多少字节。
+    /// 等着答同一个邻居的,记着它们占的内存最多到过多少字节(一条按 [`REPLY_COST`](crate::config::REPLY_COST) 算)。
     pub neigh_peak: usize,
-    /// 给各邻居的数据库应答之和,最多到过多少字节。上限管的是这个。
+    /// 同上,各邻居之和。上限管的是这个。
     pub reply_peak: usize,
     /// 到上限没有答的条数;对方过一个重传间隔会再来要。
     pub dropped: u64,
-    /// 同一批里已经答过、没有再答的条数。
+    /// 已经排着、没有再记一遍的条数。
     pub repeated: u64,
 }
 
@@ -140,12 +140,12 @@ pub struct Ospf {
     pub(crate) out: VecDeque<Output>,
     /// `out` 里各报文的缓冲容量之和,只用来计数。
     pub(crate) out_bytes: usize,
-    /// 其中给各邻居的数据库应答。`out` 取空时清掉,中途取走的不减。
-    pub(crate) reply_bytes: BTreeMap<NeighId, usize>,
-    /// `reply_bytes` 各项之和。
-    pub(crate) reply_total: usize,
-    /// 这一批里已经答过谁哪一条的哪一版(序号、校验和、是不是撤销)。与 `reply_bytes` 同时清。
-    pub(crate) answered: BTreeMap<(NeighId, Key), (i32, u16, bool)>,
+    /// 各邻居等着答的 LSA,各排各的,轮着发,轮到时才做报文:见 [`Ospf::next_reply`]。
+    pub(crate) turns: VecDeque<(NeighId, VecDeque<Key>)>,
+    /// `turns` 里的都刚发过一口气,到这时才接着发。
+    pub(crate) reply_at: Option<BTime>,
+    /// `turns` 里都有谁的哪一条。
+    pub(crate) owed: BTreeSet<(NeighId, Key)>,
     pub(crate) out_stats: OutStats,
     pub(crate) bufs: Vec<Vec<u8>>,
     pub(crate) scratch: Vec<u8>,
@@ -181,6 +181,7 @@ pub(crate) enum Timer {
     Translator(u32),
     Disp,
     Fast,
+    Reply,
 }
 
 impl Ospf {
@@ -240,9 +241,9 @@ impl Ospf {
             clock: now,
             out: VecDeque::with_capacity(256),
             out_bytes: 0,
-            reply_bytes: BTreeMap::new(),
-            reply_total: 0,
-            answered: BTreeMap::new(),
+            turns: VecDeque::new(),
+            reply_at: None,
+            owed: BTreeSet::new(),
             out_stats: OutStats::default(),
             bufs: (0..16).map(|_| Vec::with_capacity(2048)).collect(),
             scratch: Vec::with_capacity(1 << 16),
@@ -463,20 +464,38 @@ impl Ospf {
         }
     }
 
-    pub fn pop_output(&mut self) -> Option<Output> {
+    pub fn pop_output(&mut self, now: BTime) -> Option<Output> {
+        let mut room = usize::MAX;
+        self.pop(&mut room, now, false)
+    }
+    /// 同上,但给邻居的数据库应答这一次最多再取 `room` 字节左右,取到的从里面扣;别的不限。
+    /// 返回 `None` 而 [`has_replies`](Self::has_replies) 为真:先去收别的套接字,再回来接着取。
+    ///
+    /// 库大时一家要一次就是几兆。一口气发给一家,它的收包缓冲装不下几个,丢了的要等一个重传间隔才再要;
+    /// 中间不去收别家的请求,也就轮不起来。
+    ///
+    /// 同一个邻居隔一会儿才发下一口气,见 [`next_reply`](Self::next_reply);[`poll`](Self::poll) 到点后再来取。
+    pub fn pop_output_within(&mut self, room: &mut usize, now: BTime) -> Option<Output> {
+        self.pop(room, now, true)
+    }
+    fn pop(&mut self, room: &mut usize, now: BTime, paced: bool) -> Option<Output> {
+        let reply = self.out.is_empty() && *room > 0 && self.next_reply(now, paced);
         let o = self.out.pop_front();
         if let Some(Output::Send { data, .. }) = &o {
             self.out_bytes = self.out_bytes.saturating_sub(data.capacity());
+            if reply {
+                *room = room.saturating_sub(data.capacity());
+            }
         }
         if self.out.is_empty() {
-            // 应答的账每次取空都从零记起:漂了会从此不答,邻接起不来
             debug_assert_eq!(self.out_bytes, 0);
             self.out_bytes = 0;
-            self.reply_bytes.clear();
-            self.reply_total = 0;
-            self.answered.clear();
         }
         o
+    }
+    /// 还有应答现在就能接着发。
+    pub fn has_replies(&self) -> bool {
+        !self.turns.is_empty() && self.reply_at.is_none()
     }
 
     /// 上次取过以来的计数,取走就清零。
@@ -517,6 +536,7 @@ impl Ospf {
         }
         t(self.disp_at, Timer::Disp);
         t(self.fast_at, Timer::Fast);
+        t(self.reply_at, Timer::Reply);
     }
 
     /// 下次必须调用 [`Ospf::poll`] 的时刻。有东西待发时是过去的时刻。
@@ -588,6 +608,8 @@ impl Ospf {
                 self.disp_at = Self::again(at, now, self.cf.tick as i64 * SEC);
                 self.dispatch(now);
             }
+            // 之后取输出时接着发
+            Timer::Reply => self.reply_at = None,
             Timer::Fast => {
                 self.fast_at = None;
                 self.fast_last = Some(now);

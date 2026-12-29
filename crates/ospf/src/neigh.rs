@@ -95,6 +95,8 @@ pub(crate) struct Neigh {
     pub dbdes_at: Option<BTime>,
     pub lsrq_at: Option<BTime>,
     pub lsrt_at: Option<BTime>,
+    /// 数据库应答这一口气从什么时候起、发了多少字节。
+    pub reply_burst: (BTime, usize),
     /// 延迟确认的节拍。没有攒着的就不算计时器,免得每个邻居每 2.5 秒白醒一次;攒了第一条时再推到下一拍。
     pub ackd_at: Option<BTime>,
     pub gr_at: Option<BTime>,
@@ -161,6 +163,7 @@ impl Ospf {
                 dbdes_at: None,
                 lsrq_at: None,
                 lsrt_at: None,
+                reply_burst: (BTime(0), 0),
                 ackd_at: None,
                 gr_at: None,
                 gr_active: false,

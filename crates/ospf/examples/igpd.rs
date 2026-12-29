@@ -156,7 +156,7 @@ impl OspfThread {
     }
 
     fn outputs(&mut self) {
-        while let Some(o) = self.p.pop_output() {
+        while let Some(o) = self.p.pop_output(BTime::now()) {
             match o {
                 Output::Open(s) => {
                     let iface = s.iface;

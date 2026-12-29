@@ -1,20 +1,21 @@
 """OSPF 待发报文有上限(OSPF-020)。被测是 rbird;要与官方比用时的那段,同场给官方跑同样的过程。
 
 造报文的是 bench/ospf_flood.py。待发字节看 `show status load` 的 `OSPF pending` 一行:程序在待发列表上当场记的峰值,起来以后不清零,
-所以每一段都用新起的被测。上限取自 crates/ospf/src/config.rs:单个邻居 1–8 MiB(整库的 4 倍夹在中间),每个实例合计 32 MiB;
-合计快满时,单个邻居占的还不得多于空着的。
+所以每一段都用新起的被测。应答只记谁要哪几条,轮到时才做成报文,所以不管怎么要,待发的都只有一两个报文。
 
 一 攻击:重复请求、旧版本、先灌大库再要,各一段。待发和常驻的峰值不超;同时另一个邻居(官方)的 OSPF、BFD 一次没断
-二 合计:六个邻居都灌好库,把被测停住一秒,各发一个报文,再放开,让它们落进同一批。必须真压到 30 MiB 以上,又不超过 32 MiB。
-  照上面的规则手算,六个依次得 8、8、8、4、2、1 MiB,峰值约 31.0 MiB;少一个就只有 29.97,所以这条线分得出六个是不是真的落进了同一批
+二 合计:六个邻居都灌好库,把被测停住一秒,各发一个报文要全部,再放开,让它们落进同一批。先做好再排的话要攒 30 MiB 以上
 三 实际规模:约 130 条、10 KB,和十倍的一档;七个邻居同时起。一条不丢(dropped 为 0),各家的库与被测逐条相同;v2、v3 同时;
   用时不超过同场官方加一个重传周期
-四 碰得到上限的大库:80 条和 300 条 64 KB 的,七个官方邻居同时来同步,被测走走停停,让请求挤在一起。碰到了上限才算测到
-  - 用时不超过同场官方加 N 个重传周期,N = 库字节 ÷ 单个邻居上限,向上取整(80 条是 1,300 条是 3),按实际收下的条数算
+四 大库(OSPF-021):130 条和 300 条 64 KB 的,七个官方邻居同时来同步,被测走走停停,让请求挤在一起
+  - 用时不超过同场官方加 N 个重传周期,N = 库字节 ÷ 8 MiB,向上取整(130 条是 2,300 条是 3),按实际收下的条数算
   - 还没收齐的邻居,任何一个重传周期都要有新收到的
-  - 没有邻居掉;最后都到 Full,库逐条相同
-  80 条的库手算:七个一共要 35 MB,落进同一批的够六个就会丢
+  - 一条不丢,没有邻居掉;最后都到 Full,库逐条相同
+  时间按重传周期一档档跳,两遍只看得出大毛病。FLOOD_LAPS=8 时两种库各跑 8 遍,改判三条:用时的中位数不超过官方的 1.1 倍;
+  最慢一遍不比官方最慢的多过 5.5 秒(一档);不答的条数每遍都是 0。每遍另记重传了几轮,再要的那些是发过而对端没收下,还是还没发
 三、四两段都给官方跑同样的过程,停法也一样;各两遍,先后倒过来
+
+FLOOD_PART=1 到 4 只跑那一段;不写就全跑。第四段不要另外压满机器:官方自己都要一分多钟,会撞上 180 秒的期限。
 
 反证程序去掉了去重和上限,一个报文就攒三百多兆:用 FLOOD_COUNT=1 跑,第一段就该判不过。被测都关在 600 MB 的组里。
 """
@@ -23,6 +24,8 @@ import math
 import os
 import re
 import signal
+import statistics
+import struct
 import sys
 import time
 
@@ -33,13 +36,19 @@ from common import every, head  # noqa: E402
 COVERS = ["OSPF-020"]
 ALONE = True
 MIB = 1 << 20
-ONE_MIN, ONE_MAX, TOTAL = MIB, 8 * MIB, 32 * MIB
+MOST = MIB  # 待发的和记着的都不该超过
+STEP = 8 * MIB  # 第四段多少字节的库许多花一个重传周期
 COUNT = int(os.environ.get("FLOOD_COUNT", 32))
+PART = int(os.environ.get("FLOOD_PART", 0))
 FLOOD = os.path.join(HERE, "../../bench/ospf_flood.py")
 RXMT = 5
+LAPS = int(os.environ.get("FLOOD_LAPS", 2))
+SIZES = [int(x) for x in os.environ.get("FLOOD_SIZES", "130,300").split(",")]
+WATCH = os.environ.get("FLOOD_WATCH", "1") == "1"  # 抓包本身也花 CPU:只比时间时关掉,重传就不数了
 STOP, GO = 0.4, 0.4  # 第四段停多久、走多久
 BIG = 20 + 4 + (65400 - 4) // 12 * 12  # ospf_flood.py 灌的每条多大,与它的 lsa() 一致
 IF = f"type ptp; hello 2; dead 8; retransmit {RXMT}; cost 10;"
+BIGIF = IF + " tx length 9000;"  # 第四段用,见开头
 BFD = 'protocol bfd { interface "*" { min rx interval 100 ms; min tx interval 100 ms; multiplier 3; }; }\n'
 PENDING = re.compile(r"OSPF pending:\s+peak (\d+) bytes, (\d+) for one neighbor; (\d+) LSAs dropped, (\d+) repeated")
 ROW = re.compile(r"^\s*([0-9a-f]{4})\s+(\S+)\s+(\S+)\s+([0-9a-f]{8})\s+\d+\s+([0-9a-f]{4})\s*$", re.M)
@@ -99,6 +108,75 @@ class Flood:
     def stop(self):
         if self.node.ask(op="poll", pid=self.pid)["rc"] is None:
             os.kill(self.pid, signal.SIGKILL)
+
+
+class Watch:
+    """抓邻居发来的请求,和被测发出的 LSUPD 的头一片(认得出是哪条,64 KB 的一包一条)。算重传:同一条又要了一遍。"""
+
+    def __init__(self, node):
+        import lab
+
+        self.path, self.log = f"{node.dir}/ls.pcap", f"{node.dir}/ls.log"
+        self.node = node
+        rule = "ip proto 89 and ((ip[15] & 3) = 2 or ((ip[6:2] & 0x1fff) = 0 and ip[21] = 4))"
+        self.pid = node.ask(op="spawn", argv=["tcpdump", "--immediate-mode", "-Z", "root", "-B", "16384", "-s", "1600", "-U", "-n", "-i", "any", "-y", "LINUX_SLL2", "-w", self.path, rule], cwd="/", output=self.log)["pid"]
+        lab.wait_until("开始抓包", lambda: os.path.exists(self.path) and os.path.getsize(self.path) >= 24)
+
+    def stop(self):
+        if self.node.ask(op="poll", pid=self.pid)["rc"] is None:
+            os.kill(self.pid, signal.SIGINT)
+
+    def rounds(self):
+        """{邻居: 重传了几轮}, 再要的条数里发过而对端没收下的, 还没发的。"""
+        import lab
+
+        self.stop()
+        lab.wait_until("抓包停下", lambda: "dropped by kernel" in open(self.log).read(), 10)
+        if not re.search(r"^0 packets dropped by kernel", open(self.log).read(), re.M):
+            raise lab.Short("抓包有丢的,重传算不准")
+        with open(self.path, "rb") as f:
+            b = f.read()
+        p, parts = 24, {}
+        asked, sent = {}, {}  # (邻居, 哪条) → 上次要的时刻、上次发的时刻
+        last, n, lost, unsent = {}, {}, 0, 0
+        while p + 16 <= len(b):
+            sec, usec, size = struct.unpack("<III", b[p : p + 12])
+            x, p, at = b[p + 36 : p + 16 + size], p + 16 + size, sec + usec / 1e6
+            hl, ident, frag = (x[0] & 15) * 4, x[4:6], struct.unpack("!H", x[6:8])[0]
+            k, body = x[14], x[hl : struct.unpack("!H", x[2:4])[0]]
+            if x[15] & 3 == 1:  # 被测发的
+                q = 28
+                while q + 20 <= len(body):
+                    sent[k, body[q + 3], body[q + 4 : q + 12]] = at
+                    q += max(20, struct.unpack("!H", body[q + 18 : q + 20])[0])
+                continue
+            got = parts.setdefault((k, ident), {})
+            got[(frag & 0x1FFF) * 8] = body
+            if not frag & 0x2000:
+                got["end"] = (frag & 0x1FFF) * 8 + len(body)
+            if sum(len(v) for o, v in got.items() if o != "end") != got.get("end"):
+                continue
+            o = b"".join(got[i] for i in sorted(i for i in got if i != "end"))
+            del parts[k, ident]
+            if o[1] != 3:
+                continue
+            again = False
+            for q in range(24, len(o) - 11, 12):
+                key = (k, o[q + 3], o[q + 4 : q + 12])
+                if key in asked:
+                    again = True
+                    if sent.get(key, 0) >= asked[key]:
+                        lost += 1
+                    else:
+                        unsent += 1
+                asked[key] = at
+            if again:
+                if at - last.get(k, 0) > 1:
+                    n[k] = n.get(k, 0) + 1
+                last[k] = at
+        if len({k for k, _, _ in asked}) < 7:
+            raise lab.Short("没抓全七个邻居的请求")
+        return {k: n.get(k, 0) for k in range(1, 8)}, lost, unsent
 
 
 def wire(a, b, k):
@@ -165,13 +243,12 @@ def run(t):
             peak, one, dropped, repeated = pending(d)
             grew = memory(d, "VmHWM") - rss
             print(f"{mode}:待发峰值 {peak},单个邻居 {one},不答 {dropped},重复 {repeated};常驻多了 {grew >> 20} MB;{done}", flush=True)
-            most = ONE_MAX if mode == "distinct" else ONE_MIN
-            if one > most or peak > TOTAL:
-                raise AssertionError(f"{mode}:待发 {peak}、单个邻居 {one} 字节,上限 {TOTAL}、{most}")
-            if grew > 2 * TOTAL:
+            if max(one, peak) > MOST:
+                raise AssertionError(f"{mode}:待发 {peak}、单个邻居 {one} 字节,最多该 {MOST}")
+            if grew > 16 * MIB:
                 raise AssertionError(f"{mode}:待发字节没超,常驻却多了 {grew >> 20} MB")
-            if mode == "distinct" and not dropped or mode != "distinct" and (dropped or not repeated):
-                raise AssertionError(f"{mode}:该挡的没挡在该挡的地方:不答 {dropped},重复 {repeated}")
+            if dropped or not repeated:
+                raise AssertionError(f"{mode}:不答 {dropped},重复 {repeated}:不该有不答的,重复要的该挡下")
             if not re.search(r"changed state from \S+ to Full", w.log()[:mark]):
                 raise lab.Fail("旁边那个邻居的日志里看不到状态变化,断没断过判不了")
             log = [x for x in w.log()[mark:].split("\n") if "changed state from" in x or re.search(r"Session to \S+ changed state|BFD session down", x)]
@@ -213,11 +290,9 @@ def run(t):
                 raise AssertionError("合计:被测没了")
             peak, one, dropped, _ = pending(d)
             print(f"合计:待发峰值 {peak},单个邻居 {one},不答 {dropped};常驻最多 {memory(d, 'VmHWM') >> 20} MB", flush=True)
-            if peak > TOTAL or one > ONE_MAX:
-                raise AssertionError(f"合计超了:{peak}、{one},上限 {TOTAL}、{ONE_MAX}")
-            if peak < TOTAL - 2 * MIB or not dropped:
-                raise lab.Short(f"没压到合计的封顶,只到 {peak},多半不是六个都落进同一批;这段没有测到")
-            t.rec("合计停在封顶", True)
+            if max(peak, one) > MOST or dropped:
+                raise AssertionError(f"合计超了:{peak}、{one},不答 {dropped}")
+            t.rec("六个一起要,待发没攒", True)
         finally:
             for f in fs:
                 f.stop()
@@ -266,11 +341,11 @@ def run(t):
         return took
 
     def late(impl, lsas, r):
-        """四:一个灌库,七个官方邻居同时来同步,被测走走停停。返回 (全部收齐的秒数, 库字节)。"""
+        """四:一个灌库,七个官方邻居同时来同步,被测走走停停。返回 (全部收齐的秒数, 库字节, 重传轮数最多的邻居几轮, 不答的条数)。"""
         tag = f"{impl[0]}{lsas}{r}"
-        ifs = " ".join(f'interface "e{k}" {{ {IF} }};' for k in range(1, 9))
+        ifs = " ".join(f'interface "e{k}" {{ {BIGIF} }};' for k in range(1, 9))
         n, d, g = boxed(tag, impl, head(1) + f"protocol ospf v2 o4 {{ ipv4 {{ import all; export none; }}; area 0 {{ {ifs} }}; }}\n")
-        f, ps = None, []
+        f, ps, watch, dropped = None, [], None, 0
         big = lambda x: [y for y in rows(x, "o4") if y[2].startswith("203.0.") and not y[2].startswith("203.0.113.")]
         try:
             g.start(n, d)
@@ -285,8 +360,9 @@ def run(t):
             for k in range(1, 8):
                 b = t.lab.node(f"{tag}n{k}")
                 wire(n, b, k)
-                ps.append(t.peer(b, head(k + 1) + f'debug protocols {{ states, events }};\nprotocol ospf v2 o4 {{ ipv4 {{ import none; export none; }}; area 0 {{ interface "e0" {{ {IF} }}; }}; }}\n'))
+                ps.append(t.peer(b, head(k + 1) + f'debug protocols {{ states, events }};\nprotocol ospf v2 o4 {{ ipv4 {{ import none; export none; }}; area 0 {{ interface "e0" {{ {BIGIF} }}; }}; }}\n'))
             time.sleep(1)
+            watch = Watch(n) if WATCH else None
             for p in ps:
                 p.node.ip("link set e0 up")
             t0, left = time.monotonic(), dict(enumerate(ps, 1))
@@ -318,23 +394,29 @@ def run(t):
             took = time.monotonic() - t0
             print(f"{lsas} 条第 {r} 遍 {impl}:{took:.1f} 秒收齐;每 {RXMT} 秒各邻居收到 {table};最长隔 {max(slow.values()):.1f} 秒没有新的", flush=True)
             lab.wait_until("各家的库与被测相同", lambda: every(ps, lambda p: rows(p, "o4") == rows(d, "o4"), 7), 30, 0.5)
+            again, lost, unsent = watch.rounds() if watch else ({0: 0}, 0, 0)
+            if watch:
+                print(f"  各邻居重传几轮 {again};又要了 {lost + unsent} 条次:发过、对端没收下的 {lost},还没发的 {unsent}", flush=True)
             if impl == "rbird":
                 peak, one, dropped, _ = pending(d)
                 print(f"  待发峰值 {peak},单个邻居 {one},不答 {dropped}", flush=True)
-                if peak > TOTAL or one > ONE_MAX:
-                    raise AssertionError(f"超了上限:{peak}、{one}")
-                if not dropped:
-                    raise lab.Short(f"{lsas} 条没碰到上限,这段没有测到")
+                if max(peak, one) > MOST or dropped and LAPS == 2:
+                    raise AssertionError(f"超了:{peak}、{one},不答 {dropped}")
                 # 放宽的是测量本身:一次停走,加查询和补发在路上的时间
                 if stuck := {k: round(v, 1) for k, v in slow.items() if v > RXMT + STOP + GO + 1}:
-                    raise AssertionError(f"{lsas} 条:有邻居整整一个重传周期没收到新的:{stuck},各周期 {table}")
+                    said = f"{lsas} 条:有邻居整整一个重传周期没收到新的:{stuck},各周期 {table}"
+                    if LAPS == 2:
+                        raise AssertionError(said)
+                    print("  " + said, flush=True)
                 logs = [p.log() for p in ps]
                 if not every(logs, lambda x: re.search(r"changed state from \S+ to Full", x), 7):
                     raise lab.Fail("对端日志里看不到邻居状态变化,掉没掉过判不了")
                 if down := [x for g_ in logs for x in g_.split("\n") if "changed state from Full to" in x]:
                     raise AssertionError(f"{lsas} 条:有邻居掉过:{down[:3]}")
-            return took, len(big(d)) * BIG
+            return took, len(big(d)) * BIG, max(again.values()), dropped
         finally:
+            if watch:
+                watch.stop()
             if f:
                 f.stop()
             for p in ps:
@@ -347,20 +429,45 @@ def run(t):
             g.close()
 
     ORDER = {1: ("bird", "rbird"), 2: ("rbird", "bird")}
-    for mode in ("repeat", "old", "distinct"):
-        attack(mode)
-    total()
-    for scale in (1, 10):
+    want = lambda k: PART in (0, k)
+    if want(1):
+        for mode in ("repeat", "old", "distinct"):
+            attack(mode)
+    if want(2):
+        total()
+    for scale in (1, 10) if want(3) else ():
         for r in ORDER:
             got = {i: sync(i, scale, r) for i in ORDER[r]}
             if got["rbird"] > got["bird"] + RXMT:
                 raise AssertionError(f"{scale} 倍第 {r} 遍:rbird {got['rbird']:.1f} 秒,官方 {got['bird']:.1f} 秒,多了不止一个重传周期")
             t.rec(f"{scale} 倍的库第 {r} 遍:一条不丢,七家逐条相同,不比官方多过一个重传周期", True)
-    for lsas in (80, 300):
-        for r in ORDER:
-            got = {i: late(i, lsas, r) for i in ORDER[r]}
-            most = math.ceil(got["rbird"][1] / ONE_MAX)
-            print(f"{lsas} 条第 {r} 遍:库 {got['rbird'][1]} 字节,许多 {most} 个重传周期", flush=True)
+    bad = []
+    for lsas in SIZES if want(4) else ():
+        all_ = {"bird": [], "rbird": []}
+        for r in range(1, LAPS + 1):
+            got = {i: late(i, lsas, r) for i in ORDER[2 - r % 2]}
+            for i, x in got.items():
+                all_[i].append(x)
+            most = math.ceil(got["rbird"][1] / STEP)
+            print(f"{lsas} 条第 {r} 遍:库 {got['rbird'][1]} 字节,许多 {most} 个重传周期,是官方的 {got['rbird'][0] / got['bird'][0]:.2f} 倍", flush=True)
+            if LAPS > 2:
+                continue
             if got["rbird"][0] > got["bird"][0] + most * RXMT:
                 raise AssertionError(f"{lsas} 条第 {r} 遍:rbird {got['rbird'][0]:.1f} 秒,官方 {got['bird'][0]:.1f} 秒,多了不止 {most} 个重传周期")
             t.rec(f"{lsas} 条大库第 {r} 遍:每个周期都有进展,不比官方多过 {most} 个重传周期", True)
+        if LAPS > 2:
+            col = lambda i, k: [x[k] for x in all_[i]]
+            mid = {i: statistics.median(col(i, 0)) for i in all_}
+            worst = {i: max(col(i, 0)) for i in all_}
+            print(f"{lsas} 条 {LAPS} 遍:" + ";".join(f"{i} 中位数 {mid[i]:.1f} 秒,最慢 {worst[i]:.1f} 秒,重传轮数中位数 {statistics.median(col(i, 2))},各遍 {[round(x, 1) for x in col(i, 0)]} 秒、{col(i, 2)} 轮" for i in all_) + f";rbird 不答 {col('rbird', 3)}", flush=True)
+            for name, ok in (
+                ("中位数不超过官方 1.1 倍", mid["rbird"] <= 1.1 * mid["bird"]),
+                ("最慢一遍不比官方多过 5.5 秒", worst["rbird"] <= worst["bird"] + 5.5),
+                ("没有不答的", not any(col("rbird", 3))),
+                ("重传轮数的中位数不比官方多", statistics.median(col("rbird", 2)) <= statistics.median(col("bird", 2))),
+            ):
+                t.rec(f"{lsas} 条:{name}", ok)
+                if not ok:
+                    bad.append(f"{lsas} 条不满足:{name}")
+    if bad:
+        raise AssertionError(";".join(bad))

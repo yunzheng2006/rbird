@@ -3,6 +3,7 @@
 use crate::config::*;
 use crate::iface::IState;
 use crate::lsa::*;
+use crate::lsdb::LsaId;
 use crate::*;
 use rbird_bfd::auth::{Alg, Password};
 use rbird_bfd::ifs::*;
@@ -67,6 +68,8 @@ struct Sim {
     check: bool,
     /// 报文每秒整点一起到,同一刻到的收完才处理输出:守护进程忙时就是这样。
     batch: bool,
+    /// 应答按守护进程的办法取:同一个邻居一口气只取一点,到点再接着。
+    paced: bool,
     late: bool,
     /// 这一台发得出、收不到。
     deaf: Option<usize>,
@@ -120,6 +123,7 @@ impl Sim {
             loss: 0,
             check: true,
             batch: false,
+            paced: false,
             late: false,
             deaf: None,
         }
@@ -201,7 +205,11 @@ impl Sim {
             let n = &mut self.n[i];
             n.p.poll(now);
             let mut any = false;
-            while let Some(o) = n.p.pop_output() {
+            let mut room = usize::MAX;
+            while let Some(o) = match self.paced {
+                true => n.p.pop_output_within(&mut room, now),
+                false => n.p.pop_output(now),
+            } {
                 any = true;
                 match o {
                     Output::Open(s) => {
@@ -1519,7 +1527,7 @@ fn shutdown_tells_neighbours() {
     s.run(30);
     s.n[0].p.shutdown(s.now);
     let mut sent = false;
-    while let Some(o) = s.n[0].p.pop_output() {
+    while let Some(o) = s.n[0].p.pop_output(s.now) {
         if let Output::Send { iface, dst, data } = o {
             let src = s.n[0].socks[&iface].local;
             sent = true;
@@ -1547,7 +1555,7 @@ fn bfd_down_drops_neighbour() {
     let id = *s.n[0].p.neighs.keys().next().unwrap();
     s.n[0].p.handle(s.now, Input::BfdDown(id));
     assert!(s.n[0].p.neighs.is_empty());
-    assert!(matches!(s.n[0].p.pop_output(), Some(Output::BfdDel(x)) if x == id));
+    assert!(matches!(s.n[0].p.pop_output(s.now), Some(Output::BfdDel(x)) if x == id));
     s.run(30);
     assert_eq!(s.fulls(), [1, 1]);
 }
@@ -1580,7 +1588,7 @@ fn ttl_security() {
         s.n[1]
             .p
             .send_hello(peer, crate::packet::Hello::Normal, None, s.now);
-        while let Some(o) = s.n[1].p.pop_output() {
+        while let Some(o) = s.n[1].p.pop_output(s.now) {
             if let Output::Send { dst, data, .. } = o {
                 hello.push((dst, data));
             }
@@ -1757,7 +1765,7 @@ fn random_packets() {
                 s.n[1].p.flood_event(s.now);
                 s.n[1].p.send_dbdes(ne, s.now);
             }
-            while let Some(o) = s.n[1].p.pop_output() {
+            while let Some(o) = s.n[1].p.pop_output(s.now) {
                 if let Output::Send { data, .. } = o {
                     seeds.push(data);
                 }
@@ -1840,10 +1848,20 @@ fn fix(v2: bool, d: &mut Vec<u8>) {
     }
 }
 
-/// 缺省的应答合计上限。写死在这里:拿掉上限的程序也要能跑这几个测试,并且判不过。
+/// 缺省的上限。写死在这里:拿掉上限的程序也要能跑这几个测试,并且判不过。
 const PENDING_MAX: usize = 32 << 20;
-/// 缺省的单个邻居上限。
-const REPLY_MAX: usize = 8 << 20;
+
+/// 等着答的条数。
+fn owed(s: &Sim, i: usize) -> usize {
+    let p = &s.n[i].p;
+    let n = p.turns.iter().map(|t| t.1.len()).sum();
+    assert_eq!(p.owed.len(), n, "去重的集合与队列不符");
+    n
+}
+/// 上限改成 `n` 条。
+fn limit(s: &mut Sim, n: usize) {
+    s.n[0].p.limits.reply_total = n * REPLY_COST;
+}
 
 /// 直接数待发列表里的报文,不用程序自己的计数。返回 (缓冲容量之和, LSUPD 个数)。
 fn pending(s: &Sim, i: usize) -> (usize, usize) {
@@ -1972,13 +1990,15 @@ fn asking_for_the_same_lsa_over_and_over_answers_once() {
         let mut s = loaded(v2, 1, 65_400);
         let ask = request(v2, std::iter::repeat_n(FAR, 5_400));
         for _ in 0..2 {
-            for k in 0..64 {
+            for _ in 0..64 {
                 forge(&mut s, 3, &ask);
-                let (bytes, n) = pending(&s, 0);
-                assert!(bytes <= PENDING_MAX, "第 {k} 个报文后待发 {bytes} 字节");
-                assert_eq!(n, 1);
-                assert_eq!(bytes, s.n[0].p.out_bytes, "计数与实际不符");
+                assert_eq!((owed(&s, 0), pending(&s, 0)), (1, (0, 0)));
             }
+            let mut n = 0;
+            while let Some(o) = s.n[0].p.pop_output(s.now) {
+                n += matches!(o, Output::Send { data, .. } if data[1] == 4) as u32;
+            }
+            assert_eq!((n, owed(&s, 0)), (1, 0));
             s.drain(0);
             assert_eq!(s.n[0].p.out_bytes, 0);
         }
@@ -1996,11 +2016,9 @@ fn old_copies_of_an_lsa_are_answered_once() {
         let old = foreign(v2, FAR, SN - 1, 4);
         assert_eq!(old.len(), 24, "越短装得越多");
         let pkt = update(&vec![old; 2_700]);
-        for k in 0..64 {
+        for _ in 0..64 {
             forge(&mut s, 4, &pkt);
-            let (bytes, n) = pending(&s, 0);
-            assert!(bytes <= PENDING_MAX, "第 {k} 个报文后待发 {bytes} 字节");
-            assert_eq!(n, 1);
+            assert_eq!((owed(&s, 0), pending(&s, 0).1), (1, 0));
         }
         s.drain(0);
         s.run(20);
@@ -2008,49 +2026,59 @@ fn old_copies_of_an_lsa_are_answered_once() {
     }
 }
 
-/// 先把库灌大,再各不相同地要:去重帮不上,靠上限。没答的再要几回都能拿到。
+/// 各不相同地要:去重帮不上,靠上限。没答的再要几回都能拿到。
 #[test]
-fn distinct_large_lsas_stop_at_the_limit_and_come_on_retry() {
+fn distinct_lsas_stop_at_the_limit_and_come_on_retry() {
     for v2 in [true, false] {
-        let mut s = loaded(v2, 300, 65_400);
+        let mut s = loaded(v2, 300, 5_000);
+        // 一个邻居最多占一半
+        limit(&mut s, 240);
         let mut left: Vec<u32> = (0..300).map(|i| FAR + i).collect();
-        let mut rounds = 0;
-        while !left.is_empty() {
+        for want in [120, 120, 60] {
             for _ in 0..8 {
                 forge(&mut s, 3, &request(v2, left.iter().copied()));
-                let (bytes, _) = pending(&s, 0);
-                assert!(bytes <= REPLY_MAX, "待发 {bytes} 字节");
+                assert_eq!((owed(&s, 0), pending(&s, 0).1), (want, 0));
             }
-            let at = if v2 { 28 } else { 20 };
-            let before = left.len();
-            for o in &s.n[0].p.out {
-                if let Output::Send { data, .. } = o {
-                    if data[1] == 4 {
-                        let rt = be32(data, at + 8);
-                        left.retain(|x| *x != rt);
-                    }
-                }
-            }
-            assert!(left.len() < before, "再要也没有进展");
+            let p = &s.n[0].p;
+            left.retain(|rt| !p.owed.iter().any(|o| o.1.rt == *rt));
             s.drain(0);
-            rounds += 1;
         }
-        // 每批一百二十多条
-        assert_eq!(rounds, 3);
-        assert!(s.n[0].p.out_stats.dropped > 0);
+        assert!(left.is_empty() && s.n[0].p.out_stats.dropped > 0);
         s.run(60);
         assert_eq!(s.fulls(), [1, 1]);
     }
+}
+/// 缺省的上限:库收到顶(十万条),一个邻居一次全要也记得下;记着的占多少内存,实量不超过按条数算的。
+#[test]
+fn the_default_limit_holds_a_whole_database() {
+    let l = Limits::default();
+    assert!(l.lsas * 2 * REPLY_COST <= l.reply_total && l.reply_total <= PENDING_MAX);
+    let mut s = loaded(true, 0, 100);
+    for i in 0..5_000 {
+        forge(&mut s, 4, &update(&[foreign(true, FAR + i, SN, 100)]));
+        s.drain(0);
+    }
+    let ask = request(true, (0..5_000).map(|i| FAR + i));
+    let was = live::bytes();
+    forge(&mut s, 3, &ask);
+    let grew = live::bytes() - was;
+    println!("5000: {grew} 字节");
+    assert_eq!(owed(&s, 0), 5_000);
+    assert!(grew <= (5_000 * REPLY_COST) as i64, "{grew}");
+    s.drain(0);
+    assert_eq!((owed(&s, 0), s.n[0].p.out_stats.dropped), (0, 0));
 }
 
 /// 应答到了上限,hello、确认、泛洪照样进得去。
 #[test]
 fn the_limit_only_holds_back_replies() {
-    let mut s = loaded(true, 300, 65_400);
+    let mut s = loaded(true, 300, 5_000);
+    limit(&mut s, 100);
     let all = request(true, (0..300).map(|i| FAR + i));
     forge(&mut s, 3, &all);
     assert!(s.n[0].p.out_stats.dropped > 0);
     s.n[0].p.limits.reply_total = 0;
+    let had = owed(&s, 0);
     let kinds = |s: &Sim| {
         let mut n = [0; 6];
         for o in &s.n[0].p.out {
@@ -2066,7 +2094,7 @@ fn the_limit_only_holds_back_replies() {
         .p
         .send_hello(iface, crate::packet::Hello::Normal, None, s.now);
     // 收到同一份:直接确认
-    let same = foreign(true, FAR, SN, 65_400);
+    let same = foreign(true, FAR, SN, 5_000);
     forge(&mut s, 4, &update(&[same]));
     // 自己的一条新 LSA:泛洪
     let (net, now) = (net("198.51.100.0/24"), s.now);
@@ -2078,7 +2106,242 @@ fn the_limit_only_holds_back_replies() {
     assert_eq!(is[4], was[4] + 1, "泛洪");
     assert_eq!(is[5], was[5] + 1, "确认");
     forge(&mut s, 3, &all);
-    assert_eq!(kinds(&s), is, "应答不该再进");
+    assert_eq!((kinds(&s), owed(&s, 0)), (is, had), "应答不该再进");
+}
+
+/// 几个邻居同时来要大库:一家一个轮着发;一次只许取一点时到量就停,别的报文不受限;
+/// 一家的发完了,它再要同一条就照答,不管别家还排着多少。
+#[test]
+fn replies_take_turns_between_neighbors() {
+    let mut s = star(true, 3);
+    s.run(30);
+    for i in 0..30 {
+        let big = foreign(true, FAR + i, SN, 65_400);
+        forge(&mut s, 4, &update(&[big]));
+        s.drain(0);
+        s.q.clear();
+    }
+    s.run(30);
+    let ids: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
+    let link = |s: &Sim, o: &Output| match o {
+        Output::Send { iface, data, .. } if data[1] == 4 => {
+            let of = |n: &NeighId| s.n[0].p.neighs[n].iface == *iface;
+            Some(ids.iter().position(of).unwrap())
+        }
+        _ => None,
+    };
+    let ask = |s: &mut Sim, from: usize, r: std::ops::Range<u32>| {
+        let now = s.now;
+        let (iface, k) = forged(s, from, 3, &request(true, r.map(|i| FAR + i)));
+        let r = Rx {
+            iface,
+            src: k.src,
+            dst: k.dst,
+            ttl: Some(k.ttl),
+            data: &k.data,
+        };
+        s.n[0].p.rx(now, r);
+    };
+    // 头一家要 10 条,后两家各 5 条
+    ask(&mut s, 1, 0..10);
+    ask(&mut s, 2, 0..5);
+    ask(&mut s, 3, 10..15);
+    let mut order = vec![];
+    // 一次只许取两个
+    while owed(&s, 0) > 0 {
+        let (mut room, mut n) = (120 << 10, 0);
+        while let Some(o) = s.n[0].p.pop_output_within(&mut room, s.now) {
+            order.extend(link(&s, &o));
+            n += 1;
+        }
+        assert!((1..=2).contains(&n), "{n}");
+        s.now.0 += 10_000;
+        // 头一家还排着时,第二家的已经发完:再要就照答
+        if order.len() == 14 {
+            ask(&mut s, 2, 0..1);
+        }
+    }
+    let want: Vec<usize> = std::iter::repeat_n([0, 1, 2], 5).flatten().collect();
+    assert_eq!(order[..14], want[..14]);
+    assert_eq!(order.iter().filter(|x| **x == 1).count(), 6, "{order:?}");
+    assert_eq!(order.len(), 21);
+    assert_eq!((s.n[0].p.out_bytes, owed(&s, 0)), (0, 0));
+}
+
+/// 同一个邻居一口气最多两个大报文,隔 10 毫秒再发;不碍别的邻居,也不碍泛洪和 hello。到点由计时器接着发。
+#[test]
+fn a_burst_to_one_neighbor_is_paced() {
+    let mut s = star(true, 2);
+    s.run(30);
+    for i in 0..30 {
+        let big = foreign(true, FAR + i, SN, 65_400);
+        forge(&mut s, 4, &update(&[big]));
+        s.drain(0);
+        s.q.clear();
+    }
+    s.run(30);
+    let all: Vec<LsaId> = s.n[0].p.db.iter().map(|x| x.0).collect();
+    let big: Vec<LsaId> = {
+        let l = s.n[0].p.db.iter().filter(|(_, e)| e.key.rt >= FAR);
+        l.map(|x| x.0).collect()
+    };
+    let nb: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
+    let link = |s: &Sim, i: IfaceId| nb.iter().position(|n| s.n[0].p.neighs[n].iface == i);
+    let start = s.now;
+    s.n[0].p.send_reply(nb[0], &all, start);
+    s.n[0].p.send_reply(nb[1], &big[..5], start);
+    let mut sent: Vec<(i64, usize)> = vec![];
+    loop {
+        s.n[0].p.poll(s.now);
+        // 照守护进程的做法取:每轮 120 KB,还能发就再来一轮
+        loop {
+            let mut room = 120 << 10;
+            while let Some(o) = s.n[0].p.pop_output_within(&mut room, s.now) {
+                if let Output::Send { iface, data, .. } = o {
+                    if data.len() > 60_000 {
+                        sent.push((s.now.0 - start.0, link(&s, iface).unwrap()));
+                    }
+                }
+            }
+            if !s.n[0].p.has_replies() {
+                break;
+            }
+        }
+        if owed(&s, 0) == 0 {
+            break;
+        }
+        s.now = s.n[0].p.next_deadline().unwrap().max(s.now);
+        assert!(s.now.0 - start.0 < S, "停住了,没有计时器来接着发");
+    }
+    let to = |n: usize| -> Vec<i64> { sent.iter().filter(|x| x.1 == n).map(|x| x.0).collect() };
+    let (a, b) = (to(0), to(1));
+    assert_eq!((a.len(), b.len()), (30, 5));
+    for l in [&a, &b] {
+        for w in l.windows(3) {
+            assert!(w[2] - w[0] >= 10_000, "10 毫秒里发了三个:{l:?}");
+        }
+    }
+    // 第二家不用等第一家;第一家一共十五口气
+    assert_eq!((b[4], a[29] / 10_000), (20_000, 14), "{a:?} {b:?}");
+}
+
+/// 有的 LSA 大得这个接口发不了:跳过它接着往下发,不对着它空转,也不卡住排在后面的和别的邻居;再要一次也一样。
+#[test]
+fn an_lsa_too_big_to_send_is_skipped() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        for v2 in [true, false] {
+            skips_the_too_big(v2);
+        }
+        tx.send(()).unwrap();
+    });
+    // 空转的话永远等不到
+    let r = rx.recv_timeout(std::time::Duration::from_secs(60));
+    assert_ne!(r, Err(std::sync::mpsc::RecvTimeoutError::Timeout), "空转");
+    t.join().unwrap();
+}
+fn skips_the_too_big(v2: bool) {
+    let mut s = star(v2, 2);
+    s.run(30);
+    for (i, len) in [5_000, 200, 5_000, 200].into_iter().enumerate() {
+        let x = foreign(v2, FAR + i as u32, SN, len);
+        forge(&mut s, 4, &update(&[x]));
+        s.drain(0);
+    }
+    for i in s.n[0].p.ifaces.values_mut() {
+        i.cf.rx_buffer = 2_000;
+    }
+    let nb: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
+    let ids: Vec<LsaId> = (0..4)
+        .map(|i| {
+            let mut l = s.n[0].p.db.iter();
+            l.find(|(_, e)| e.key.rt == FAR + i).unwrap().0
+        })
+        .collect();
+    // 只有太大的;太大的在最前、夹在中间、在最后
+    for (a, b, want) in [
+        (&ids[..1], &ids[..0], [vec![], vec![]]),
+        (&ids[..], &ids[1..3], [vec![1, 3], vec![1]]),
+    ] {
+        for _ in 0..2 {
+            s.n[0].logs.clear();
+            s.n[0].p.send_reply(nb[0], a, s.now);
+            s.n[0].p.send_reply(nb[1], b, s.now);
+            let mut got = [vec![], vec![]];
+            let mut room = usize::MAX;
+            while let Some(o) = s.n[0].p.pop_output_within(&mut room, s.now) {
+                let Output::Send { iface, data, .. } = o else {
+                    if let Output::Log(l, m) = o {
+                        s.n[0].logs.push((l, m));
+                    }
+                    continue;
+                };
+                assert_eq!(data[1], 4);
+                let to = nb.iter().position(|n| s.n[0].p.neighs[n].iface == iface);
+                let mut l = &data[if v2 { 28 } else { 20 }..];
+                while let Some(h) = LsaHdr::parse(l) {
+                    got[to.unwrap()].push(h.rt - FAR);
+                    l = &l[h.length as usize..];
+                }
+            }
+            assert_eq!(got, want, "v2={v2}");
+            assert_eq!((owed(&s, 0), s.n[0].p.has_replies()), (0, false));
+            assert_eq!(s.n[0].p.reply_at, None);
+            s.now.0 += S;
+        }
+    }
+    assert!(said(&s, 0, "LSA too large to send"));
+}
+
+/// 各家都刚发过一口气、又没有别的要发:睡到最早的那家到点,不早醒也不睡过头;到点只发到点的那家。
+#[test]
+fn all_neighbors_paced_sleeps_until_the_first_is_due() {
+    let mut s = star(true, 2);
+    s.run(30);
+    for i in 0..6 {
+        let big = foreign(true, FAR + i, SN, 65_400);
+        forge(&mut s, 4, &update(&[big]));
+        s.drain(0);
+        s.q.clear();
+    }
+    s.run(30);
+    let big: Vec<LsaId> = {
+        let l = s.n[0].p.db.iter().filter(|(_, e)| e.key.rt >= FAR);
+        l.map(|x| x.0).collect()
+    };
+    let nb: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
+    let start = s.now;
+    // 到 `at` 醒来,照守护进程的做法取;返回两家各发了几个、下次几时醒
+    let wake = |s: &mut Sim, at: i64| {
+        s.now = BTime(start.0 + at);
+        s.n[0].p.poll(s.now);
+        let mut sent = [0, 0];
+        loop {
+            let mut room = 120 << 10;
+            while let Some(o) = s.n[0].p.pop_output_within(&mut room, s.now) {
+                if let Output::Send { iface, .. } = o {
+                    sent[(s.n[0].p.neighs[&nb[1]].iface == iface) as usize] += 1;
+                }
+            }
+            if !s.n[0].p.has_replies() {
+                break;
+            }
+        }
+        assert!(s.n[0].p.out.is_empty());
+        (sent, s.n[0].p.next_deadline().unwrap().0 - start.0)
+    };
+    // 两家前后差 4 毫秒
+    s.n[0].p.send_reply(nb[0], &big, start);
+    assert_eq!(wake(&mut s, 0), ([2, 0], 10_000));
+    s.n[0].p.send_reply(nb[1], &big, s.now);
+    assert_eq!(wake(&mut s, 4_000), ([0, 2], 10_000));
+    // 为别的事提前醒来:不发,时刻不变
+    assert_eq!(wake(&mut s, 9_999), ([0, 0], 10_000));
+    assert_eq!(wake(&mut s, 10_000), ([2, 0], 14_000));
+    assert_eq!(wake(&mut s, 14_000), ([0, 2], 20_000));
+    // 醒晚了:两家都到点,一起发
+    assert_eq!(wake(&mut s, 30_000).0, [2, 2]);
+    assert_eq!((owed(&s, 0), s.n[0].p.reply_at), (0, None));
 }
 
 /// 上限很小、一批答不完:每过一个重传间隔补一段,最后到 Full,库也齐。
@@ -2088,8 +2351,7 @@ fn adjacency_completes_even_when_replies_are_dropped() {
     s.up[0] = false;
     s.run(20);
     assert_eq!(s.fulls(), [0, 0]);
-    s.n[0].p.limits.reply_min = 200_000;
-    s.n[0].p.limits.reply_max = 200_000;
+    limit(&mut s, 80);
     s.up[0] = true;
     s.run(200);
     assert!(s.n[0].p.out_stats.dropped > 0, "没碰到上限,没测到");
@@ -2135,6 +2397,7 @@ fn seven_neighbors_syncing_at_once_lose_nothing() {
             }
             s.run(5);
             s.up.fill(true);
+            s.paced = true;
             s.batch = true;
             s.run(150);
             assert_eq!(s.fulls(), [7, 1, 1, 1, 1, 1, 1, 1]);
@@ -2154,7 +2417,7 @@ fn seven_neighbors_syncing_at_once_lose_nothing() {
                 o.neigh_peak > 0 && o.reply_peak >= 5 * o.neigh_peak,
                 "{o:?}"
             );
-            assert!(o.reply_peak < REPLY_MAX, "{o:?}");
+            assert!(o.reply_peak < PENDING_MAX / 8, "{o:?}");
         }
     }
 }
@@ -2176,11 +2439,14 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
     s.run(10);
     let owed: usize = s.n[0].p.neighs.values().map(|n| n.lsrt.len()).sum();
     assert_eq!(owed, 0, "还有没确认的");
+    // 一共记 512 条:四个坏的各要 100 条就快满了
+    const ROOM: usize = 512;
+    limit(&mut s, ROOM);
     // 原来六台从此只由这里冒充:停掉,不收不发。发来的请求也让 0 号认为它们还在
     let now = s.now;
     for n in &mut s.n[1..=OLD] {
         n.p.shutdown(now);
-        while n.p.pop_output().is_some() {}
+        while n.p.pop_output(now).is_some() {}
         n.dead = true;
     }
     s.batch = true;
@@ -2200,12 +2466,12 @@ fn sync_beside(bad: usize, lsas: u32) -> i64 {
     }
     let o = s.n[0].p.out_stats;
     println!("{bad} 个坏邻居:{o:?}");
-    assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
+    assert!(o.reply_peak <= ROOM * REPLY_COST, "{o:?}");
     assert_eq!(s.n[0].p.full_neighbors(), GOOD, "原来的邻居掉了,没测到");
     assert_eq!(s.n[GOOD].p.db.len(), s.n[0].p.db.len());
     if bad > 0 {
         assert!(
-            o.dropped > 0 && o.reply_peak > PENDING_MAX / 2,
+            o.dropped > 0 && o.reply_peak > ROOM * REPLY_COST / 2,
             "没占满:{o:?}"
         );
     }
@@ -2233,14 +2499,12 @@ fn a_good_neighbor_syncs_while_bad_ones_fill_the_queue() {
     }
 }
 
-/// 库大到碰得到上限,七个正常邻居同时来要:都到 Full,比独自同步多出的不超过
-/// 库字节 ÷ 单个邻居上限(向上取整)个重传间隔。
+/// 二十兆的库,七个正常邻居同时来要:只记着要哪几条,碰不到上限,一条不丢,不比独自同步慢。
 #[test]
-fn a_database_beyond_the_limit_still_reaches_everyone() {
+fn a_huge_database_reaches_everyone_at_once() {
     const LSAS: u32 = 300;
     let time = |links: usize| {
         let mut s = star(true, 7);
-        s.up[0] = true;
         s.up[1..].fill(false);
         s.run(30);
         for i in 0..LSAS {
@@ -2254,39 +2518,256 @@ fn a_database_beyond_the_limit_still_reaches_everyone() {
         s.run(20);
         assert_eq!(s.n[0].p.full_neighbors(), 0);
         s.n[0].p.out_stats = OutStats::default();
+        s.paced = true;
         s.batch = true;
         s.up[..links].fill(true);
         let start = s.now.0;
-        let (mut total, mut batches) = (OutStats::default(), 0);
         while s.n[0].p.full_neighbors() < links
             || s.n[1..=links].iter().any(|n| n.p.full_neighbors() == 0)
         {
             s.run(1);
-            // 每秒正好一批
-            let o = s.n[0].p.take_out_stats();
-            batches += (o.neigh_peak > 0) as u32;
-            total.peak = total.peak.max(o.peak);
-            total.neigh_peak = total.neigh_peak.max(o.neigh_peak);
-            total.reply_peak = total.reply_peak.max(o.reply_peak);
-            total.dropped += o.dropped;
             assert!(s.now.0 - start < 300 * S, "{links} 个邻居:到不了 Full");
         }
         for n in &s.n[1..=links] {
             assert_eq!(n.p.db.len(), s.n[0].p.db.len());
         }
-        let bytes = s.n[0].p.db.bytes;
-        ((s.now.0 - start) / S, bytes, total, batches)
+        ((s.now.0 - start) / S, s.n[0].p.out_stats)
     };
-    let (alone, bytes, _, one) = time(1);
-    let (all, _, o, many) = time(7);
-    let n = bytes.div_ceil(REPLY_MAX) as i64;
-    println!(
-        "库 {bytes} 字节,一个邻居 {alone} 秒 {one} 批,七个 {all} 秒 {many} 批,界是多 {} 秒;{o:?}",
-        n * 5
-    );
-    assert!(o.dropped > 0, "没碰到上限,没测到");
-    assert!(o.reply_peak <= PENDING_MAX, "{o:?}");
-    assert!(all - alone <= n * 5, "一个 {alone} 秒,七个 {all} 秒");
+    let ((alone, _), (all, o)) = (time(1), time(7));
+    println!("一个邻居 {alone} 秒,七个 {all} 秒;{o:?}");
+    assert_eq!(o.dropped, 0);
+    assert!(o.reply_peak > 0 && o.reply_peak < 1 << 20, "{o:?}");
+    assert!(all <= alone + 1, "一个 {alone} 秒,七个 {all} 秒");
+}
+
+/// 0 号接 1 号,带认证,库里另有三百条;`k` 是口令编号。
+fn signed(v2: bool, alg: Option<Alg>) -> Sim {
+    let mut s = pair(v2, IfaceKind::Ptp, |c| key(c, 1, alg));
+    s.check = false;
+    s.run(30);
+    for i in 0..300 {
+        let n = match v2 {
+            true => format!("198.18.{}.{}/30", i / 64, i % 64 * 4),
+            false => format!("2001:db8:{i:x}::/48"),
+        };
+        s.export(0, &n, Some(ExportRoute::default()));
+    }
+    s.run(30);
+    assert_eq!(s.fulls(), [1, 1]);
+    s
+}
+fn key(c: &mut OspfConfig, id: u8, alg: Option<Alg>) {
+    c.areas[0].ifaces[0].auth = AuthType::Cryptographic;
+    c.areas[0].ifaces[0].passwords = Arc::new([Password::new(id, format!("key{id}"), alg)]);
+}
+/// 1 号把整库要一遍,先不取。
+fn ask_all(s: &mut Sim) {
+    let ids: Vec<LsaId> = s.n[0].p.db.iter().map(|x| x.0).collect();
+    let nb = *s.n[0].p.neighs.keys().next().unwrap();
+    s.n[0].p.send_reply(nb, &ids, s.now);
+    assert!(s.n[0].p.has_replies());
+}
+fn refused(s: &mut Sim) -> Vec<String> {
+    s.drain(1);
+    let l = s.n[1].logs.iter().filter(|l| l.0 == Level::Auth);
+    l.map(|l| l.1.clone()).collect()
+}
+
+/// 应答排着队时不停地泛洪,泛洪先发:认证的序号要照发出的次序,不能是排队的次序,不然对方把应答当重放丢掉。
+#[test]
+fn replies_are_signed_when_they_leave() {
+    let mut bad = vec![];
+    // v2 的 `None` 是 MD5
+    for (v2, alg) in [
+        (true, None),
+        (true, Some(Alg::HmacSha256)),
+        (false, Some(Alg::HmacSha256)),
+    ] {
+        let mut s = signed(v2, alg);
+        ask_all(&mut s);
+        let (mut floods, mut updates) = (0, 0);
+        while s.n[0].p.has_replies() {
+            // v2 的序号隔一秒以上才加
+            s.now.0 += 2 * S;
+            for m in 0..20 {
+                let (n, now) = (
+                    if v2 {
+                        "203.0.113.0/24"
+                    } else {
+                        "2001:db8:ffff::/48"
+                    },
+                    s.now,
+                );
+                let r = (m % 2 == 0).then(ExportRoute::default);
+                s.n[0].p.handle(
+                    now,
+                    Input::Export {
+                        net: net(n),
+                        route: r,
+                    },
+                );
+                s.n[0].p.flood_event(now);
+            }
+            floods += pending(&s, 0).1;
+            let mut room = 1;
+            while let Some(l) = carry(&mut s, 0, &mut room) {
+                updates += !l.is_empty() as usize;
+            }
+        }
+        assert!(floods > 0 && updates >= floods + 5, "{floods} {updates}");
+        if let Some(l) = refused(&mut s).first() {
+            bad.push(format!("v2={v2} {alg:?}:{l}"));
+            continue;
+        }
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1]);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+/// 应答排着队时两头换了口令:排着的也用新的。
+#[test]
+fn queued_replies_use_the_new_key() {
+    let mut bad = vec![];
+    for (v2, alg) in [
+        (true, None),
+        (true, Some(Alg::HmacSha256)),
+        (false, Some(Alg::HmacSha256)),
+    ] {
+        let mut s = signed(v2, alg);
+        ask_all(&mut s);
+        for i in 0..2 {
+            let mut c = (**s.n[i].p.config()).clone();
+            key(&mut c, 2, alg);
+            c.finish(false).unwrap();
+            assert!(s.n[i].p.reconfigure(s.now, Arc::new(c)));
+        }
+        let (mut n, mut room) = (0, usize::MAX);
+        while carry(&mut s, 0, &mut room).is_some() {
+            n += 1;
+        }
+        assert!(n >= 5, "{n}");
+        if let Some(l) = refused(&mut s).first() {
+            bad.push(format!("v2={v2} {alg:?}:{l}"));
+            continue;
+        }
+        s.run(60);
+        assert_eq!(s.fulls(), [1, 1]);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+/// 从 `from` 号取一个报文交给对面那台。返回里面带的 LSA(不是 LSUPD 的为空);没有了返回 `None`。
+fn carry(s: &mut Sim, from: usize, room: &mut usize) -> Option<Vec<LsaHdr>> {
+    let at = if s.v2 { 28 } else { 20 };
+    loop {
+        let o = s.n[from].p.pop_output_within(room, s.now)?;
+        let Output::Send { iface, dst, data } = o else {
+            continue;
+        };
+        let r = Rx {
+            iface: *s.n[1 - from].socks.keys().next().unwrap(),
+            src: s.n[from].socks[&iface].local,
+            dst,
+            ttl: Some(1),
+            data: &data,
+        };
+        s.n[1 - from].p.rx(s.now, r);
+        let (mut l, mut at) = (vec![], at);
+        while data[1] == 4 && at + HDR <= data.len() {
+            let h = LsaHdr::parse(&data[at..]).unwrap();
+            at += h.length as usize;
+            l.push(h);
+        }
+        return Some(l);
+    }
+}
+/// 应答排着队时,一条换了新版本、一条撤掉并且对方确认了、一条没动:对端收到的是新的那版和没动的,撤掉的不能再来。
+#[test]
+fn replies_carry_what_the_database_has_now() {
+    let mut bad = vec![];
+    for v2 in [true, false] {
+        let mut s = pair(v2, IfaceKind::Ptp, |_| {});
+        s.check = false;
+        s.run(30);
+        let nets = match v2 {
+            true => ["198.18.0.0/24", "198.18.1.0/24", "198.18.2.0/24"],
+            false => ["2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"],
+        };
+        // 各条在库里的身份,按加进去的次序
+        let mut keys: Vec<Key> = vec![];
+        for n in nets {
+            s.export(0, n, Some(ExportRoute::default()));
+            s.run(1);
+            let l = s.n[0].p.db.iter().map(|x| x.1.key);
+            let new: Vec<Key> = l
+                .filter(|k| is_external(k.ty) && !keys.contains(k))
+                .collect();
+            assert_eq!(new.len(), 1);
+            keys.extend(new);
+        }
+        // 自己的 LSA 隔 5 秒才许换新版本
+        s.run(20);
+        let has = |s: &Sim, i: usize, k: &Key| {
+            let p = &s.n[i].p;
+            p.db.find(k).map(|x| p.db.get(x).hdr)
+        };
+        let old: Vec<i32> = keys.iter().map(|k| has(&s, 0, k).unwrap().sn).collect();
+        let ids: Vec<LsaId> = keys.iter().map(|k| s.n[0].p.db.find(k).unwrap()).collect();
+        let nb = *s.n[0].p.neighs.keys().next().unwrap();
+        s.n[0].p.send_reply(nb, &ids, s.now);
+        let better = ExportRoute {
+            metric2: Some(77),
+            ..Default::default()
+        };
+        for (n, route) in [(nets[0], Some(better)), (nets[1], None)] {
+            let e = Input::Export { net: net(n), route };
+            s.n[0].p.handle(s.now, e);
+        }
+        // 泛洪、确认照常来回,应答一条也不许取
+        for _ in 0..20 {
+            s.now.0 += S / 2;
+            for i in 0..2 {
+                s.n[i].p.poll(s.now);
+                while carry(&mut s, i, &mut if i == 0 { 0 } else { usize::MAX }).is_some() {}
+            }
+        }
+        let now = has(&s, 0, &keys[0]).unwrap().sn;
+        assert!(now > old[0], "没换成新版本,没测到");
+        for i in 0..2 {
+            assert!(has(&s, i, &keys[1]).is_none(), "{i} 号还没撤干净,没测到");
+        }
+        assert!(s.n[0].p.has_replies());
+        let (mut got, mut room) = (vec![], usize::MAX);
+        while let Some(l) = carry(&mut s, 0, &mut room) {
+            got.extend(l.into_iter().map(|h| (h.id, h.sn)));
+        }
+        if got.iter().any(|g| g.0 == keys[1].id) {
+            bad.push(format!("v2={v2} 对端收到了已经撤掉的 LSA:{got:x?}"));
+        }
+        got.retain(|g| g.0 != keys[1].id);
+        let want = [(keys[0].id, now), (keys[2].id, old[2])];
+        if got != want {
+            bad.push(format!(
+                "v2={v2} 对端收到的版本不对:{got:x?},该是 {want:x?}"
+            ));
+        }
+        if has(&s, 1, &keys[1]).is_some() {
+            bad.push(format!("v2={v2} 撤掉的又回来了"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+/// 邻接从头来过,以前要的不作数。
+#[test]
+fn a_restarted_adjacency_forgets_what_it_asked() {
+    let mut s = loaded(true, 3, 1_000);
+    forge(&mut s, 3, &request(true, std::iter::once(FAR)));
+    assert!(s.n[0].p.has_replies());
+    let n = s.n[0].p.neighs.values_mut().next().unwrap();
+    n.state = crate::neigh::NState::ExStart;
+    while let Some(o) = s.n[0].p.pop_output(s.now) {
+        assert!(!matches!(o, Output::Send { data, .. } if data[1] == 4));
+    }
+    assert_eq!(owed(&s, 0), 0);
 }
 
 /// 一个邻居一直不确认、每次重传超过 32 MiB,正常邻居的首次同步照样到 Full,而且不比没有它时慢。
@@ -2305,7 +2786,7 @@ fn a_neighbor_that_never_acks_does_not_hold_back_others() {
             // 停掉、不收不发:光标成停掉的话,模拟器还会替它发 hello
             let now = s.now;
             s.n[2].p.shutdown(now);
-            while s.n[2].p.pop_output().is_some() {}
+            while s.n[2].p.pop_output(s.now).is_some() {}
             s.n[2].dead = true;
         }
         let ids: Vec<NeighId> = s.n[0].p.neighs.keys().copied().collect();
@@ -2366,7 +2847,7 @@ fn flooding_does_not_use_up_the_replies() {
         data: &k.data,
     };
     s.n[0].p.rx(s.now, r);
-    assert_eq!(pending(&s, 0).1 - had, 100, "要了 100 条");
+    assert_eq!((pending(&s, 0).1, owed(&s, 0)), (had, 100), "要了 100 条");
     assert_eq!(s.n[0].p.out_stats.dropped, 0);
 }
 
@@ -2746,7 +3227,7 @@ fn without_the_option_nothing_differs() {
             s.n[0].p.shutdown(s.now);
         }
         let mut out: Vec<String> = vec![];
-        while let Some(o) = s.n[0].p.pop_output() {
+        while let Some(o) = s.n[0].p.pop_output(s.now) {
             out.push(format!("{o:?}"));
         }
         let c = s.n[0].p.config().clone();
@@ -2898,7 +3379,7 @@ fn checking_recovery_stays_cheap_with_a_big_database() {
         assert_eq!(s.n[0].p.recovered(), Ok(true));
         for i in 0..20_000 {
             forge(&mut s, 4, &update(&[foreign(v2, FAR + i, SN, 100)]));
-            s.n[0].p.out.clear();
+            while s.n[0].p.pop_output(s.now).is_some() {}
         }
         // 自己那份里的连接重复几千遍,最后一条的开销不同
         let p = &s.n[0].p;

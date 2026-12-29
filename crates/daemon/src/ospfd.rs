@@ -229,9 +229,9 @@ struct Worker {
 pub struct Pending {
     pub peak: AtomicUsize,
     pub neigh_peak: AtomicUsize,
-    /// 给各邻居的数据库应答之和的峰值,上限管的是它。
+    /// 记着各邻居要哪几条占的内存的峰值,上限管的是它。
     pub reply_peak: AtomicUsize,
-    /// 累计:到上限没答的、同一批里重复没再答的 LSA 条数。
+    /// 累计:到上限没答的、已经排着没再记的 LSA 条数。
     pub dropped: AtomicU64,
     pub repeated: AtomicU64,
 }
@@ -248,6 +248,8 @@ pub static PENDING: Pending = Pending {
 const SLOTS: usize = 1024;
 /// 一次事件从一个套接字最多收多少个,收完让计时器和别的套接字跑一轮。
 const RX_TURN: usize = 32;
+/// 一轮里给邻居的数据库应答最多发多少字节左右,发完先去收别的套接字。最大的报文两个;平常的库一轮就发完。
+const REPLY_TURN: usize = 120 << 10;
 /// 判邻居失联之前每个套接字最多收多少个。比接收缓冲装得下的多(每个至少占 768 字节),
 /// 所以醒来时已经在排队的一定读得完;之后才到的不算积压,被洪水冲时也不会一直收下去。
 const RX_DRAIN: usize = 4096;
@@ -491,7 +493,7 @@ impl Worker {
             return;
         };
         let s = x.p.take_out_stats();
-        if s.peak > 0 {
+        if s != Default::default() {
             PENDING.peak.fetch_max(s.peak, Relaxed);
             PENDING.neigh_peak.fetch_max(s.neigh_peak, Relaxed);
             PENDING.reply_peak.fetch_max(s.reply_peak, Relaxed);
@@ -500,7 +502,8 @@ impl Worker {
             PENDING.dropped.fetch_add(s.dropped, Relaxed);
             PENDING.repeated.fetch_add(s.repeated, Relaxed);
         }
-        while let Some(o) = x.p.pop_output() {
+        let (mut room, now) = (REPLY_TURN, BTime::now());
+        while let Some(o) = x.p.pop_output_within(&mut room, now) {
             let mut err = None;
             match o {
                 Output::Open(s) => {
@@ -575,6 +578,10 @@ impl Worker {
                     self.back.give(Back::Log(BLevel::Error, m));
                 }
             }
+        }
+        if x.p.has_replies() {
+            // 先收一轮别的邻居的请求,再接着发
+            self.r.mailbox().set_flag(2 * x.slot);
         }
     }
 
