@@ -17,6 +17,8 @@ const TX_BUFFER: usize = 4096;
 const REPEAT: i64 = 3600 * SEC;
 /// 收齐过之后,接连几次一个字节也没收到就换一个地址。
 const MUTE_LIMIT: u8 = 3;
+/// 两次等满重试间隔之间,最多几次不等就重连。正好够从版本 2 降到 0:高的两版各再试一次,各降一次。
+const QUICK: u8 = 4;
 /// 换了核对服务器的依据以后,照旧依据收的 ROA 最多再留几秒。留着是为了不让过滤一下子放空,
 /// 但不能让已经不被信任的服务器决定留多久:`expire` 可能就是它给的,最多两天。
 const DOUBT_LIMIT: u32 = 600;
@@ -260,6 +262,12 @@ pub struct Rpki {
     fed: bool,
     /// 接连几次连上了、查询发了、一个字节也没收到。收到任何东西就从头数。
     mute: u8,
+    /// 现在的版本是没有回音时猜着降的,不是对方说的。
+    guessed: bool,
+    /// 这一版刚问过一次,没有回音就断了,正在再试。
+    twice: bool,
+    /// 上次等满重试间隔以来,不等就重连了几次,见 [`hurry`](Self::hurry)。
+    quick: u8,
     /// 换过核对服务器的依据,手里的还是照旧依据收的:留到这时为止。收齐一次就不用管了。
     doubt: Option<BTime>,
     /// 什么时候看该不该清。
@@ -303,6 +311,9 @@ impl Rpki {
             heard: false,
             fed: false,
             mute: 0,
+            guessed: false,
+            twice: false,
+            quick: 0,
             doubt: None,
             t_doubt: None,
             failures: vec![],
@@ -570,13 +581,14 @@ impl Rpki {
             why
         };
         if !self.connected {
+            self.unguess();
             let n = self.next_retry();
             self.failed(&format!("cannot connect: {why}"), &n);
             self.go(State::Transport);
         } else if self.heard {
             self.lost(&format!("connection lost: {why}"));
         } else {
-            self.ignored(&format!("connection lost before any reply: {why}"));
+            self.ignored(&format!("connection lost before any reply: {why}"), true);
         }
     }
 
@@ -594,14 +606,24 @@ impl Rpki {
     /// 查询发了,一个字节也没回来。有的服务器遇到不认识的版本不报错,直接断开或不理,
     /// 所以还没收齐过时降一版马上再试;BIRD 会一直用原来的版本等重试间隔。
     ///
+    /// 断开(`cut`)的,同一版马上再试一次,接连两次才降:服务器正好在停,或者一个地址后面有许多台、
+    /// 连着的那台撤了,看起来都一样,而降了以后不再往上试。不断也不理的已经等满了一个重试间隔,一次就降。
+    ///
     /// 这次起动以来收齐过的不降,同 BIRD:这一版它认识,多半只是网络或服务器一时不行。降了反而危险:
     /// 对方不认识低版本、回个错误,协议就要重起,手里的 ROA 全清掉。
-    fn ignored(&mut self, why: &str) {
+    fn ignored(&mut self, why: &str, cut: bool) {
         let first = self.last_update.is_none();
-        if first && self.version > self.cf.min_version {
+        if first && self.version > self.cf.min_version && self.hurry() {
+            if cut && !std::mem::replace(&mut self.twice, true) {
+                let v = self.version;
+                self.failed(why, &format!("trying version {v} once more now"));
+                self.go(State::FastReconnect);
+                return;
+            }
+            self.twice = false;
             let v = self.version - 1;
             self.failed(why, &format!("trying version {v} now"));
-            self.version = v;
+            (self.version, self.guessed) = (v, true);
             self.go(State::FastReconnect);
             return;
         }
@@ -610,13 +632,33 @@ impl Rpki {
         self.mute = self.mute.saturating_add(1);
         // 这个地址哪一版都不行,或者接连几次都这样:下一轮换一个地址
         let spent = first || self.mute >= MUTE_LIMIT;
+        self.twice = false;
         if first {
-            self.version = self.cf.max_version;
+            (self.version, self.guessed) = (self.cf.max_version, false);
         }
         self.go(State::Transport);
         if spent {
             self.mute = 0;
             self.out.push_back(Output::Spent);
+        }
+    }
+
+    /// 还能不能不等就重连。两次等满重试间隔之间最多 [`QUICK`] 次,只有等满了才重新数:
+    /// 别的计数遇到"连不上"会从头来,几个地址轮着"接受了就断"和"连不上"时,光靠它们会一直猛连。
+    fn hurry(&mut self) -> bool {
+        let ok = self.quick < QUICK;
+        self.quick += u8::from(ok);
+        ok
+    }
+
+    /// 猜着降了版本,紧接着连都连不上:刚才没有回音是服务器正好停了,不是不认识版本,下一次从最高版来。
+    /// 不然它起来以后就用低版本收齐,以后不再往上试;ASPA 只有版本 2 才有,会一直空着。
+    ///
+    /// 用猜的版本收齐过,就是猜对了,不动。
+    fn unguess(&mut self) {
+        self.twice = false;
+        if std::mem::take(&mut self.guessed) && self.last_update.is_none() {
+            self.version = self.cf.max_version;
         }
     }
 
@@ -633,7 +675,7 @@ impl Rpki {
         if (self.cf.min_version..=self.cf.max_version).contains(&ver) && ver != v {
             let n = self.next_retry();
             self.failed(why, &format!("keeping the ROAs, {n} with version {ver}"));
-            self.version = ver;
+            (self.version, self.guessed) = (ver, false);
             self.go(State::Transport);
         } else {
             self.lost(why);
@@ -647,6 +689,7 @@ impl Rpki {
     /// 这个地址连不上,马上换同一个主机名的下一个。
     pub fn skipped(&mut self, now: BTime, why: &str) {
         self.now = now;
+        self.unguess();
         self.failed(&format!("cannot connect: {why}"), "trying the next address");
     }
 
@@ -734,6 +777,7 @@ impl Rpki {
             }
         }
         if due(&mut self.t_retry) {
+            self.quick = 0;
             match self.state {
                 State::Established | State::Down => {}
                 State::Connecting | State::SyncStart | State::SyncRunning => {
@@ -741,13 +785,14 @@ impl Rpki {
                         let r = self.retry;
                         self.trace(D_EVENTS, format_args!("Sync takes more time than retry interval {r}s, resetting connection."));
                         if !self.connected {
+                            self.unguess();
                             let n = self.next_retry();
                             self.failed(&format!("cannot connect: no answer for {r} s"), &n);
                             self.go(State::Transport);
                         } else if self.heard {
                             self.lost(&unfinished("retry", r));
                         } else {
-                            self.ignored(&format!("no reply for {r} s"));
+                            self.ignored(&format!("no reply for {r} s"), false);
                         }
                     }
                 }
@@ -768,6 +813,7 @@ impl Rpki {
         if !data.is_empty() {
             self.heard = true;
             self.mute = 0;
+            self.twice = false;
         }
         let mut buf = std::mem::take(&mut self.rx);
         buf.extend_from_slice(data);
@@ -809,7 +855,7 @@ impl Rpki {
                     D_EVENTS,
                     format_args!("Downgrade session to {host}:{port} from {v} to {ver} version"),
                 );
-                self.version = ver;
+                (self.version, self.guessed) = (ver, false);
             } else if self.holding() {
                 self.send_error(
                     ErrorCode::UnsupportedVersion,
@@ -1077,12 +1123,17 @@ impl Rpki {
                         D_EVENTS,
                         format_args!("Downgrading from protocol version {v} to version {ver}"),
                     );
-                    self.failed(
-                        "the server does not support this version",
-                        &format!("trying version {ver} now"),
-                    );
-                    self.version = ver;
-                    self.go(State::FastReconnect);
+                    let now = self.hurry();
+                    let then = match now {
+                        true => format!("trying version {ver} now"),
+                        false => format!("{} with version {ver}", self.next_retry()),
+                    };
+                    self.failed("the server does not support this version", &then);
+                    (self.version, self.guessed) = (ver, false);
+                    self.go(match now {
+                        true => State::FastReconnect,
+                        false => State::Transport,
+                    });
                 } else if self.holding() {
                     self.disagree(
                         ver,
@@ -1152,7 +1203,7 @@ impl Rpki {
             timers || old.ssh != new.ssh,
         );
         if lower {
-            self.version = new.max_version;
+            (self.version, self.guessed) = (new.max_version, false);
         }
         for (o, n, cur) in [
             (old.refresh, new.refresh, &mut self.refresh),

@@ -20,7 +20,7 @@ DIFF = {
     "mute:按次序试过的版本": (["2"], ["2", "1"]),
     "mute:几秒收齐": ("没收齐", "6 到 9 秒"),
     "never:按次序试过的版本": (["2"], ["2", "1", "0", "2"]),
-    "never:16 秒里连了几次": ("2 到 4 次", "8 到 10 次"),
+    "never:16 秒里连了几次": ("2 到 4 次", "13 到 16 次"),  # 断开的同一版再试一次才降:一轮 2、2、1、1、0 五次
     "第一个地址连不上:换不换第二个": ("没收齐", "收齐"),
     "第一个地址close:34 秒里问过第二个地址没有": (False, True),
     "第一个地址close:34 秒时": ("没收齐", "收齐"),
@@ -98,7 +98,7 @@ def run(t):
         w = when.get(k)
         rec(f"{k}:几秒收齐", "没收齐" if w is None else "3 秒内" if w < 3 else "6 到 9 秒" if 5.5 < w < 9 else f"{w:.1f}")
     rec("第一个地址连不上:换不换第二个", "收齐" if "Established" in d("show protocols second").text else "没收齐")
-    rec("never:16 秒里连了几次", "2 到 4 次" if 2 <= len(asked("never")) <= 4 else "8 到 10 次" if 8 <= len(asked("never")) <= 10 else len(asked("never")))
+    rec("never:16 秒里连了几次", "2 到 4 次" if 2 <= len(asked("never")) <= 4 else "13 到 16 次" if 13 <= len(asked("never")) <= 16 else len(asked("never")))
     # 断开的约一个 retry、不理的约四个 retry 之后轮到第二个地址
     while time.monotonic() - t0 < 34:
         time.sleep(0.5)
@@ -123,5 +123,6 @@ def run(t):
     if d.impl != "bird":
         x = [x.split("<WARN> ")[1] for x in d.log().split("\n") if "<WARN>" in x and "RTR server" in x]
         n = sum(x.startswith("never:") for x in x)
-        if not all(any(y.startswith(k + ":") for y in x) for k in HOW) or n != 3:
+        # 一样的失败一小时只写一行:哪版都断开的,一轮五次各不相同(2、2、1、1、0),后面几轮不再写
+        if not all(any(y.startswith(k + ":") for y in x) for k in HOW) or n != 5:
             raise lab.Fail(f"失败日志不对(never {n} 行):" + "\n".join(x))

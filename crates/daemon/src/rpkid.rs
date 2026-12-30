@@ -1119,7 +1119,12 @@ mod tests {
             within("换到第二个地址", Duration::from_secs(15), || {
                 valid(&rib, 1)
             });
-            assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2)]);
+            // 断开的同一版再试一次才降
+            let want: &[_] = match bad {
+                How::Shut => &[(0, 2), (0, 2), (0, 1), (0, 1), (0, 0), (1, 2)],
+                _ => &[(0, 2), (0, 1), (0, 0), (1, 2)],
+            };
+            assert_eq!(c.asked(), want);
             assert!(c.waits()[0] >= 900, "{:?}", c.waits());
             assert!(mb
                 .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
@@ -1140,7 +1145,8 @@ mod tests {
         within("回到第一个地址", Duration::from_secs(15), || {
             valid(&rib, 1)
         });
-        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (0, 2)]);
+        let want = [(0, 2), (0, 2), (0, 1), (0, 1), (0, 0), (1, 2), (0, 2)];
+        assert_eq!(c.asked(), want);
         within("那半份清掉", Duration::from_secs(5), || {
             !valid(&rib, 2)
         });
@@ -1189,7 +1195,8 @@ mod tests {
         let c = Caches::new(&[How::Shut, How::Old]);
         let mb = against(&c, &rib, main, both);
         within("收齐", Duration::from_secs(15), || valid(&rib, 1));
-        assert_eq!(c.asked(), [(0, 2), (0, 1), (0, 0), (1, 2), (1, 0)]);
+        let want = [(0, 2), (0, 2), (0, 1), (0, 1), (0, 0), (1, 2), (1, 0)];
+        assert_eq!(c.asked(), want);
         assert!(mb
             .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))
             .is_ok());
@@ -1203,9 +1210,11 @@ mod tests {
             let (_r, main, rib) = table();
             let c = Caches::new(&[How::Shut, How::Shut]);
             let mb = against(&c, &rib, main, lookup);
-            within("三轮", Duration::from_secs(15), || c.asked().len() >= 9);
-            let want = [0, second, 0].map(|k| [(k, 2), (k, 1), (k, 0)]).concat();
-            assert_eq!(c.asked()[..9], want);
+            within("三轮", Duration::from_secs(15), || c.asked().len() >= 15);
+            let want = [0, second, 0]
+                .map(|k| [(k, 2), (k, 2), (k, 1), (k, 1), (k, 0)])
+                .concat();
+            assert_eq!(c.asked()[..15], want);
             assert!(c.waits().iter().all(|t| *t >= 900), "{:?}", c.waits());
             assert!(mb
                 .send_wait(Lane::Control, RpkiMsg::Stop(ProtoId(1)))

@@ -408,6 +408,12 @@ impl H {
         assert_eq!(self.last(), Pdu::ResetQuery);
         self.sent.last().unwrap()[0]
     }
+    /// 正连着、问过了:没有回音就断,同一版再试一次还是这样。
+    fn silent(&mut self, ver: u8) {
+        self.drop_conn("");
+        assert_eq!(self.ask(), ver, "同一版要再试一次:{:?}", self.log);
+        self.drop_conn("");
+    }
     fn warned(&self, s: &str) -> usize {
         self.log
             .iter()
@@ -423,30 +429,129 @@ fn full(serial: u32) -> [Pdu<'static>; 3] {
     [RESP, roa(true, "192.0.2.0", 24, 24, 64496), eod(serial, t)]
 }
 
-/// 遇到不认识的版本一声不吭就断开的服务器:马上降一版再连,不等重试间隔。
+/// 遇到不认识的版本一声不吭就断开的服务器:同一版再试一次,还是这样就降一版,都不等重试间隔。
 #[test]
 fn silent_close_downgrades_at_once() {
     for why in ["", "Connection reset by peer"] {
         let mut h = H::new(|_| {});
         assert_eq!(h.ask(), 2);
         h.drop_conn(why);
-        assert_eq!(h.connects, 2, "没有等:{:?}", h.log);
+        assert_eq!(h.ask(), 2);
+        h.drop_conn(why);
+        assert_eq!(h.connects, 3, "没有等:{:?}", h.log);
         assert_eq!(h.ask(), 1);
         h.rx(1, &full(1));
         assert_eq!(h.c.status(), "Established");
         assert_eq!(h.roas.len(), 1);
-        assert_eq!(h.warned("version 2: connection lost before any reply"), 1);
+        assert_eq!(h.warned("version 2: connection lost before any reply"), 2);
         assert_eq!(h.warned("synchronized, protocol version 1"), 1);
         // 已经收齐过:断一次线不再往下降,按重试间隔来
         h.drop_conn(why);
-        assert_eq!(h.connects, 2);
-        for n in 3..5 {
+        assert_eq!(h.connects, 3);
+        for n in 4..6 {
             h.run(21);
             assert_eq!((h.connects, h.ask()), (n, 1));
             h.drop_conn(why);
             assert_eq!(h.connects, n);
         }
         assert_eq!(h.roas.len(), 1, "断线时先留着");
+    }
+}
+
+/// 服务器只是这一刻断了:同一版马上再试一次就好了,不降版。
+#[test]
+fn one_silent_close_is_not_about_the_version() {
+    let mut h = H::new(|_| {});
+    assert_eq!(h.ask(), 2);
+    h.drop_conn("Connection reset by peer");
+    assert_eq!((h.connects, h.ask()), (2, 2), "没有等,也没有降");
+    h.rx(2, &full(1));
+    assert_eq!((h.c.status(), h.roas.len()), ("Established", 1));
+    assert_eq!(h.warned("trying version 2 once more now"), 1);
+    assert_eq!(h.warned("trying version 1"), 0);
+    // 收到过东西、连不上都从头数:中间隔着这些的两次不算接连
+    let mut h = H::new(|c| c.retry.secs = 20);
+    for gap in [true, false, true] {
+        assert_eq!(h.ask(), 2, "{:?}", h.log);
+        h.drop_conn("");
+        if gap {
+            assert_eq!(h.ask(), 2);
+            let s = h.sock.unwrap();
+            h.c.recv(h.now, s, &[2]);
+            h.drop_conn("");
+        } else {
+            h.drop_conn("Connection refused");
+        }
+        h.run(21);
+    }
+    assert_eq!(h.warned("trying version 1"), 0, "{:?}", h.log);
+}
+
+/// 没有回音就断,接着连不上:是服务器停了,不是版本的事,起来以后还从最高版问。
+#[test]
+fn a_guess_is_dropped_when_the_server_turns_out_to_be_gone() {
+    let refused = "Connection refused";
+    let new = || {
+        let mut h = H::new(|c| c.retry.secs = 20);
+        assert_eq!(h.ask(), 2);
+        h.silent(2);
+        h
+    };
+    let mut h = new();
+    h.drop_conn(refused);
+    h.run(21);
+    assert_eq!(h.ask(), 2, "{:?}", h.log);
+    // 连接一直没有应答也一样
+    let mut h = new();
+    h.run(21);
+    h.run(21);
+    assert_eq!(h.ask(), 2, "{:?}", h.log);
+    // 有别的地址时,换过去的那个也从最高版问
+    let mut h = new();
+    h.c.skipped(h.now, refused);
+    assert_eq!(h.ask(), 2);
+    // 真不认识版本 2 的:猜的那版收齐了,之后连不上也不往回换
+    let mut h = new();
+    assert_eq!(h.ask(), 1);
+    h.rx(1, &full(1));
+    h.drop_conn("");
+    h.run(21);
+    h.drop_conn(refused);
+    h.run(21);
+    assert_eq!(h.ask(), 1);
+    // 对方说的版本不是猜的:连不上之后还用它
+    let mut h = H::new(|c| c.retry.secs = 20);
+    assert_eq!(h.ask(), 2);
+    refuse(&mut h, 1);
+    h.drop_conn(refused);
+    h.run(21);
+    assert_eq!(h.ask(), 1);
+}
+
+/// 几个地址轮着来,一个连不上,一个接受了就断:不等就重连的次数有封顶,之后真要等满重试间隔。
+#[test]
+fn immediate_reconnects_are_bounded() {
+    // `refuse`:连上的那台有时回错误码 4 让降版,有时一声不吭
+    for refuses in [false, true] {
+        let mut h = H::new(|c| c.retry.secs = 20);
+        for round in 0..30 {
+            let mut n = 0;
+            while h.sock.is_some() {
+                h.c.skipped(h.now, "Connection refused");
+                let v = h.ask();
+                match refuses && v > 0 && n % 2 == 1 {
+                    true => refuse(&mut h, v - 1),
+                    false => h.drop_conn(""),
+                }
+                n += 1;
+                assert!(n <= 5, "第 {round} 轮不停地连:{:?}", h.log);
+            }
+            let was = h.connects;
+            h.run(19);
+            assert_eq!(h.connects, was, "没等满就又连了");
+            h.run(2);
+            assert_eq!(h.connects, was + 1);
+        }
     }
 }
 
@@ -573,29 +678,29 @@ fn versions_out_of_range_keep_the_roas() {
     }
 }
 
-/// 哪一版都不理:一轮最多连三次,之后等重试间隔,从最高版重来。
+/// 哪一版都断开:高的两版各试两次,最低版一次,一轮五次;之后等重试间隔,从最高版重来。
 #[test]
 fn silent_close_on_every_version() {
     let mut h = H::new(|_| {});
     for round in 0..3 {
-        for v in [2, 1, 0] {
+        for v in [2, 2, 1, 1, 0] {
             assert_eq!(h.ask(), v);
             h.drop_conn("");
         }
-        assert_eq!(h.connects, 3 + 3 * round, "降到底就不再马上连");
+        assert_eq!(h.connects, 5 + 5 * round, "降到底就不再马上连");
         assert_eq!(h.spent, 1 + round);
         h.run(599);
-        assert_eq!(h.connects, 3 + 3 * round);
+        assert_eq!(h.connects, 5 + 5 * round);
         h.run(2);
-        assert_eq!(h.connects, 4 + 3 * round);
+        assert_eq!(h.connects, 6 + 5 * round);
     }
     // 不低于配置的最低版
     let mut h = H::new(|c| c.min_version = 1);
-    for v in [2, 1] {
+    for v in [2, 2, 1] {
         assert_eq!(h.ask(), v);
         h.drop_conn("");
     }
-    assert_eq!(h.connects, 2);
+    assert_eq!(h.connects, 3);
 }
 
 /// 连得上但一直不回:等满重试间隔,降一版马上再试。
@@ -695,7 +800,7 @@ fn only_a_full_sync_keeps_the_address() {
     // 降版重连不算
     let mut h = H::new(|_| {});
     h.ask();
-    h.drop_conn("");
+    h.silent(2);
     h.connect();
     let e = Pdu::Error {
         code: 4,
@@ -703,7 +808,7 @@ fn only_a_full_sync_keeps_the_address() {
         text: b"",
     };
     h.rx(0, &[e]);
-    assert_eq!((h.spent, h.connects), (0, 3));
+    assert_eq!((h.spent, h.connects), (0, 4));
 }
 
 /// 服务器报错误码 4:直接用它报文里的版本,不逐版试。
