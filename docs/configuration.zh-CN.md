@@ -33,10 +33,12 @@ rbird 有两个配置文件：
 |---|---|
 | `configure plan ["文件"]` | 检查文件，列出受影响的协议、每个 BGP 通道增减多少路由，给出计划编号。不应用 |
 | `configure commit <n> [timeout <秒>]` | 应用计划 `n`。300 秒（或指定的时间）内不确认就退回 |
+| `configure [soft] ["文件"] -r <秒>` | **0.3.0 之后的版本才有。** 立即应用，到时不确认就自动退回。是 BIRD 的 `timeout <秒>` 的短写法；`configure commit <n>` 后面也能用 |
 | `configure confirm [n]` | 确认保留 |
 | `configure rollback [版本]` | 回到上一个内容不同的已确认版本，或指定的版本 |
 | `configure history` | 列出存过的版本 |
 
+- 0.3.0 没有 `-r`，请写 `timeout <秒>`。`-r` 后面必须写秒数，至少是 1。在 shell 里这样敲，要用 rbird 自带的 `birdc`。官方的 `birdc` 会把命令行上的 `-r` 都当成它自己的只读选项，命令会被拒绝；用它时请写 `timeout <秒>`。
 - 计划绑定全部文件的内容。之后有任何一个改过，`commit` 就拒绝。
 - 确认之前程序重启了，会用上一个确认过的版本启动，不用磁盘上的文件。
 - 版本存在 `/var/lib/rbird` 下，里面可能有会话密码，所以只有属主能读。

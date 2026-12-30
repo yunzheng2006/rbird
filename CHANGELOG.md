@@ -4,6 +4,12 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+### Added
+
+- `configure -r 60`: apply, then go back after 60 seconds unless you run `configure confirm`. Short for `configure timeout 60`; also works after `soft`, a file name and `configure commit <n>`.
+
 ## 0.3.0 (2026-12-30)
 
 First public release.

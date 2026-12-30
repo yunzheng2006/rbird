@@ -33,10 +33,12 @@ Two are added: `--limits <file>` names the limits file, and `--rbird-version` pr
 |---|---|
 | `configure plan ["file"]` | Checks the file, lists affected protocols and how many routes each BGP channel gains or loses, and prints a plan number. Applies nothing |
 | `configure commit <n> [timeout <s>]` | Applies plan `n`. Reverts after 300 seconds, or the time you give, unless confirmed |
+| `configure [soft] ["file"] -r <s>` | **After 0.3.0 only.** Applies at once and reverts after `s` seconds unless confirmed. Short for BIRD's `timeout <s>`; also accepted by `configure commit <n>` |
 | `configure confirm [n]` | Keeps the change |
 | `configure rollback [version]` | Returns to the last different confirmed version, or to the one you name |
 | `configure history` | Lists saved versions |
 
+- `-r` is not in 0.3.0; there, write `timeout <s>`. It always needs a number of at least 1. On the shell command line it works with the `birdc` that comes with rbird. BIRD's own `birdc` takes every `-r` there as its read-only option and the command is refused; use `timeout <s>` with it.
 - A plan is tied to the exact content of all files. If any of them changes afterwards, `commit` refuses.
 - If the daemon restarts before you confirm, it starts with the last confirmed version, not the file on disk.
 - Versions are stored under `/var/lib/rbird`. They may contain session passwords, so the directory is readable by its owner only.

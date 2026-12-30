@@ -4,6 +4,12 @@
 
 只写用的人看得出来的变化。与 BIRD 的差异见[兼容性说明](docs/compatibility.zh-CN.md)。
 
+## 未发布
+
+**新功能**
+
+- `configure -r 60`：应用新配置，60 秒内不敲 `configure confirm` 就自动退回。等于 `configure timeout 60`；`soft`、文件名、`configure commit <n>` 后面也能这样写。
+
 ## 0.3.0（2026-12-30）
 
 首次公开发布。

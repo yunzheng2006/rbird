@@ -33,6 +33,11 @@ def run(t):
     exits(t, d, ("configure", "timeout", "60"), status, ("configure",), status, ("configure", "undo"), route)
     exits(t, d, ("configure", "timeout", "60"), ("configure", "timeout", "90"), status, ("configure", "confirm"),
           ("configure", "confirm"), status, ("configure", "undo"), ("configure", "undo"), route)
+    # 官方客户端命令行上的 -r 是它自己的只读选项,写在哪都一样:一律不应用
+    d.write(V2)
+    for c in (("-r",), ("-r", "60"), ("soft", "-r", "60"), ("-r", "timeout", "60"), ("timeout", "-r", "60"), ("check", "-r"), (f'"{d.conf_path}"', "-r", "60"), (f'"{d.conf_path}"', "bogus"), ("soft", "bogus")):
+        exits(t, d, ("configure", *c), status, route)
+    d.write(V3)
     # 倒计时中:configure check 不论对错都不影响倒计时
     exits(t, d, ("configure", "timeout", "4"), ("configure", "check"))
     d.write(BAD)

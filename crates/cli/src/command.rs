@@ -1236,6 +1236,32 @@ impl<'a> P<'a> {
         Some(w.to_string())
     }
 
+    /// `-r 秒数`:rbird 自己的短写法,等于 `timeout 秒数`,只能写在最后。官方在这个位置一律报语法错误,
+    /// 所以不带数、写 0 都不猜,直接说清楚该怎么写。
+    fn undo_after(&mut self) -> R<Option<u32>> {
+        let rest = self.rest().trim_start_matches([' ', '\t']);
+        let Some(arg) = rest.strip_prefix("-r") else {
+            return Ok(None);
+        };
+        if arg.starts_with(|c: char| !matches!(c, ' ' | '\t' | '#')) {
+            return Ok(None);
+        }
+        self.pos = self.text.len() - arg.len();
+        match self.scan()?.0 {
+            Tok::Num(n) if n > 0 => {
+                let n = self.number()?;
+                match self.scan()?.0 {
+                    Tok::End => Ok(Some(n)),
+                    _ => self.unexpected(&["END"]),
+                }
+            }
+            _ => Err(
+                "syntax error, -r needs a number of seconds, at least 1 (like `configure -r 60')"
+                    .into(),
+            ),
+        }
+    }
+
     fn configure(&mut self) -> R<Command> {
         for (w, c) in [
             ("undo", Command::ConfigureUndo),
@@ -1270,7 +1296,7 @@ impl<'a> P<'a> {
             let timeout = if self.eat_own("timeout")? {
                 Some(self.number()?)
             } else {
-                None
+                self.undo_after()?
             };
             return Ok(Command::ConfigureCommit { plan, timeout });
         }
@@ -1282,8 +1308,14 @@ impl<'a> P<'a> {
                 Tok::End => DEFAULT_TIMEOUT,
                 _ => self.number()?,
             });
+        } else if let Some(t) = self.undo_after()? {
+            timeout = Some(t);
         } else if !matches!(self.scan()?.0, Tok::End) {
-            return self.unexpected(&[]);
+            return self.unexpected(match (&file, soft) {
+                (Some(_), _) => &["END", "TIMEOUT"],
+                (None, true) => &["END", "TEXT", "TIMEOUT"],
+                (None, false) => &[],
+            });
         }
         Ok(Command::Configure {
             soft,
@@ -1652,6 +1684,14 @@ mod tests {
             ("configure bogus", "syntax error, unexpected CF_SYM_UNDEFINED"),
             ("timeformat bogus", "syntax error, unexpected CF_SYM_UNDEFINED, expecting TEXT or ISO"),
             ("configure check -r", "syntax error, unexpected '-', expecting END or TEXT"),
+            ("configure timeout 5 -r 60", "syntax error, unexpected '-', expecting END"),
+            ("configure -rx", "syntax error, unexpected '-'"),
+            ("configure soft 60", "syntax error, unexpected NUM, expecting END or TEXT or TIMEOUT"),
+            ("configure \"x\" 60", "syntax error, unexpected NUM, expecting END or TIMEOUT"),
+            ("configure -r", "syntax error, -r needs a number of seconds, at least 1 (like `configure -r 60')"),
+            ("configure soft -r 0", "syntax error, -r needs a number of seconds, at least 1 (like `configure -r 60')"),
+            ("configure commit 3 -r x", "syntax error, -r needs a number of seconds, at least 1 (like `configure -r 60')"),
+            ("configure -r 60 soft", "syntax error, unexpected SOFT, expecting END"),
             ("configure check \"x\" y", "syntax error, unexpected CF_SYM_UNDEFINED, expecting END"),
             ("graceful", "syntax error, unexpected END, expecting RESTART"),
             ("dump", "syntax error, unexpected END"),
@@ -1823,6 +1863,22 @@ mod tests {
                 timeout: Some(300)
             }
         );
+        // `-r 秒数` 与 `timeout 秒数` 是同一条命令
+        for (short, long) in [
+            ("configure -r 60", "configure timeout 60"),
+            ("configure soft -r 60", "configure soft timeout 60"),
+            (
+                "configure \"/x\" -r 60 # note",
+                "configure \"/x\" timeout 60",
+            ),
+            (
+                "configure soft \"/x\" -r 60",
+                "configure soft \"/x\" timeout 60",
+            ),
+            ("configure commit 3 -r 60", "configure commit 3 timeout 60"),
+        ] {
+            assert_eq!(ok(short), ok(long), "{short}");
+        }
         assert_eq!(
             ok("disable \"p*\" \"bye\""),
             Command::Disable(Which::Pattern("p*".into()), Some("bye".into()))

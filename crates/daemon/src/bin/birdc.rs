@@ -260,9 +260,36 @@ fn two_steps(rest: &str) -> Option<Request> {
             q.timeout = format!(" timeout {}", r.trim());
         }
         rest = "";
+    } else if let Some(n) = rest
+        .strip_prefix("-r ")
+        .map(str::trim)
+        .filter(|n| seconds(n))
+    {
+        q.timeout = format!(" timeout {n}");
+        rest = "";
     }
     // 其余的(check、undo、写错的)原样交给守护进程
     rest.is_empty().then_some(q)
+}
+
+/// `-r` 后面的秒数:只认写全的数字,0 也不算(交给守护进程报错)。
+fn seconds(n: &str) -> bool {
+    n.bytes().all(|b| b.is_ascii_digit()) && n.bytes().any(|b| b != b'0')
+}
+
+/// 命令行上写到这里,后面的 `-r 秒数` 是不是 `configure` 的(换上后不确认就退回),而不是客户端自己的只读选项。
+/// 只认 `configure [soft] ["文件"]` 和 `configure commit <编号>` 之后:去掉 `-r` 剩下的那个数,官方在这里必定报错。
+fn takes_undo(words: &[String]) -> bool {
+    let Ok(c) = expand(&words.join(" ")) else {
+        return false;
+    };
+    let Some(rest) = c.strip_prefix("configure") else {
+        return false;
+    };
+    match rest.trim().strip_prefix("commit ") {
+        Some(plan) => plan.split_whitespace().count() == 1,
+        None => !rest.contains("timeout") && two_steps(rest).is_some(),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,8 +311,13 @@ fn parse(args: impl Iterator<Item = String>, strict: bool) -> Result<Args, Strin
         cmd: None,
     };
     let (mut words, mut given, mut end) = (Vec::new(), false, false);
-    let mut args = args;
+    let mut args = args.peekable();
     while let Some(a) = args.next() {
+        if a == "-r" && args.peek().is_some_and(|n| seconds(n)) && takes_undo(&words) {
+            words.push(a);
+            words.extend(args.next());
+            continue;
+        }
         if end || a.len() < 2 || !a.starts_with('-') {
             words.push(a);
             end |= strict;
@@ -421,6 +453,43 @@ mod tests {
     }
 
     #[test]
+    fn undo_after_belongs_to_configure() {
+        let go = |l: &str| parse(l.split(' ').map(Into::into), false).unwrap();
+        for l in [
+            "configure -r 60",
+            "conf -r 60",
+            "configure soft -r 60",
+            "configure \"/etc/x.conf\" -r 60",
+            "configure soft \"/etc/x.conf\" -r 60",
+            "configure commit 3 -r 60",
+        ] {
+            let a = go(l);
+            assert_eq!((a.restricted, a.cmd.as_deref()), (false, Some(l)), "{l}");
+        }
+        // 其余的 -r 仍是只读选项,与官方相同
+        for (l, cmd) in [
+            ("-r configure", "configure"),
+            ("configure -r", "configure"),
+            ("configure -r 0", "configure 0"),
+            ("configure -r timeout 60", "configure timeout 60"),
+            ("configure timeout -r 60", "configure timeout 60"),
+            ("configure check -r", "configure check"),
+            ("configure confirm -r 60", "configure confirm 60"),
+            ("configure commit -r 60", "configure commit 60"),
+            ("show route -r 60", "show route 60"),
+            ("-r 60 configure", "60 configure"),
+        ] {
+            let a = go(l);
+            assert_eq!((a.restricted, a.cmd.as_deref()), (true, Some(cmd)), "{l}");
+        }
+        let a = go("-r configure -r 60");
+        assert_eq!(
+            (a.restricted, a.cmd.as_deref()),
+            (true, Some("configure -r 60"))
+        );
+    }
+
+    #[test]
     fn abbreviations() {
         let x = |s: &str| expand(s).unwrap();
         assert_eq!(x("sh pro all up1"), "show protocols all up1");
@@ -440,7 +509,10 @@ mod tests {
         assert!(q.soft);
         assert_eq!((&*q.file, &*q.timeout), (" \"/a b\"", " timeout 5"));
         assert!(two_steps("").is_some());
-        for c in ["check", "undo", "confirm", "status", "plan", "\"x"] {
+        assert_eq!(two_steps(" soft -r 60").unwrap().timeout, " timeout 60");
+        for c in [
+            "check", "undo", "confirm", "status", "plan", "\"x", "-r", "-r 0", "-r x",
+        ] {
             assert!(two_steps(c).is_none(), "{c}");
         }
     }
