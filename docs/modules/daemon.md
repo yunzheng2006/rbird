@@ -133,6 +133,8 @@
 
 设计见 `docs/DESIGN.md` 第 6 节。版本存档在 `versions.rs`,计划、确认状态、启动时选哪一份在 `txn.rs`,影响列表在 `impact.rs`,命令在 `commands.rs`,终端里的两次确认在客户端 `birdc`。
 
+重载时一个协议要不要开关,比的是它现在开没开和新配置里写没写 `disabled`,不看旧配置怎么写:命令行 `enable`、`disable` 过的按现状算,与 BIRD 相同。用例 `reconf/toggle`。
+
 | 命令 | 成功 | 说明 |
 |---|---|---|
 | `configure plan [soft] ["文件"]` | 0000 | 0028 行:先是 `Plan <编号>`,然后每个协议一行(`added` / `removed` / `changed` / `restart`),每个 BGP 通道 `会话.通道: +增 -减` |

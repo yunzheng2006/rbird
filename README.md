@@ -6,8 +6,9 @@
 
 - 直接读 BIRD 2 的配置文件,`birdc` 可以直接连上
 - 路由表按前缀分片,可以开多个分片并行处理(默认一个);OSPF、BFD 在独立线程,全表翻动时邻居不掉
-- 协议:BGP(含反射、路由服务器)、OSPFv2 / v3、BFD、RPKI-RTR、static、direct、kernel、pipe
-- 计划中:内核下一跳对象、MPLS、BGP L3VPN、LDP
+- 协议:BGP(含反射、路由服务器、flowspec、带标签单播、VPNv4 / VPNv6)、L3VPN、OSPFv2 / v3、BFD、RPKI-RTR(含 ASPA、SSH)、static、direct、kernel(含 MPLS)、pipe
+- 计划中:内核下一跳对象、LDP
+- 各版本改了什么:[docs/CHANGES.md](docs/CHANGES.md)
 
 ## 编译正式版
 
