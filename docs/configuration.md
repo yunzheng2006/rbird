@@ -1,5 +1,7 @@
 # Configuration and tuning
 
+English | [简体中文](configuration.zh-CN.md)
+
 rbird has two configuration files:
 
 - `bird.conf`: the routing configuration, in BIRD 2 syntax. The [BIRD manual](https://bird.nic.cz/doc/) applies; exceptions are listed in [compatibility.md](compatibility.md).

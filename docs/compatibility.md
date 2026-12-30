@@ -1,5 +1,7 @@
 # Compatibility with BIRD
 
+English | [简体中文](compatibility.zh-CN.md)
+
 The reference is **BIRD 2.17.5**. Each test runs the same scenario on both programs and compares routes, attributes, kernel tables, what the peers receive, and `birdc` output.
 
 ## Not supported

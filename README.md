@@ -8,7 +8,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-rbird reads the same `bird.conf`, answers the same `birdc`, and is tested side by side against BIRD 2.17.5. OSPF, BFD, BGP, the routing table and the kernel each get their own threads, so a full-table reload does not hold up your hellos.
+rbird reads the same `bird.conf`, answers the same `birdc`, and is tested side by side against BIRD 2.17.5. Full-table work no longer holds up your OSPF and BFD neighbours.
 
 ## Why rbird
 
@@ -72,15 +72,14 @@ Full list and intentional differences: [docs/compatibility.md](docs/compatibilit
 
 ## Performance
 
-One full-table edge router (about 1.35 million paths, IPv4 and IPv6), replacing BIRD 2.17.5 with an **earlier rbird build**, one run each:
+Compared with BIRD 2.17.5 under full IPv4 and IPv6 tables, on production routers and lab machines, with earlier rbird builds:
 
-| From start until the table is stable | BIRD 2.17.5 | rbird |
+| | BIRD 2.17.5 | rbird |
 |---|---|---|
-| Kernel tables written | 55.1 s | 27.1 s |
-| CPU time | 45.2 s | 16.8 s |
-| Resident memory, after a full re-receive | 359 MB | 214 MB |
+| Start until the kernel tables are complete (three comparisons) | 42 to 64 s | 24 to 45 s |
+| Resident memory with full tables (two comparisons) | 359 to 442 MB | 214 to 253 MB |
 
-It is not faster at everything. Between table scans, steady-state CPU was 1.0 to 1.3 times that of BIRD, and listing an entire full table takes about twice as long. These figures have not been re-measured on 0.3.0, and yours will differ.
+Not everything is faster: when little is changing, rbird can use up to 1.3 times the CPU of BIRD, and listing an entire full table takes about twice as long.
 
 ## Status
 
@@ -91,7 +90,7 @@ rbird is young. Earlier builds carry production traffic on a few full-table rout
 - [Configuration and tuning](docs/configuration.md): command line, `rbird.limits`, plan and commit
 - [Compatibility with BIRD](docs/compatibility.md): what differs, what is missing
 - [Changelog](CHANGELOG.md)
-- For developers (in Chinese): [design](docs/DESIGN.md), [module notes](docs/modules/), [test harness](docs/modules/compat.md)
+- [Developer notes](docs/DESIGN.md) (in Chinese)
 
 ## Build from source
 

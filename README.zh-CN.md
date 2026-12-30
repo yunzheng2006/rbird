@@ -8,7 +8,7 @@
 
 [English](README.md) | 简体中文
 
-rbird 读同一份 `bird.conf`，用同一个 `birdc` 控制，并与 BIRD 2.17.5 逐项对照测试。OSPF、BFD、BGP、路由表和写内核各有自己的线程，重收全表时不会耽误 hello。
+rbird 读同一份 `bird.conf`，用同一个 `birdc` 控制，并与 BIRD 2.17.5 逐项对照测试。重收全表时，不再拖累 OSPF 和 BFD 邻居。
 
 ## 为什么用 rbird
 
@@ -68,19 +68,18 @@ birdc configure rollback           # 或者回到上一个版本
 | 其他 | static、direct、kernel、pipe、VRF、MRT 转存、BIRD 过滤器语言 |
 | **不支持** | RIP、Babel、RAdv、BMP、Perf、Aggregator、EVPN、VPN 组播、LDP、OSPF 虚链路、TCP-AO |
 
-完整清单和有意的差异见 [docs/compatibility.md](docs/compatibility.md)（英文）。
+完整清单和有意的差异见 [docs/compatibility.zh-CN.md](docs/compatibility.zh-CN.md)。
 
 ## 性能
 
-一台全表边缘路由器（IPv4 加 IPv6 约 135 万条路径），从 BIRD 2.17.5 换成**早先一版 rbird**，各一次：
+IPv4、IPv6 全表，与 BIRD 2.17.5 对比，包括生产路由器和实验机，用的是早先几版 rbird：
 
-| 从启动到路由表稳定 | BIRD 2.17.5 | rbird |
+| | BIRD 2.17.5 | rbird |
 |---|---|---|
-| 写齐内核路由表 | 55.1 秒 | 27.1 秒 |
-| CPU 时间 | 45.2 秒 | 16.8 秒 |
-| 常驻内存（全表重收之后） | 359 MB | 214 MB |
+| 从启动到内核路由表写齐（三次对比） | 42 到 64 秒 | 24 到 45 秒 |
+| 全表时的常驻内存（两次对比） | 359 到 442 MB | 214 到 253 MB |
 
-不是样样都快：两次扫描内核表之间，平时的 CPU 是 BIRD 的 1.0 到 1.3 倍；列出整张全表约慢一倍。这些数没有用 0.3.0 重新量过，你的机器上结果会不同。
+不是样样都快：路由变化很少时，CPU 最多是 BIRD 的 1.3 倍；列出整张全表约慢一倍。
 
 ## 现状
 
@@ -88,10 +87,10 @@ rbird 还很年轻。早先的版本已在少量全表路由器上承载生产�
 
 ## 文档
 
-- [配置与调优](docs/configuration.md)（英文）：命令行、`rbird.limits`、计划与提交
-- [与 BIRD 的兼容性](docs/compatibility.md)（英文）：哪些不同、哪些没有
-- [更新说明](CHANGELOG.md)（英文）
-- 开发者文档：[设计](docs/DESIGN.md)、[各模块](docs/modules/)、[对拍框架](docs/modules/compat.md)
+- [配置与调优](docs/configuration.zh-CN.md)：命令行、`rbird.limits`、计划与提交
+- [与 BIRD 的兼容性](docs/compatibility.zh-CN.md)：哪些不同、哪些没有
+- [更新说明](CHANGELOG.zh-CN.md)
+- [开发者文档](docs/DESIGN.md)
 
 ## 从源码编译
 
