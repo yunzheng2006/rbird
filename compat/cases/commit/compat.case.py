@@ -23,7 +23,10 @@ def run(t):
 
     # 立即应用,没有倒计时,没有东西可确认
     d.write(V2)
-    exits(t, d, ("configure",), route, status, ("configure", "confirm"), ("show", "status"))
+    exits(t, d, ("configure",), route, status, ("configure", "confirm"))
+    # 第二行"rbird 版本 (提交)"是有意多报的,去掉再比
+    rc, out = d.birdc("show", "status")
+    t.times("birdc show status", f"[{rc}]\n" + re.sub(r"(?m)^rbird \S+ \(\w+\)\n", "", out))
 
     # 倒计时中:再 configure 会取消倒计时;再 configure timeout 会重新计时;confirm 后 undo 仍可用
     d.write(V3)

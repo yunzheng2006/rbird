@@ -7,6 +7,7 @@ from common import exits, head  # noqa: E402, F401
 
 COVERS = ["CMD-067", "CMD-068", "CMD-069", "CMD-070", "CMD-071", "LOG-004", "RCF-013"]
 MUTATE = ("cond4_2 {", "condx4_2 {")
+EMPTY_OK = {"内核 1 条": "剩下的这条内核路由没有附加标志,flags 是空表;条数、目的、类型都量到了"}
 
 CONF = head() + """
 ipv4 table peer4;
