@@ -1,0 +1,8 @@
+# Optional. Put this file next to bird.conf. Every line is `name = value`;
+# without the file, or for any line you leave out, the default is used.
+# All settings: docs/configuration.md
+
+# memory-limit = 2G        # default: the lowest of cgroup limit and ram-share
+# shards = 2               # routing table shards (default 1)
+# bgp-threads = 2          # BGP session threads (default 1)
+# config-mode = strict     # only accept plan / commit / confirm

@@ -207,7 +207,7 @@ def main():
     start = time.monotonic()
     start_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    # 在输出文件开头打印程序 sha256(协调方要求)
+    # 在输出文件开头打印程序 sha256
     with open(output_file, "w") as hdr:
         hdr.write(f"# verdict wrapper v2\n")
         hdr.write(f"# rbird: {rbird_sha}\n")

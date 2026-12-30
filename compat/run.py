@@ -14,7 +14,7 @@
 
 用例放 compat/cases/(某个模块专用的可以放 crates/<模块>/tests/interop/),文件名以 .case.py 结尾。官方 bird 没有对应功能的写成 .only.py:
 只用 rbird 跑,不符合就抛异常;--impl bird、--twice、--mutate 时跳过。顶部可以写:
-  COVERS = ["CMD-030", …]        覆盖的需求编号(给 cases/coverage.py)
+  COVERS = ["CMD-030", …]        这个用例验的条目编号,只作标注
   MUTATE = ("原文", "替换")       --mutate 时对被测配置做的改动(只改启动时那份;中途重写的要自己跟上,见 t.mutate)
   EMPTY_OK = {"记录项": "为什么空的是对的"}   记下来是空的、或里头有 0 条的记录项,不写在这里就判"待看",不算过;名字末尾可以用 *
 里面有 `run(t)`:
@@ -296,7 +296,7 @@ def main():
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--gap", type=float, default=0, metavar="秒")
     ap.add_argument("--json")
-    ap.add_argument("--record", help="把结果连同程序 sha256、提交、日期、虚拟机写进这个文件,给 cases/coverage.py --take 收。要给 --commit、--vm")
+    ap.add_argument("--record", help="把结果连同程序 sha256、提交、日期、虚拟机写进这个文件。要给 --commit、--vm")
     ap.add_argument("--commit", help="被测程序是哪个提交编的")
     ap.add_argument("--vm", help="在哪台虚拟机上跑的")
     ap.add_argument("-j", type=int, default=1)

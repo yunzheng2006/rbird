@@ -14,14 +14,14 @@ OSPF 邻居在另一个接口上。对端、旁听都在别的核。每遍每份
   瞬断    OSPF 那个接口关掉马上打开、隔 1 秒打开、停住进程让两条通知一起到,三条 /32 各缺多久。平时各 3 次;
           重灌和撤销刚开始 3 秒时,前两种各 1 次
 
-判据(出自 docs/REQUIREMENTS.md KRN-027,跑前写死,出数后不改):
+判据(跑前写死,出数后不改):
   重灌    中位、最长都不超过"1 秒"与"同场官方的 1.5 倍"中较大的
-  撤销    中位、最长都不超过 1 秒,且中位不慢于同场官方;官方自己也超过 1 秒的不判,原始数报协调者
+  撤销    中位、最长都不超过 1 秒,且中位不慢于同场官方;官方自己也超过 1 秒的不判,只列原始数
   瞬断    逐种、逐条路由:中位超过官方 1.5 倍且多出 0.5 秒以上,或超过 5 秒的次数单侧 Fisher p<0.05,算更差
 作废重跑(只看环境,不看快慢):旁听丢过通知或落后超过 0.05 秒,上游多断过,旁路负载实得不到八成。
 次数不够(重灌 30、撤销 5、平时瞬断 15、忙时瞬断 5)不给结论。
 反证:--freeze 1.5 让 rbird 每 3 秒停住 1.5 秒,重灌或撤销必须不过。
-退出码:0 过,1 不过,2 有要协调者定的,3 次数不够或作废太多。独占虚拟机,至少 4 个核、8 GB 内存。
+退出码:0 过,1 不过,2 有要人工定的,3 次数不够或作废太多。独占虚拟机,至少 4 个核、8 GB 内存。
 """
 import argparse
 import collections
@@ -363,14 +363,14 @@ def judge(rows):
                 bad = statistics.median(v) > a or max(v) > b
                 verdict, c = ("不过" if bad else "过") + f"(线 {a:.2f} / {b:.2f})", int(bad)
             elif max(o) > 1:
-                verdict, c = f"官方自己也超过 1 秒,报协调者定。官方 {o},{n} {v}", 2
+                verdict, c = f"官方自己也超过 1 秒,要人工定。官方 {o},{n} {v}", 2
             else:
                 bad = max(v) > 1 or statistics.median(v) > statistics.median(o)
                 verdict, c = ("不过" if bad else "过") + "(线:1 秒,且中位不慢于官方)", int(bad)
             codes.append(c)
             lines.append(f"  {n} {say(v)}:{verdict}")
     code = 1 if 1 in codes else 3 if 3 in codes or not codes else 2 if 2 in codes else 0
-    return code, lines + [f"结论:{ {0: '过', 1: '不过', 2: '有要协调者定的', 3: '次数不够,不给结论'}[code]}"]
+    return code, lines + [f"结论:{ {0: '过', 1: '不过', 2: '有要人工定的', 3: '次数不够,不给结论'}[code]}"]
 
 
 def main():

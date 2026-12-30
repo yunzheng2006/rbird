@@ -71,7 +71,7 @@ def wait_from(d, proto, prefix, timeout=20):
     lab.wait_until(f"{proto} 的 {prefix}", lambda: f"[{proto} " in d(f"show route {prefix} protocol {proto}").text, timeout)
 
 
-# 首次下发途中,同一条路由更新几次取决于各协议起来的先后,累计值允许与官方不同(协调方定)。
+# 首次下发途中,同一条路由更新几次取决于各协议起来的先后,累计值允许与官方不同。
 # 只遮导出两行的累计值;现存条数(imported / exported / preferred / filtered)与导入两行照比。
 EXPORT = re.compile(r"^(\d{4} +Export (?:updates|withdraws):)(.*)$", re.M)
 ROW = re.compile(r"^\s*((?:Import|Export) (?:updates|withdraws)):\s+(.*)$")

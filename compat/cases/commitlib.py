@@ -1,4 +1,4 @@
-"""配置提交与回退用例的公用部分。**对 rbird 新命令的写法假设只写在这里**(提案见 docs/requests/spec.md):
+"""配置提交与回退用例的公用部分。**对 rbird 新命令的写法假设只写在这里**(见 docs/DESIGN.md 第 6 节):
 
 - 模式与存档目录在 rbird.limits:`config-mode`、`state-dir`、`config-history`、`plan-time`。
 - 拒绝一律应答码 ≥ 8000(官方 birdc 因此以 1 退出),成功 < 8000。

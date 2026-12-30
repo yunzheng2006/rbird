@@ -2,20 +2,17 @@
 
 写法与运行见 `docs/modules/compat.md`。这里只说本目录的约定。
 
-- 文件 `分组/名字.case.py`,顶部写 `COVERS`(`docs/REQUIREMENTS.md` 的编号)和 `MUTATE`(改坏配置后必须比出差异)。
+- 文件 `分组/名字.case.py`,顶部写 `COVERS`(所验条目的编号)和 `MUTATE`(改坏配置后必须比出差异)。
 - **COVERS 从严:** 要求里说到的情况全部测到才写上,测了一半的不写。
 - 新用例先过 `--twice`,再过 `--mutate`,还要人看一遍 `--impl bird -v` 的记录是否合理:两遍一致只说明稳定,不说明测对了东西。
 - 只用文档保留地址(也可用 198.18.0.0/15)与 ASN。常见的无效前缀表含文档保留段,照搬会让全部路由走拒绝分支,要去掉。
 - 容易不稳定的地方:随机 MAC 会改变链路本地地址(用 `common.link`);非最优路由的先后取决于谁先到(对端逐个起);`show route P protocol X` 在前缀存在但不属于 X 时也不报 8001(用 `common.wait_from`)。
-- `results.json` 记录两边结果和是哪个程序、哪天、哪台虚拟机跑的,`coverage.py` 据此更新清单的"用例""状态"列与统计;`--check` 只检查。
-- 登记结果不要手抄:`run.py --record r.json --commit <提交> --vm VM1 …`,再 `coverage.py --take r.json`。换了候选先改 `results.json` 的 `candidate`,旧程序的结果随即变成"旧版结果"。
-- 用例只验了一部分的:缺一半的写进 `results.json` 的 `suspect`,状态变待核;只缺旁支的写进 `gaps.txt`,不改状态。
-- 改了 `run.py` 的判定跑 `compat/run_check.py`,改了 `coverage.py` 跑 `compat/cases/coverage_check.py`,都不用实验机。
+- 改了 `run.py` 的判定跑 `compat/run_check.py`,不用实验机。
 - `lint.py` 列出没量到东西也会算过的写法;`lint.py --gate origin/main` 拦新增的裸 `all(…)`。
 
 ## 正确性门 `compat/gate.sh`
 
-性能改动进主干前必跑,约 7 分钟。只证明结果没变。不过的用例会单独再跑一遍,"偶发"也要报给用例负责人。
+性能改动进主干前必跑,约 7 分钟。只证明结果没变。不过的用例会单独再跑一遍,"偶发"也要查明原因。
 它不代替全套:一批性能改动都进主干之后,仍要跑一次全套。
 
 ## 压力脚本 `load/stress.py`
@@ -32,7 +29,7 @@
 | `show route count` 最慢 | 1.96 秒 | 1.76 秒 | 5.33 秒 |
 | 带 `where` 的全表查询最慢 | 2.63 秒 | 2.34 秒 | 5.76 秒 |
 
-这里没有另设内存上限逼它进入过载,所以还不能证明 OVL-020 的"限内存"部分。
+这里没有另设内存上限逼它进入过载,所以不能说明限内存时的表现。
 
 ## 重启会话后写内核的延迟 `load/restart.py`
 

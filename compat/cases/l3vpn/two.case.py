@@ -85,7 +85,7 @@ def run(t):
 
     snap("开始")
     for c in ("va", "vb"):
-        # 首次下发途中的累计次数可以与官方不同(docs/STATUS.md),现存条数必须一样
+        # 首次下发途中的累计次数可以与官方不同(docs/compatibility.md),现存条数必须一样
         x = d("show protocols all " + c).raw
         t.times(c + " 的状态", "\n".join(y for y in x.split("\n") if not re.search("(Import|Export) (updates|withdraws):", y)))
     for c in ("show protocols", "show route export va.vpn4 table v4t", "show route protocol vb table v4t all"):

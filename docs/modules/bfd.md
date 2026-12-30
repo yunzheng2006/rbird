@@ -53,7 +53,7 @@ Output::Notify(Event { id, state, diag, down })
 
 实例没起来时是 `1020-<实例名>: is not up`。
 
-## 线程、调度与内存(给系统负责人)
+## 线程、调度与内存
 
 - 单独一个线程,**`SCHED_FIFO` 优先级 50**(要 `CAP_SYS_NICE` 或 `RLIMIT_RTPRIO` ≥ 50);拿不到时用 nice -20,再不行照常运行并记警告。它每次醒来只做几微秒,不会占住 CPU。
 - 栈 256 KiB 足够。建好线程后先碰一遍整个栈,再 `mlock2`/`mlockall(MCL_CURRENT)` 锁住。所需锁定量:栈 + 约 `会话上限 × 0.5 KiB + 请求上限 × 0.2 KiB`,缺省上限下约 2 MiB。要 `CAP_IPC_LOCK` 或 `RLIMIT_MEMLOCK`(systemd:`LimitMEMLOCK=infinity`)。程序的代码页也要锁住,否则换出后第一次执行要等磁盘。

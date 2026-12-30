@@ -507,7 +507,7 @@ class Rig:
         return {k: v for k, v in s.items() if not v.startswith("Established")}
 
     def drops(self):
-        """至今各类会话掉过几次。看邻居的日志,不看被测的:被测照现网配置跑,没开这些记录。"""
+        """至今各类会话掉过几次。看邻居的日志,不看被测的:被测照真实配置跑,没开这些记录。"""
         n = {"ospf": 0, "bfd": 0, "bgp": sum(f.closed for f in self.feeds.values())}
         for i in self.net.near:
             with open(f"{self.tmp}/{i}.log", errors="replace") as f:

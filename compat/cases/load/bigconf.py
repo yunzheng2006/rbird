@@ -541,14 +541,14 @@ def main():
             if fail:
                 print(f"  首台结论:挡首台({fail} 项不一致)")
             elif pend:
-                print(f"  首台结论:未定({pend} 项待协调方判)")
+                print(f"  首台结论:未定({pend} 项待人工判)")
             else:
                 print(f"  首台结论:不挡首台")
         elif name == "5万条":
             if fail:
                 print(f"  CFG-010 结论:不一致({fail} 项)")
             elif pend:
-                print(f"  CFG-010 结论:未定({pend} 项待协调方判)")
+                print(f"  CFG-010 结论:未定({pend} 项待人工判)")
             else:
                 print(f"  CFG-010 结论:达标")
         total_bad += fail
