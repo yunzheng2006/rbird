@@ -1,5 +1,6 @@
 """关闭期间的控制口:要撤掉很多内核路由时关闭要一会儿,此时各命令的应答;重复 down。"""
 import os
+import re
 import sys
 import time
 
@@ -9,6 +10,7 @@ from common import head, link  # noqa: E402
 # 写大量内核路由会长时间占住整机共用的内核锁:只能在专用虚拟机里跑(框架会检查)
 COVERS = ["LIFE-017"]
 MUTATE = ("198.51.100.0/24 unreachable", "198.51.100.0/25 unreachable")
+EMPTY_OK = {"退出码": "正常退出就是 0", "内核路由撤干净": "撤干净就是 0 条;关之前等到写满过"}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 N = 20000
 MANY = "\n".join(f"route {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 unreachable;" for i in range(N))
@@ -41,6 +43,8 @@ def run(t):
             out += "\n" + r.replace(d.dir, "<目录>")
         except (OSError, EOFError, lab.Fail) as e:
             out += f"\n连接断开 {type(e).__name__}"
+        # "rbird 版本 (提交)"那行是有意多报的,去掉再比
+        out = re.sub(r"(?m)^1000 rbird \S+ \(\w+\)\n", "", out)
         t.times(f"down 之后立刻 {cmd}", out)
         c.close()
         if i < len(cmds) - 1:

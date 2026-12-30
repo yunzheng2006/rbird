@@ -8,6 +8,7 @@ from common import head, link, wait_from  # noqa: E402
 
 COVERS = ["LIFE-016"]
 MUTATE = ("import all;", "import where net.len = 32;")
+EMPTY_OK = {"什么都没有:内核": "这条内核路由没有附加标志,flags 是空表;目的、类型、metric 都量到了"}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head(1) + f"""
 protocol direct {{ ipv4; ipv6; interface "eth*", "dum*"; }}

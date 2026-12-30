@@ -12,6 +12,43 @@ from common import head, link  # noqa: E402
 
 COVERS = ["CMD-073"]
 MUTATE = ("debug channels { states };", "debug channels { events };")
+EMPTY_OK = {
+    "disable live:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable live:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart live:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable fast:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable fast:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart fast:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable core4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable core4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart core4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable core6:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable core6:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart core6:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable s1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable s1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart s1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable pp:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable pp:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart pp:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable k4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable k4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart k4:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable rtr:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable rtr:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart rtr:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable wait1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable wait1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart wait1:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "disable di:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "enable di:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "restart di:*": "只动了它,别的协议本来就没有日志;它自己那一项有内容,证明收得到",
+    "启动:device1": "device 协议本来就不写这几类日志;同一步别的协议有内容",
+    "改参数:device1": "device 协议本来就不写这几类日志;同一步别的协议有内容",
+    "删掉一批:device1": "device 协议本来就不写这几类日志;同一步别的协议有内容",
+    "加回来:device1": "device 协议本来就不写这几类日志;同一步别的协议有内容",
+    "关进程:device1": "device 协议本来就不写这几类日志;同一步别的协议有内容",
+}
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head() + f"""debug protocols {{ states }}; debug channels {{ states }};
 ipv4 table side;
@@ -58,6 +95,8 @@ protocol bgp x {{ local 192.0.2.2 as 64502; neighbor 192.0.2.1 as 64500; {T} ipv
         part, at[0] = text[at[0]:].split("\n"), len(text)
         for n in ALL:
             rows = [re.sub(r"^\S+ \S+ ", "", x) for x in part if re.search(rf"> {n}(?:\.\S+)?(?: >|:)", x)]
+            # RTR 连不上时每次写一条告警是有意多报的(BIRD 只写调试日志),不比
+            rows = [x for x in rows if not x.startswith("<WARN> rtr: RTR server ")]
             if n == "live":
                 # 连接先关完还是路由先清完,两边都不一定:`flush` 行单独比,只看有没有
                 k = [x for x in rows if x.endswith("live: State changed to flush")]
