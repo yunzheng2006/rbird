@@ -203,6 +203,21 @@ def norefresh(t):
     t.rec("对端不支持刷新", "标明重启")
 
 
+def toggled(t):
+    """开关按现在实际开没开算,不按新旧两份配置的写法:命令开过、关过的不能标错。"""
+    conf = lambda off: head() + f"protocol static s1 {{ {'disabled yes; ' if off else ''}ipv4; route 198.51.100.0/24 unreachable; }}\n"
+    c = C(t, t.lab.node("g"), conf(True))
+    c.d("enable s1")
+    _, txt = c.plan(conf(False))
+    need("s1" not in txt, f"现在开着,新配置也没写关,却列出来了:{txt}")
+    _, txt = c.plan(conf(True) + "# 只多一行说明\n")
+    need("s1: disabled" in txt, f"现在开着,新配置写着关,没有列出来:{txt}")
+    c.d("disable s1")
+    _, txt = c.plan(conf(False))
+    need("s1: enabled" in txt, f"现在关着,新配置要开,没有列出来:{txt}")
+    t.rec("命令开关过的", "按现状算")
+
+
 def slow(t):
     """算不完要写明,不能写成没有变化。"""
     many = "\n".join(f"route 11.{i >> 8}.{i & 255}.0/24 unreachable;" for i in range(60000))
@@ -223,4 +238,5 @@ def run(t):
     stale(t)
     impact(t)
     norefresh(t)
+    toggled(t)
     slow(t)

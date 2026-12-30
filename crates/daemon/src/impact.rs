@@ -100,6 +100,8 @@ impl Daemon {
                 continue;
             };
             let diff = match proto_diff(&p.conf.all, &p.conf, new, n) {
+                // 开关拿现在实际开没开的比,中间可能用命令改过
+                _ if p.disabled != n.disabled => None,
                 ProtoDiff::Same => continue,
                 ProtoDiff::Restart => None,
                 ProtoDiff::Reconfigure { channels } => {

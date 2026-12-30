@@ -29,10 +29,11 @@ pub enum ProtoDiff {
 }
 
 /// 比较两份配置里的同名协议。
+///
+/// 不看 `disabled`:要不要开关,得拿新配置和现在实际开没开比(中间可能用命令改过),由调用方判断。
 pub fn proto_diff(old: &Config, o: &ProtoConfig, new: &Config, n: &ProtoConfig) -> ProtoDiff {
     if std::mem::discriminant(&o.kind) != std::mem::discriminant(&n.kind)
         || o.net_type != n.net_type
-        || o.disabled != n.disabled
         || o.vrf != n.vrf
         || o.channels.len() != n.channels.len()
     {

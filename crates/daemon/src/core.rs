@@ -858,7 +858,8 @@ impl Daemon {
         let Some(p) = self.protos.iter_mut().find(|p| p.id == id) else {
             return false;
         };
-        if p.state == ProtoState::Down || p.disabled != new.disabled || p.reconfiguring.is_some() {
+        // 比的是现在实际开没开,不是旧配置里怎么写:中间可能用命令改过。要停着的不必原地换,停稳了再换上
+        if p.state == ProtoState::Down || p.disabled || new.disabled || p.reconfiguring.is_some() {
             return false;
         }
         let ndiff = match proto_diff(&p.conf.all, &p.conf, &new.all, new) {
@@ -3227,7 +3228,6 @@ impl Daemon {
 fn explain_restart(p: &Proto, new: &Conf, soft: bool) {
     let old = &p.conf;
     let other = std::mem::discriminant(&old.kind) != std::mem::discriminant(&new.kind)
-        || old.disabled != new.disabled
         || old.vrf != new.vrf
         || (old.router_id.or(old.all.router_id)) != (new.router_id.or(new.all.router_id));
     // 官方在比较通道之前就返回了
