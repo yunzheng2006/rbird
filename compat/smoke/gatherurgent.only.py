@@ -91,7 +91,8 @@ def run(t):
             f.stdin.flush()
             return float(f.stdout.readline())
 
-        kernel = lambda net8: sum(x.split()[0].startswith(net8) for x in a.sh(["ip", "route", "show", "table", "3100"]).split("\n") if x)
+        # 写进头一条之前这张表还不存在,ip 会报错;一直不来的话下面等不到 2000 条
+        kernel = lambda net8: sum(x.split()[0].startswith(net8) for x in a.sh(["sh", "-c", "ip route show table 3100 2>/dev/null || :"]).split("\n") if x)
         lab.wait_until("更新流转起来", lambda: kernel("50.") == 2000, 30)
         marks = []
         tell(f"open {GROUP}")
@@ -146,3 +147,4 @@ def run(t):
         # 要是在等窗口,中位会多出约 12 毫秒,每四次有一次超过 18
         assert mid(on) < mid(off) + 4, (k, on, off)
         assert on[len(on) * 3 // 4] < off[len(off) * 3 // 4] + 8, (k, on, off)
+    t.rec("到内核用了几毫秒,中位", {n: {k: round(mid(v), 1) for k, v in x.items()} for n, x in res.items()})
