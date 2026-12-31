@@ -101,7 +101,7 @@ With the two route settings off, rbird never drops a route to save memory. If yo
 | `state-dir` | under `/var/lib/rbird` | Where they are kept |
 | `plan-time` | `3000` | Longest time for counting route changes, in milliseconds (no unit) |
 | `roa-recheck-memory` | a tenth of available memory | Memory for re-checking routes after the first full ROA load; `0` turns the re-check off |
-| `crash-count`, `crash-window` | `3`, `600s` | After this many crashes within the window, start in a more careful mode; `crash-count = 0` disables it |
+| `crash-count`, `crash-window` | `3`, `600s` | After this many crashes within the window, start in a more careful mode; `crash-count = 0` disables it. Sending a full table to a peer then takes about 40% longer: `Feed pace: 1/2` in `show status load` slows only the step that reads routes from the table, not packing and sending |
 
 ## Watching it
 

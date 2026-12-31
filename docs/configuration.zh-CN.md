@@ -101,7 +101,7 @@ rbird 有两个配置文件：
 | `state-dir` | `/var/lib/rbird` 下 | 存在哪里 |
 | `plan-time` | `3000` | 算路由增减最多用多久，单位毫秒（不写单位） |
 | `roa-recheck-memory` | 可用内存的十分之一 | 首次收齐 ROA 后重判路由用的内存；`0` 是关掉 |
-| `crash-count`、`crash-window` | `3`、`600s` | 这段时间内崩溃这么多次，下次以更保守的方式启动；`crash-count = 0` 是关掉 |
+| `crash-count`、`crash-window` | `3`、`600s` | 这段时间内崩溃这么多次，下次以更保守的方式启动；`crash-count = 0` 是关掉。这时给对端发整表约慢四成：`show status load` 里的 `Feed pace: 1/2` 只管从路由表取路由那一步，打包和发送不放慢 |
 
 ## 查看状态
 
