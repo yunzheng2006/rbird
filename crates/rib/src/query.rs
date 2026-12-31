@@ -120,6 +120,9 @@ pub struct Totals {
     pub networks: u64,
 }
 
+/// 一批最多带回多少个前缀。
+const BATCH: usize = 256;
+
 /// 不会再出现;等调用方改完就去掉。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Overloaded;
@@ -294,7 +297,7 @@ impl QueryIter {
             table: self.q.table,
             pick: self.q.pick,
             at,
-            max: 256,
+            max: BATCH,
             // 指定通道时要看到全部,才知道"第一条"是哪条
             // 最长匹配则要先定前缀,再看协议
             proto: self
@@ -320,34 +323,60 @@ impl QueryIter {
         self.ready.extend(r.nets);
     }
 
-    /// 宣告表归导出方,不在分片里:逐个分片对应的部分拷出来。
+    /// 宣告表归导出方,不在分片里:锁着它一小批一小批地拷,两批之间放开,不挡着往外发。
     fn fetch_exported(&mut self, c: ChannelId) {
         let Some(ch) = self.rib.channel(c) else {
             self.done = true;
             return;
         };
-        let (only, all) = match self.q.pick {
-            Pick::Exact(n) => (Some(self.rib.shard_of(&n)), false),
-            Pick::Longest(_) => (None, true),
-            Pick::Within(_) => (Some(self.shard), false),
-        };
+        // 宣告出去的没有"被过滤的"
+        if self.q.filtered {
+            self.done = true;
+            return;
+        }
         let pick = self.q.pick;
         let hit = |n: &Net| match pick {
             Pick::Exact(x) => *n == x,
             Pick::Longest(x) => n.covers(&x),
             Pick::Within(r) => r.is_none_or(|r| r.covers(n)),
         };
-        let mut v = lock(&ch.sent).table_nets(only.map(|s| s as u16), hit);
-        if self.q.filtered {
-            v.clear(); // 宣告出去的没有"被过滤的"
+        let batch = |s: usize, at: u32| lock(&ch.sent).table_nets(s as u16, at, BATCH, hit);
+        let shards = self.rib.shards.len();
+        let which = match pick {
+            Pick::Within(_) => {
+                let (v, next) = batch(self.shard, self.at);
+                self.ready.extend(v);
+                match next {
+                    Some(at) => self.at = at,
+                    None => {
+                        self.at = 0;
+                        self.shard += 1;
+                        self.done = self.shard >= shards;
+                    }
+                }
+                return;
+            }
+            Pick::Exact(x) => {
+                let s = self.rib.shard_of(&x);
+                s..s + 1
+            }
+            Pick::Longest(_) => 0..shards,
+        };
+        self.done = true;
+        let mut best: Option<NetView> = None;
+        for s in which {
+            let mut at = Some(0);
+            while let Some(from) = at.filter(|_| !self.cancelled()) {
+                let (v, next) = batch(s, from);
+                at = next;
+                for n in v {
+                    if best.as_ref().is_none_or(|b| n.net.plen() > b.net.plen()) {
+                        best = Some(n);
+                    }
+                }
+            }
         }
-        if all {
-            v.sort_by_key(|n| std::cmp::Reverse(n.net.plen()));
-            v.truncate(1);
-        }
-        self.ready.extend(v);
-        self.shard += 1;
-        self.done = !matches!(pick, Pick::Within(_)) || self.shard >= self.rib.shards.len();
+        self.ready.extend(best);
     }
 
     fn cancelled(&self) -> bool {

@@ -288,7 +288,36 @@ struct Told {
 #[derive(Default)]
 struct OutTable {
     on: bool,
+    /// 键是(分片, 前缀在分片里的编号)。
     nets: HashMap<(u16, u32), OutNet>,
+    /// 各分片放进来过的最大编号加一,逐个走时到这里为止。
+    top: Vec<u32>,
+}
+/// 查宣告表时一次最多看多少个编号,没有路由的也算。
+const LOOK: u32 = 4096;
+
+fn view(k: (u16, u32), net: &Net, v: &[Told]) -> NetView {
+    let found = |(i, r): (usize, &Told)| Found {
+        route: Route {
+            net: *net,
+            src: r.src,
+            sender: r.sender,
+            attrs: r.attrs.clone(),
+            lastmod: r.lastmod,
+            filtered: false,
+        },
+        best: i == 0,
+        pflags: 0,
+        mergable: false,
+        nh_group: None,
+    };
+    NetView {
+        shard: k.0,
+        id: k.1,
+        net: *net,
+        total: v.len() as u32,
+        routes: v.iter().enumerate().map(found).collect(),
+    }
 }
 
 impl OutTable {
@@ -332,7 +361,14 @@ impl OutTable {
                 match i.map(|i| &mut e.1[i]) {
                     Some(o) if o.src == r.src && o.attrs == r.attrs => fresh = feed,
                     Some(o) => *o = r,
-                    None => e.1.push(r),
+                    None => {
+                        e.1.push(r);
+                        let s = key.0 as usize;
+                        if self.top.len() <= s {
+                            self.top.resize(s + 1, 0);
+                        }
+                        self.top[s] = self.top[s].max(key.1 + 1);
+                    }
                 }
             }
         }
@@ -369,37 +405,27 @@ impl Exported {
     pub fn table_len(&self) -> u64 {
         self.table.nets.len() as u64
     }
-    /// `show route export table`:某个分片(或全部)里符合条件的前缀。
-    pub fn table_nets(&self, shard: Option<u16>, hit: impl Fn(&Net) -> bool) -> Vec<NetView> {
-        self.table
-            .nets
-            .iter()
-            .filter(|(k, v)| shard.is_none_or(|s| k.0 == s) && hit(&v.0))
-            .map(|(k, (net, v))| NetView {
-                shard: k.0,
-                id: k.1,
-                net: *net,
-                total: v.len() as u32,
-                routes: v
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| Found {
-                        route: Route {
-                            net: *net,
-                            src: r.src,
-                            sender: r.sender,
-                            attrs: r.attrs.clone(),
-                            lastmod: r.lastmod,
-                            filtered: false,
-                        },
-                        best: i == 0,
-                        pflags: 0,
-                        mergable: false,
-                        nh_group: None,
-                    })
-                    .collect(),
-            })
-            .collect()
+    /// `show route export table`:某个分片里从第 `at` 个前缀起符合条件的,最多 `max` 个;还没走完时给出下次从哪起。
+    ///
+    /// 拿着锁,这期间这个通道发不出去,所以每次看过的格子也有限,一个都不符合也会回来。按前缀编号走,
+    /// 编号在分片里是连着的,不必另记次序;两次之间表变了,就看各前缀轮到时的样子,和查路由表一样。
+    pub fn table_nets(
+        &self,
+        shard: u16,
+        at: u32,
+        max: usize,
+        hit: impl Fn(&Net) -> bool,
+    ) -> (Vec<NetView>, Option<u32>) {
+        let top = self.table.top.get(shard as usize).copied().unwrap_or(0);
+        let end = at.saturating_add(LOOK).min(top);
+        let (mut id, mut v) = (at, Vec::new());
+        while id < end && v.len() < max {
+            if let Some((net, r)) = self.table.nets.get(&(shard, id)).filter(|x| hit(&x.0)) {
+                v.push(view((shard, id), net, r));
+            }
+            id += 1;
+        }
+        (v, (id < top).then_some(id))
     }
     fn any(&self) -> bool {
         !self.many.is_empty() || self.bits.iter().any(|b| b.iter().next().is_some())
@@ -664,6 +690,7 @@ impl Exporter {
         self.ch.limits().checked.store(true, Relaxed);
         g.many.clear();
         g.table.nets.clear();
+        g.table.top.clear();
         for b in &mut g.bits {
             *b = PagedBits::default();
         }

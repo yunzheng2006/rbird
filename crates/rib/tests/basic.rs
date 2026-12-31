@@ -927,6 +927,76 @@ fn export_table_suppresses_duplicates() {
     }
 }
 
+/// 宣告表一小批一小批地拷:查到一半表空了,后面的就看不到了,没有先整张拷下来。不受打扰时一条不少、一条不重;
+/// 编号中间有空的、只有很少几条符合,也走得完。
+#[test]
+fn export_table_is_copied_in_batches() {
+    const N: u32 = 20_000;
+    for shards in [1, 3] {
+        let (rib, _) = rib(shards, Tuning::default());
+        table(&rib, T0, "master4", NetType::Ip4);
+        let mut i = chan(&rib, 1, T0, |_| {}).importer();
+        let mut e = chan(&rib, 2, T0, |c| {
+            c.export_table = true;
+            c.out_filter = FilterSpec::Accept;
+        })
+        .exporter(no_waker());
+        let name = |k: u32| net(&format!("20.{}.{}.0/24", k >> 8, k & 255));
+        let a = Arc::new(attrs(100, "198.51.100.1"));
+        let mut put = |k: std::ops::Range<u32>, on: bool| {
+            let src = i.source(0);
+            for k in k {
+                i.update(RouteUpdate {
+                    net: name(k),
+                    src,
+                    attrs: on.then(|| a.clone()),
+                });
+            }
+            i.flush_wait();
+        };
+        e.start();
+        let mut poll = || {
+            rib.settle();
+            let mut ev = Vec::new();
+            for _ in 0..3 {
+                while e.poll(4096, &mut ev) {}
+                rib.settle();
+            }
+        };
+        put(0..N, true);
+        // 编号靠前的一大截空出来
+        put(0..N / 2, false);
+        poll();
+        let ask = |pick| {
+            let q = Query {
+                store: Store::Export(ChannelId(2)),
+                pick,
+                ..Query::all(T0)
+            };
+            rib.query(q).unwrap()
+        };
+        let mut all: Vec<Net> = ask(Pick::Within(None)).map(|n| n.net).collect();
+        all.sort();
+        let mut want: Vec<Net> = (N / 2..N).map(name).collect();
+        want.sort();
+        assert_eq!(all, want);
+        let one = |pick| ask(pick).map(|n| n.net).collect::<Vec<_>>();
+        let last = name(N - 1);
+        assert_eq!(one(Pick::Exact(last)), [last]);
+        assert!(one(Pick::Exact(name(0))).is_empty());
+        assert_eq!(one(Pick::Longest(net("20.78.31.7/32"))), [last]);
+        assert_eq!(one(Pick::Within(Some(last))), [last]);
+        // 查到第一条时表空了
+        let mut it = ask(Pick::Within(None));
+        assert!(it.next().is_some());
+        put(N / 2..N, false);
+        poll();
+        let rest = Iterator::count(it);
+        assert!(rest <= 256, "已经拷出来 {rest} 条");
+        assert!(one(Pick::Within(None)).is_empty());
+    }
+}
+
 /// 重放途中对端照常更新:新的不会被重放出来的旧内容盖掉;接收上限在过滤前数。
 #[test]
 fn replay_never_overwrites_newer() {

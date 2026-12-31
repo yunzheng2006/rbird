@@ -96,7 +96,7 @@ owed.settle();                        // 一轮事件处理完、手上不拿锁
   `step_reload()` 到返回假,每次约 256 个前缀,中间可以照常收报文;不用请对端重发。没开的通道
   `start_reload()` 返回假,只能走路由刷新。同一通道有几个导入句柄时,改完配置先让其余句柄都 `flush()` 过。
   接收上限在过滤前数。每条路由多约 24 字节,再加前缀;没被过滤器改过的属性不多占。
-- `ChannelConfig::export_table`:存一份宣告出去的路由。过滤后和上次一样就不再发;`refeed()` 时照发。
+- `ChannelConfig::export_table`:存一份宣告出去的路由。过滤后和上次一样就不再发;`refeed()` 时照发。查它时一批最多拷 256 个前缀,两批之间放开锁,不挡着往外发。
 - 查询:`Query::store` 用 `Store::Import(通道)` / `Store::Export(通道)`。
 
 ## 查询(`show route`)
