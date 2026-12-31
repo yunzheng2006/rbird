@@ -18,7 +18,7 @@ use rbird_cli::session::Input;
 use rbird_cli::{COMMIT, OWN_VERSION, VERSION};
 use rbird_conf::{Config, Symbol, TimeFormat};
 use rbird_core::*;
-use rbird_rib::{ChannelStats, Query, Store, Totals};
+use rbird_rib::{ChannelStats, Fence, Query, Store, Totals};
 use rbird_sys::{log, Token};
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::channel;
@@ -41,6 +41,53 @@ impl Held {
     fn due(&self) -> i64 {
         let route = matches!(self.c, Command::ShowRoute(_));
         self.at.0 + if route { 2_000_000 } else { 900_000 }
+    }
+}
+
+/// 等改动处理完的线程,全程序最多一个。
+///
+/// 分片一直不动时它也一直等着,每改一次、查一次就另起一个的话会越积越多。所以有一个在等时,后来的只记下
+/// 最新的那次:晚的等到了,早的一定也做完了,中间的不必各等一遍。
+pub struct Waiter<F = Fence> {
+    busy: bool,
+    /// 等到第几次为止已经有着落。
+    upto: u64,
+    next: Option<(u64, F)>,
+}
+impl<F> Default for Waiter<F> {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            upto: 0,
+            next: None,
+        }
+    }
+}
+impl<F> Waiter<F> {
+    /// 要等第 `n` 次改动。返回现在就该起线程去等的;正有一个在等,或者已经有人等这一次,就没有。
+    fn ask(&mut self, n: u64, fence: impl FnOnce() -> F) -> Option<(u64, F)> {
+        if self.upto >= n {
+            return None;
+        }
+        self.upto = n;
+        // 栅栏现在就设,不等前一个回来再设:之后才来的更新不该算在里面
+        let x = (n, fence());
+        if self.busy {
+            self.next = Some(x);
+            return None;
+        }
+        self.busy = true;
+        Some(x)
+    }
+    /// 在等的那个回来了。返回接着该等的。
+    pub fn done(&mut self) -> Option<(u64, F)> {
+        let x = self.next.take();
+        self.busy = x.is_some();
+        x
+    }
+    /// 线程起不来:没有人在等了,下次再试。
+    fn failed(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -248,24 +295,29 @@ impl Daemon {
                 change,
             });
         }
-        // 等同一次改动的合用一个线程
-        if self.settling != change {
-            // 只等此刻之前提交的和它们引出的后果。不能等分片全闲下来:会话一重开就要给它完整下发
-            // 整张表(`export none` 也要走一遍来计数),与查什么无关,却要多等一两秒
-            let (fence, mb) = (self.rib.fence(), self.r.mailbox());
-            let r = std::thread::Builder::new()
-                .name("settle".into())
-                .spawn(move || {
-                    while !fence.wait(std::time::Duration::from_secs(10)) {}
-                    let m = crate::msg::Msg::Settled(change);
-                    let _ = mb.send_wait(rbird_sys::Lane::Control, m);
-                });
-            match r {
-                Ok(_) => self.settling = change,
-                Err(_) => return self.release_held(|h| h.change == change),
-            }
+        // 只等此刻之前提交的和它们引出的后果。不能等分片全闲下来:会话一重开就要给它完整下发
+        // 整张表(`export none` 也要走一遍来计数),与查什么无关,却要多等一两秒
+        let rib = self.rib.clone();
+        if let Some(x) = self.waiter.ask(change, || rib.fence()) {
+            self.wait_for(x);
         }
         self.settle_timer();
+    }
+
+    /// 起线程去等,等到了送回 [`Msg::Settled`](crate::msg::Msg::Settled)。
+    pub fn wait_for(&mut self, (change, fence): (u64, Fence)) {
+        let mb = self.r.mailbox();
+        let r = std::thread::Builder::new()
+            .name("settle".into())
+            .spawn(move || {
+                while !fence.wait(std::time::Duration::from_secs(10)) {}
+                let m = crate::msg::Msg::Settled(change);
+                let _ = mb.send_wait(rbird_sys::Lane::Control, m);
+            });
+        if r.is_err() {
+            self.waiter.failed();
+            self.release_held(|h| h.change <= change);
+        }
     }
 
     fn settle_timer(&mut self) {
@@ -2300,4 +2352,31 @@ fn stats(o: &mut Out, s: &ChannelStats, keep: bool) {
             n(s.exp_withdraws_accepted),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Waiter;
+
+    /// 前一个还没回来时不管又改了几次,都不再起线程;回来以后只接着等最新的那次。
+    #[test]
+    fn at_most_one_waits_at_a_time() {
+        let mut w = Waiter::<u64>::default();
+        assert_eq!(w.ask(1, || 10), Some((1, 10)));
+        assert_eq!(w.ask(1, || panic!("已经有人等这一次")), None);
+        for n in 2..1000 {
+            assert_eq!(w.ask(n, || n * 10), None);
+            assert_eq!(w.ask(n, || panic!("已经有人等这一次")), None);
+        }
+        assert_eq!(w.done(), Some((999, 9990)));
+        // 又在等了:还是不起新的
+        assert_eq!(w.ask(1000, || 1), None);
+        assert_eq!(w.done(), Some((1000, 1)));
+        assert_eq!(w.done(), None);
+        assert_eq!(w.ask(1000, || panic!("等过了")), None);
+        assert_eq!(w.ask(1001, || 2), Some((1001, 2)));
+        // 线程没起来:同一次改动下回还要能再试
+        w.failed();
+        assert_eq!(w.ask(1001, || 3), Some((1001, 3)));
+    }
 }

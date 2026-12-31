@@ -177,8 +177,8 @@ pub struct Daemon {
     /// 主线程对路由表的改动次数,以及其中已经处理完的。
     pub changed: u64,
     pub settled: u64,
-    /// 已经有线程在等第几次改动处理完。
-    pub settling: u64,
+    /// 谁在等哪一次改动处理完。
+    pub waiter: crate::commands::Waiter,
     /// 内核写入落后多少,内核线程写、谁都能读。
     pub backlog: Arc<crate::settled::Backlog>,
     pub kernel_seq: u64,
@@ -404,7 +404,7 @@ impl Daemon {
             planning: Vec::new(),
             changed: 0,
             settled: 0,
-            settling: 0,
+            waiter: Default::default(),
             backlog: p.backlog,
             kernel_seq: 0,
             kernel_last: Vec::new(),
@@ -2855,6 +2855,9 @@ impl Daemon {
                 self.settled = self.settled.max(n);
                 let n = self.settled;
                 self.release_held(|h| h.change <= n);
+                if let Some(x) = self.waiter.done() {
+                    self.wait_for(x);
+                }
             }
             Msg::Mark(_) => {}
             Msg::Rows {
