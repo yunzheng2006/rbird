@@ -16,6 +16,12 @@ protocol static s1 {{ ipv4; route 198.51.100.0/24 unreachable; }}
 """
 
 
+EMPTY_OK = {
+    "别的连接": "前一项是应答码,0 是答成功",
+    "都答完": "记的是应答码,0 是答成功",
+}
+
+
 def run(t):
     import lab
 
@@ -31,6 +37,11 @@ def run(t):
     for x in cmds:
         r = c.read()
         ls = [y for y in clean(r.raw).split("\n") if "erver time" not in y and "Hostname" not in y]
+        if x == "show status" and t.impl == "rbird":
+            # 自己的版本多报一行,是有意的;只去掉这一行,而且必须正好一行
+            own = [y for y in ls if re.fullmatch(r"1000 rbird \d+\.\d+\.\d+ \(\w+\)", y)]
+            assert len(own) == 1, ls
+            ls.remove(own[0])
         # 名字之间的先后不比,末行仍须在最后
         t.rec(f"连发:{x}", "\n".join(sorted(ls[:-1]) + ls[-1:] if "symbols" in x else ls))
     # 几个要翻完整张表的
