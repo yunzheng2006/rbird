@@ -467,6 +467,7 @@ fn run(seed: u64, shards: usize, sorted: bool, pipe: bool, det: bool, steps: usi
     let g = &mut Rng(seed * 2_654_435_761 + 1);
     let tuning = Tuning {
         inbox_limit: 64,
+        inbox_bytes: 32 << 10,
         import_batch: 1 + g.below(8) as usize,
         export_window: 1 + g.below(3) as u32,
         export_batch: 1 + g.below(16) as usize,

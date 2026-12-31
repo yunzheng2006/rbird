@@ -246,7 +246,7 @@ mod loom_tests {
     }
 
     fn quiet(d: &D, m: u32) {
-        let _ = d.mb.try_push_quiet(1, m, None);
+        let _ = d.mb.try_push_quiet(1usize, m, None);
     }
 
     fn in_order(l: &[u32]) {
@@ -268,7 +268,7 @@ mod loom_tests {
                     d.help(4);
                 },
                 |d| {
-                    let _ = d.mb.try_push(1, 11u32, None);
+                    let _ = d.mb.try_push(1usize, 11u32, None);
                 },
             ],
             in_order,
@@ -318,7 +318,7 @@ mod loom_tests {
         check(
             0,
             vec![|d| {
-                let _ = d.mb.try_push(1, 100u32, None);
+                let _ = d.mb.try_push(1usize, 100u32, None);
                 quiet(d, 1);
                 d.help(4);
                 quiet(d, 2);

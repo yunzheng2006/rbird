@@ -1,4 +1,4 @@
-//! 分片的收件箱:一条有上限的主道(路由更新、对通道的操作,严格先进先出),一条加急道
+//! 分片的收件箱:一条有上限的主道(路由更新、对通道的操作,严格先进先出;条数、字节各有上限),一条加急道
 //! (下一跳变化、查询),每次先取加急的。
 //!
 //! 次序保证:加急消息先入队、主道消息后入队时,一定先处理加急的。下一跳解析靠这一点
@@ -10,11 +10,30 @@ use std::sync::Arc;
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// 一条消息占多少位置。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Cost {
+    pub items: usize,
+    /// 连同它带着的属性。
+    pub bytes: usize,
+}
+/// 只论条数。
+impl From<usize> for Cost {
+    fn from(items: usize) -> Self {
+        Self { items, bytes: 0 }
+    }
+}
+
+/// 取空以后队列的容量最多留这么多条:积压过一次就一直占着,要到重启才还。平时远到不了,不会一收一放。
+const KEEP: usize = 1024;
+
 struct Inner<U, M> {
     urgent: VecDeque<U>,
-    main: VecDeque<(usize, M)>,
+    main: VecDeque<(Cost, M)>,
     /// 主道里排着的条数。
     load: usize,
+    /// 主道里排着的字节数。
+    bytes: usize,
     /// 被拒收、等着有空位的生产者。同一个只登记一次。
     waiting: Vec<(u64, Waker)>,
     closed: bool,
@@ -27,6 +46,8 @@ pub(crate) struct Mailbox<U, M> {
     inner: Mutex<Inner<U, M>>,
     cv: Condvar,
     limit: usize,
+    /// 字节数的上限。一份属性有多大由对端说了算,只限条数的话能攒下上百兆。
+    max_bytes: usize,
 }
 
 /// 一次取出的消息。缓冲区重复使用。
@@ -49,18 +70,28 @@ impl<U, M> Default for Taken<U, M> {
 }
 
 impl<U, M> Inner<U, M> {
+    fn add(&mut self, cost: Cost, m: M) {
+        self.load += cost.items;
+        self.bytes += cost.bytes;
+        self.main.push_back((cost, m));
+    }
     fn idle(&self) -> bool {
         !self.closed && !self.kicked && self.urgent.is_empty() && self.main.is_empty()
     }
 }
 
 impl<U, M> Mailbox<U, M> {
+    /// 只限条数。
     pub fn new(limit: usize) -> Self {
+        Self::bounded(limit, usize::MAX)
+    }
+    pub fn bounded(limit: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 urgent: VecDeque::new(),
                 main: VecDeque::new(),
                 load: 0,
+                bytes: 0,
                 waiting: Vec::new(),
                 closed: false,
                 sleeping: false,
@@ -68,6 +99,7 @@ impl<U, M> Mailbox<U, M> {
             }),
             cv: Condvar::new(),
             limit: limit.max(1),
+            max_bytes,
         }
     }
 
@@ -75,11 +107,11 @@ impl<U, M> Mailbox<U, M> {
     /// 空队列总是收,所以比上限还大的一批也不会永远进不来。
     pub fn try_push(
         &self,
-        cost: usize,
+        cost: impl Into<Cost>,
         m: impl Into<M>,
         who: Option<(u64, &Waker)>,
     ) -> Result<(), M> {
-        let g = self.put(cost, m.into(), who)?;
+        let g = self.put(cost.into(), m.into(), who)?;
         self.wake(g);
         Ok(())
     }
@@ -88,16 +120,16 @@ impl<U, M> Mailbox<U, M> {
     /// 或者 [`kick`](Self::kick)。
     pub fn try_push_quiet(
         &self,
-        cost: usize,
+        cost: impl Into<Cost>,
         m: impl Into<M>,
         who: Option<(u64, &Waker)>,
     ) -> Result<(), M> {
-        self.put(cost, m.into(), who).map(drop)
+        self.put(cost.into(), m.into(), who).map(drop)
     }
 
     fn put(
         &self,
-        cost: usize,
+        cost: Cost,
         m: M,
         who: Option<(u64, &Waker)>,
     ) -> Result<MutexGuard<'_, Inner<U, M>>, M> {
@@ -105,7 +137,9 @@ impl<U, M> Mailbox<U, M> {
         if g.closed {
             return Ok(g);
         }
-        if g.load > 0 && g.load + cost > self.limit {
+        let over =
+            g.load + cost.items > self.limit || g.bytes.saturating_add(cost.bytes) > self.max_bytes;
+        if g.load > 0 && over {
             if let Some((id, w)) = who {
                 if !g.waiting.iter().any(|x| x.0 == id) {
                     g.waiting.push((id, w.clone()));
@@ -115,9 +149,19 @@ impl<U, M> Mailbox<U, M> {
             self.wake(g);
             return Err(m);
         }
-        g.load += cost;
-        g.main.push_back((cost, m));
+        g.add(cost, m);
         Ok(g)
+    }
+
+    /// 不管满没满都放进主道,照样占位置:后来的要等它。只给没有机会再送一次的用。
+    pub fn push_over(&self, cost: Cost, m: impl Into<M>) {
+        let m = m.into();
+        let mut g = lock(&self.inner);
+        if g.closed {
+            return;
+        }
+        g.add(cost, m);
+        self.wake(g);
     }
 
     /// 让收方醒一次,自己看看有什么要做。它正忙着也算数:忙完不会直接睡下。
@@ -137,7 +181,7 @@ impl<U, M> Mailbox<U, M> {
         if g.closed {
             return;
         }
-        g.main.push_back((0, m));
+        g.add(Cost::default(), m);
         self.wake(g);
     }
 
@@ -211,6 +255,7 @@ impl<U, M> Mailbox<U, M> {
             && g.urgent.is_empty()
             && !g.main.is_empty()
             && g.load <= max
+            && g.bytes <= self.bite()
             && g.main.iter().all(|m| ok(&m.1));
         few && self.collect(g, out, max)
     }
@@ -220,7 +265,12 @@ impl<U, M> Mailbox<U, M> {
         g.urgent.is_empty() && g.main.is_empty()
     }
 
-    /// 取消息:全部加急的,加上主道里总条数约 `max` 的若干批。
+    /// 一次最多取走多少字节。取走的不再占位置,而对方马上又会放满:一次全取走,手里和队里就是两份上限。
+    fn bite(&self) -> usize {
+        self.max_bytes / 8
+    }
+
+    /// 取消息:全部加急的,加上主道里总条数约 `max`、合计不太大的若干批。
     /// `wait` 为真时没有消息就睡下。返回假表示已关闭且取空。
     pub fn take(&self, out: &mut Taken<U, M>, max: usize, wait: bool) -> bool {
         let mut g = lock(&self.inner);
@@ -260,23 +310,32 @@ impl<U, M> Mailbox<U, M> {
         out: &mut Taken<U, M>,
         max: usize,
     ) -> bool {
+        // 这几样都放开锁以后再释放
+        let roomy = out.urgent.is_empty() && out.urgent.capacity() > KEEP;
+        let old = roomy.then(|| std::mem::take(&mut out.urgent));
         out.urgent.extend(g.urgent.drain(..));
-        let mut n = 0;
-        while n < max {
+        let (mut n, mut bytes) = (0, 0);
+        while n < max && bytes <= self.bite() {
             let Some((c, m)) = g.main.pop_front() else {
                 break;
             };
-            g.load -= c;
-            n += c.max(1);
+            g.load -= c.items;
+            g.bytes -= c.bytes;
+            n += c.items.max(1);
+            bytes += c.bytes;
             out.main.push(m);
         }
         let more = !(g.closed && out.urgent.is_empty() && out.main.is_empty());
-        let wake = if g.load <= self.limit / 2 {
+        let urgent = (g.urgent.capacity() > KEEP).then(|| std::mem::take(&mut g.urgent));
+        let idle = g.main.is_empty() && g.main.capacity() > KEEP;
+        let main = idle.then(|| std::mem::take(&mut g.main));
+        let wake = if g.load <= self.limit / 2 && g.bytes <= self.max_bytes / 2 {
             std::mem::take(&mut g.waiting)
         } else {
             Vec::new()
         };
         drop(g);
+        drop((old, urgent, main));
         for (_, w) in wake {
             w();
         }
@@ -303,9 +362,9 @@ mod tests {
                 n.fetch_add(1, SeqCst);
             })
         };
-        assert!(mb.try_push(3, 1u8, None).is_ok());
-        assert_eq!(mb.try_push(3, 2u8, Some((9, &w))), Err(2));
-        assert_eq!(mb.try_push(3, 2u8, Some((9, &w))), Err(2));
+        assert!(mb.try_push(3usize, 1u8, None).is_ok());
+        assert_eq!(mb.try_push(3usize, 2u8, Some((9, &w))), Err(2));
+        assert_eq!(mb.try_push(3usize, 2u8, Some((9, &w))), Err(2));
         mb.push_control(3u8);
         mb.push_urgent(7u8);
         let mut t = Taken::default();
@@ -313,12 +372,77 @@ mod tests {
         assert_eq!((t.urgent, t.main), (vec![7], vec![1, 3]));
         assert_eq!(woken.load(SeqCst), 1);
         // 空的时候再大也收
-        assert!(mb.try_push(99, 5u8, None).is_ok());
+        assert!(mb.try_push(99usize, 5u8, None).is_ok());
         mb.close();
         let mut t = Taken::default();
         assert!(mb.take(&mut t, 100, true));
         t.main.clear();
         assert!(!mb.take(&mut t, 100, true));
+    }
+
+    /// 条数远没到,字节到了也不收;取走一截、降到一半以下才叫醒。空的时候再大也收。
+    #[test]
+    fn bounded_by_bytes_too() {
+        let mb = Mailbox::<u8, u8>::bounded(1000, 1000);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let w: Waker = {
+            let n = woken.clone();
+            Arc::new(move || {
+                n.fetch_add(1, SeqCst);
+            })
+        };
+        let big = |bytes| Cost { items: 1, bytes };
+        assert!(mb.try_push(big(5000), 0u8, None).is_ok());
+        let mut t = Taken::default();
+        mb.take(&mut t, 100, false);
+        for k in 1..=5 {
+            assert!(mb.try_push(big(200), k, None).is_ok());
+        }
+        assert_eq!(mb.try_push(big(1), 6u8, Some((1, &w))), Err(6));
+        // 太大的不当场处理,一条也不动
+        assert!(!mb.take_few(&mut Taken::default(), 100, |_| true));
+        // 一次只取走八分之一上下,不然手里和队里各有一份上限
+        mb.take(&mut t, 100, false);
+        assert_eq!(t.main, [0, 1]);
+        mb.take(&mut t, 100, false);
+        assert_eq!((t.main.len(), woken.load(SeqCst)), (3, 0));
+        mb.take(&mut t, 100, false);
+        assert_eq!((t.main.len(), woken.load(SeqCst)), (4, 1));
+        // 硬塞进来的也占位置
+        mb.push_over(big(700), 7u8);
+        assert_eq!(mb.try_push(big(1), 8u8, None), Err(8));
+        while mb.load() > 0 {
+            mb.take(&mut t, 100, false);
+        }
+        assert_eq!(t.main, [0, 1, 2, 3, 4, 5, 7]);
+        assert_eq!(lock(&mb.inner).bytes, 0);
+        assert!(mb.try_push(big(1), 8u8, None).is_ok());
+    }
+
+    /// 积压过去以后,多占的要还:控制消息、加急的都不受上限约束,收方卡住一阵就能攒下几万条。
+    #[test]
+    fn a_past_backlog_is_given_back() {
+        let mb = Mailbox::<[u64; 20], [u64; 20]>::new(8);
+        for k in 0..60_000 {
+            mb.push_control([k; 20]);
+            mb.push_urgent([k; 20]);
+        }
+        let mut t = Taken::default();
+        let mut n = 0;
+        while !mb.is_empty() {
+            mb.take(&mut t, 1024, false);
+            for m in t.main.drain(..) {
+                assert_eq!(m[0], n);
+                n += 1;
+            }
+            t.urgent.clear();
+        }
+        assert_eq!(n, 60_000);
+        mb.push_control([0; 20]);
+        mb.take(&mut t, 1024, false);
+        let g = lock(&mb.inner);
+        let kept = [g.main.capacity(), g.urgent.capacity(), t.urgent.capacity()];
+        assert!(kept.iter().all(|c| *c <= KEEP), "{kept:?}");
     }
 
     /// 被拒过的登记了等待,之后哪怕又送成功了,也要等到那次叫醒。
@@ -336,12 +460,12 @@ mod tests {
         };
         let mut t = Taken::default();
         for k in 0..4 {
-            assert!(mb.try_push(1, k, None).is_ok());
+            assert!(mb.try_push(1usize, k, None).is_ok());
         }
-        assert!(mb.try_push(2, 9u8, Some((1, &w))).is_err());
+        assert!(mb.try_push(2usize, 9u8, Some((1, &w))).is_err());
         // 只腾出一点,还没到叫醒的界线;这时又送成功一条小的
         mb.take(&mut t, 1, true);
-        assert!(mb.try_push(1, 5u8, Some((1, &w))).is_ok());
+        assert!(mb.try_push(1usize, 5u8, Some((1, &w))).is_ok());
         assert_eq!(woken.load(SeqCst), 0);
         mb.take(&mut t, 100, true);
         assert_eq!(woken.load(SeqCst), 1);
@@ -364,7 +488,7 @@ mod loom_tests {
             let t = loom::thread::spawn(move || {
                 p.push_urgent(10u8);
                 // 单个生产者、上限 1:第二条可能被拒,控制消息不会
-                let first = p.try_push(1, 1u8, None).is_ok();
+                let first = p.try_push(1usize, 1u8, None).is_ok();
                 p.push_control(2u8);
                 assert!(first);
             });
@@ -397,9 +521,9 @@ mod loom_tests {
                     *g.0.lock().unwrap() = true;
                     g.1.notify_one();
                 });
-                assert!(p.try_push(1, 1u8, None).is_ok());
+                assert!(p.try_push(1usize, 1u8, None).is_ok());
                 let mut m = 2u8;
-                while let Err(back) = p.try_push(1, m, Some((1, &w))) {
+                while let Err(back) = p.try_push(1usize, m, Some((1, &w))) {
                     m = back;
                     let mut ok = f.0.lock().unwrap();
                     while !*ok {
@@ -426,16 +550,16 @@ mod loom_tests {
         loom::model(|| {
             let mb = loom::sync::Arc::new(Mailbox::<u8, u8>::new(2));
             let woken = loom::sync::Arc::new(AtomicUsize::new(0));
-            assert!(mb.try_push(1, 1u8, None).is_ok());
-            assert!(mb.try_push(1, 2u8, None).is_ok());
+            assert!(mb.try_push(1usize, 1u8, None).is_ok());
+            assert!(mb.try_push(1usize, 2u8, None).is_ok());
             let (p, n) = (mb.clone(), woken.clone());
             let t = loom::thread::spawn(move || {
                 let w: Waker = Arc::new(move || {
                     n.fetch_add(1, SeqCst);
                 });
-                let refused = p.try_push(2, 3u8, Some((1, &w))).is_err();
+                let refused = p.try_push(2usize, 3u8, Some((1, &w))).is_err();
                 // 腾出位置没有都有可能:送成功了也不取消上面的登记
-                let _ = p.try_push(1, 4u8, Some((1, &w)));
+                let _ = p.try_push(1usize, 4u8, Some((1, &w)));
                 refused
             });
             let mut m = vec![];

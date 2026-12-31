@@ -235,6 +235,7 @@ fn recursive_random() {
 fn concurrent_writers() {
     let tuning = Tuning {
         inbox_limit: 256,
+        inbox_bytes: 256 << 10,
         import_batch: 16,
         export_window: 2,
         export_batch: 16,

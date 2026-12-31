@@ -384,6 +384,13 @@ impl IntakeCell {
 pub struct Tuning {
     /// 每个分片收件队列最多排多少条路由更新;满了不再收,由导入句柄告诉会话先别读。
     pub inbox_limit: usize,
+    /// 各分片收件队列里的更新连同属性合计最多占多少字节,按分片数平分;满了同上。
+    ///
+    /// 64 MB 的由来:平常一条连属性五六百字节,上面那个条数占满也就二十来兆,三个分片以内碰不到这里
+    /// (分片再多就是字节先到:十六个时每片 4 MB,约七千条,照样够周转)。一份属性
+    /// 能有 4 KB(开了扩展报文是 64 KB),只限条数的话最多能攒 128 MB(2 GB)。分片正在处理的另有
+    /// 最多八分之一,所以最坏约 72 MB,不随分片数、会话数变:2 GB 内存的机器上占不到 4%。
+    pub inbox_bytes: usize,
     /// 导入句柄攒多少条发一批。
     pub import_batch: usize,
     /// 每个导出通道每个分片,已发出还没取走的批数上限;满了就留在待发集合里合并。
@@ -405,6 +412,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             inbox_limit: 32 * 1024,
+            inbox_bytes: 64 << 20,
             import_batch: 128,
             export_window: 8,
             export_batch: 128,

@@ -8,13 +8,14 @@ use crate::drive::Owed;
 use crate::env::RibEnv;
 use crate::hash::Seeds;
 use crate::host::{bare, Countdown, Host, HostState};
-use crate::mailbox::Waker;
+use crate::mailbox::{Cost, Waker};
 use crate::query::{Pick, Scan, Store};
 use crate::rib::Inner;
 use crate::roa::RoaTable;
 use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
+use crate::tabs::attr_cost;
 use crate::wave::{Tagged, Waves};
-use rbird_core::flow::Pins;
+use rbird_core::flow::{self, Pins};
 use rbird_core::mpls::LabelError;
 use rbird_core::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -93,7 +94,7 @@ pub struct Importer {
     /// 各批第一条提交时是哪一代。
     waves: Vec<Waves>,
     /// 按分片排着还没送出去的。
-    backlog: Vec<VecDeque<(usize, Tagged<Msg>)>>,
+    backlog: Vec<VecDeque<(Cost, Tagged<Msg>)>>,
     blocked: bool,
     /// 正在从 `import table` 重放:(分片, 走到哪)。
     replay: Option<(usize, u32)>,
@@ -216,6 +217,28 @@ fn put(v: &mut Gifts, attrs: &Arc<RouteAttrs>, hash: u32, host: Option<&Arc<Host
         host: host.cloned(),
     });
     v.len() as u32 - 1
+}
+
+/// 一条消息本身占多少。
+const MSG: usize = size_of::<(Cost, Tagged<Msg>)>();
+/// 一条 flowspec 规则除了正文还占多少。
+const RULE: usize = 128;
+
+/// 一批更新连同带着的属性占多少内存。几批共用一份的,每批都算:宁可早停一点,不能少算。
+/// 重放带的那份在表里,不算。
+fn batch_bytes(items: &Items, given: &Gifts) -> usize {
+    let rules = match items.first().map(|i| &i.net) {
+        // 一个通道里都是同一类
+        Some(Net::Flow4(..) | Net::Flow6(..)) => (items.iter())
+            .filter_map(|i| flow::of(&i.net))
+            .map(|f| RULE + f.wire().len())
+            .sum(),
+        _ => 0,
+    };
+    items.capacity() * size_of::<Item>()
+        + given.capacity() * size_of::<Given>()
+        + given.iter().map(|g| attr_cost(&g.attrs)).sum::<usize>()
+        + rules
 }
 
 impl Importer {
@@ -365,7 +388,7 @@ impl Importer {
 
     /// 整理好了、分片还没收下的条数。
     fn pending(&self) -> usize {
-        let sealed = self.backlog.iter().flatten().map(|x| x.0);
+        let sealed = self.backlog.iter().flatten().map(|x| x.0.items);
         sealed.sum::<usize>() + self.batch.iter().map(|b| b.len()).sum::<usize>()
     }
 
@@ -1059,7 +1082,10 @@ impl Importer {
             self.seal(s);
             // 按一条更新计:对端可以不停地触发刷新,不能绕过收件箱上限
             self.backlog[s].push_back((
-                1,
+                Cost {
+                    items: 1,
+                    bytes: MSG,
+                },
                 Tagged {
                     m: f(),
                     waves: self.rib.clock.now(),
@@ -1080,8 +1106,12 @@ impl Importer {
             return;
         }
         let items = std::mem::take(&mut self.batch[s]);
+        let cost = Cost {
+            items: items.len(),
+            bytes: MSG + batch_bytes(&items, &self.given[s]),
+        };
         self.backlog[s].push_back((
-            items.len(),
+            cost,
             Tagged {
                 m: Msg::Updates {
                     ch: self.ch.id,
@@ -1110,13 +1140,13 @@ impl Importer {
     fn send(&mut self, s: usize, mut owed: Option<&mut Owed>) -> bool {
         let who = self.waker.as_ref().map(|w| (self.id, w));
         let mb = &self.rib.shards[s];
-        while let Some((n, m)) = self.backlog[s].pop_front() {
+        while let Some((c, m)) = self.backlog[s].pop_front() {
             let sent = match &mut owed {
-                Some(o) => mb.try_push_quiet(n, m, who).map(|()| o.add(s, n)),
-                None => mb.try_push(n, m, who),
+                Some(o) => mb.try_push_quiet(c, m, who).map(|()| o.add(s, c.items)),
+                None => mb.try_push(c, m, who),
             };
             if let Err(m) = sent {
-                self.backlog[s].push_front((n, m));
+                self.backlog[s].push_front((c, m));
                 return false;
             }
         }
@@ -1271,8 +1301,8 @@ impl Drop for Importer {
             self.count();
             for s in 0..self.batch.len() {
                 self.seal(s);
-                for (_, m) in self.backlog[s].drain(..) {
-                    self.rib.shards[s].push_control(m);
+                for (c, m) in self.backlog[s].drain(..) {
+                    self.rib.shards[s].push_over(c, m);
                 }
             }
             // 没有标记的话,提前生效的就一直丢不掉
@@ -1328,4 +1358,83 @@ fn validate(net: &Net, a: &RouteAttrs) -> Result<(), &'static str> {
         return Err("unsorted multipath route");
     }
     Ok(())
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::mailbox::Taken;
+    use crate::rib::RibConfig;
+    use crate::shard::Next;
+    use crate::Rib;
+
+    struct Quiet;
+    impl RibHooks for Quiet {
+        fn warn(&self, m: &str) {
+            panic!("{m}");
+        }
+        fn limit_hit(&self, _: ChannelId, _: LimitDir, _: Limit) {}
+        fn flushed(&self, _: ChannelId) {}
+        fn roa_changed(&self, _: TableId) {}
+    }
+
+    /// 分片不动时灌各不相同的大属性:条数离上限还远,字节到了就要停,分片动了再接着送,一条不少。
+    /// 平常大小的属性仍由条数管。
+    #[test]
+    fn big_attributes_stop_the_reader_before_memory_runs_out() {
+        const N: u32 = 3000;
+        const MAX: usize = 4 << 20;
+        // (团体个数, 分片不动时最少、最多收下几条)
+        for (words, least, most) in [(4000, 200, 300), (4, 1024, 1024)] {
+            let mut cfg = RibConfig::new(Arc::new(Quiet));
+            (cfg.tuning.inbox_bytes, cfg.tuning.inbox_limit) = (MAX, 1024);
+            let (rib, mut shard) = Rib::by_hand(cfg);
+            let t = TableId(0);
+            rib.create_table(t, TableConfig::new("master4", NetType::Ip4))
+                .unwrap();
+            rib.add_proto(ProtoId(1), "p", ProtoClass::Static);
+            let c = ChannelConfig::new(ChannelId(1), ProtoId(1), "ipv4", t);
+            let mut i = rib.open_channel(c).unwrap().importer();
+            let src = i.source(0);
+            let mb = rib.mailbox(0);
+            let (mut taken, mut stuck) = (Taken::default(), 0);
+            let mut turn = || loop {
+                taken.urgent.clear();
+                taken.main.clear();
+                mb.take(&mut taken, 1024, false);
+                if shard.step(&mut taken) == Next::Idle && mb.is_empty() {
+                    break;
+                }
+            };
+            for k in 0..N {
+                let mut a = RouteAttrs::new(RtsSource::Bgp, Dest::Blackhole, 100);
+                let list: Vec<u32> = (0..words).map(|x| k * 7 + x).collect();
+                a.put(
+                    AttrCode::BGP_COMMUNITY,
+                    AttrFlags(0xc0),
+                    AttrRef::Clist(&list),
+                );
+                i.update(RouteUpdate {
+                    net: Net::Ip4(Prefix4::masked((0x1400_0000 | k << 8).into(), 24).unwrap()),
+                    src,
+                    attrs: Some(Arc::new(a)),
+                });
+                if !i.flush() {
+                    if stuck == 0 {
+                        assert!(
+                            (least..=most).contains(&mb.load()),
+                            "{words}: {}",
+                            mb.load()
+                        );
+                    }
+                    stuck += 1;
+                    turn();
+                    assert!(i.flush());
+                }
+            }
+            turn();
+            assert!(stuck > 1, "{words}: 没有真的满过");
+            assert_eq!(rib.channel_stats(ChannelId(1)).unwrap().imp_routes, N);
+        }
+    }
 }

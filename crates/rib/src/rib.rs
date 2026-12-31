@@ -135,7 +135,10 @@ impl Inner {
         ops.0[ProtoClass::Ospf as usize] = Some(Arc::new(OspfOps));
         Arc::new(Inner {
             shards: (0..n)
-                .map(|_| Arc::new(Mailbox::new(cfg.tuning.inbox_limit)))
+                .map(|_| {
+                    let bytes = cfg.tuning.inbox_bytes / n;
+                    Arc::new(Mailbox::bounded(cfg.tuning.inbox_limit, bytes))
+                })
                 .collect(),
             aux: Arc::new(Mailbox::new(1)),
             seeds: Seeds::random(),
