@@ -18,6 +18,17 @@ sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "../load")]
 from common import head, link  # noqa: E402
 
 COVERS = []
+EMPTY_OK = {
+    "开始:抽样里不对的": "要的就是没有",
+    "改动之后:RouterOS 里新版本的条数与源头差": "要的就是一条不差",
+    "改动之后:抽样里不对的": "要的就是没有",
+    "我方重连后:RouterOS 里新版本的条数与源头差": "要的就是一条不差",
+    "我方重连后:抽样里不对的": "要的就是没有",
+    "对方重连后:RouterOS 里新版本的条数与源头差": "要的就是一条不差",
+    "对方重连后:抽样里不对的": "要的就是没有",
+    "我方断开后各剩几条": "后一项是我方表里从它学来的,会话停了就该是 0",
+    "v6 会话撑过保持时间,一直没断": "中间一项是断过几次,要的就是 0",
+}
 ALONE = True
 MUTATE = ("bgp_large_community.add((64500, 1, 1));", "bgp_large_community.add((64500, 1, 2));")
 FULL = int(os.environ.get("FULL", "1000000"))

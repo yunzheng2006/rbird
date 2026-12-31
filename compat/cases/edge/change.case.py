@@ -10,6 +10,12 @@ from edgecheck import Edge  # noqa: E402
 from edgenet import ses  # noqa: E402
 
 COVERS = ["SW-017"]
+EMPTY_OK = {
+    "up1 的线断:内核 3102": "这张表只有 up1 来的,线断了就该撤空",
+    "一字不改": "第二项是出错的行,没有错就是空",
+    "停用后重配置": "第二项是出错的行,没有错就是空",
+    "异常日志": "没有异常就是空",
+}
 MUTATE = ("bgp_local_pref = 180;", "bgp_local_pref = 181;")
 
 

@@ -13,6 +13,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from common import head  # noqa: E402
 
 COVERS = ["OVL-019", "KRN-008"]
+EMPTY_OK = {
+    "OOM:重启对账时删过的": "要的就是一条不删;先断言过确实是这样死的",
+    "SIGSEGV:重启对账时删过的": "要的就是一条不删;先断言过确实是这样死的",
+    "SIGBUS:重启对账时删过的": "要的就是一条不删;先断言过确实是这样死的",
+    "SIGABRT:重启对账时删过的": "要的就是一条不删;先断言过确实是这样死的",
+}
 MUTATE = ("export all; }; kernel table 3100", "export none; }; kernel table 3100")
 N4, N6 = 4000, 1000
 CONF = head() + f"""protocol static s4 {{ ipv4; {" ".join(f"route 198.18.{i >> 8}.{i & 255}/32 via 192.0.2.2;" for i in range(N4))} }}

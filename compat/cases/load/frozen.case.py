@@ -12,6 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 COVERS = ["LIFE-019"]
+EMPTY_OK = {
+    "停 0 秒,只停进程:没开 BFD 的会话断过的、删过路由的": "停得比保持时间短,一条都不该断",
+    "停 0 秒,只停进程:别的会话一条不断": "停得比保持时间短,一条都不该断",
+    "停 8 秒,只停进程:没开 BFD 的会话断过的、删过路由的": "停得比保持时间短,一条都不该断",
+    "停 8 秒,整机:没开 BFD 的会话断过的、删过路由的": "停得比保持时间短,一条都不该断",
+}
 PAIR = True
 TODO = [(0, "proc")] + [(s, m) for s in (8, 60, 130) for m in ("proc", "host")]
 PLAIN = ("h90", "h180", "gr90", "gr180")

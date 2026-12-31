@@ -10,6 +10,10 @@ sys.path[:0] = [HERE, os.path.join(HERE, "..")]
 import flap  # noqa: E402
 
 COVERS = ["EXC-006"]
+EMPTY_OK = {
+    "与开始时不同的": "要的就是没有不同",
+    "BUG、FATAL 日志": "要的就是没有",
+}
 MUTATE = ("hello 1; dead 4;", "hello 1; dead 4; cost 30;")
 PAIR = True
 SECS = int(os.environ.get("FLAP_SECS", 600))

@@ -79,6 +79,5 @@ def run(t):
     t.cmd(d, "configure")
     time.sleep(3)
     d.wait_proto("n1")
-    t.rec("改成客户后 n1 收到", "")
     t.routes("改成客户后 n1", ps["n1"]("show route all protocol dut").raw)
     t.cmd(d, "show route export n1")

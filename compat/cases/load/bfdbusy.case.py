@@ -12,6 +12,12 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from common import head, link  # noqa: E402
 
 COVERS = ["BFD-007", "OVL-001"]
+EMPTY_OK = {
+    "灌全表:断过几次": "要的就是一次不断;同一个核确实被抢,先查过才记",
+    "整表查询三遍:断过几次": "要的就是一次不断;同一个核确实被抢,先查过才记",
+    "改过滤器,整表重来:断过几次": "要的就是一次不断;同一个核确实被抢,先查过才记",
+    "灌表会话断过几次": "要的就是一次不断;同一个核确实被抢,先查过才记",
+}
 MUTATE = ("bfd yes;", "bfd no;")
 ROUTES = int(os.environ.get("BUSY_ROUTES", 1000000))
 IGP = """debug protocols {{ states, events }};

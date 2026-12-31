@@ -11,6 +11,9 @@ sys.path.insert(0, CASES)
 from common import head, link  # noqa: E402
 
 COVERS = ["RPKI-001", "RPKI-007"]
+EMPTY_OK = {
+    "停掉:live": "停掉之后没有通道那几行,官方也是",
+}
 MUTATE = ("192.0.2.2 port 8282", "192.0.2.2 port 8283")
 CONF = head(1) + """
 roa4 table r4;
