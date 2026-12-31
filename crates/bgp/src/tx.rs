@@ -4,7 +4,8 @@
 //! 撤销单独一桶,总是先发。
 //!
 //! 上限(来自对端的东西不能让它无限增长):
-//! - 等着**发布**的前缀到了 `cap`,或存活桶的属性总字节到了 `attr_cap`,[`Queue::room`] 就说满了;
+//! - 等着发布的和等着撤销的合计到了 `cap`,或存活桶的属性总字节到了 `attr_cap`,[`Queue::room`] 就说满了,
+//!   取的一方不再去取,变化留在路由表里按前缀合并;
 //! - 桶一空就释放,所以桶数不会超过前缀数;
 //! - 没发出去过的,撤掉时直接忘掉,所以撤销的个数不会超过对端已经收到的前缀数;
 //! - flowspec 的规则每条拖着正文,连正文带表项都算进 `attr_cap`,到了就连撤销也先不收([`Queue::full`]),由取的一方留着。
@@ -200,7 +201,7 @@ impl Queue {
             reach: 0,
             unreach: 0,
             flow_bytes: 0,
-            cap,
+            cap: cap.max(1),
         }
     }
     pub fn clear(&mut self) {
@@ -215,13 +216,15 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         self.reach + self.unreach == 0
     }
-    /// 还能去取几条发布。为 0 就等发掉一些再说。
+    /// 还能去取几条变化。为 0 就等发掉一些再说。
     ///
-    /// 队列空时必须大于 0,否则没有东西可发、也就没人再来取,会一直停着。单份属性至多 64 KB,
+    /// 等着撤销的也占位置:整张表撤掉而对端又不收时,不算它们就会一直取,每个会话攒下一整张表。
+    ///
+    /// 队列空时必须大于 0([`new`](Self::new) 保证 `cap` 不是 0),否则没有东西可发、也就没人再来取,会一直停着。单份属性至多 64 KB,
     /// 所以两个上限都不能调到比这还小。
     pub fn room(&self) -> usize {
         match self.attr_bytes + self.flow_bytes < self.attr_cap {
-            true => self.cap.saturating_sub(self.reach),
+            true => self.cap.saturating_sub(self.reach + self.unreach),
             false => 0,
         }
     }
@@ -719,9 +722,42 @@ mod tests {
         }
         assert_eq!((q.pending(), q.room()), ((10, 10), 0));
         q.push(net(1), 0, None);
-        assert_eq!(q.room(), 1);
+        assert_eq!((q.pending(), q.room()), ((9, 11), 0));
         let (r, u) = drain(&mut q, &W);
         assert_eq!((r.len(), u.len(), q.room()), (9, 11, 10));
+    }
+
+    /// 对端手里有一整张表、又不收,这时整张表撤掉:取到上限就停,发掉一些接着取,一条不少、一条不重。
+    #[test]
+    fn withdrawals_take_up_room() {
+        const N: u32 = 5000;
+        for cap in [0, 1, 1000] {
+            let mut q = Queue::new(cap);
+            let (mut next, mut most, mut full) = (0, 0, 0);
+            let mut gone = vec![];
+            loop {
+                while next < N && q.room() > 0 {
+                    q.change(net(next), 0, None, no(), true);
+                    next += 1;
+                }
+                most = most.max(q.pending().1);
+                full += u32::from(q.room() == 0);
+                // 排空了还不让取,就再也没人来取了
+                assert!(next == N || !q.is_empty());
+                let mut o = vec![];
+                if !q.create(&W, &mut o, &mut vec![]) {
+                    break;
+                }
+                let mut d = &o[2..2 + be16(&o, 0).unwrap() as usize];
+                while !d.is_empty() {
+                    gone.push(next_nlri(&mut d, true, false).unwrap().1);
+                }
+            }
+            assert!(most <= cap.max(1), "{most}");
+            assert!(full > 1, "没有真的满过");
+            assert_eq!(gone, (0..N).map(net).collect::<Vec<_>>());
+            assert!(q.room() > 0);
+        }
     }
 
     /// 前缀数固定、属性不断变:桶和内存都不能涨。

@@ -50,7 +50,7 @@ pub struct SessionParams {
     pub debug: u32,
     /// 旁听什么,见 [`crate::api::tap`];0 是不旁听。
     pub tap: u32,
-    /// 每个通道的待发队列上限。
+    /// 每个通道的待发队列上限:等着发布的和等着撤销的合计多少条。
     pub tx_cap: usize,
     /// 对端报文引起的错误日志每秒最多几条(积攒 10 秒的量),0 不限。平时用 [`DEFAULT_LOG_RATE`]。
     pub log_rate: u32,
@@ -2905,7 +2905,7 @@ impl Session {
         None
     }
 
-    /// 还能去取多少条发布。为 0 时应当暂停,等 `transmit` 腾出地方。
+    /// 还能去取多少条变化。为 0 时应当暂停,等 `transmit` 腾出地方。
     ///
     /// 按批给的多出一截交给 [`export`](Self::export) 处理。
     pub fn room(&self, ch: usize) -> usize {
