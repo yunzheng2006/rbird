@@ -21,3 +21,4 @@ def run(t):
     s("restrict")
     assert s("show status load")[-1][0] == 0
     s.close()
+    t.rec("平时的 show status load", r.raw)

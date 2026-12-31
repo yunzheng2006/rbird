@@ -45,3 +45,4 @@ def run(t):
     lines = [x for x in d.log()[n:].split("\n") if "Load level" in x]
     assert seen == {"normal"} and not lines, (seen, lines)
     assert codes == {0}, codes
+    t.rec("八轮大查询撞上口和会话变化", f"级别 {sorted(seen)};过载日志 {len(lines)} 行;查询的应答码 {sorted(codes)}")

@@ -130,3 +130,4 @@ def run(t):
         s.close()
     assert d("show status").code == 13
     assert d.log().count("Too many control connections") == 1
+    t.rec("名额与连接打满", f"单个前缀 {one:.2f} 秒,看状态 {status:.2f} 秒,翻大表 {took:.1f} 秒;多了 {more} MB;等着的 {len(wait)} 个都接上;打满时 5 秒用 CPU {cpu:.2f} 秒")

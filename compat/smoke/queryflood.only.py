@@ -74,3 +74,4 @@ def run(t):
     assert d.rc() == 0 and time.monotonic() - t0 < 15, (d.rc(), time.monotonic() - t0)
     # 上面靠"日志里没有"来判:真停了必须看得到
     lab.wait_until("真停时对端日志里看得到", lambda: bad("Full") and bad("Up"), 60)
+    t.rec("一百个大查询", f"轮到 {sum(rounds)} 个;状态命令最慢 {max(slow.values()):.2f} 秒;内存多 {(peak - base) >> 10} MB;退出码 {d.rc()}")

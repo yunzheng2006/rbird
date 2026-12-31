@@ -123,3 +123,4 @@ def run(t):
     assert l1 < l0 * 1.15 + 0.5, (l0, l1)
     for k, v in late.items():
         assert None not in v and sorted(v)[len(v) // 2] < 10, (k, v)
+    t.rec("攒着写", f"每分钟醒 {w1:.0f} 次;灌表 {l1:.1f} 秒,不攒 {l0:.1f} 秒;到内核中位(毫秒) { {k: sorted(v)[len(v) // 2] for k, v in late.items()} }")

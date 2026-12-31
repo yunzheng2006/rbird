@@ -144,6 +144,7 @@ def run(t):
         lv.over = True
         print(f"{WHO} 作废 {len(bad)} 遍", flush=True)
         print(f"{WHO} 重灌 {N} 条 {len(took)} 遍,内核里撤、灌各用(秒) {took};enable 命令本身最长 {max(ask):.3f} 秒", flush=True)
+        t.rec("重灌的遍数", len(took))
         d.stop()
         return
     # 灌的以外还有几条:静态的,加上 OSPF 自己的
@@ -193,6 +194,7 @@ def run(t):
                 time.sleep(2)
         lv.over = True
         print(f"{WHO} 作废 {len(bad)} 遍", flush=True)
+        t.rec("每遍都撤干净,各几遍", {k: len(v) for k, v in out.items()})
         for name, v in out.items():
             print("原始 " + repr((WHO, "撤表", name, [round(x, 3) for x in v])), flush=True)
             print(f"{WHO} {name}:中位 {statistics.median(v):.3f} 秒,各遍 {[round(x, 3) for x in v]}", flush=True)
@@ -253,5 +255,8 @@ def run(t):
             time.sleep(0.4 * _ % 1.7)
         for x, what in three.items():
             print("原始 " + repr((WHO, name, what, [round(y, 3) for y in out[x]])), flush=True)
+            # 等满 70 秒还没有的记成 70
+            assert max(firsts[x]) < 70, f"{name}:{what} /32 没有回来:{firsts[x]}"
+            t.rec(f"{name}:{what} /32 每次都回来了", len(firsts[x]))
             print(f"{WHO} {name}:{what} /32,口恢复后总共缺 {say(out[x])};第一次补上 {say(firsts[x])}", flush=True)
     d.stop()

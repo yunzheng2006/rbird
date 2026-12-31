@@ -72,5 +72,6 @@ def run(t):
             when = next((x for x, y in v if y < (at + end) / 2), None) if at - end > 5 else None
             print(f"第 {k} 轮:灌满 {full:.0f} MiB,撤完那一刻 {at:.0f},25 秒后 {end:.0f};撤完后 {'没有还' if when is None else f'{when:.1f} 秒时还掉'}", flush=True)
             assert full - end > (full - 10) * 0.4, "撤掉八成,常驻没少四成"
+            t.rec(f"第 {k} 轮:灌满、撤后 25 秒的常驻(MiB)", (round(full), round(end)))
     finally:
         f.kill()

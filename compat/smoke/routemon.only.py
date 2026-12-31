@@ -100,3 +100,4 @@ def run(t):
     worst, first, last = m.stop().short(want, 3100)
     assert worst == 1 and first and last is None
     print("通过")
+    t.rec("旁听工具", f"同时缺最多 {N} 条数对;没有通知的删除认出 {len(n)} 条;一直没补上的 {worst} 条")

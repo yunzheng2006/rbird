@@ -56,3 +56,5 @@ def run(t):
         assert "CLI: show route" in x and "CLI: invalid command" in x, "没有命令那几行,下面查了等于没查"
         assert "SECRET" not in x and not BAD.search(x), x[-500:]
     print("固定的命令名、日志、说明都没有原文")
+    t.rec("查过的命令和显示成的名字", {repr(k): v for k, v in CMDS.items()})
+    t.rec("日志里的命令行", sorted({y.split("CLI: ", 1)[1] for y in d.log().split("\n") if "CLI: " in y}))

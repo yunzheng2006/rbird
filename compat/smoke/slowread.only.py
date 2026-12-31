@@ -64,4 +64,5 @@ def run(t):
             us, b = one(d, *how)
             assert len(set(re.findall(rb"^(?:1007-| )(\d\S+/24) ", b, re.M))) == N, name
             took.append(us)
+        t.rec(f"{name}:几遍都收全", len(took))
         print(f"{name}:{len(took)} 遍都收全,最慢 {max(took):.2f} 秒", flush=True)
