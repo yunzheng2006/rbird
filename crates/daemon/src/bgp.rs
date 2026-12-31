@@ -635,6 +635,8 @@ impl Worker {
                 interest,
             };
             x.conns.insert(id, c);
+            // 会话正停读时新接的也先不读:登记着不读,一来东西就空转
+            self.rearm(p);
         }
         Ok(())
     }

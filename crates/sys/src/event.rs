@@ -28,6 +28,10 @@ pub struct Interest {
 }
 
 impl Interest {
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+    };
     pub const READ: Self = Self {
         read: true,
         write: false,
@@ -402,14 +406,33 @@ impl<M> Reactor<M> {
     }
 
     /// 水平触发。描述符关闭时内核会自动移除登记。
+    ///
+    /// 读写都不关心的一律不登记:登记着的话,什么都没要内核也照样报出错和挂断,而且一直报。停读时
+    /// 对端复位连接,使用者又不去读,就会一直空转。等再关心时重新登记,那时马上就会报出来。
     pub fn register(&self, fd: &impl AsRawFd, token: Token, i: Interest) -> io::Result<()> {
+        if i == Interest::NONE {
+            return Ok(());
+        }
         self.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), token.0, i)
     }
     pub fn modify(&self, fd: &impl AsRawFd, token: Token, i: Interest) -> io::Result<()> {
-        self.ctl(libc::EPOLL_CTL_MOD, fd.as_raw_fd(), token.0, i)
+        if i == Interest::NONE {
+            return self.deregister(fd);
+        }
+        match self.ctl(libc::EPOLL_CTL_MOD, fd.as_raw_fd(), token.0, i) {
+            // 先前什么都不关心,没有登记着
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                self.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), token.0, i)
+            }
+            r => r,
+        }
     }
+    /// 本来就没登记着也算成功。
     pub fn deregister(&self, fd: &impl AsRawFd) -> io::Result<()> {
-        self.ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), 0, Interest::READ)
+        match self.ctl(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), 0, Interest::READ) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            r => r,
+        }
     }
 
     /// 最近一次 `poll` 醒得比最早一个计时器的到点时刻晚了多少(微秒);没晚或没有计时器是 0。
@@ -787,6 +810,56 @@ mod tests {
                 _ => panic!(),
             });
             assert_eq!(n.collect::<Vec<_>>(), [70, 5]);
+        }
+    }
+
+    /// 停读期间对端复位:不能一直报,不然收发线程空转;恢复读的时候马上报出来。
+    #[test]
+    fn a_reset_while_paused_is_told_only_after_resuming() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let (mut r, _mb) = Reactor::<()>::new(ReactorSize::default()).unwrap();
+        // 开头就停着的(`register` 时什么都不关心)、中途停的
+        for from_start in [false, true] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (mut s, _) = l.accept().unwrap();
+            s.set_nonblocking(true).unwrap();
+            if from_start {
+                r.register(&s, Token(5), Interest::NONE).unwrap();
+            } else {
+                r.register(&s, Token(5), Interest::READ).unwrap();
+                r.modify(&s, Token(5), Interest::NONE).unwrap();
+            }
+            // 对方还有没读的就关掉,内核发的是 RST
+            s.write_all(b"x").unwrap();
+            assert_eq!(peer.peek(&mut [0; 1]).unwrap(), 1);
+            drop(peer);
+            let mut ev = vec![];
+            r.timers.set(TimerId(1), BTime(BTime::now().0 + 50_000));
+            while ev.is_empty() {
+                r.poll(&mut ev).unwrap();
+            }
+            assert!(matches!(ev[..], [Event::Timer(TimerId(1))]), "{ev:?}");
+            ev.clear();
+            r.modify(&s, Token(5), Interest::READ).unwrap();
+            r.timers.set(TimerId(1), BTime(BTime::now().0 + 5_000_000));
+            while ev.is_empty() {
+                r.poll(&mut ev).unwrap();
+            }
+            let told: Event<()> = Event::Io {
+                token: Token(5),
+                readable: true,
+                writable: true,
+            };
+            assert_eq!(format!("{:?}", ev[0]), format!("{told:?}"));
+            let e = s.read(&mut [0; 8]).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ECONNRESET));
+            // 没登记着的再停、再撤都不算错
+            r.modify(&s, Token(5), Interest::NONE).unwrap();
+            r.modify(&s, Token(5), Interest::NONE).unwrap();
+            r.deregister(&s).unwrap();
+            r.timers.cancel(TimerId(1));
         }
     }
 

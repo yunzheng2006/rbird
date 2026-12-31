@@ -74,6 +74,7 @@ pub mod libc {
     pub const EPOLLERR: c_int = 8;
     pub const EPOLLHUP: c_int = 16;
     pub const EPOLLRDHUP: c_int = 0x2000;
+    pub const ENOENT: c_int = 2;
     pub const ENOSYS: c_int = 38;
     #[derive(Clone, Copy)]
     pub struct epoll_event {
