@@ -45,4 +45,5 @@ def threads(d):
     """分片与会话线程各几条。别的有临时起的,总数会抖。"""
     task = f"/proc/{d.pid()}/task"
     names = [open(f"{task}/{x}/comm").read() for x in os.listdir(task)]
-    return tuple(len([x for x in names if x.startswith(k)]) for k in ("rib-", "bgp-"))
+    # 分片是 rib-0、rib-1……;rib-aux 是替分片干杂活的,不算
+    return tuple(len([x for x in names if re.fullmatch(k + r"\d+\n?", x)]) for k in ("rib-", "bgp-"))
