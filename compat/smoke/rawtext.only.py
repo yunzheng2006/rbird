@@ -30,11 +30,12 @@ def run(t):
     ro, admin = lab.Ctl(low), d.ctl()
     stall = lambda: re.search(r"Longest stall: *(.*)", ro("show status load").text)[1]
     for cmd, name in CMDS.items():
-        # 命令本身常常不到一毫秒,别的事件更慢;多试,总有一次是它
+        # 命令本身只有几微秒,查状态那条自己也算一件事、常常更慢;每次连发一批,它才稳稳占到最慢的那次
         end = time.time() + 30
         while time.time() < end:
             stall()
-            admin(cmd)
+            for _ in range(100):
+                admin(cmd)
             s = stall()
             assert "SECRET" not in s and not BAD.search(s), s
             if f"({name})" in s:
