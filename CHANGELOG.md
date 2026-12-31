@@ -4,11 +4,20 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased
+## 0.3.1 (unreleased)
 
 ### Added
 
 - `configure -r 60`: apply, then go back after 60 seconds unless you run `configure confirm`. Short for `configure timeout 60`; also works after `soft`, a file name and `configure commit <n>`.
+
+### Fixed
+
+- A peer that resets its connection while its session is paused (rate limited, or the table is busy) no longer makes the I/O thread use a full core.
+- When a full table is withdrawn while a peer that holds it has stopped reading, the withdrawals queued per session are now bounded (200,000 announcements and withdrawals together). The rest stay merged in the routing table.
+- Updates queued inside rbird are limited by total bytes (64 MB) as well as by count, so many distinct large attributes from a peer no longer grow memory by hundreds of megabytes. Memory used by a past backlog is given back.
+- Queues no longer grow with the number of changes when a prefix that covers next hops flaps, or BFD sessions come and go, while the thread that handles them falls behind.
+- At most one thread waits for a change to take effect before answering a query.
+- `show route export table` is read in batches, so it no longer holds up sending to that peer.
 
 ## 0.3.0 (2026-12-30)
 

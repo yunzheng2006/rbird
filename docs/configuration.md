@@ -33,7 +33,7 @@ Two are added: `--limits <file>` names the limits file, and `--rbird-version` pr
 |---|---|
 | `configure plan ["file"]` | Checks the file, lists affected protocols and how many routes each BGP channel gains or loses, and prints a plan number. Applies nothing |
 | `configure commit <n> [timeout <s>]` | Applies plan `n`. Reverts after 300 seconds, or the time you give, unless confirmed |
-| `configure [soft] ["file"] -r <s>` | **After 0.3.0 only.** Applies at once and reverts after `s` seconds unless confirmed. Short for BIRD's `timeout <s>`; also accepted by `configure commit <n>` |
+| `configure [soft] ["file"] -r <s>` | **Since 0.3.1.** Applies at once and reverts after `s` seconds unless confirmed. Short for BIRD's `timeout <s>`; also accepted by `configure commit <n>` |
 | `configure confirm [n]` | Keeps the change |
 | `configure rollback [version]` | Returns to the last different confirmed version, or to the one you name |
 | `configure history` | Lists saved versions |

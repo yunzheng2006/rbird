@@ -259,7 +259,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rbird"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahash",
  "rbird-bfd",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-bfd"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake2",
  "hmac",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-bgp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hashbrown",
  "rbird-bgp-types",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-bgp-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahash",
  "rbird-core",
@@ -307,14 +307,14 @@ dependencies = [
 
 [[package]]
 name = "rbird-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rbird-core",
 ]
 
 [[package]]
 name = "rbird-conf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rbird-bgp-types",
  "rbird-core",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "smallvec",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-filter"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rbird-bgp-types",
  "rbird-conf",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-ospf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rbird-bfd",
  "rbird-conf",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "rbird-rib"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahash",
  "hashbrown",
@@ -363,14 +363,14 @@ dependencies = [
 
 [[package]]
 name = "rbird-rpki"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rbird-core",
 ]
 
 [[package]]
 name = "rbird-sys"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahash",
  "libc",

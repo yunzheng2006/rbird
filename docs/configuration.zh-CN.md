@@ -33,7 +33,7 @@ rbird 有两个配置文件：
 |---|---|
 | `configure plan ["文件"]` | 检查文件，列出受影响的协议、每个 BGP 通道增减多少路由，给出计划编号。不应用 |
 | `configure commit <n> [timeout <秒>]` | 应用计划 `n`。300 秒（或指定的时间）内不确认就退回 |
-| `configure [soft] ["文件"] -r <秒>` | **0.3.0 之后的版本才有。** 立即应用，到时不确认就自动退回。是 BIRD 的 `timeout <秒>` 的短写法；`configure commit <n>` 后面也能用 |
+| `configure [soft] ["文件"] -r <秒>` | **0.3.1 起才有。** 立即应用，到时不确认就自动退回。是 BIRD 的 `timeout <秒>` 的短写法；`configure commit <n>` 后面也能用 |
 | `configure confirm [n]` | 确认保留 |
 | `configure rollback [版本]` | 回到上一个内容不同的已确认版本，或指定的版本 |
 | `configure history` | 列出存过的版本 |
