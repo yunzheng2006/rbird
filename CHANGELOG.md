@@ -4,7 +4,7 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
-## 0.3.1 (unreleased)
+## 0.3.1 (2027-01-01)
 
 ### Added
 

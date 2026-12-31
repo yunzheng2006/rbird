@@ -83,7 +83,7 @@ Not everything is faster: when little is changing, rbird can use up to 1.3 times
 
 ## Status
 
-rbird is young. Earlier builds carry production traffic on a few full-table routers. **0.3.1 itself has passed the comparison tests but has not yet run in production.** Try it on a router you can afford to lose, and keep BIRD installed: going back means stopping one and starting the other.
+rbird is young. 0.3.0 carries production traffic on a few full-table routers. **0.3.1 adds fixes on top of it, has passed the comparison tests, and has had little time in production so far.** Try it on a router you can afford to lose, and keep BIRD installed: going back means stopping one and starting the other.
 
 ## Documentation
 
