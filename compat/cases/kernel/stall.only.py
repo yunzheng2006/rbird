@@ -129,7 +129,7 @@ def run(t):
         if what != "平静":
             cmds = subprocess.run(["python3", "-c", BIG], capture_output=True, text=True, check=True).stdout
             subprocess.run([*ns, "ip", "-batch", "-"], input=cmds, text=True, check=True)
-        lk = Hold(ns, what * 1.3) if isinstance(what, float) else None
+        lk = Hold(ns, what * 1.6) if isinstance(what, float) else None
         time.sleep(2)
         # BFD 真的起来了,后面"没断"才算数
         for x in (d, q):
