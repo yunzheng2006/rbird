@@ -1,7 +1,7 @@
 //! BFD 线程,以及别的协议向它要会话的登记处 [`BfdHub`]。
 //!
 //! 硬要求:BFD 线程不等任何别的线程,会话稳定后不分配也不释放内存。为此:
-//! - 会话请求放进 `BfdHub::ops`,BFD 线程只 `try_lock`,拿不到就过 0.5 毫秒再来;
+//! - 会话请求放进 `BfdHub::ops`,BFD 线程只 `try_lock`,拿不到就过 0.5 毫秒再来;还没取走的由投递方合并;
 //! - 状态写进每个请求自己的原子格子,再叫 `wake`(只许置标志位);
 //! - 日志、查看结果、给主线程的通知走有界通道交给辅助线程 [`Relay`],由它去写文件、排版、释放;
 //! - 交进来的 `Arc` 在登记处另留一份,由普通线程定期清理,最后一次释放就不会落在 BFD 线程上。
@@ -249,6 +249,8 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 struct Slot {
     v: AtomicU32,
     wake: Wake,
+    /// 这个请求最近一次放进队列的是哪一项,见 [`Ops`]。只在队列的锁里读写。
+    last: AtomicU64,
 }
 const DOWN: u32 = 4;
 const FRESH: u32 = 8;
@@ -304,13 +306,19 @@ impl BfdSub {
     }
     pub fn update(&self, opts: RequestOptions) {
         self.hub.keep_passwords(&opts.passwords);
-        self.hub.op(Op::Update(self.id, opts));
+        self.hub.op(|q| {
+            let last = &self.slot.last;
+            let n = q.update(last.load(Ordering::Relaxed), self.id, opts);
+            last.store(n, Ordering::Relaxed);
+        });
     }
 }
 
 impl Drop for BfdSub {
     fn drop(&mut self) {
-        self.hub.op(Op::Cancel(self.id));
+        let last = &self.slot.last;
+        self.hub
+            .op(|q| q.cancel(last.load(Ordering::Relaxed), self.id));
     }
 }
 
@@ -318,6 +326,80 @@ enum Op {
     Add(u64, BfdRequest, Arc<Slot>),
     Update(u64, RequestOptions),
     Cancel(u64),
+    /// 合并掉了的空位。
+    Gone,
+}
+
+/// 还没被 BFD 线程取走的请求。
+///
+/// 同一个请求只留最后的样子:还没取走就撤回的,当没来过;换参数的改在原处。这样 BFD 线程停住时,排着的
+/// 至多是没取走的请求加上要撤的旧会话,不随会话起落的次数涨。撤回的没有人在等,不用通知;同一对端、接口
+/// 的别的请求是另外一项,照样会建、照样得到通知。
+///
+/// 不同请求之间的先后不能动:换请求时是先要新的再撤旧的,颠倒了会把好着的会话拆掉重建。所以合并掉的
+/// 留个空位,攒多了再一起去掉;撤掉的那个后面还有人要同一个会话,就让后面的顶到它的位置:连换几次时,
+/// 最早那个旧的是排在它后面撤的,它一走,会话就有一阵没人要了。
+///
+/// 这些全在投递方做:BFD 线程不分配也不释放。
+#[derive(Default)]
+struct Ops {
+    /// 序号只增不减,所以按它能二分查找。
+    list: Vec<(u64, Op)>,
+    next: u64,
+    gone: usize,
+}
+
+impl Ops {
+    fn push(&mut self, o: Op) -> u64 {
+        self.next += 1;
+        self.list.push((self.next, o));
+        self.next
+    }
+    /// 序号是 `n` 的在哪;已经取走的没有。
+    fn find(&self, n: u64) -> Option<usize> {
+        self.list.binary_search_by_key(&n, |x| x.0).ok()
+    }
+    /// 返回它现在是哪一项。
+    fn update(&mut self, last: u64, id: u64, new: RequestOptions) -> u64 {
+        let i = self.find(last);
+        match i.map(|i| &mut self.list[i].1) {
+            Some(Op::Add(_, spec, _)) => spec.opts = new,
+            Some(Op::Update(_, opts)) => *opts = new,
+            _ => return self.push(Op::Update(id, new)),
+        }
+        last
+    }
+    /// 第 `i` 项空出来了,原来要的是 `was`:后面第一个要同一个会话的顶上来。
+    fn step_in(&mut self, i: usize, was: &BfdRequest) {
+        let same = |x: &(u64, Op)| match &x.1 {
+            Op::Add(_, q, _) => (q.remote, q.iface, q.vrf) == (was.remote, was.iface, was.vrf),
+            _ => false,
+        };
+        let Some(j) = self.list[i..].iter().position(same) else {
+            return;
+        };
+        let o = std::mem::replace(&mut self.list[i + j].1, Op::Gone);
+        if let Op::Add(_, _, slot) = &o {
+            // 以后换参数、撤回还要找得到它
+            slot.last.store(self.list[i].0, Ordering::Relaxed);
+        }
+        self.list[i].1 = o;
+    }
+    fn cancel(&mut self, last: u64, id: u64) {
+        let at = self.find(last);
+        let old = at.map(|i| std::mem::replace(&mut self.list[i].1, Op::Gone));
+        self.gone += usize::from(old.is_some());
+        match (at, old) {
+            (Some(i), Some(Op::Add(_, spec, _))) => self.step_in(i, &spec),
+            _ => {
+                self.push(Op::Cancel(id));
+            }
+        }
+        if self.gone > 64 && self.gone > self.list.len() / 2 {
+            self.list.retain(|x| !matches!(x.1, Op::Gone));
+            self.gone = 0;
+        }
+    }
 }
 
 /// 留一份引用的东西。
@@ -370,7 +452,7 @@ enum BfdMsg {
 /// 全进程一份。`request` 任何线程都能调;其余方法只给主线程。
 #[derive(Default)]
 pub struct BfdHub {
-    ops: Mutex<Vec<Op>>,
+    ops: Mutex<Ops>,
     next: AtomicU64,
     keep: Mutex<HashMap<usize, Keep>>,
     mb: OnceLock<Mailbox<BfdMsg>>,
@@ -390,11 +472,15 @@ impl BfdHub {
         let slot = Arc::new(Slot {
             v: AtomicU32::new(State::AdminDown as u32),
             wake,
+            last: AtomicU64::new(0),
         });
         self.keep_passwords(&spec.opts.passwords);
         self.keep([Keep::Slot(slot.clone())]);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.op(Op::Add(id, spec, slot.clone()));
+        self.op(|q| {
+            let n = q.push(Op::Add(id, spec, slot.clone()));
+            slot.last.store(n, Ordering::Relaxed);
+        });
         BfdSub {
             hub: self.clone(),
             id,
@@ -402,11 +488,12 @@ impl BfdHub {
         }
     }
 
-    fn op(&self, o: Op) {
-        lock(&self.ops).push(o);
+    fn op<T>(&self, f: impl FnOnce(&mut Ops) -> T) -> T {
+        let r = f(&mut lock(&self.ops));
         if let Some(m) = self.mb.get() {
             m.set_flag(OPS);
         }
+        r
     }
 
     fn keep(&self, l: impl IntoIterator<Item = Keep>) {
@@ -553,7 +640,7 @@ struct Worker {
     /// 按请求先后。
     regs: BTreeMap<u64, Reg>,
     ifaces: Snapshot,
-    ops: Vec<Op>,
+    ops: Vec<(u64, Op)>,
     ops_due: bool,
     /// 这一轮报了可读的接收套接字。
     ready: Vec<Token>,
@@ -747,19 +834,21 @@ impl Worker {
     // ---- 请求 ----
 
     fn take_ops(&mut self) {
-        match self.hub.ops.try_lock() {
-            Ok(mut g) => std::mem::swap(&mut *g, &mut self.ops),
-            Err(TryLockError::Poisoned(e)) => {
-                std::mem::swap(&mut *e.into_inner(), &mut self.ops);
-            }
+        let mut g = match self.hub.ops.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
             // 占着锁的是普通线程,原地转会不让它跑完
             Err(TryLockError::WouldBlock) => return,
-        }
+        };
+        std::mem::swap(&mut g.list, &mut self.ops);
+        g.gone = 0;
+        drop(g);
         self.ops_due = false;
         let mut ops = std::mem::take(&mut self.ops);
         let now = BTime::now();
-        for o in ops.drain(..) {
+        for (_, o) in ops.drain(..) {
             match o {
+                Op::Gone => {}
                 Op::Add(id, spec, slot) => {
                     let r = Reg {
                         spec,
@@ -1142,6 +1231,122 @@ mod tests {
     }
     use std::sync::atomic::AtomicUsize;
 
+    /// BFD 线程不动时会话反复起落、反复换参数:排着的不随次数涨;线程又动了以后,该在的都在、参数是最后的,
+    /// 早先交过去的照样撤掉,先后不变。
+    #[test]
+    fn waiting_requests_are_merged() {
+        let mut w = worker();
+        let ask = |w: &Worker, k: u8| {
+            let q = BfdRequest {
+                remote: IpAddr::from([192, 0, 2, k]),
+                local: None,
+                iface: None,
+                vrf: None,
+                opts: Default::default(),
+            };
+            w.hub.request(q, Arc::new(|| {}))
+        };
+        let opts = |n: u32| RequestOptions {
+            min_rx: Some(n),
+            ..Default::default()
+        };
+        let mut subs: Vec<_> = (0..100).map(|k| ask(&w, k)).collect();
+        w.take_ops();
+        assert_eq!(w.regs.len(), 100);
+        // 从这里起线程不动。每个都是先要新的,再放掉旧的,和会话重配置时一样
+        for round in 0..300 {
+            for k in 0..100u8 {
+                subs[k as usize] = ask(&w, k);
+                subs[k as usize].update(opts(round));
+                subs[k as usize].update(opts(round + 1));
+            }
+        }
+        {
+            let g = lock(&w.hub.ops);
+            let n = g.list.len();
+            assert!(n <= 2 * (100 + 100) + 65, "排着 {n} 项");
+            // 一上来那批各撤一次;来了又撤的都没了,每个对端只剩最后那个新请求
+            let live = |f: fn(&Op) -> bool| g.list.iter().filter(|x| f(&x.1)).count();
+            assert_eq!(live(|o| matches!(o, Op::Cancel(_))), 100);
+            assert_eq!(live(|o| matches!(o, Op::Add(..))), 100);
+            assert_eq!(live(|o| matches!(o, Op::Update(..))), 0);
+            assert!(g.list.is_sorted_by_key(|x| x.0));
+            // 每个对端都是先要新的再撤旧的:反过来的话,会话中间没人要,会被拆掉重建。
+            // 头一批的编号是 0 到 99,正好是对端的最后一段
+            let place = |f: &dyn Fn(&Op) -> bool| g.list.iter().position(|x| f(&x.1)).unwrap();
+            for k in 0..100u8 {
+                let ip = IpAddr::from([192, 0, 2, k]);
+                let add = place(&|o| matches!(o, Op::Add(_, q, _) if q.remote == ip));
+                let cancel = place(&|o| matches!(o, Op::Cancel(id) if *id == u64::from(k)));
+                assert!(add < cancel, "对端 {k}:{add} {cancel}");
+            }
+        }
+        w.take_ops();
+        assert_eq!(w.regs.len(), 100);
+        for s in &subs {
+            let r = &w.regs[&s.id];
+            assert_eq!(r.spec.opts, opts(300));
+            assert!(Arc::ptr_eq(&r.slot, &s.slot), "通知要送到还在等的那个");
+        }
+        // 取走之后再换参数、撤回,都是新的一项
+        subs[0].update(opts(7));
+        subs[0].update(opts(8));
+        subs.pop();
+        assert_eq!(lock(&w.hub.ops).list.len(), 2);
+        w.take_ops();
+        assert_eq!(w.regs.len(), 99);
+        assert_eq!(w.regs[&subs[0].id].spec.opts, opts(8));
+        // 换过参数、还没取走就撤回:换参数的那一项不用了,撤回不能省
+        subs[1].update(opts(9));
+        subs.remove(1);
+        w.take_ops();
+        assert_eq!(w.regs.len(), 98);
+        drop(subs);
+        w.take_ops();
+        assert!(w.regs.is_empty() && lock(&w.hub.ops).list.is_empty());
+    }
+
+    /// 换请求时先要新的、再撤旧的:取走之前合并过别的,这个先后也不变。
+    #[test]
+    fn merging_keeps_the_order() {
+        let hub: Arc<BfdHub> = Arc::default();
+        let ask = || {
+            let q = BfdRequest {
+                remote: IpAddr::from([192, 0, 2, 1]),
+                local: None,
+                iface: None,
+                vrf: None,
+                opts: Default::default(),
+            };
+            hub.request(q, Arc::new(|| {}))
+        };
+        let old = ask();
+        // 当作已经取走
+        lock(&hub.ops).list.clear();
+        (0..500).for_each(|_| drop(ask()));
+        // 连着换很多次,每次都是先要新的再撤手上的
+        let mut new = ask();
+        drop(old);
+        (0..500).for_each(|_| new = ask());
+        (0..500).for_each(|_| drop(ask()));
+        new.update(RequestOptions::default());
+        let g = lock(&hub.ops);
+        let left: Vec<_> = (g.list.iter())
+            .filter_map(|x| match &x.1 {
+                Op::Add(id, ..) => Some((true, *id)),
+                Op::Cancel(id) => Some((false, *id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left, [(true, new.id), (false, 0)]);
+        assert!(
+            !g.list.iter().any(|x| matches!(x.1, Op::Update(..))),
+            "换了位置以后还要并得上"
+        );
+        assert!(g.list.len() < 80);
+        drop(g);
+    }
+
     #[test]
     fn a_down_is_kept_until_taken() {
         let n = Arc::new(AtomicUsize::new(0));
@@ -1151,6 +1356,7 @@ mod tests {
             wake: Arc::new(move || {
                 c.fetch_add(1, Ordering::Relaxed);
             }),
+            last: AtomicU64::new(0),
         };
         assert_eq!(s.take(), None);
         s.put(State::Up, Diag::NOTHING, false);
