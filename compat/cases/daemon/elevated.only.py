@@ -20,7 +20,8 @@ from common import head, link  # noqa: E402
 
 COVERS = ["OVL-007"]
 ALONE = True  # 比快慢,不能与别的同时跑
-N, ROUNDS = int(os.environ.get("ELEVATED_ROUTES", 200000)), 3
+# 空闲内存攒够 8 MB 才归还:20 万条总共只多占五六 MB,够不着,测不到
+N, ROUNDS = int(os.environ.get("ELEVATED_ROUTES", 1000000)), 3
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2;"
 CONF = head() + f"""protocol bgp src {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ipv4 {{ import all; export none; }}; }}
 protocol bgp dst {{ local 192.0.2.5 as 64500; neighbor 192.0.2.6 as 64502; passive; {T} ipv4 {{ import none; export where proto = "src"; }}; }}

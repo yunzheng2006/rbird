@@ -19,7 +19,7 @@ from common import head, link  # noqa: E402
 
 COVERS = ["OVL-002"]
 # 灌这么多条,足够让它积压
-N = int(os.environ.get("WD_ROUTES", 200000))
+N = int(os.environ.get("WD_ROUTES", 1000000))
 EXISTING = 1000  # marker 端预装的 /16 路由数
 T = "connect delay time 1; connect retry time 1; error wait time 1, 2; hold time 10;"
 CONF = head() + f"""protocol kernel k {{ ipv4 {{ export all; }}; }}

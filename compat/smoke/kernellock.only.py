@@ -15,7 +15,7 @@ protocol bgp up {{ local 192.0.2.1 as 64500; neighbor 192.0.2.2 as 64501; {T} ip
 PEER = head(2) + f"protocol static s {{ ipv4; %s }}\nprotocol bgp d {{ local 192.0.2.2 as 64501; neighbor 192.0.2.1 as 64500; {T} ipv4 {{ import none; export all; }}; }}\n"
 # 一次删掉几十万条,整个过程占着锁
 HOG = ("print('link add hog0 type dummy'); print('link set hog0 up'); "
-       "[print(f'route add {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 dev hog0 table 3999') for i in range(700000)]")
+       "[print(f'route add {20 + (i >> 16)}.{i >> 8 & 255}.{i & 255}.0/24 dev hog0 table 3999') for i in range(2000000)]")
 
 
 def run(t):
@@ -54,3 +54,4 @@ def run(t):
     assert slow < 1.2, slow
     assert levels == {"normal"} and "Load level" not in d.log(), (levels, [x for x in d.log().split("\n") if "Load level" in x])
     assert "Kernel routes are behind" in d.log(), "落后没有告警"
+    t.rec("锁被占住", f"最久 {oldest} 毫秒;状态命令最慢 {slow:.2f} 秒;级别 {sorted(levels)}")
