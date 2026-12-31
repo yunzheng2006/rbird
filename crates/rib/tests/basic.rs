@@ -955,13 +955,13 @@ fn export_table_is_copied_in_batches() {
             i.flush_wait();
         };
         e.start();
-        let mut poll = || {
+        // 收到真的没有了为止。分片压够几批就停,取走了才接着给:这边比它快时一轮只拿到一千来条,转几轮要看快慢
+        let mut poll = || loop {
             rib.settle();
-            let mut ev = Vec::new();
-            for _ in 0..3 {
-                while e.poll(4096, &mut ev) {}
-                rib.settle();
+            if !e.has_pending() {
+                break;
             }
+            while e.poll(4096, &mut Vec::new()) {}
         };
         put(0..N, true);
         // 编号靠前的一大截空出来
