@@ -32,6 +32,13 @@ fn main() {
         "use std::collections::hash_map::DefaultHasher as FastHasher;",
         1,
     );
+    // 叫醒监视线程的那一头不在检查之内
+    let s = swap(
+        &s,
+        "use rbird_core::pressure::Alarm;",
+        "use crate::fake::Alarm;",
+        1,
+    );
     let s = swap(
         &s,
         "use rbird_core::time::BTime;",
@@ -47,8 +54,8 @@ fn main() {
     let s = swap(&s, "use std::sync::atomic::", "use loom::sync::atomic::", 1);
     let s = swap(
         &s,
-        "use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};",
-        "use loom::sync::{Condvar, Mutex, MutexGuard};\nuse std::sync::{Arc, TryLockError};",
+        "use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};",
+        "use loom::sync::{Condvar, Mutex, MutexGuard};\nuse std::sync::{Arc, OnceLock, TryLockError};",
         1,
     );
     assert!(!s.contains("std::sync::Mutex") && !s.contains("std::sync::atomic"));
@@ -107,6 +114,14 @@ fn main() {
                 "let mut evs = [",
                 &format!("{release}\n        let mut evs = ["),
                 1,
+            ),
+        ),
+        // 什么都不关心了还登记着
+        (
+            "still_registered",
+            one(
+                "        if i == Interest::NONE {\n            return self.deregister(fd);\n        }\n",
+                "",
             ),
         ),
     ];

@@ -15,7 +15,7 @@ macro_rules! module {
         mod $m { include!(concat!(env!("OUT_DIR"), "/", stringify!($m), ".rs")); }
     )* };
 }
-module!(real weak_release weak_sender weak_flags no_second_look release_too_late);
+module!(real weak_release weak_sender weak_flags no_second_look release_too_late still_registered);
 
 /// 走完 `f` 的各种交错,返回走了几种。`preempt`:三个以上线程时最多这么多次抢占,否则走不完。
 fn explore(preempt: Option<usize>, f: impl Fn() + Sync + Send + 'static) -> usize {
@@ -195,6 +195,32 @@ macro_rules! scenes {
             assert_eq!(drain(&mut main, 1, 0), [42]);
             t.join().unwrap();
         }
+
+        /// 停读期间对端复位,同时别的线程来投递:只听得到投递的,不能一直报复位;恢复读以后马上报。
+        pub fn reset_while_paused() {
+            let (mut r, mb) = Reactor::<u32>::new(size(4)).unwrap();
+            r.register(&fake::Socket, Token(7), Interest::READ).unwrap();
+            r.modify(&fake::Socket, Token(7), Interest::NONE).unwrap();
+            let t = thread::spawn(move || {
+                fake::reset(0);
+                mb.try_send(Lane::Control, 1).unwrap();
+            });
+            let (mut ev, mut got) = (vec![], 0);
+            while got == 0 {
+                r.poll(&mut ev).unwrap();
+                for e in ev.drain(..) {
+                    match e {
+                        Event::Msg(_) => got += 1,
+                        Event::Io { .. } => panic!("told while paused"),
+                        _ => {}
+                    }
+                }
+            }
+            t.join().unwrap();
+            r.modify(&fake::Socket, Token(7), Interest::READ).unwrap();
+            r.poll(&mut ev).unwrap();
+            assert!(ev.iter().any(|e| matches!(e, Event::Io { readable: true, .. })));
+        }
     };
 }
 
@@ -222,12 +248,13 @@ correct! {
     two_senders(Some(3), 1000);
     three_sources(Some(3), 1000);
     ask_and_answer(Some(4), 100);
+    reset_while_paused(None, 10);
 }
 
-/// 改坏的必须报死锁:有东西送到了,却谁也不会醒。
+/// 改坏的必须报出 `what`:死锁就是有东西送到了,却谁也不会醒。
 ///
 /// loom 报死锁时会在收尾途中再次崩溃,进程直接中止,`should_panic` 认不出,所以另起一个进程跑。
-fn must_deadlock(name: &str, run: fn()) {
+fn must_fail(name: &str, what: &str, run: fn()) {
     const ASK: &str = "LOOM_BROKEN";
     if std::env::var(ASK).is_ok_and(|v| v == name) {
         explore(Some(3), run);
@@ -240,28 +267,30 @@ fn must_deadlock(name: &str, run: fn()) {
         .unwrap();
     let text = String::from_utf8_lossy(&o.stderr) + String::from_utf8_lossy(&o.stdout);
     assert!(
-        !o.status.success() && text.contains("deadlock"),
+        !o.status.success() && text.contains(what),
         "改坏了却没抓到:{name}\n{text}"
     );
 }
 macro_rules! broken {
-    ($($m:ident: $hit:ident;)*) => { $(
+    ($($m:ident: $hit:ident, $what:literal;)*) => { $(
         mod $m {
             #![allow(dead_code)]
             mod scenes { scenes!($m); }
             #[test]
             fn is_caught() {
-                crate::must_deadlock(concat!("wrong::", stringify!($m), "::is_caught"), scenes::$hit);
+                let name = concat!("wrong::", stringify!($m), "::is_caught");
+                crate::must_fail(name, $what, scenes::$hit);
             }
         }
     )* };
 }
 mod wrong {
     broken! {
-        weak_release: messages;
-        weak_sender: messages;
-        weak_flags: flags;
-        no_second_look: messages;
-        release_too_late: messages;
+        weak_release: messages, "deadlock";
+        weak_sender: messages, "deadlock";
+        weak_flags: flags, "deadlock";
+        no_second_look: messages, "deadlock";
+        release_too_late: messages, "deadlock";
+        still_registered: reset_while_paused, "told while paused";
     }
 }

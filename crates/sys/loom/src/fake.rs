@@ -2,6 +2,7 @@
 //! 内核自己有锁,所以用一把锁表示;`epoll` 一直等而没有东西会再来,就是死锁,由 loom 报出来。
 
 use loom::sync::{Condvar, Mutex};
+use std::ffi::c_int;
 use std::io;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
@@ -11,6 +12,12 @@ impl BTime {
     pub fn now() -> Self {
         BTime(1)
     }
+}
+
+/// 从没接上过监视线程的样子。
+pub struct Alarm;
+impl Alarm {
+    pub fn delayed(&self, _: i64) {}
 }
 
 pub struct OwnedFd(i32);
@@ -29,8 +36,12 @@ impl AsRawFd for Socket {
         -1
     }
 }
+/// 这里的系统调用出错时返回负的错误号。
 pub fn cvt(r: i32) -> io::Result<i32> {
-    Ok(r)
+    match r {
+        0.. => Ok(r),
+        e => Err(io::Error::from_raw_os_error(-e)),
+    }
 }
 pub fn own(fd: i32) -> io::Result<OwnedFd> {
     Ok(OwnedFd(fd))
@@ -40,9 +51,11 @@ pub fn own(fd: i32) -> io::Result<OwnedFd> {
 struct One {
     /// eventfd 的计数。
     count: u64,
-    /// 控制口可读,以及它登记在这个 epoll 上的编号。
+    /// 控制口可读;对端复位了。
     ready: bool,
-    token: Option<u64>,
+    reset: bool,
+    /// 它登记在这个 epoll 上的编号,和关心什么。
+    entry: Option<(u64, c_int)>,
 }
 struct Kernel {
     /// 每个事件循环一份:epoll 的编号是 2k,它的 eventfd 是 2k+1。
@@ -59,9 +72,15 @@ pub fn socket(k: usize, ready: bool) {
     K.changed.notify_all();
 }
 
+/// 对端复位。只要登记着,关不关心都会一直报。
+pub fn reset(k: usize) {
+    K.all.lock().unwrap()[k].reset = true;
+    K.changed.notify_all();
+}
+
 #[allow(non_camel_case_types, clippy::missing_safety_doc)]
 pub mod libc {
-    use super::*;
+    use super::{One, K};
     pub use std::ffi::{c_int, c_void};
     pub const EPOLL_CLOEXEC: c_int = 0;
     pub const EFD_CLOEXEC: c_int = 0;
@@ -95,10 +114,15 @@ pub mod libc {
     pub unsafe fn eventfd(_: u32, _: c_int) -> c_int {
         (K.all.lock().unwrap().len() as c_int - 1) * 2 + 1
     }
-    pub unsafe fn epoll_ctl(ep: c_int, _: c_int, fd: c_int, ev: *mut epoll_event) -> c_int {
-        if fd < 0 {
-            K.all.lock().unwrap()[ep as usize / 2].token = Some((*ev).u64);
+    pub unsafe fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, ev: *mut epoll_event) -> c_int {
+        if fd >= 0 {
+            return 0; // 唤醒描述符,一直登记着
         }
+        let e = &mut K.all.lock().unwrap()[ep as usize / 2].entry;
+        if op != EPOLL_CTL_ADD && e.is_none() {
+            return -ENOENT;
+        }
+        *e = (op != EPOLL_CTL_DEL).then(|| ((*ev).u64, (*ev).events as c_int));
         0
     }
     pub unsafe fn write(fd: c_int, _: *const c_void, n: usize) -> isize {
@@ -121,10 +145,16 @@ pub mod libc {
         loop {
             let one = &a[ep as usize / 2];
             let mut n = 0;
-            for (on, data) in [(one.count > 0, Some(u64::MAX)), (one.ready, one.token)] {
-                if let (true, Some(d)) = (on, data) {
+            let wake = (one.count > 0).then_some((u64::MAX, EPOLLIN));
+            let sock = one.entry.map(|(d, want)| {
+                let read = if one.ready { want & EPOLLIN } else { 0 };
+                let bad = if one.reset { EPOLLERR | EPOLLHUP } else { 0 };
+                (d, read | bad)
+            });
+            for (d, what) in wake.into_iter().chain(sock) {
+                if what != 0 {
                     *evs.add(n) = epoll_event {
-                        events: EPOLLIN as u32,
+                        events: what as u32,
                         u64: d,
                     };
                     n += 1;
