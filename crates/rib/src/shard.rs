@@ -1032,6 +1032,8 @@ pub(crate) struct Shard {
     env: crate::env::RibEnv,
     /// 表还没建好时收到的跟踪请求。
     early_watch: Vec<(TableId, IpAddr)>,
+    /// 上次报给解析线程的、盖住下一跳的前缀,是它收件箱里的第几条,见 [`report_cover`](Self::report_cover)。
+    reported: HashMap<(TableId, Net), u64, ahash::RandomState>,
     barriers: Vec<std::sync::mpsc::Sender<()>>,
     /// 因下一跳变化重算过多少个前缀,测试用来确认只碰了相关的。
     pub recomputed: u64,
@@ -1171,6 +1173,7 @@ impl Shard {
             env: crate::env::RibEnv::new(rib.clone()),
             barriers: Vec::new(),
             early_watch: Vec::new(),
+            reported: HashMap::default(),
             recomputed: 0,
             rib,
         }
@@ -1556,6 +1559,8 @@ impl Shard {
                         }
                     }
                 }
+                // 答复里带着现在的样子。再变时要排在它后面,并到前头去的话,解析线程就拿这份旧的盖掉了
+                self.reported.clear();
                 self.rib.aux.push_urgent(Tagged {
                     m: AuxMsg::Covers {
                         table,
@@ -3373,7 +3378,10 @@ impl Shard {
     }
 
     /// 覆盖着被跟踪地址的前缀变了,报给解析线程。
-    fn report_cover(&self, t: TableId, net: u32) {
+    ///
+    /// 它要的只是现在的样子,所以上次报的还没取走就换成新的:它跟不上时,排着的不随变化次数涨。起因要两次
+    /// 的都带着,不然等前一次改动生效的人会提前放行。
+    fn report_cover(&mut self, t: TableId, net: u32) {
         let n = self.tab(t).nets.net(net);
         let w = &self.tab(t).watched;
         let first: IpAddr = match n {
@@ -3383,14 +3391,26 @@ impl Shard {
         };
         let i = w.partition_point(|x| *x < first);
         if w.get(i).is_some_and(|x| n.covers(&Net::host(*x))) {
-            self.rib.aux.push_urgent(Tagged {
+            let new = Tagged {
                 m: AuxMsg::Changed {
                     table: t,
                     net: n,
                     cover: self.cover(t, net),
                 },
                 waves: self.cause.clone(),
+            };
+            let last = self.reported.get(&(t, n)).copied();
+            let at = (self.rib.aux).push_urgent_merged(last, new, |old, new| {
+                old.waves.merge(&new.waves);
+                old.m = new.m;
             });
+            if last != Some(at) {
+                if last.is_some() {
+                    // 解析线程一次全取走,别的也都过时了
+                    self.reported.clear();
+                }
+                self.reported.insert((t, n), at);
+            }
         }
     }
 
@@ -5198,6 +5218,92 @@ mod tests {
             at,
             pins: Pins::default(),
         });
+    }
+
+    /// 解析线程不动时,盖住下一跳的前缀反复变:排着的不随次数涨;它取走以后算出来的和现在的一样;
+    /// 等着这些改动生效的,取走之前一个也不放行。
+    #[test]
+    fn a_flapping_cover_is_reported_once() {
+        let mut s = single(16);
+        let ip = |k: u32| match nth(k) {
+            Net::Ip4(p) => IpAddr::V4(p.addr()),
+            n => panic!("{n}"),
+        };
+        // 照解析线程的办法算
+        let mut covers = std::collections::HashMap::new();
+        let mut take = |s: &Shard| {
+            let mut buf = Taken::default();
+            s.rib.aux.take(&mut buf, 1, false);
+            let n = buf.urgent.len();
+            for x in buf.urgent {
+                match x.m {
+                    AuxMsg::Covers { ip, covers: c, .. } => {
+                        covers.retain(|n: &Net, _| !n.covers(&Net::host(ip)));
+                        covers.extend(c);
+                    }
+                    AuxMsg::Changed { net, cover, .. } => match cover {
+                        Some(c) => drop(covers.insert(net, c)),
+                        None => drop(covers.remove(&net)),
+                    },
+                    _ => {}
+                }
+            }
+            (n, covers.clone())
+        };
+        let now = |s: &Shard| {
+            let nets = &s.tab(T).nets;
+            let of = |k| Some((nth(k), s.cover(T, nets.find(&nth(k))?)?));
+            (0..3)
+                .filter_map(of)
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        for k in 0..2 {
+            s.urgent(Urgent::Watch {
+                table: T,
+                ip: ip(k),
+            });
+        }
+        take(&s);
+        let mut x = 1u64;
+        for round in 0..20u32 {
+            let mut fences = Vec::new();
+            for step in 0..3000u32 {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let (k, p) = ((x >> 33) as u32 % 3, 100 + (x >> 50) as u16 % 4);
+                s.cause = s.rib.clock.now();
+                match p {
+                    100 => del_from(&mut s, k, 1),
+                    p => put_from(&mut s, k, 1, p),
+                }
+                s.cause.clear();
+                if step % 1000 == 500 {
+                    fences.push(s.rib.clock.turn());
+                    // 途中又开始跟踪一个:答复要排在后来的变化前面
+                    s.urgent(Urgent::Watch {
+                        table: T,
+                        ip: ip(step / 1000),
+                    });
+                }
+            }
+            let ends = |f: &crate::wave::Pending| f.wait(Instant::now());
+            assert!(!ends(&fences[0]), "还没取走就放行了");
+            let (n, got) = take(&s);
+            assert!(n <= 3 * 4 + 3, "第 {round} 轮排着 {n} 条");
+            let mut want = now(&s);
+            want.retain(|n, _| (0..3).any(|k| n.covers(&Net::host(ip(k)))));
+            assert_eq!(got, want, "第 {round} 轮");
+            assert!(fences.iter().all(ends), "取走了还不放行");
+        }
+        // 排着的只有这一条,前一次的起因没有别处拿着:并的时候丢了,等前一次的就提前放行
+        s.cause = s.rib.clock.now();
+        put_from(&mut s, 0, 1, 201);
+        let first = s.rib.clock.turn();
+        s.cause = s.rib.clock.now();
+        put_from(&mut s, 0, 1, 202);
+        s.cause.clear();
+        assert!(!first.wait(Instant::now()), "后一次盖掉了前一次的起因");
+        assert_eq!(take(&s).0, 1);
+        assert!(first.wait(Instant::now()));
     }
 
     /// 下一跳变了,只重算用着它的前缀;反复换来换去,索引不漏也不无限长。

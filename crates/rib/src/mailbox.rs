@@ -29,6 +29,8 @@ const KEEP: usize = 1024;
 
 struct Inner<U, M> {
     urgent: VecDeque<U>,
+    /// 加急道队头是有史以来第几条,从 0 数。
+    first: u64,
     main: VecDeque<(Cost, M)>,
     /// 主道里排着的条数。
     load: usize,
@@ -89,6 +91,7 @@ impl<U, M> Mailbox<U, M> {
         Self {
             inner: Mutex::new(Inner {
                 urgent: VecDeque::new(),
+                first: 0,
                 main: VecDeque::new(),
                 load: 0,
                 bytes: 0,
@@ -195,6 +198,34 @@ impl<U, M> Mailbox<U, M> {
         g.urgent.push_back(u);
         self.wake(g);
         true
+    }
+
+    /// 放一条能和前面合并的加急消息。`at` 是上一条同类的是第几条:还没取走就用 `merge` 并进去,位置不动;
+    /// 取走了(或没给)就照常放。返回现在是第几条。
+    pub fn push_urgent_merged(
+        &self,
+        at: Option<u64>,
+        u: impl Into<U>,
+        merge: impl FnOnce(&mut U, U),
+    ) -> u64 {
+        let u = u.into();
+        let mut g = lock(&self.inner);
+        if g.closed {
+            return u64::MAX;
+        }
+        let first = g.first;
+        if let Some(at) = at {
+            let i = at.checked_sub(first).map(|i| i as usize);
+            if let Some(old) = i.and_then(|i| g.urgent.get_mut(i)) {
+                // 还排着就说明已经叫过了
+                merge(old, u);
+                return at;
+            }
+        }
+        let n = first + g.urgent.len() as u64;
+        g.urgent.push_back(u);
+        self.wake(g);
+        n
     }
 
     fn wake(&self, mut g: MutexGuard<'_, Inner<U, M>>) {
@@ -313,6 +344,7 @@ impl<U, M> Mailbox<U, M> {
         // 这几样都放开锁以后再释放
         let roomy = out.urgent.is_empty() && out.urgent.capacity() > KEEP;
         let old = roomy.then(|| std::mem::take(&mut out.urgent));
+        g.first += g.urgent.len() as u64;
         out.urgent.extend(g.urgent.drain(..));
         let (mut n, mut bytes) = (0, 0);
         while n < max && bytes <= self.bite() {
@@ -443,6 +475,41 @@ mod tests {
         let g = lock(&mb.inner);
         let kept = [g.main.capacity(), g.urgent.capacity(), t.urgent.capacity()];
         assert!(kept.iter().all(|c| *c <= KEEP), "{kept:?}");
+    }
+
+    /// 还排着的并进去、位置不动;取走了的另放一条;关了以后不再放。
+    #[test]
+    fn urgent_messages_merge_until_taken() {
+        let mb = Mailbox::<(u8, u32), u8>::new(4);
+        let add = |o: &mut (u8, u32), n: (u8, u32)| o.1 += n.1;
+        let mut t = Taken::default();
+        for round in 0..3u32 {
+            let a = mb.push_urgent_merged(None, (1u8, 1u32), add);
+            assert_eq!(a, u64::from(round) * 6);
+            mb.push_urgent((9u8, 0u32));
+            let b = mb.push_urgent_merged(None, (2u8, 1u32), add);
+            for _ in 0..1000 {
+                assert_eq!(mb.push_urgent_merged(Some(a), (1u8, 1u32), add), a);
+                assert_eq!(mb.push_urgent_merged(Some(b), (2u8, 2u32), add), b);
+            }
+            mb.take(&mut t, 1, false);
+            assert_eq!(t.urgent, [(1, 1001), (9, 0), (2, 2001)]);
+            t.urgent.clear();
+            // 编号是旧的:不能并到别的头上
+            let c = mb.push_urgent_merged(Some(b), (2u8, 5u32), add);
+            assert!(c > b);
+            mb.take(&mut t, 1, false);
+            assert_eq!(t.urgent, [(2, 5)]);
+            t.urgent.clear();
+            mb.push_urgent((0u8, 0u32));
+            mb.push_urgent((0u8, 0u32));
+            mb.take(&mut t, 1, false);
+            t.urgent.clear();
+        }
+        mb.close();
+        let n = mb.push_urgent_merged(None, (1u8, 1u32), add);
+        mb.push_urgent_merged(Some(n), (1u8, 1u32), add);
+        assert!(mb.is_empty());
     }
 
     /// 被拒过的登记了等待,之后哪怕又送成功了,也要等到那次叫醒。
