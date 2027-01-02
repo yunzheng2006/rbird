@@ -146,6 +146,8 @@ pub enum Output {
     GrUnlock(usize),
     /// `shed` 过的通道不再有缺口:取回完了,或者会话断开、重连了。每次 `shed` 对应一次。
     Recovered(usize),
+    /// 为了重判请对端重发的那一遍怎么样了,见 [`Session::resend`](crate::Session::resend)。
+    Resent(usize, Resent),
     Log(LogClass, String),
     /// 旁听到的,只在 [`crate::Session::set_tap`] 开了才有。
     Tap(Box<Tap>),
@@ -250,6 +252,34 @@ pub enum Intake {
     Shed,
     /// 正在用路由刷新取回。
     Recovering,
+    /// 没有缺口,只是请对端重发一遍,好把路由重判一次。
+    Resending,
+}
+
+/// 请对端重发的结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Resent {
+    /// 对端标明了头尾,整张收过一遍;没再说起的已经清掉。
+    Done,
+    /// 收到过重发,后来静下来了,但没有标明到哪里为止:可能只发了一部分,不能当成收完。
+    Unmarked,
+    /// 对端会标头尾,但上一遍一直没说发完,这一遍的和它分不清。再请一次多半就清楚了。
+    Mixed,
+    /// 到时限还没收完,或者对端没理会。
+    Timeout,
+    /// 会话断了。
+    Closed,
+    /// 中途过载,要丢收到的路由:这一遍不算数。
+    Shed,
+}
+
+/// 现在不能请对端重发。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResendRefused {
+    /// 对端头一遍还没发完、正在重发,或者过载那边正在取回:过一会儿再问。
+    Busy,
+    NoRefresh,
+    NotEstablished,
 }
 
 /// 为什么不能丢弃。

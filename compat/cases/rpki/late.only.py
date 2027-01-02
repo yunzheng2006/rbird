@@ -3,7 +3,8 @@
 三台同时跑,约七分钟:
 - late:第 400 秒给数据,无效的要归零,一条不漏。
 - never:一直不给,到 420 秒:一条都没放掉、没判过,告警只写过一次,在等看得见。
-- small:同上,但只许留很少:放不下的要计数;420 秒时给数据,报的"没重判"不许少于实际判错还留着的。
+- small:同上,但只许留很少:放不下的要计数,收齐之前一次都不请对端重发;420 秒时给数据,先本机重判,再请对端重发一次,
+  无效的归零,"没重判"那行也没了。
 官方不重判(RPKI-005),只给 rbird 跑。
 """
 import json
@@ -88,16 +89,15 @@ def run(t):
     time.sleep(20)
     if kept("never") != first["never"]:
         raise lab.Fail("never:没收齐就放掉了")
+    if "Got ROUTE-REFRESH" in c["small"][1].log():
+        raise lab.Fail("small:没收齐就请对端重发了")
     c["small"][2](2, WHOLE, "ok")
     d = c["small"][0]
     lab.wait_until("small 做完", lambda: re.search(r"up\.ipv4: .*not checked", d.log()), 40)
-    time.sleep(2)
-    left = len(table("small") & BAD)
-    said = [int(x) for x in re.findall(r"ROA recheck:\s+done, (\d+) not checked", line("small"))]
-    print(f"small:留 {first['small']},判错还留着 {left} 条,报没重判 {said}")
-    if not left or not said or said[0] < left:
-        raise lab.Fail("small:报的没重判少于实际判错的,或没造出要测的情形")
+    lab.wait_until("small 无效的归零", lambda: table("small") == ALL - BAD, 40)
+    lab.wait_until("small 不欠了", lambda: "ROA recheck" not in line("small"), 20)
+    time.sleep(5)
     for n in c:
-        if "Got ROUTE-REFRESH" in c[n][1].log():
-            raise lab.Fail(f"{n}:请对端重发了")
+        if (x := c[n][1].log().count("Got ROUTE-REFRESH")) != (n == "small"):
+            raise lab.Fail(f"{n}:请对端重发了 {x} 次")
     t.rec("三台里留着的、归零的、没留住的都对", len(c))

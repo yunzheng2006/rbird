@@ -59,6 +59,9 @@ pub enum BgpMsg {
     Reload(ProtoId, Vec<(bool, bool)>),
     /// 过载:限制或放开一个通道收路由。
     Limit(ProtoId, usize, Act),
+    /// 请对端把一个通道从头重发一遍,好重判。一定会答一次 [`BgpNotice::Resent`]。
+    /// 真:对端上一遍一直没说发完也请。
+    Resend(ProtoId, usize, bool),
     /// 又有标签可分了:补没分到的那几条。
     Labels(ProtoId),
     Ifaces(Snapshot),
@@ -537,6 +540,7 @@ impl Worker {
                 }
             }
             Output::Recovered(i) => self.notify(p, BgpNotice::Recovered(i)),
+            Output::Resent(i, r) => self.notify(p, BgpNotice::Resent(i, Ok(r))),
             Output::Bfd(spec) => self.bfd(p, spec),
             Output::Tap(t) => crate::mrt::tapped(&t),
         }
@@ -935,6 +939,22 @@ impl Worker {
         self.settle(p);
     }
 
+    fn resend(&mut self, p: ProtoId, i: usize, force: bool) {
+        let now = self.now;
+        let x = self.sess.get_mut(&p);
+        let r = match x.and_then(|x| Some((&mut x.s, x.chans.get_mut(i)?.as_mut()?))) {
+            Some((s, c)) => s.resend(now, i, force).map(|()| {
+                // 同 `reload in`:原来挡住的不算数了,不然会把重发的也挡掉
+                c.importer.reset_limits()
+            }),
+            None => Err(rbird_bgp::ResendRefused::NotEstablished),
+        };
+        if let Err(e) = r {
+            self.notify(p, BgpNotice::Resent(i, Err(e)));
+        }
+        self.settle(p);
+    }
+
     fn start_export(&mut self, p: ProtoId) {
         let n = self.sess.get(&p).map_or(0, |x| x.chans.len());
         for i in 0..n {
@@ -1231,6 +1251,7 @@ impl Worker {
                 }
             }
             BgpMsg::Limit(p, i, a) => self.limit(p, i, a),
+            BgpMsg::Resend(p, i, force) => self.resend(p, i, force),
             BgpMsg::Labels(p) => {
                 for c in
                     (self.sess.get_mut(&p).into_iter()).flat_map(|x| x.chans.iter_mut().flatten())

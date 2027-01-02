@@ -95,6 +95,8 @@ pub enum BgpNotice {
     Channels(Vec<Opened>),
     /// 过载时丢过或拒收过的路由补齐了。
     Recovered(usize),
+    /// 请对端重发(首次 ROA 收齐后,没留住的要重判)的结果。
+    Resent(usize, Result<rbird_bgp::Resent, rbird_bgp::ResendRefused>),
     /// 会话不能限制收路由(对端不支持刷新),只限速。
     ShedRefused(usize),
     /// 因错误停用。

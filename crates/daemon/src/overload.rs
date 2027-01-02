@@ -291,6 +291,11 @@ impl Control {
             || !self.check.is_empty()
     }
 
+    /// 正在向某个会话取回,或者还在危急:别的整张重收先等着。
+    pub fn taking(&self) -> bool {
+        self.critical || self.recovering.is_some()
+    }
+
     /// 通道关了:限制跟着没了,重新打开时另算。
     pub fn gone(&mut self, c: ChannelId) {
         self.closed.retain(|x| *x != c);

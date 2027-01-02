@@ -1,11 +1,14 @@
 //! 起动后首次 ROA 收齐时,在本机把之前判过的路由重判一次。怎么留、怎么重判在路由表那边(`rbird_rib` 的
 //! `recheck.rs`),这里管几时重判、几时不再等。
 //!
+//! 内存放不下、没留住的重判不了:等 ROA 收齐、本机重判完,再请对端整张重发一遍([`Resync`]),一次只请一个通道。
+//!
 //! 只认起动时配置里就有的来源,每张表各算各的;通道用到几张表的,等这几张都定了才重判。
 
 use crate::bgp::BgpMsg;
-use crate::core::{filter, Daemon, T_RECHECK};
+use crate::core::{filter, session_index, Daemon, T_RECHECK};
 use crate::msg::Msg;
+use rbird_bgp::{ResendRefused, Resent};
 use rbird_conf::{Config, ProtoKind};
 use rbird_core::*;
 use rbird_rib::RecheckReport;
@@ -33,8 +36,85 @@ struct Filling {
     ending: bool,
 }
 
+/// 请了这么久还请不成(对端上一遍一直不说发完了),就出声并硬请。
+const STUCK: i64 = 600 * SECOND;
+/// 会话说收完了,路由表那边最多再等这么久;还没还清就是这一遍不算数。
+const SETTLE: i64 = 60 * SECOND;
+
+/// 收齐以后还有没重判的通道,排着队请对端重发。整张重收要占处理器和内存,一次只做一个。
+///
+/// 收齐之前不排:那时重收,还是拿不全的 ROA 判。还欠几条以路由表那边记的为准,这里不清:只有对端标明头尾、
+/// 在收齐之后整张发过一遍,那边才会清零。
+#[derive(Debug, Default)]
+pub struct Resync {
+    queue: Vec<Waiting>,
+    now: Option<Asked>,
+    /// 收齐后的结果已经写过日志的。
+    told: Vec<ChannelId>,
+}
+
+/// 排着队的。
+#[derive(Debug)]
+struct Waiting {
+    c: ChannelId,
+    /// 去请过、对端上一遍还没发完的,从几时起这样。
+    busy: Option<i64>,
+    /// 这之前不请。请过、没还清的隔一阵再来,免得一直在整表重收。
+    after: i64,
+}
+
+/// 正在重收的。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Asked {
+    c: ChannelId,
+    /// 同 [`Waiting::busy`]。
+    since: Option<i64>,
+    /// 会话那边收完的时刻;等路由表那边也处理到。
+    done: Option<i64>,
+}
+
+impl Resync {
+    fn ask(&mut self, c: ChannelId, busy: Option<i64>, after: i64) {
+        let has = self.queue.iter().any(|x| x.c == c) || self.now.is_some_and(|n| n.c == c);
+        if !has {
+            self.queue.push(Waiting { c, busy, after });
+        }
+    }
+    fn busy(&self) -> bool {
+        !self.queue.is_empty() || self.now.is_some()
+    }
+    /// 该轮到谁,要不要硬请。`free`:现在做得起;`owes`:还欠不欠,不欠的去掉;`up`:会话在不在,
+    /// 不在的接着排,回来了再说。
+    fn next(
+        &mut self,
+        now: i64,
+        free: bool,
+        owes: impl Fn(ChannelId) -> bool,
+        up: impl Fn(ChannelId) -> bool,
+    ) -> Option<(ChannelId, bool)> {
+        self.queue.retain(|x| owes(x.c));
+        // 断过的从头算:新会话的头一遍刚开始
+        self.queue
+            .iter_mut()
+            .filter(|x| !up(x.c))
+            .for_each(|x| x.busy = None);
+        if !free || self.now.is_some() {
+            return None;
+        }
+        let i = (self.queue.iter()).position(|x| up(x.c) && now >= x.after)?;
+        let Waiting { c, busy: since, .. } = self.queue.remove(i);
+        self.now = Some(Asked {
+            c,
+            since,
+            done: None,
+        });
+        Some((c, since.is_some_and(|t| now - t >= STUCK)))
+    }
+}
+
 #[derive(Default)]
 pub struct Recheck {
+    pub resync: Resync,
     since: BTime,
     tables: Vec<Filling>,
     /// 收齐了、还没看清掉过几条 ROA 的来源,见 [`Daemon::report_swept`]。
@@ -154,7 +234,8 @@ impl Daemon {
         if memory >= PressureLevel::High && self.rib.recheck_bytes() > 0 {
             self.bgp.broadcast(|| BgpMsg::Recheck);
         }
-        if self.recheck_waiting() {
+        self.resync_step(memory);
+        if self.recheck_waiting() || self.recheck.resync.busy() {
             self.after(T_RECHECK, SECOND);
         }
         // 可能一条都不用重判,也可能恢复等它等到头了
@@ -235,10 +316,16 @@ impl Daemon {
         self.report_swept();
         let left = |t: &TableId| self.recheck.tables.iter().any(|f| f.table == *t);
         let mut ids = Vec::new();
+        // 要等 ROA、现在等齐了的,和各自的名字
+        let mut full = Vec::new();
         for p in &self.protos {
             for c in &p.conf.channels {
-                if !tables(&p.conf.all, c).iter().any(left) {
+                let need = tables(&p.conf.all, c);
+                if !need.iter().any(left) {
                     ids.push(c.id);
+                    if !need.is_empty() && !p.disabled {
+                        full.push((c.id, format!("{}.{}", p.name, c.name)));
+                    }
                 }
             }
         }
@@ -246,9 +333,24 @@ impl Daemon {
         if r.any {
             self.bgp.broadcast(|| BgpMsg::Recheck);
         }
+        for (c, name) in full {
+            if self.recheck.resync.told.contains(&c) {
+                continue;
+            }
+            self.recheck.resync.told.push(c);
+            // 要重判的做完了会报。一条都不用重判的也说一声,不然分不清是没有还是漏了;会话可能还没建立
+            let r = self.rib.recheck_report(c).unwrap_or_default();
+            if !r.waiting && r.done + r.missed() == 0 {
+                log!(
+                    Info,
+                    "{name}: No routes to check again after the first ROA load"
+                );
+            }
+        }
         for c in r.early {
             // 做完那时已经报过一次;之后又收下的,现在才数得全
             self.report_recheck(c, true);
+            self.ask_resync(c);
         }
         self.after(T_RECHECK, SECOND);
     }
@@ -287,6 +389,7 @@ impl Daemon {
     /// 一个通道重判完了。
     pub fn rechecked(&mut self, id: ChannelId) {
         self.report_recheck(id, false);
+        self.ask_resync(id);
         self.gr_check();
     }
 
@@ -303,12 +406,7 @@ impl Daemon {
         if late && missed == 0 {
             return;
         }
-        if let Some(name) = self
-            .protos
-            .iter()
-            .find_map(of)
-            .filter(|_| r.done + missed > 0)
-        {
+        if let Some(name) = self.protos.iter().find_map(of) {
             let level = if missed > 0 { Level::Warn } else { Level::Info };
             if late {
                 log!(
@@ -324,6 +422,150 @@ impl Daemon {
                     r.done, r.changed[0], r.changed[1]
                 ),
             );
+        }
+    }
+
+    fn channel_name(&self, id: ChannelId) -> Option<String> {
+        self.find_channel(id)
+            .map(|(p, c)| format!("{}.{c}", p.name))
+    }
+
+    /// 有没重判的就排队。内存危急时提前做完的,那时 ROA 还没收齐,不排;收齐时会再来一次。
+    fn ask_resync(&mut self, id: ChannelId) {
+        let wait = |t: &TableId| self.recheck.tables.iter().any(|f| f.table == *t);
+        let full = |p: &crate::proto::Proto| {
+            let c = p.conf.channels.iter().find(|c| c.id == id)?;
+            Some(!tables(&p.conf.all, c).iter().any(wait))
+        };
+        let missed = self.rib.recheck_report(id).map_or(0, |r| r.missed());
+        if missed > 0 && self.protos.iter().find_map(full) == Some(true) {
+            self.recheck.resync.ask(id, None, 0);
+            self.after(T_RECHECK, SECOND);
+        }
+    }
+
+    fn owed(&self, c: ChannelId) -> u32 {
+        self.rib.recheck_report(c).map_or(0, |r| r.missed())
+    }
+
+    /// 每秒看一次:内存不高、没有别的整张重收在做、平滑重启恢复也结束了,才请下一个。
+    fn resync_step(&mut self, memory: PressureLevel) {
+        let now = BTime::now().0;
+        // 通道让重配置去掉了,不会再有结果
+        let rib = &self.rib;
+        let exists = |n: &Asked| rib.recheck_report(n.c).is_some();
+        self.recheck.resync.now = self.recheck.resync.now.filter(exists);
+        if let Some(Asked {
+            c, done: Some(at), ..
+        }) = self.recheck.resync.now
+        {
+            // 收下的还排着队,路由表那边处理到结尾才清零
+            let owed = self.owed(c);
+            if owed > 0 && now - at < SETTLE {
+                return;
+            }
+            self.recheck.resync.now = None;
+            self.report_resent(c, owed, "were not confirmed by it", true);
+            self.recheck.resync.ask(c, None, now + AGAIN);
+        }
+        let free = memory < PressureLevel::High && !self.overload.taking() && !self.gr_recovering();
+        let at = |c: ChannelId| {
+            self.protos.iter().find_map(|p| {
+                let up = |x: &crate::proto::Chan| x.id == c && x.state == ChannelState::Up;
+                p.chans.iter().any(up).then_some(())?;
+                Some((p.id, session_index(p, c)?))
+            })
+        };
+        let owes = |c| rib.recheck_report(c).is_some_and(|r| r.missed() > 0);
+        let up = |c| at(c).is_some();
+        let Some((c, force)) = self.recheck.resync.next(now, free, owes, up) else {
+            return;
+        };
+        let Some((id, i)) = at(c) else {
+            return;
+        };
+        if force {
+            log!(
+                Warn,
+                "{}: The peer has still not finished sending its routes, {} are not checked yet. Asking it to send them again anyway",
+                self.channel_name(c).unwrap_or_default(),
+                self.owed(c)
+            );
+        }
+        self.bgp.send(id, BgpMsg::Resend(id, i, force));
+    }
+
+    /// 一个通道重收过了:不欠了,或者为什么还欠着。
+    fn report_resent(&self, c: ChannelId, owed: u32, why: &str, again: bool) {
+        let name = self.channel_name(c).unwrap_or_default();
+        let proto = name.split('.').next().unwrap_or_default();
+        match owed {
+            0 => log!(
+                Info,
+                "{name}: All routes were sent again and checked against the full ROA set"
+            ),
+            n => log!(
+                Warn,
+                "{name}: The peer was asked to send its routes again, but {n} routes not checked after the first ROA load {why}. Run \"reload in {proto}\" to try again{}",
+                if again {
+                    ", or wait: it will be asked again in an hour"
+                } else {
+                    ""
+                }
+            ),
+        }
+    }
+
+    /// 请对端重发的结果。
+    pub fn resent(&mut self, c: ChannelId, r: Result<Resent, ResendRefused>) {
+        let now = BTime::now().0;
+        self.after(T_RECHECK, SECOND);
+        let Some(asked) = self.recheck.resync.now.filter(|n| n.c == c) else {
+            return;
+        };
+        let why = match r {
+            Ok(Resent::Done) => {
+                self.recheck.resync.now = Some(Asked {
+                    done: Some(now),
+                    ..asked
+                });
+                return;
+            }
+            Ok(Resent::Unmarked) => {
+                "may not have been among them, the peer does not mark where they end: NOT CONFIRMED"
+            }
+            Ok(Resent::Mixed) => "cannot be told from an earlier refresh it never finished",
+            Ok(Resent::Timeout) => "were not all received in time",
+            Err(ResendRefused::NoRefresh) => {
+                self.recheck.resync.now = None;
+                log!(
+                    Warn,
+                    "{}: The peer cannot send its routes again (no route refresh), {} not checked after the first ROA load stay as they are until the session restarts",
+                    self.channel_name(c).unwrap_or_default(),
+                    self.owed(c)
+                );
+                return;
+            }
+            // 这一遍没做成,还欠着:排回去。断了的会话回来后整张发过,路由表那边会清零,轮到时就不用请了
+            Ok(Resent::Closed | Resent::Shed) | Err(ResendRefused::NotEstablished) => {
+                self.recheck.resync.now = None;
+                self.recheck.resync.ask(c, None, 0);
+                return;
+            }
+            // 接着等,等的时刻不重新算;硬请过的从头算,免得每秒请一次
+            Err(ResendRefused::Busy) => {
+                let since = asked.since.filter(|t| now - t < STUCK).unwrap_or(now);
+                self.recheck.resync.now = None;
+                self.recheck.resync.ask(c, Some(since), 0);
+                return;
+            }
+        };
+        self.recheck.resync.now = None;
+        // 不标头尾的再请也确认不了
+        let again = r != Ok(Resent::Unmarked);
+        self.report_resent(c, self.owed(c), why, again);
+        if again {
+            self.recheck.resync.ask(c, None, now + AGAIN);
         }
     }
 
@@ -368,6 +610,57 @@ mod tests {
         assert_eq!(r(true, [5, 0], [0, 7]), Some((12, 7)));
         assert_eq!(r(true, [0, 0], [0, 0]), None);
         assert_eq!(r(false, [0, 0], [200, 100]), None);
+    }
+
+    /// 一次只请一个,做不起时不请;不欠的去掉;断着的接着排,不许悄悄没了;很久请不成的硬请一次。
+    #[test]
+    fn channels_are_asked_one_at_a_time() {
+        let c = ChannelId;
+        let all = |_| true;
+        let mut r = Resync::default();
+        assert!(!r.busy() && r.next(0, true, all, all).is_none());
+        for i in [1, 2, 2, 3, 4] {
+            r.ask(c(i), None, 0);
+        }
+        // 内存高、别处在整张重收、平滑重启没恢复完
+        assert_eq!(r.next(1, false, all, all), None);
+        assert_eq!(r.next(1, true, all, all), Some((c(1), false)));
+        r.ask(c(1), None, 0);
+        for _ in 0..9 {
+            assert_eq!(r.next(1, true, all, all), None, "前一个还没收完");
+        }
+        r.now = None;
+        // 2 不欠了,3 断着
+        let owes = |x| x != c(2);
+        assert_eq!(r.next(1, true, owes, |x| x != c(3)), Some((c(4), false)));
+        r.now = None;
+        assert_eq!(r.next(1, true, all, |_| false), None);
+        assert!(r.busy(), "断着的还排着");
+        // 等内存、等别处再久也不算请不成
+        assert_eq!(r.next(9 * STUCK, true, all, all), Some((c(3), false)));
+        // 对端上一遍一直不说发完了
+        for (at, force) in [(STUCK - 1, false), (STUCK, true)] {
+            r.now = None;
+            r.ask(c(3), Some(0), 0);
+            assert_eq!(r.next(at, true, all, all), Some((c(3), force)));
+        }
+        // 中间断过的重新算
+        r.now = None;
+        r.ask(c(3), Some(0), 0);
+        assert_eq!(r.next(STUCK, true, all, |_| false), None);
+        assert_eq!(r.next(STUCK, true, all, all), Some((c(3), false)));
+        // 没还清的隔一阵再请,不是不请了;不挡着别的
+        r.now = None;
+        r.ask(c(3), None, AGAIN);
+        r.ask(c(6), None, 0);
+        assert_eq!(r.next(AGAIN - 1, true, all, all), Some((c(6), false)));
+        r.now = None;
+        assert_eq!(r.next(AGAIN - 1, true, all, all), None);
+        assert_eq!(r.next(AGAIN, true, all, all), Some((c(3), false)));
+        r.now = None;
+        r.ask(c(5), None, 0);
+        assert_eq!(r.next(1, false, |_| false, all), None);
+        assert!(!r.busy());
     }
 
     fn waiting(t: u32, sources: &[u32]) -> Filling {

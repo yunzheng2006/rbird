@@ -259,6 +259,8 @@ struct Chan {
     /// 取回到什么时候算完;不支持增强刷新时随更新往后推,但不超过 `recover_by`。
     recover: Timer,
     recover_by: BTime,
+    /// `Resending` 时:这一遍的结尾认得出来。
+    marked: bool,
     /// 请求之后收到过更新(只在不支持增强刷新时用)。
     resent: bool,
     /// 上一条改过的属性:输入和结果。按内容比,所以过滤器每条都新建一份时也认得出。
@@ -296,6 +298,7 @@ impl Chan {
             intake: Intake::Full,
             recover: None,
             recover_by: BTime(0),
+            marked: false,
             resent: false,
             memo: None,
             group: None,
@@ -700,7 +703,12 @@ impl Session {
             }
             if due(&mut self.chans[i].recover) {
                 let c = &mut self.chans[i];
-                if !self.enhanced_refresh && now < c.recover_by {
+                let mut end = Resent::Timeout;
+                let marked = match c.intake {
+                    Intake::Resending => c.marked,
+                    _ => self.enhanced_refresh,
+                };
+                if !marked && now < c.recover_by {
                     // 对端不标明重发到哪里为止,静下来就当收完了。还有数据压着没读的不是静下来
                     if rx_pending {
                         c.recover = Some(BTime(now.0 + RECOVER_IDLE).min(c.recover_by));
@@ -708,11 +716,17 @@ impl Session {
                     }
                     // 一条都没来:多半没理会这次请求,不能当成收完
                     if c.resent {
-                        let end = Output::Channel(i, ChannelOp::ResendEnd);
-                        self.out.push_back(end);
+                        end = match self.enhanced_refresh {
+                            true => Resent::Mixed,
+                            false => Resent::Unmarked,
+                        };
+                        if c.intake == Intake::Recovering {
+                            let end = Output::Channel(i, ChannelOp::ResendEnd);
+                            self.out.push_back(end);
+                        }
                     }
                 }
-                self.recovered(i);
+                self.recovered(i, end);
             }
         }
         for c in [OUT, IN] {
@@ -1134,10 +1148,8 @@ impl Session {
         self.start_state = Start::Prepare;
         for i in 0..self.chans.len() {
             let old = std::mem::replace(&mut self.chans[i], Chan::new(self.p.tx_cap));
-            if old.intake != Intake::Full {
-                // 会话没了,收到的路由也全清了,谈不上缺口;等着的人不用再等
-                self.out.push_back(Output::Recovered(i));
-            }
+            // 会话没了,收到的路由也全清了,谈不上缺口;等着的人不用再等
+            self.moot(i, old.intake, Resent::Closed);
         }
         self.trace(D_EVENTS, "Down");
         self.set_state(ProtoState::Down);
@@ -1779,11 +1791,9 @@ impl Session {
             ch.add_path_tx = loc.add_path & ADD_PATH_TX != 0 && rem.add_path & ADD_PATH_RX != 0;
             ch.reset_tx();
             // 新会话本来就发全量,缺口不用再补
-            if ch.intake != Intake::Full {
-                ch.intake = Intake::Full;
-                ch.recover = None;
-                self.out.push_back(Output::Recovered(i));
-            }
+            let was = std::mem::replace(&mut ch.intake, Intake::Full);
+            ch.recover = None;
+            self.moot(i, was, Resent::Closed);
             let ch = &self.chans[i];
             infos.push(ChannelInfo {
                 active,
@@ -2263,8 +2273,10 @@ impl Session {
                 self.chans[i].load = Feed::None;
                 self.out
                     .push_back(Output::Channel(i, ChannelOp::RefreshEnd));
-                if self.chans[i].intake == Intake::Recovering {
-                    self.recovered(i);
+                match self.chans[i].intake {
+                    Intake::Recovering => self.recovered(i, Resent::Done),
+                    Intake::Resending if self.chans[i].marked => self.recovered(i, Resent::Done),
+                    _ => {}
                 }
             }
             s => self.report(
@@ -2551,7 +2563,12 @@ impl Session {
         };
         let ch = &mut self.chans[i];
         let add_path = ch.add_path_rx;
-        if ch.intake == Intake::Recovering && !self.enhanced_refresh {
+        let quiet = match ch.intake {
+            Intake::Recovering => !self.enhanced_refresh,
+            Intake::Resending => !ch.marked,
+            _ => false,
+        };
+        if quiet {
             ch.recover = Some(BTime(self.now.0 + RECOVER_IDLE).min(ch.recover_by));
             ch.resent = true;
         }
@@ -3230,7 +3247,11 @@ impl Session {
             return Err(ShedRefused::NoRefresh);
         }
         if self.chans[ch].intake != Intake::Shed {
-            self.chans[ch].intake = Intake::Shed;
+            let was = std::mem::replace(&mut self.chans[ch].intake, Intake::Shed);
+            if was == Intake::Resending {
+                // 压力过去以后要整张取回,重发那遍不用等了
+                self.moot(ch, was, Resent::Shed);
+            }
             self.chans[ch].recover = None;
             self.log(LogClass::Warn, "Overload, dropping received routes");
         }
@@ -3246,6 +3267,8 @@ impl Session {
         match self.chans.get(ch).map(|c| c.intake) {
             None | Some(Intake::Full) => return false,
             Some(Intake::Recovering) => return true,
+            // 没丢过路由,但重发也是整张:让它做完
+            Some(Intake::Resending) => return false,
             Some(Intake::Shed) => {}
         }
         // 正在等对端平滑重启时发不出请求:保持原状,重连或放弃时会给出 `Recovered`
@@ -3265,11 +3288,62 @@ impl Session {
         }
         true
     }
-    fn recovered(&mut self, ch: usize) {
-        self.chans[ch].intake = Intake::Full;
+    fn recovered(&mut self, ch: usize, end: Resent) {
+        let was = std::mem::replace(&mut self.chans[ch].intake, Intake::Full);
         self.chans[ch].recover = None;
+        if was == Intake::Resending {
+            self.out.push_back(Output::Resent(ch, end));
+            return;
+        }
         self.log(LogClass::Info, "Received routes restored");
         self.out.push_back(Output::Recovered(ch));
+    }
+    /// 不用再等了:补齐缺口的、重发的都算有了着落。
+    fn moot(&mut self, ch: usize, was: Intake, why: Resent) {
+        match was {
+            Intake::Full => {}
+            Intake::Resending => self.out.push_back(Output::Resent(ch, why)),
+            Intake::Shed | Intake::Recovering => self.out.push_back(Output::Recovered(ch)),
+        }
+    }
+
+    /// 没丢过路由,只请对端从头重发一遍,让每条都再过一次导入过滤器。返回 `Ok`:之后一定会有一次
+    /// [`Output::Resent`]。时限和 [`recover`](Self::recover) 一样,但只有标明了头尾的才算收完。会话不断,
+    /// 我方宣告不动。
+    ///
+    /// `force`:对端上一遍一直没说发完也请。这时它标的头尾说不清是哪一遍的,只能算没有标明。
+    /// iBGP 也可以:这里什么都不丢。
+    pub fn resend(&mut self, now: BTime, ch: usize, force: bool) -> Result<(), ResendRefused> {
+        self.now = now;
+        let Some(c) = self
+            .chans
+            .get(ch)
+            .filter(|c| c.active && self.est.is_some())
+        else {
+            return Err(ResendRefused::NotEstablished);
+        };
+        if !self.route_refresh {
+            return Err(ResendRefused::NoRefresh);
+        }
+        // 已经在重发时,它的结尾说的是上一次,分不清;头一遍还没发完时,重发的开头会被当成不该来的
+        let clear = c.load == Feed::None;
+        if c.intake != Intake::Full || !(clear || force) || c.want_refresh {
+            return Err(ResendRefused::Busy);
+        }
+        if !self.request_refresh(now, ch) {
+            return Err(ResendRefused::NotEstablished);
+        }
+        let by = BTime(now.0 + RECOVER_MAX);
+        let k = &mut self.chans[ch];
+        k.intake = Intake::Resending;
+        k.recover_by = by;
+        k.resent = false;
+        k.marked = self.enhanced_refresh && clear;
+        k.recover = Some(match k.marked {
+            true => by,
+            false => BTime(now.0 + 2 * RECOVER_IDLE),
+        });
+        Ok(())
     }
 
     // ── 重配置与显示 ──────────────────────────────────────

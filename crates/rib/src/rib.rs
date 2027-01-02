@@ -890,6 +890,9 @@ impl Rib {
     pub fn set_intake(&self, id: ChannelId, v: Intake) {
         if let Some(c) = self.inner.channel(id) {
             c.intake.set(v);
+            if v != Intake::Open {
+                c.recheck.spoiled();
+            }
         }
     }
 

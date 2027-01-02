@@ -595,6 +595,97 @@ fn the_last_one_may_come_in_the_middle_of_an_early_one() {
     assert_eq!(unknown + invalid, r.lost[0], "{r:?}");
 }
 
+/// 没重判的什么时候才算还清:收齐、重判完以后才开头的,有头有尾,中途没丢过。别的都还欠着。
+#[test]
+fn only_a_whole_resend_after_the_roas_pays_what_is_owed() {
+    use ChannelOp::{Flush, RefreshBegin, RefreshEnd};
+    // 对端怎么发、之后该不该还欠着
+    for (how, owes) in [
+        ("whole", false),
+        ("flushed", false),
+        // 不标头尾的对端,只发来一部分
+        ("unmarked", true),
+        // 有头没有尾
+        ("unfinished", true),
+        // 中途过载丢过;放开以后才到结尾
+        ("shed", true),
+        ("shed before", true),
+        // 收齐之前就开头了
+        ("early", true),
+        // 上一遍没见到结尾又来一个开头
+        ("repeated", true),
+        // 收齐之前连发两百多个开头,轮次不再往前;收齐后只有头尾,一条没重发
+        ("storm", true),
+    ] {
+        // 内存几乎不给:最多留住头一条
+        let mut f = few(500, 1);
+        let mark = |f: &mut Few, op| {
+            f.up.op(op);
+            f.up.flush_wait();
+            f.rib.settle();
+        };
+        if how == "early" {
+            mark(&mut f, RefreshBegin);
+        }
+        if how == "storm" {
+            (0..250).for_each(|_| mark(&mut f, RefreshBegin));
+            (0..N).for_each(|k| f.send(k, 100));
+            f.up.flush_wait();
+            f.rib.settle();
+        }
+        f.roas(500..N);
+        f.full();
+        if f.up.recheck_due() {
+            f.judge();
+        }
+        let was = f.report();
+        assert!(!was.waiting && was.missed() > 0, "{how}: {was:?}");
+        assert!(f.table().2 > 0, "{how}:该有漏放的");
+        match how {
+            "flushed" => mark(&mut f, Flush),
+            "early" | "unmarked" => {}
+            _ => {
+                if how == "shed before" {
+                    f.rib.set_intake(UP, Intake::KnownOnly);
+                }
+                mark(&mut f, RefreshBegin);
+            }
+        }
+        let n = match how {
+            "unmarked" => N / 2,
+            "storm" => 0,
+            _ => N,
+        };
+        for k in 0..n {
+            if how == "repeated" && k == N / 2 {
+                mark(&mut f, RefreshBegin);
+            }
+            f.send(k, 100);
+        }
+        if how == "shed" {
+            f.rib.set_intake(UP, Intake::KnownOnly);
+        }
+        f.rib.set_intake(UP, Intake::Open);
+        if !["flushed", "unmarked", "unfinished"].contains(&how) {
+            mark(&mut f, RefreshEnd);
+        }
+        f.up.flush_wait();
+        f.rib.settle();
+        let r = f.report();
+        assert_eq!(r.missed(), if owes { was.missed() } else { 0 }, "{how}");
+        if owes {
+            // 不会永远还不清:再好好发,最多两遍(头一遍的开头可能还和没收尾的那遍混着)
+            for _ in 0..2 {
+                mark(&mut f, RefreshBegin);
+                (0..N).for_each(|k| f.send(k, 100));
+                mark(&mut f, RefreshEnd);
+            }
+            assert_eq!(f.report().missed(), 0, "{how}");
+        }
+        assert_eq!(f.table(), (900, 0, 0), "{how}");
+    }
+}
+
 /// 对端正在刷新、一直不说结束时换过滤器(`configure soft` 不请它重发):旧的那些没重判,要报出来。
 #[test]
 fn a_new_filter_during_a_refresh_reports_the_old_ones() {

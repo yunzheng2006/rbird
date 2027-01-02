@@ -4,6 +4,13 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+### Changed
+
+- Routes that could not be kept until the first complete ROA load (not enough memory) are now checked again by asking the peer to send its routes once more, one channel at a time. They count as checked only when the peer marks the beginning and the end of that resend. Otherwise a warning says how many are left.
+- Every channel that waits for ROAs writes one log line after the first complete load, also when there was nothing to check again.
+
 ## 0.3.1 (2027-01-01)
 
 ### Added

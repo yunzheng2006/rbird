@@ -2,7 +2,7 @@
 
 use rbird_core::mpls::Labels;
 use rbird_core::*;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
 /// 路由表参数。
@@ -369,13 +369,13 @@ pub enum Intake {
 pub(crate) struct IntakeCell(AtomicU8);
 impl IntakeCell {
     pub fn get(&self) -> Intake {
-        match self.0.load(Relaxed) {
+        match self.0.load(SeqCst) {
             0 => Intake::Open,
             _ => Intake::KnownOnly,
         }
     }
     pub fn set(&self, v: Intake) {
-        self.0.store(v as u8, Relaxed)
+        self.0.store(v as u8, SeqCst)
     }
 }
 

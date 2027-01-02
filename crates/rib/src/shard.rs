@@ -15,7 +15,7 @@ use crate::mailbox::Taken;
 use crate::missing::Missing;
 use crate::nets::{covering, NetTab};
 use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
-use crate::recheck::{ENTRY, HELD};
+use crate::recheck::{Round, ENTRY, HELD};
 use crate::rib::{Inner, OpsTable};
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
@@ -130,6 +130,8 @@ pub(crate) enum Msg {
     Op {
         ch: ChannelId,
         op: ChannelOp,
+        /// 开头、结尾才有:属于哪一遍。
+        round: Option<Arc<Round>>,
     },
     /// 删掉这个通道的全部路由,做完报一声。
     Flush(ChannelId, Arc<Countdown>),
@@ -1318,7 +1320,7 @@ impl Shard {
                     }
                 }
             }
-            Msg::Op { ch, op } => self.op(ch, op),
+            Msg::Op { ch, op, round } => self.op(ch, op, round.as_deref()),
             Msg::DropKept(ch, how) => self.drop_kept(ch, how),
             Msg::Shed(ch) => {
                 self.add_job(ch, JobKind::Shed);
@@ -1599,7 +1601,7 @@ impl Shard {
         }
     }
 
-    fn op(&mut self, ch: ChannelId, op: ChannelOp) {
+    fn op(&mut self, ch: ChannelId, op: ChannelOp, round: Option<&Round>) {
         let Some(Some(c)) = self.chans.get_mut(ch.index()) else {
             return;
         };
@@ -1609,11 +1611,14 @@ impl Shard {
                 if c.begins < 200 {
                     c.epoch = c.epoch.wrapping_add(1);
                     c.begins += 1;
+                } else if let Some(r) = round {
+                    // 并进去了,以前收的和这一轮收的分不开:这一遍说明不了什么
+                    r.void();
                 }
                 c.missing.resend_begin(true);
             }
             ChannelOp::RefreshEnd => {
-                let keep = c.epoch;
+                let (keep, sh) = (c.epoch, c.l.sh.clone());
                 // 重发了一整遍也没提到的,对端已经没有了
                 self.recount(ch, |m| {
                     m.keep_only(keep);
@@ -1633,6 +1638,10 @@ impl Shard {
                         done: SmallVec::new(),
                     },
                 );
+                if let Some(r) = round {
+                    let open = || sh.intake.get() == Intake::Open;
+                    sh.recheck.repay(r, open);
+                }
             }
             ChannelOp::ResendBegin => c.missing.resend_begin(false),
             ChannelOp::ResendEnd => self.recount(ch, |m| m.resend_end(false)),
@@ -6700,10 +6709,15 @@ mod tests {
             s.message(Msg::Op {
                 ch: CH,
                 op: ChannelOp::RefreshBegin,
+                round: None,
             });
             (0..50).for_each(|k| put(&mut s, k));
             for op in [ChannelOp::ModifyStale, ChannelOp::RefreshEnd] {
-                s.message(Msg::Op { ch: CH, op });
+                s.message(Msg::Op {
+                    ch: CH,
+                    op,
+                    round: None,
+                });
             }
             assert!(s.jobs.len() <= 2);
             if i % 3 == 0 {
@@ -6716,5 +6730,53 @@ mod tests {
         while s.step(&mut Taken::default()) != Next::Idle {}
         assert_eq!(s.tab(T).nets.len(), 50);
         assert_eq!(s.chans[0].as_ref().unwrap().begins, 0);
+    }
+
+    /// 一遍重发要每个分片都开出新的一轮、都处理到结尾才算还清;有一片没开出来就不算,下一遍可以再来。
+    #[test]
+    fn a_resend_counts_only_if_every_shard_started_a_new_round() {
+        let send = |s: &mut Shard, op, r: &Arc<Round>| {
+            s.message(Msg::Op {
+                ch: CH,
+                op,
+                round: Some(r.clone()),
+            })
+        };
+        // 两个分片里哪一个积了太多轮
+        for stuck in [None, Some(0), Some(1)] {
+            let mut s = [single(3), single(3)];
+            let sh = s[0].chans[0].as_ref().unwrap().l.sh.clone();
+            for s in &mut s {
+                let c = s.chans[0].as_mut().unwrap();
+                c.l.sh.recheck.due.store(true, SeqCst);
+                c.l.sh.recheck.lost[0].store(5, SeqCst);
+                (0..20).for_each(|k| put(s, k));
+            }
+            if let Some(i) = stuck {
+                s[i].chans[0].as_mut().unwrap().begins = 200;
+            }
+            let owed = |s: &[Shard; 2]| {
+                let c = |s: &Shard| s.chans[0].as_ref().unwrap().l.sh.recheck.report().missed();
+                (c(&s[0]), c(&s[1]))
+            };
+            let r = sh.recheck.begin(2, || true, false);
+            s.iter_mut()
+                .for_each(|s| send(s, ChannelOp::RefreshBegin, &r));
+            send(&mut s[0], ChannelOp::RefreshEnd, &r);
+            assert_eq!(owed(&s), (5, 5), "{stuck:?}:还有一片没到结尾");
+            send(&mut s[1], ChannelOp::RefreshEnd, &r);
+            // 台子上两片各有各的账,清的是最后到的那片手里的
+            let left = if stuck.is_some() { 5 } else { 0 };
+            assert_eq!(owed(&s), (5, left), "{stuck:?}");
+            // 清理做完,轮次又能往前,下一遍算数
+            for s in &mut s {
+                while s.step(&mut Taken::default()) != Next::Idle {}
+            }
+            let r = sh.recheck.begin(2, || true, false);
+            for op in [ChannelOp::RefreshBegin, ChannelOp::RefreshEnd] {
+                s.iter_mut().for_each(|s| send(s, op, &r));
+            }
+            assert_eq!(owed(&s), (5, 0), "{stuck:?}");
+        }
     }
 }

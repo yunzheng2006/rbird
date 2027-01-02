@@ -2992,6 +2992,11 @@ impl Daemon {
                     self.after(T_LOAD, 1_000_000);
                 }
             }
+            BgpNotice::Resent(i, r) => {
+                if let Some(c) = self.session_chan(id, i).map(|c| c.id) {
+                    self.resent(c, r);
+                }
+            }
             BgpNotice::ShedRefused(i) => {
                 if let Some(c) = self.session_chan(id, i) {
                     c.rate_only = true;
@@ -3174,6 +3179,10 @@ impl Daemon {
             .filter(|c| c.gr_lock)
             .count()
     }
+    /// 平滑重启恢复还没结束。
+    pub(crate) fn gr_recovering(&self) -> bool {
+        self.gr.active
+    }
     /// 没有要等的了,恢复提前结束。先等首次 ROA 收齐后的重判(最多等 10 秒,见 `hold_recovery()`),再等已经送进
     /// 路由表的都处理完、下一跳也重算完:内核协议放开时照当时的表整张下发,早了会把旧路由先写成别的下一跳再改回来。
     /// 次序不能反:重判要撤的那些,也得处理完才放开。
@@ -3275,7 +3284,7 @@ fn bfd_up(
 }
 
 /// 会话里的第几个通道;`mpls` 通道不归会话,没有。
-fn session_index(p: &Proto, c: ChannelId) -> Option<usize> {
+pub(crate) fn session_index(p: &Proto, c: ChannelId) -> Option<usize> {
     let i = p.chans.iter().position(|x| x.id == c)?;
     let all = crate::bgpconf::sessions(&p.conf);
     all.iter().position(|k| *k == i)

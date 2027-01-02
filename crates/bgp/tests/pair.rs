@@ -689,6 +689,134 @@ fn shed_and_recover() {
     assert_eq!(p.n[B].s.shed(now, 0), Err(ShedRefused::Internal));
 }
 
+/// 没丢过路由,只请对端重发一遍:不算缺口,不写过载的日志,我方宣告和已收的都不动;结果正好报一次。
+#[test]
+fn resend_without_a_gap() {
+    for enhanced in [true, false] {
+        let mut p = pair(|c| c.enable_enhanced_refresh = enhanced);
+        p.announce(B, 0, "203.0.113.0/24", Some(static_route()), 0);
+        let now = p.now;
+        // 头一遍还没发完:这时请,对端重发的开头会被当成不该来的
+        assert_eq!(p.n[B].s.resend(now, 0, false), Err(ResendRefused::Busy));
+        sync(&mut p, A, 500, true);
+        p.run(1);
+        let now = p.now;
+        assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+        assert_eq!(p.n[B].s.resend(now, 0, false), Err(ResendRefused::Busy));
+        assert!(!p.n[B].s.recover(now, 0), "没有缺口");
+        p.drain(B);
+        p.run(1);
+        assert_eq!((p.n[A].feeds.as_slice(), p.n[B].rib.len()), (&[0][..], 500));
+        sync(&mut p, A, 500, false);
+        p.run(1);
+        assert_eq!(p.n[B].resent.len(), usize::from(enhanced));
+        p.run(40);
+        // 不标明结尾的只能说静下来了
+        let end = if enhanced {
+            Resent::Done
+        } else {
+            Resent::Unmarked
+        };
+        assert_eq!(p.n[B].resent, [end]);
+        assert_eq!((p.n[A].rib.len(), p.n[B].rib.len()), (1, 500));
+        assert_eq!(p.n[B].recovered, 0);
+        assert!(!p.logged(B, "Overload"), "不是过载");
+        let gap = [ChannelOp::ResendBegin, ChannelOp::ResendEnd];
+        assert!(!p.n[B].ops.iter().any(|o| gap.contains(o)));
+        // 做完了可以再来
+        let now = p.now;
+        assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+    }
+    // iBGP 也可以;不支持刷新的说清楚
+    let (a, b) = (config(A, [64496; 2]), config(B, [64496; 2]));
+    let mut p = Pair::establish(a, b);
+    sync(&mut p, A, 10, true);
+    p.run(1);
+    let now = p.now;
+    assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+    let mut p = pair(|c| c.enable_refresh = false);
+    let now = p.now;
+    assert_eq!(
+        p.n[B].s.resend(now, 0, false),
+        Err(ResendRefused::NoRefresh)
+    );
+}
+
+/// 对端没理会、会话断了、中途要丢路由:都要报,而且不能说成收完了。
+#[test]
+fn resend_that_does_not_finish() {
+    for enhanced in [true, false] {
+        let mut p = pair(|c| c.enable_enhanced_refresh = enhanced);
+        sync(&mut p, A, 10, true);
+        p.run(1);
+        let now = p.now;
+        assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+        p.drain(B);
+        p.run(if enhanced { 590 } else { 25 });
+        assert!(p.n[B].resent.is_empty());
+        p.run(20);
+        assert_eq!(p.n[B].resent, [Resent::Timeout]);
+    }
+    let mut p = pair(|c| {
+        c.gr_mode = GrMode::Off;
+        c.llgr_mode = None;
+    });
+    sync(&mut p, A, 10, true);
+    p.run(1);
+    let now = p.now;
+    assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+    let s = p.n[B].sock.unwrap();
+    p.n[B].s.closed(now, s, 104);
+    p.drain(B);
+    assert_eq!(p.n[B].resent, [Resent::Closed]);
+    assert_eq!(
+        p.n[B].s.resend(now, 0, false),
+        Err(ResendRefused::NotEstablished)
+    );
+    p.run(300);
+    assert_eq!((p.n[B].resent.len(), p.n[B].recovered), (1, 0));
+
+    let mut p = pair(|_| {});
+    sync(&mut p, A, 10, true);
+    p.run(1);
+    let now = p.now;
+    assert_eq!(p.n[B].s.resend(now, 0, false), Ok(()));
+    assert_eq!(p.n[B].s.shed(now, 0), Ok(()));
+    p.drain(B);
+    assert_eq!(
+        (p.n[B].resent.as_slice(), p.n[B].recovered),
+        (&[Resent::Shed][..], 0)
+    );
+    assert_eq!(p.n[B].s.resend(now, 0, false), Err(ResendRefused::Busy));
+    assert!(p.n[B].s.recover(now, 0));
+}
+
+/// 对端上一遍一直没说发完:平常不请,硬请的能请出去,但只能算没有标明,它晚到的 End-of-RIB 也不算这一遍的结尾。
+#[test]
+fn resend_to_a_peer_that_never_finished() {
+    for enhanced in [true, false] {
+        // 头一遍没有 End-of-RIB
+        let mut p = pair(|c| c.enable_enhanced_refresh = enhanced);
+        let now = p.now;
+        assert_eq!(p.n[B].s.resend(now, 0, false), Err(ResendRefused::Busy));
+        assert_eq!(p.n[B].s.resend(now, 0, true), Ok(()));
+        assert_eq!(p.n[B].s.resend(now, 0, true), Err(ResendRefused::Busy));
+        p.drain(B);
+        p.run(1);
+        assert_eq!(p.n[A].feeds, [0]);
+        sync(&mut p, A, 10, true);
+        p.run(1);
+        assert!(p.n[B].resent.is_empty(), "{:?}", p.n[B].resent);
+        p.run(40);
+        let end = if enhanced {
+            Resent::Mixed
+        } else {
+            Resent::Unmarked
+        };
+        assert_eq!(p.n[B].resent, [end]);
+    }
+}
+
 /// 不标明起止的对端:还有数据没读、根本没理会请求的,都不能当成重发完了。
 #[test]
 fn resend_end_needs_real_silence() {

@@ -9,6 +9,7 @@
 
 use rbird_core::ChannelId;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::Arc;
 
 /// 一条占多少字节:路由条目、前缀和它的哈希(v4 约 35、v6 约 50)。过滤前的属性另算,按实际大小,
 /// 同一份只算一次。
@@ -48,6 +49,8 @@ pub(crate) struct Recheck {
     pub void: AtomicU32,
     /// 没重判就释放了的。
     pub dropped: AtomicU32,
+    /// 开始丢收到的路由,有过几次。
+    spoils: AtomicU32,
 }
 
 impl Recheck {
@@ -91,6 +94,45 @@ impl Recheck {
     pub fn off(&self) -> bool {
         self.state.swap(OFF, Relaxed) != OFF
     }
+    /// 收齐以后该重判的都判过了。这以后才开头的整张重发,每条都是照收齐的 ROA 判的。
+    fn settled(&self) -> bool {
+        self.due.load(Acquire) && !self.on()
+    }
+    /// 一遍整张重发的开头,要经过 `shards` 个分片。`open`:新路由照收,没有在丢。`mixed`:上一遍还没见到结尾,
+    /// 之后那个结尾说的是哪一遍分不清。
+    pub fn begin(&self, shards: usize, open: impl Fn() -> bool, mixed: bool) -> Arc<Round> {
+        // 先记次数再看:同时开始丢的,不是这里看到,就是 `repay` 里次数对不上
+        let spoils = self.spoils.load(SeqCst);
+        let good = self.settled() && !mixed && open();
+        Arc::new(Round {
+            left: AtomicUsize::new(shards),
+            void: AtomicBool::new(!good),
+            spoils,
+        })
+    }
+    /// 开始丢收到的路由了,正在收的这一遍不算数。先改 `intake` 再调。
+    pub fn spoiled(&self) {
+        self.spoils.fetch_add(1, SeqCst);
+    }
+    /// 一个分片处理到了结尾。最后一个到的、哪一片都没说作废,才是还清了:留下的都是这一遍里收到、照收齐的
+    /// ROA 判的。
+    pub fn repay(&self, r: &Round, open: impl Fn() -> bool) {
+        let last = r.left.fetch_sub(1, SeqCst) == 1;
+        if last && !r.void.load(SeqCst) && open() && self.spoils.load(SeqCst) == r.spoils {
+            self.repaid();
+        }
+    }
+    /// 收到的全清掉了,以后收的都照收齐的判。
+    pub fn emptied(&self) {
+        if self.settled() {
+            self.repaid();
+        }
+    }
+    fn repaid(&self) {
+        for c in self.lost.iter().chain([&self.dropped]) {
+            c.store(0, Relaxed);
+        }
+    }
     pub fn report(&self) -> RecheckReport {
         let n = |c: &AtomicU32| c.load(Relaxed);
         let two = |c: &[AtomicU32; 2]| [n(&c[0]), n(&c[1])];
@@ -103,6 +145,21 @@ impl Recheck {
             void: n(&self.void),
             dropped: n(&self.dropped),
         }
+    }
+}
+
+/// 对端整张重发的一遍,跟着开头、结尾两条消息走过各个分片。
+#[derive(Debug)]
+pub(crate) struct Round {
+    /// 还有几个分片没处理到结尾。
+    left: AtomicUsize,
+    /// 不算数。开头不对就一直是;哪个分片没能开出新的一轮,也由它记上。
+    void: AtomicBool,
+    spoils: u32,
+}
+impl Round {
+    pub fn void(&self) {
+        self.void.store(true, SeqCst);
     }
 }
 

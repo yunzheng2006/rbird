@@ -10,6 +10,7 @@ use crate::hash::Seeds;
 use crate::host::{bare, Countdown, Host, HostState};
 use crate::mailbox::{Cost, Waker};
 use crate::query::{Pick, Scan, Store};
+use crate::recheck::Round;
 use crate::rib::Inner;
 use crate::roa::RoaTable;
 use crate::shard::{After, DropKept, Gifts, Given, Item, ItemKind, Items, Msg, RawPart};
@@ -128,6 +129,8 @@ pub struct Importer {
     missed_over: bool,
     /// 正在补,不是又收到一次。
     again: bool,
+    /// 对端正在重发的一遍,还没见到结尾。
+    resend: Option<Arc<Round>>,
 }
 
 struct Missed {
@@ -281,6 +284,7 @@ impl Importer {
             missed_bytes: 0,
             missed_over: false,
             again: false,
+            resend: None,
             rib,
             ch,
         }
@@ -1062,6 +1066,22 @@ impl Importer {
     }
 
     fn queue_op(&mut self, op: ChannelOp) {
+        let round = match op {
+            ChannelOp::Flush => {
+                self.ch.recheck.emptied();
+                self.resend = None;
+                None
+            }
+            ChannelOp::RefreshBegin => {
+                let open = || self.ch.intake.get() == Intake::Open;
+                let mixed = self.resend.is_some();
+                let r = self.ch.recheck.begin(self.batch.len(), open, mixed);
+                self.resend = Some(r.clone());
+                Some(r)
+            }
+            ChannelOp::RefreshEnd => self.resend.take(),
+            _ => None,
+        };
         match op {
             ChannelOp::Flush => self.unmiss(|_, _| true),
             ChannelOp::RefreshBegin => self.missed.values_mut().for_each(|m| m.stale = true),
@@ -1072,7 +1092,11 @@ impl Importer {
         let ch = self.ch.id;
         self.queue_all(|| match op {
             ChannelOp::Flush => Msg::Flush(ch, done.clone()),
-            _ => Msg::Op { ch, op },
+            _ => Msg::Op {
+                ch,
+                op,
+                round: round.clone(),
+            },
         });
     }
 
