@@ -762,6 +762,8 @@ impl Importer {
             store: Store::Import(self.ch.id),
             piped: None,
             base: true,
+            sieve: None,
+            only: None,
             to,
         }));
         let Ok(r) = rx.recv() else {

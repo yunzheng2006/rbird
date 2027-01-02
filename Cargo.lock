@@ -336,6 +336,7 @@ dependencies = [
  "rbird-bgp-types",
  "rbird-conf",
  "rbird-core",
+ "rbird-rib",
 ]
 
 [[package]]

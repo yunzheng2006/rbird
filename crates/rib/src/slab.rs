@@ -161,6 +161,10 @@ impl PagedBits {
         let (p, w, m) = Self::split(i);
         matches!(self.pages.get(p), Some(Some(pg)) if pg.bits[w] & m != 0)
     }
+    /// 第 `p` 页,管 `p << 12` 起的 4096 个。没有就是全 0。
+    pub fn page(&self, p: usize) -> Option<&[u64; 64]> {
+        Some(&self.pages.get(p)?.as_ref()?.bits)
+    }
     /// 置位;原来是 0 返回真。
     #[inline]
     pub fn set(&mut self, i: u32) -> bool {

@@ -24,6 +24,7 @@ mod recheck;
 mod rib;
 mod roa;
 mod shard;
+mod sieve;
 mod slab;
 mod sources;
 mod sync;

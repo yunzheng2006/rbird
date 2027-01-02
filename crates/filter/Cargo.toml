@@ -14,3 +14,4 @@ rbird-conf.workspace = true
 
 [dev-dependencies]
 rbird-bgp-types.workspace = true
+rbird-rib.workspace = true

@@ -184,6 +184,8 @@ fn one_channel(rib: &Arc<Inner>, t: &Trial, deadline: BTime) -> TrialResult {
                 store: Store::Table,
                 piped: None,
                 base: false,
+                sieve: None,
+                only: None,
                 to,
             }));
             // 正在退出时对方不会答复,通道断开

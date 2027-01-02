@@ -4,10 +4,11 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased
+## 0.3.2 (unreleased)
 
 ### Changed
 
+- `show route where ...`, `show route export <protocol>` and `show route exported <protocol>` over a full table use much less CPU when few routes match: routes that certainly do not match are skipped before they are copied out of the routing table.
 - Routes that could not be kept until the first complete ROA load (not enough memory) are now checked again by asking the peer to send its routes once more, one channel at a time. They count as checked only when the peer marks the beginning and the end of that resend. Otherwise a warning says how many are left.
 - Every channel that waits for ROAs writes one log line after the first complete load, also when there was nothing to check again.
 

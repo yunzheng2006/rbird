@@ -6,6 +6,7 @@ use crate::env::RibEnv;
 use crate::export::{OutRules, OutVerdict};
 use crate::rib::Inner;
 use crate::shard::Urgent;
+use crate::sieve::Sieve;
 use crate::sync::lock;
 use rbird_core::*;
 use std::collections::VecDeque;
@@ -71,6 +72,9 @@ pub struct Query {
     pub bird_order: bool,
     /// 置位就停:下一批(最多 256 个前缀)之前看一眼,当作遍历结束。给别的线程中途取消用。
     pub cancel: Option<Arc<AtomicBool>>,
+    /// 每条都送到调用方再判,不在分片里提前断定。结果一样,只慢;对照测试用。
+    #[doc(hidden)]
+    pub plain: bool,
 }
 
 /// 见 [`Query::bird_order`]。
@@ -90,6 +94,7 @@ impl Query {
             router_id: RouterId(0),
             bird_order: false,
             cancel: None,
+            plain: false,
         }
     }
 }
@@ -143,6 +148,10 @@ pub(crate) struct Scan {
     pub piped: Option<ChannelId>,
     /// 给出存着的那份属性(没填递归解析结果),重放用。
     pub base: bool,
+    /// 一定不显示的只计数,不带回来。
+    pub sieve: Option<Arc<Sieve>>,
+    /// 只带回这里面有的前缀,其余只计数。管 `at` 所在的那 4096 个编号,走到头就回。
+    pub only: Option<Box<[u64; 64]>>,
     pub to: Sender<ScanReply>,
 }
 impl Scan {
@@ -201,6 +210,7 @@ pub struct QueryIter {
     by_prefix: bool,
     /// 上一批从什么时候开始的。
     since: Option<Instant>,
+    sieve: Option<Arc<Sieve>>,
 }
 
 /// 压力大时两批之间歇多久。`worked`:上一批连等分片带过滤用了多久。
@@ -269,8 +279,11 @@ impl QueryIter {
             Some((c, _, ExportView::Exported)) => rib.pipe_other_side(c.id),
             _ => None,
         };
+        let by = export.as_ref().map(|(_, cfg, view)| (&**cfg, *view));
+        let sieve = Sieve::new(&rib, &q, by).map(Arc::new);
         Self {
             piped,
+            sieve,
             sort,
             by_prefix,
             since: None,
@@ -310,11 +323,23 @@ impl QueryIter {
             store: self.q.store,
             piped: self.piped,
             base: false,
+            sieve: self.sieve.clone(),
+            only: self.announced(shard, at),
             to,
         }))
     }
 
-    /// 收下一批。整个被分片按协议滤掉的前缀不会带回来,但要算进总数:`show route` 靠
+    /// `exported` 走整张表时,这一页里宣告着哪些。只是少搬:收到以后还要逐条核对([`show`](Self::show))。
+    fn announced(&self, shard: usize, at: u32) -> Option<Box<[u64; 64]>> {
+        let (ch, cfg, view) = self.export.as_ref()?;
+        let all = *view != ExportView::Exported
+            || self.piped.is_some()
+            || self.q.plain
+            || !matches!(self.q.pick, Pick::Within(_));
+        (!all).then(|| lock(&ch.sent).page(cfg.mode, shard as u16, at))
+    }
+
+    /// 收下一批。整个被分片按协议或筛子滤掉的前缀不会带回来,但要算进总数:`show route` 靠
     /// "看过几条"区分"没有这个前缀"和"有,只是不符合条件"。
     fn absorb(&mut self, r: ScanReply) {
         let sent: u64 = r.nets.iter().map(|n| n.total as u64).sum();

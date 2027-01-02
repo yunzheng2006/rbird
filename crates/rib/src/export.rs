@@ -390,6 +390,26 @@ impl Exported {
             _ => best && self.bits.get(shard as usize).is_some_and(|b| b.test(id)),
         }
     }
+    /// 从 `at` 所在那一页起,4096 个编号里哪些前缀宣告着。查询用,拿着锁,所以只抄位、不做别的。
+    pub fn page(&self, mode: ExportMode, shard: u16, at: u32) -> Box<[u64; 64]> {
+        let mut v = Box::new([0; 64]);
+        match mode {
+            ExportMode::Any | ExportMode::Accepted if self.many.is_empty() => {}
+            ExportMode::Any | ExportMode::Accepted => {
+                for i in 0..LOOK {
+                    let has = self.many.contains_key(&(shard, at / LOOK * LOOK + i));
+                    v[i as usize >> 6] |= (has as u64) << (i & 63);
+                }
+            }
+            _ => {
+                let b = self.bits.get(shard as usize);
+                if let Some(p) = b.and_then(|b| b.page((at / LOOK) as usize)) {
+                    *v = *p;
+                }
+            }
+        }
+        v
+    }
     /// `Any` / `Accepted` 模式下这个前缀宣告着哪几条的来源。
     pub fn sources(&self, shard: u16, id: u32) -> SmallVec<[RouteSrc; 2]> {
         let v = self.many.get(&(shard, id));

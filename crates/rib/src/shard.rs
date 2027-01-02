@@ -17,6 +17,7 @@ use crate::nets::{covering, NetTab};
 use crate::query::{Found, NetView, Pick, Scan, ScanReply, Store};
 use crate::recheck::{Round, ENTRY, HELD};
 use crate::rib::{Inner, OpsTable};
+use crate::sieve::Sieve;
 use crate::slab::{PagedBits, Slab, Slot, NONE};
 use crate::tabs::*;
 use crate::wave::{Tagged, Waves};
@@ -1085,6 +1086,11 @@ const FEED_AHEAD: u32 = 2;
 const AHEAD_STUCK: i64 = 1_000_000;
 /// 隔多久看一眼有没有要收回的(微秒)。
 const AHEAD_LOOK: i64 = 250_000;
+
+/// 替查询筛的时候,一步最多做这么久。期间这个分片不处理更新。
+const SCAN: Duration = Duration::from_micros(500);
+/// (属性, 来源)和对它的结论。
+type Sifted = ((u32, u32), bool);
 
 /// 一次先查这么多条。
 const LOOKAHEAD: usize = 16;
@@ -4685,7 +4691,7 @@ impl Shard {
         match &s.pick {
             Pick::Exact(n) => {
                 if let Some(i) = self.scan_nets(&s).find(n) {
-                    self.scan_net(&s, i, &mut out);
+                    self.scan_net(&s, i, &mut None, &mut out);
                 }
             }
             Pick::Longest(n) => {
@@ -4701,7 +4707,7 @@ impl Shard {
                 for c in covering(ip).filter(|c| c.plen() <= n.plen()) {
                     let hit = self.scan_nets(&s).find(&c);
                     if let Some(i) = hit.filter(|i| self.valid(self.scan_nets(&s).head(*i))) {
-                        self.scan_net(&s, i, &mut out);
+                        self.scan_net(&s, i, &mut None, &mut out);
                         break;
                     }
                 }
@@ -4710,7 +4716,18 @@ impl Shard {
                 let top = self.scan_nets(&s).top();
                 let mut at = s.at;
                 let mut look = 4096;
-                while at < top && look > 0 && out.nets.len() < s.max {
+                let end = match s.only {
+                    Some(_) => top.min((at | 4095) + 1),
+                    None => top,
+                };
+                // 提前断定的几千条一条都不带回来,不能只凭带回多少来停:属性大、线索多时每条都不便宜
+                let from = s.sieve.as_ref().map(|_| Instant::now());
+                let mut last = None;
+                while at < end && look > 0 && out.nets.len() < s.max {
+                    // 每次总要往前走一段,不然被抢走一会儿就白来
+                    if at > s.at && look % 64 == 0 && from.is_some_and(|t| t.elapsed() > SCAN) {
+                        break;
+                    }
                     let i = at;
                     at += 1;
                     look -= 1;
@@ -4721,7 +4738,7 @@ impl Shard {
                     if range.as_ref().is_some_and(|r| !r.covers(&nets.net(i))) {
                         continue;
                     }
-                    self.scan_net(&s, i, &mut out);
+                    self.scan_net(&s, i, &mut last, &mut out);
                 }
                 out.next = (at < top).then_some(at);
             }
@@ -4752,7 +4769,8 @@ impl Shard {
         there.is_some_and(|(_, x)| self.src(x).sender == to)
     }
 
-    fn scan_net(&mut self, s: &Scan, i: u32, out: &mut ScanReply) {
+    /// `last`:上一条的属性、来源,和筛子怎么说。同一份更新里来的编号挨着,属性是同一份,不用重看。
+    fn scan_net(&mut self, s: &Scan, i: u32, last: &mut Option<Sifted>, out: &mut ScanReply) {
         let head = self.scan_nets(s).head(i);
         let net = self.scan_nets(s).net(i);
         let mut v = NetView {
@@ -4762,6 +4780,9 @@ impl Shard {
             total: 0,
             routes: Vec::new(),
         };
+        let slot = (i & 4095) as usize;
+        let mut wanted = !s.count_only
+            && (s.only.as_ref()).is_none_or(|b| b[slot >> 6] >> (slot & 63) & 1 != 0);
         let mut r = head;
         while r != NONE {
             let e = *self.rtes.get(r);
@@ -4771,7 +4792,15 @@ impl Shard {
                     && s.piped.is_none_or(|to| self.went_through(to, &net, r));
                 if mine {
                     out.shown += 1;
-                    if !s.count_only {
+                    let look = |f: &Sieve| wanted && !(f.first && !v.routes.is_empty());
+                    let blocked = match s.sieve.as_ref().filter(|f| look(f)) {
+                        Some(f) => self.sifted(f, r, &net, last),
+                        None => false,
+                    };
+                    if blocked && s.sieve.as_ref().is_some_and(|f| f.first) {
+                        wanted = false;
+                    }
+                    if wanted && !blocked {
                         let (attrs, nh_group) = if s.base {
                             (self.attrs.arc(e.attr).clone(), None)
                         } else {
@@ -4797,6 +4826,21 @@ impl Shard {
         if !v.routes.is_empty() {
             out.nets.push(v);
         }
+    }
+
+    /// 这一条一定不显示。
+    fn sifted(&self, f: &Sieve, r: u32, net: &Net, last: &mut Option<Sifted>) -> bool {
+        let e = self.rtes.get(r);
+        let key = (e.attr, self.src_id(r, e));
+        if let Some((k, v)) = last {
+            if *k == key {
+                return *v;
+            }
+        }
+        let s = self.src(r);
+        let v = f.blocks(s.src.proto, s.peer.as_ref(), self.attrs.arc(e.attr), net);
+        *last = f.by_attr().then_some((key, v));
+        v
     }
 
     // ---- 记账 ----
@@ -5578,6 +5622,74 @@ mod tests {
     }
     fn nth(k: u32) -> Net {
         Net::Ip4(Prefix4::masked((0x0a00_0000 | k << 8).into(), 24).unwrap())
+    }
+    /// 替查询筛:不带回来的照样计数;只要的那几个一个不少;每条都很贵时一步不久占,换一步接着走,不漏不重。
+    #[test]
+    fn sifting_counts_everything_in_short_steps() {
+        const N: u32 = 9000;
+        struct Slow(Duration);
+        impl ClueSet for Slow {
+            fn has(&self, n: &Net) -> bool {
+                std::thread::sleep(self.0);
+                *n == nth(7000)
+            }
+        }
+        let mut s = bgp_shard(16);
+        let (p, h) = (peer(1, false), track(&s, 1, 1));
+        for k in 0..N {
+            bgp(&mut s, k, &p, Some((&h, 1, 0)));
+        }
+        idle(&mut s);
+        let sieve = |us| {
+            let c = Clue::Set(Arc::new(Slow(Duration::from_micros(us))));
+            Some(Arc::new(Sieve::of(vec![c])))
+        };
+        let mut walk = |sieve: Option<Arc<Sieve>>, page: Option<[u64; 64]>, most: u32| {
+            let (mut at, mut got, mut sums) = (0, vec![], (0, 0));
+            loop {
+                let (to, rx) = std::sync::mpsc::channel();
+                s.scan(Scan {
+                    table: T,
+                    pick: Pick::Within(None),
+                    at,
+                    max: 256,
+                    proto: None,
+                    primary: false,
+                    filtered: false,
+                    count_only: false,
+                    store: Store::Table,
+                    piped: None,
+                    base: false,
+                    sieve: sieve.clone(),
+                    only: page.map(Box::new),
+                    to,
+                });
+                let r = rx.recv().unwrap();
+                got.extend(r.nets.iter().map(|n| n.net));
+                sums = (sums.0 + r.routes, sums.1 + r.networks);
+                match r.next {
+                    Some(n) => {
+                        assert!(n > at && n - at <= most, "{at} {n}");
+                        at = n;
+                    }
+                    None => return (got, sums),
+                }
+            }
+        };
+        let all = (N as u64, N as u64);
+        assert_eq!(walk(sieve(0), None, 4096), (vec![nth(7000)], all));
+        // 每条 0.1 毫秒:头一次看钟就该停
+        assert_eq!(walk(sieve(100), None, 64), (vec![nth(7000)], all));
+        let mut page = [0; 64];
+        (page[0], page[63]) = (1 << 5, 1 << 63);
+        // 每一页都照这份:5、4095、4101、8191、8197
+        let (got, sums) = walk(None, Some(page), 4096);
+        let want = [5, 4095, 4101, 8191, 8197].map(nth);
+        assert_eq!((got.as_slice(), sums), (want.as_slice(), all));
+        // 两样都有:先看要不要,再筛
+        page[(7000 & 4095) >> 6] |= 1 << (7000 & 63);
+        let (got, sums) = walk(sieve(0), Some(page), 4096);
+        assert_eq!((got.as_slice(), sums), ([nth(7000)].as_slice(), all));
     }
     /// 最优路由的来源。
     fn best(s: &Shard, k: u32) -> Option<u32> {
