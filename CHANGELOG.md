@@ -12,6 +12,10 @@ Changes a user would notice. For differences from BIRD, see [docs/compatibility.
 - Routes that could not be kept until the first complete ROA load (not enough memory) are now checked again by asking the peer to send its routes once more, one channel at a time. They count as checked only when the peer marks the beginning and the end of that resend. Otherwise a warning says how many are left.
 - Every channel that waits for ROAs writes one log line after the first complete load, also when there was nothing to check again.
 
+### Fixed
+
+- IPv6 kernel routes are no longer reported as `failed` (with `Netlink: File exists` in the log) when they are in fact installed. While other routes come and go, Linux can leave unchanged IPv6 routes out of a table listing. rbird now writes such a route again in place instead of counting it as failed. Forwarding was not affected. Routes without a gateway may still be reported for a short time.
+
 ## 0.3.1 (2027-01-01)
 
 ### Added
