@@ -4,7 +4,7 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 Changes a user would notice. For differences from BIRD, see [docs/compatibility.md](docs/compatibility.md).
 
-## 0.3.2 (unreleased)
+## 0.3.2 (2027-01-02)
 
 ### Changed
 
@@ -15,6 +15,10 @@ Changes a user would notice. For differences from BIRD, see [docs/compatibility.
 ### Fixed
 
 - IPv6 kernel routes are no longer reported as `failed` (with `Netlink: File exists` in the log) when they are in fact installed. While other routes come and go, Linux can leave unchanged IPv6 routes out of a table listing. rbird now writes such a route again in place instead of counting it as failed. Forwarding was not affected. Routes without a gateway may still be reported for a short time.
+
+### Known limitations
+
+- Going back from rbird to BIRD with graceful restart interrupted some forwarded traffic for 1 to 6 seconds in our full-table tests.
 
 ## 0.3.1 (2027-01-01)
 

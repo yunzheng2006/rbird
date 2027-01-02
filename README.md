@@ -24,8 +24,8 @@ Download the archive from [Releases](https://github.com/yunzheng2006/rbird/relea
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf rbird-0.3.1-linux-x86_64.tar.gz
-cd rbird-0.3.1-linux-x86_64
+tar xzf rbird-0.3.2-linux-x86_64.tar.gz
+cd rbird-0.3.2-linux-x86_64
 sudo install -m 755 rbird birdc /usr/local/sbin/
 ```
 
@@ -83,7 +83,7 @@ Not everything is faster: when little is changing, rbird can use up to 1.3 times
 
 ## Status
 
-rbird is young. 0.3.0 carries production traffic on a few full-table routers. **0.3.1 adds fixes on top of it, has passed the comparison tests, and has had little time in production so far.** Try it on a router you can afford to lose, and keep BIRD installed: going back means stopping one and starting the other.
+rbird is young. 0.3.1 carries production traffic on a few full-table routers. **0.3.2 adds fixes on top of it and has passed the comparison tests, but has not run in production yet.** Try it on a router you can afford to lose, and keep BIRD installed: going back means stopping one and starting the other. In our full-table tests, going back with graceful restart interrupted some forwarded traffic for 1 to 6 seconds.
 
 ## Documentation
 

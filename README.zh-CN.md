@@ -24,8 +24,8 @@ rbird 读同一份 `bird.conf`，用同一个 `birdc` 控制，并与 BIRD 2.17.
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-tar xzf rbird-0.3.1-linux-x86_64.tar.gz
-cd rbird-0.3.1-linux-x86_64
+tar xzf rbird-0.3.2-linux-x86_64.tar.gz
+cd rbird-0.3.2-linux-x86_64
 sudo install -m 755 rbird birdc /usr/local/sbin/
 ```
 
@@ -83,7 +83,7 @@ IPv4、IPv6 全表，与 BIRD 2.17.5 对比，包括生产路由器和实验机�
 
 ## 现状
 
-rbird 还很年轻。0.3.0 已在少量全表路由器上承载生产流量；**0.3.1 在它上面做了修正，通过了对照测试，在生产环境跑的时间还很短。** 请先在出了问题也不要紧的路由器上试，并保留 BIRD：停掉一个、启动另一个就能换回去。
+rbird 还很年轻。0.3.1 已在少量全表路由器上承载生产流量；**0.3.2 在它上面做了修正，通过了对照测试，还没有在生产环境跑过。** 请先在出了问题也不要紧的路由器上试，并保留 BIRD：停掉一个、启动另一个就能换回去。在我们的全表测试里，用平滑重启换回 BIRD 时，部分转发流量断了 1 到 6 秒。
 
 ## 文档
 
