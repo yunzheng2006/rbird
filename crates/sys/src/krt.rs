@@ -181,6 +181,8 @@ pub enum Notice {
 #[derive(Clone, Copy)]
 enum Who {
     Route(KrtId, Net),
+    /// 补一条写成过、这一轮却没扫到的 v6 路由,见 [`Syncer::refill`]。
+    Refill(KrtId, Net),
     Delete(Net),
     /// 清空时这一小批里的第几条。
     Clear(usize),
@@ -269,6 +271,8 @@ pub struct Syncer<K> {
     clear_errno: i32,
     /// 清理时真删掉了几条。
     clear_ok: usize,
+    /// 补的时候内核答"已存在"的:其实还在,是扫描漏读了。
+    unseen: Vec<(KrtId, Net)>,
     base_seq: u32,
     pub notices: Vec<Notice>,
     /// 整表清空、首次补全这样的大活,由 [`step`](Syncer::step) 一点点做。
@@ -311,7 +315,8 @@ enum Work {
     /// 补上内核里缺的。
     Fill {
         id: KrtId,
-        /// 缺的都在条目上标着 [`DIRTY`],这里只记走到哪了,不另存一份清单。
+        /// 缺的都在条目上标着 [`DIRTY`],这里只记走到哪了,不另存一份清单。其中自己写成过、又没见别人占着的
+        /// v6 路由另外标着 [`SEEN`](这时没有扫描,它没有别的意思),补完就去掉。
         at: Cursor,
         /// 大约还有多少条:排队期间撤掉、改过的也算在里面,走完就没了。
         left: usize,
@@ -403,6 +408,7 @@ impl<K: KernelIo> Syncer<K> {
             clear_bad: Vec::new(),
             clear_errno: 0,
             clear_ok: 0,
+            unseen: Vec::new(),
             base_seq: 1,
             notices: Vec::new(),
             work: VecDeque::new(),
@@ -676,19 +682,30 @@ impl<K: KernelIo> Syncer<K> {
         for n in &chunk {
             // 排队期间撤销的没有了,改过的已经直接写了
             let e = self.tables.get(id).and_then(|t| t.routes.get(n));
-            let Some((i, _)) = e.filter(|e| e.1 & SYNCED == 0) else {
+            let Some((i, f)) = e.filter(|e| e.1 & SYNCED == 0) else {
                 continue;
             };
             if let Some(a) = self.attrs.get(i) {
                 // 不用替换:同键的可能是别人写的。重试时遇到"已存在",由随后的扫描核对
                 if *ours {
                     self.replace(*id, n, table, Some(&a), Some(&a));
+                } else if f & SEEN != 0 {
+                    self.push(Who::Refill(*id, *n), Op::Add, n, table, &a);
                 } else {
                     self.push(Who::Route(*id, *n), Op::Add, n, table, &a);
                 }
             }
         }
-        if self.flush() {
+        let sent = self.flush();
+        // 没送成的整批再来,到时还会答一遍,这里先认掉的不算白做
+        if self.refill() && sent {
+            if let Some(t) = self.tables.get_mut(id) {
+                for n in &chunk {
+                    if let Some((_, f)) = t.routes.get(n).filter(|e| e.1 & SEEN != 0) {
+                        t.routes.mark(n, f & !SEEN);
+                    }
+                }
+            }
             *tries = 0;
             self.work.push_front(w);
             return Step::More;
@@ -698,12 +715,36 @@ impl<K: KernelIo> Syncer<K> {
         if *tries >= TRIES {
             // 剩下的由随后的扫描重新认定
             if let Some(t) = self.tables.get_mut(id) {
-                t.routes.remark(|f| f & !DIRTY);
+                t.routes.remark(|f| f & SYNCED);
             }
             return Step::Rescan(*id);
         }
         self.work.push_front(w);
         Step::Retry
+    }
+
+    /// 内核读 v6 表时,旁边有人增删就可能漏给几条没动过的,也不标"可能不全"。漏了的会当成缺的去补,补只新增,
+    /// 内核答"已存在"。那条是自己写成过的,这一轮又没见别人占着,就照账本原样换一遍:内核收下,内容就一定对,
+    /// 不必再猜。单查一条不行,内核的查询照转发规则找,不让指定表,也不按前缀。
+    ///
+    /// 换不了的(不带网关的,换就得先删)不动,照"被占着"报,由随后的扫描核对。返回假:没送成。
+    fn refill(&mut self) -> bool {
+        for (id, n) in std::mem::take(&mut self.unseen) {
+            let Some(t) = self.tables.get(&id) else {
+                continue;
+            };
+            let table = t.cfg.table;
+            let Some(a) = t.routes.get(&n).and_then(|e| self.attrs.get(e.0)) else {
+                continue;
+            };
+            let who = Who::Route(id, n);
+            if can_replace(&n, &a, &a) {
+                self.push(who, Op::Replace, &n, table, &a);
+            } else {
+                self.settle(&who, Some(libc::EEXIST), None);
+            }
+        }
+        self.flush()
     }
 
     /// 某条路由应该是什么样;`None` 是撤销。对账完成之前只记账,不碰内核;那一轮里已经见到的除外。
@@ -942,7 +983,8 @@ impl<K: KernelIo> Syncer<K> {
     /// 一条的结果记到账上。`err`:内核拒了它;`lost`:整批没送成,不知道成没成。
     fn settle(&mut self, who: &Who, err: Option<i32>, lost: Option<i32>) {
         match who {
-            Who::Route(id, net) => {
+            Who::Refill(id, net) if err == Some(libc::EEXIST) => self.unseen.push((*id, *net)),
+            Who::Route(id, net) | Who::Refill(id, net) => {
                 let Some(t) = self.tables.get_mut(id) else {
                     return;
                 };
@@ -1017,8 +1059,10 @@ impl<K: KernelIo> Syncer<K> {
     /// 扫描线程送来的一条路由。不是我们写的(`learn` 用)原样返回。
     pub fn scanned(&mut self, req: &ScanRequest, r: KRoute) -> Option<KRoute> {
         if r.protocol != RTPROT_BIRD {
-            if let Net::Mpls(l) = r.net {
-                self.yield_to(req, l, r.protocol);
+            match r.net {
+                Net::Mpls(l) => self.yield_to(req, l, r.protocol),
+                Net::Ip6(_) => self.displaced(req, &r),
+                _ => {}
             }
             return Some(r);
         }
@@ -1059,6 +1103,24 @@ impl<K: KernelIo> Syncer<K> {
             self.replace(req.id, &r.net, table, Some(&want), Some(&r.attrs));
         }
         None
+    }
+
+    /// 扫到别人的一条 v6 路由。和我们要的同键,又还没见到自己那条,就当自己那条没了:补的时候不能换掉它。
+    fn displaced(&mut self, req: &ScanRequest, r: &KRoute) {
+        let Some(t) = self.tables.get_mut(&req.id) else {
+            return;
+        };
+        if t.epoch != req.epoch || !t.scanning || r.table != t.cfg.table {
+            return;
+        }
+        let e = t.routes.get(&r.net);
+        let Some((i, f)) = e.filter(|e| e.1 & SYNCED != 0 && e.1 & (SEEN | DIRTY) == 0) else {
+            return;
+        };
+        let want = self.attrs.get(i).map(|a| kernel_metric(&r.net, a.metric));
+        if want == Some(kernel_metric(&r.net, r.attrs.metric)) {
+            t.routes.mark(&r.net, f & !SYNCED);
+        }
     }
 
     /// 扫到别人的一条标签路由。我们也要这个标签的话就让着,头一次见到时留个通知。
@@ -1104,12 +1166,17 @@ impl<K: KernelIo> Syncer<K> {
         t.yielded.retain(|_, y| y.1 == now);
         // 没见到、这一轮也没写过的就是缺的:标上,分步补。其余的标记都清掉
         let mut missing = 0;
+        // v4 没见过漏读:写成过又不见了,就是真没了
+        let six = t.cfg.family == Family::V6;
         t.routes.remark(|f| {
             if f & (SEEN | DIRTY) != 0 {
                 return f & SYNCED;
             }
             missing += 1;
-            DIRTY
+            match six && f & SYNCED != 0 {
+                true => DIRTY | SEEN,
+                false => DIRTY,
+            }
         });
         // 从现在起的变化直接写内核;缺的分步补
         t.initialized = true;
@@ -2600,6 +2667,142 @@ mod tests {
                 true => assert_eq!(again, []),
                 false => assert_eq!(again, [Notice::Failed(net(1), libc::EEXIST)]),
             }
+        }
+    }
+
+    fn six(i: u8) -> Net {
+        let a = [0x2001, 0xdb8, 0, u16::from(i), 0, 0, 0, 0];
+        Net::Ip6(Prefix6::new(a.into(), 64).unwrap())
+    }
+    fn via6(gw: u16) -> Arc<KAttrs> {
+        let gw: std::net::Ipv6Addr = [0xfe80, 0, 0, 0, 0, 0, 0, gw].into();
+        Arc::new(KAttrs::new(Dest::via(gw.into(), IfIndex(2)), 640))
+    }
+    fn six_rig(n: u8) -> Rig {
+        let io = Io::default();
+        let k = io.0.clone();
+        let mut s = Syncer::new(io);
+        let cfg = KrtConfig {
+            family: Family::V6,
+            table: 100,
+        };
+        let st = s.add(ID, cfg).unwrap();
+        let mut r = Rig { s, k, st };
+        for i in 0..n {
+            r.s.set(ID, six(i), Some(via6(1)));
+        }
+        r.s.feed_end(ID);
+        r.sync();
+        r.take_ops();
+        r
+    }
+    /// 扫一轮,`hide` 里的内核没给。返回时补缺还没做。
+    fn blind(r: &mut Rig, hide: &[u8]) {
+        let q = r.s.begin_scan(ID).unwrap();
+        for x in r.dump() {
+            if !hide.iter().any(|i| six(*i) == x.net) {
+                r.s.scanned(&q, x);
+            }
+        }
+        r.s.end_scan(&q, true);
+    }
+    fn hop6(r: &Rig, i: u8) -> Option<(Dest, u8)> {
+        let k = r.k.borrow();
+        let x = k.routes.get(&(six(i), 640))?;
+        Some((x.attrs.dest.clone(), x.protocol))
+    }
+
+    /// 内核读 v6 表时漏给的:其实还在,不许算没写成;内容被改过的要改回来。
+    #[test]
+    fn routes_the_kernel_did_not_list_are_not_failures() {
+        let mut r = six_rig(20);
+        // 7 号的内容变了,又正好漏读到它
+        r.k.borrow_mut()
+            .routes
+            .get_mut(&(six(7), 640))
+            .unwrap()
+            .attrs = (*via6(9)).clone();
+        for round in 0..4 {
+            blind(&mut r, &[3, 7, round]);
+            r.finish();
+            assert_eq!((r.st.failed_count(), r.s.unsynced(ID)), (0, (0, 0)));
+            assert_eq!(r.s.notices, [], "第 {round} 轮");
+            assert!((0..20).all(|i| hop6(&r, i) == Some((via6(1).dest.clone(), RTPROT_BIRD))));
+        }
+        // 每条一次新增、一次替换,别的都没动,也没删过
+        let ops = r.take_ops();
+        let n = |o: Op| ops.iter().filter(|x| x.0 == o).count();
+        assert_eq!((n(Op::Add), n(Op::Replace), ops.len()), (11, 11, 22));
+        // 留下的标记不能让下一轮把真没了的当成有
+        r.k.borrow_mut().routes.remove(&(six(3), 640));
+        r.sync();
+        assert_eq!(r.take_ops(), [(Op::Add, six(3))]);
+        r.sync();
+        assert_eq!(r.take_ops(), []);
+    }
+
+    /// 同键的是别人写的:漏没漏读都不许换掉它,照报。
+    #[test]
+    fn a_foreign_v6_route_is_not_replaced() {
+        let mut r = six_rig(5);
+        let theirs = |r: &Rig, i| {
+            let mut k = r.k.borrow_mut();
+            let x = k.routes.get_mut(&(six(i), 640)).unwrap();
+            (x.protocol, x.attrs) = (4, (*via6(9)).clone());
+        };
+        theirs(&r, 2);
+        for _ in 0..3 {
+            blind(&mut r, &[1]);
+            r.finish();
+            assert_eq!(hop6(&r, 2), Some((via6(9).dest.clone(), 4)));
+            assert!(r.st.is_unsynced(&six(2)) && !r.st.is_unsynced(&six(1)));
+        }
+        let all = std::mem::take(&mut r.s.notices);
+        let bad = Notice::Failed(six(2), libc::EEXIST);
+        assert_eq!(all, [Notice::Taken(six(2)), bad.clone(), bad]);
+        // 它让出来以后补上
+        r.k.borrow_mut().routes.remove(&(six(2), 640));
+        r.sync();
+        assert_eq!(r.st.failed_count(), 0);
+    }
+
+    /// 换不了的(不带网关)不动它,照"被占着"报,下一轮扫到就改口。
+    #[test]
+    fn a_missed_v6_route_without_gateway_waits_for_the_next_scan() {
+        let mut r = six_rig(5);
+        let none = Arc::new(KAttrs::new(Dest::Unreachable, 640));
+        r.s.set(ID, six(4), Some(none));
+        r.s.flush();
+        r.take_ops();
+        blind(&mut r, &[4]);
+        r.finish();
+        assert_eq!(r.take_ops(), [(Op::Add, six(4))]);
+        assert_eq!(std::mem::take(&mut r.s.notices), [Notice::Taken(six(4))]);
+        r.sync();
+        assert_eq!((r.st.failed_count(), r.take_ops()), (0, vec![]));
+    }
+
+    /// 等着补的途中撤了、改了;整批没送成又重来。最后都要和账本一样。
+    #[test]
+    fn missed_v6_routes_survive_changes_and_failures() {
+        for done in [0, 1, 3] {
+            let mut r = six_rig(10);
+            blind(&mut r, &[1, 2, 3, 4]);
+            r.s.set(ID, six(1), None);
+            r.s.set(ID, six(2), Some(via6(5)));
+            r.s.flush();
+            r.k.borrow_mut().broken = vec![(libc::ENOBUFS, done); 3].into();
+            r.finish();
+            let want = |i| match i {
+                1 => None,
+                2 => Some((via6(5).dest.clone(), RTPROT_BIRD)),
+                _ => Some((via6(1).dest.clone(), RTPROT_BIRD)),
+            };
+            assert!((0..10).all(|i| hop6(&r, i) == want(i)), "{done}");
+            assert_eq!((r.st.failed_count(), r.s.unsynced(ID)), (0, (0, 0)));
+            r.take_ops();
+            r.sync();
+            assert_eq!(r.take_ops(), []);
         }
     }
 
